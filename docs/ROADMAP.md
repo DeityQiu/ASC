@@ -15,7 +15,7 @@
   1,410 个（54.0%）有语法错误，共 6,479 处；2A 完成后 1,370 个（52.4%），共 5,950 处；
   P3 完成后 116 个（4.4%），共 1,081 处，其中约 750 处来自 3.13 的关键字标识符。
 - 语义正确性：`tests/test_corpus.py` 里已知 Bug 用例（`expectedFailure`）P1 完成时 25 个，
-  2A 完成后 16 个，P3 完成后 11 个，2B 完成后 8 个。
+  2A 完成后 16 个，P3 完成后 11 个，2B 完成后 8 个，P4 完成后 6 个（全部属于 2C）。
 
 > CI 注意：`tests/benchmark_compare.py` 要求候选版本与基线的反编译输出逐字节一致才给出
 > 性能结论。修正输出的改动（2A 起）必然让 `core` 和 `cli_getclass` 两项报
@@ -124,10 +124,20 @@ Dalvik 的常量指令只带比特位不带类型，常量的含义由使用点�
 
 ## P4 类元信息
 
-- 泛型：解析 `Signature` 注解。
-- `throws`：解析 `dalvik.annotation.Throws`。
-- 类注解、字段注解、参数注解、注解默认值。
-- import 简化，`$` 内部类名转成 `.`。
+已完成：
+
+| 项 | 结果 |
+|---|---|
+| 泛型 ✅ | 解析 `dalvik.annotation.Signature`（`dadguard/decompiler/signature.py`）：类的类型参数、父类和接口的类型实参、字段类型、方法的类型参数、参数和返回类型。签名与描述符的参数个数不一致时（枚举构造器、内部类）退回擦除后的类型 |
+| `throws` ✅ | 来自 `dalvik.annotation.Throws` 或泛型签名 |
+| 类注解、字段注解 ✅ | 与方法注解一样按 Java 字面量输出 |
+| 注解元素默认值 ✅ | `int[] nums() default {};`，来自 `AnnotationDefault` |
+| 编译器注解不再原样打印 ✅ | `dalvik.annotation.*` 只作为数据使用 |
+
+未完成：
+
+- 参数注解。
+- import 简化，`$` 内部类名转成 `.`（需要 `InnerClass` 信息判断哪些 `$` 是嵌套关系）。
 - 搜索范围扩展到静态初值和注解里的字符串。
 
 ## P5 相对 jadx 的能力缺口

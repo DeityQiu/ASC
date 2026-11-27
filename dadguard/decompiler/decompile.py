@@ -51,6 +51,11 @@ from dadguard.decompiler.graph import construct, simplify, split_if_nodes
 from dadguard.decompiler.instruction import Param, ThisParam
 from dadguard.decompiler.consttype import type_constants
 from dadguard.decompiler.node import reset_node_ids
+from dadguard.decompiler.signature import (
+    parse_class_signature,
+    parse_field_signature,
+    parse_method_signature,
+)
 from dadguard.decompiler.writer import Writer, string as java_string
 from dadguard.util import readFile
 
@@ -410,15 +415,37 @@ class DvClass:
     # __init__ with its own faster constructor.
     failures = None
 
+    # Source-level information that only exists in annotations. Whoever builds
+    # the DvClass may fill these in; empty means "print the erased form".
+    class_signature = None  # raw Signature string of the class
+    class_annotations = ()  # Java text of each class annotation
+    field_signatures = {}  # field_idx -> raw Signature string
+    field_annotations = {}  # field_idx -> [Java text]
+    method_signatures = {}  # method_idx -> raw Signature string
+    method_throws = {}  # method_idx -> [type descriptor]
+    annotation_defaults = {}  # element name -> Java text of its default
+
     def get_methods(self) -> list[dex.EncodedMethod]:
         return self.methods
 
     def process_method(self, num: int, doAST: bool = False) -> None:
         method = self.methods[num]
         if not isinstance(method, DvMethod):
-            self.methods[num] = DvMethod(self.vma.get_method(method))
-            self.methods[num].in_interface = 'interface' in self.access
-            self.methods[num].process(doAST=doAST)
+            dvmethod = self.methods[num] = DvMethod(self.vma.get_method(method))
+            dvmethod.in_interface = 'interface' in self.access
+            method_idx = method.get_method_idx()
+            raw_signature = self.method_signatures.get(method_idx)
+            dvmethod.generic = (
+                parse_method_signature(raw_signature) if raw_signature else None
+            )
+            dvmethod.throws = [
+                util.get_type(name)
+                for name in self.method_throws.get(method_idx, ())
+            ]
+            dvmethod.annotation_default = self.annotation_defaults.get(
+                method.get_name()
+            )
+            dvmethod.process(doAST=doAST)
         else:
             method.process(doAST=doAST)
 
@@ -547,27 +574,43 @@ class DvClass:
         notes, modifiers, keyword, superclass, interfaces, relation = (
             self._class_header()
         )
+        # generic forms of the type parameters, superclass and interfaces
+        type_parameters, generic_supers = '', {}
+        parsed = (
+            parse_class_signature(self.class_signature)
+            if self.class_signature
+            else None
+        )
+        declared = [self.superclass] + list(self.interfaces)
+        if parsed and len(parsed[1]) == len(declared):
+            type_parameters = parsed[0]
+            generic_supers = dict(zip(declared, parsed[1]))
+
         list_proto = []
+        for annotation in self.class_annotations:
+            list_proto.append(('ANNOTATION', '%s\n' % annotation))
         if notes:
             list_proto.append(('COMMENT', '/* %s */ ' % ' '.join(notes)))
         list_proto.append(
             ('PROTOTYPE_ACCESS', ' '.join(modifiers + [keyword]) + ' ')
         )
         list_proto.append(('NAME_PROTOTYPE', '%s' % self.name, self.package))
+        if type_parameters:
+            list_proto.append(('TYPE_PARAMETERS', type_parameters))
         if superclass is not None:
+            raw = superclass[1:-1].replace('/', '.')
             list_proto.append(('EXTEND', ' extends '))
-            list_proto.append(
-                ('NAME_SUPERCLASS', superclass[1:-1].replace('/', '.'))
-            )
+            shown = generic_supers.get(superclass) or util.get_type(superclass)
+            list_proto.append(('NAME_SUPERCLASS', shown, raw))
 
         if len(interfaces) > 0:
             list_proto.append(('IMPLEMENTS', relation))
             for i, interface in enumerate(interfaces):
                 if i != 0:
                     list_proto.append(('COMMA', ', '))
-                list_proto.append(
-                    ('NAME_INTERFACE', interface[1:-1].replace('/', '.'))
-                )
+                raw = interface[1:-1].replace('/', '.')
+                shown = generic_supers.get(interface) or util.get_type(interface)
+                list_proto.append(('NAME_INTERFACE', shown, raw))
         list_proto.append(('PROTOTYPE_END', ' {\n'))
         source.append(("PROTOTYPE", list_proto))
 
@@ -594,14 +637,23 @@ class DvClass:
             # not Java modifiers: keep them visible as a comment
             notes = [name for name in access if name in ('synthetic', 'enum')]
             access = [name for name in access if name not in notes]
-            f_type = util.get_type(field.get_descriptor())
+            descriptor = field.get_descriptor()
+            raw_signature = self.field_signatures.get(field.get_field_idx())
+            f_type = (
+                parse_field_signature(raw_signature) if raw_signature else None
+            ) or util.get_type(descriptor)
             name = field.get_name()
-            tokens = [('FIELD_INDENT', '    ')]
+            tokens = []
+            for annotation in self.field_annotations.get(
+                field.get_field_idx(), ()
+            ):
+                tokens.append(('ANNOTATION', '    %s\n' % annotation))
+            tokens.append(('FIELD_INDENT', '    '))
             if notes:
                 tokens.append(('COMMENT', '/* %s */ ' % ' '.join(notes)))
             if access:
                 tokens.append(('FIELD_ACCESS', '%s ' % ' '.join(access)))
-            tokens.append(('FIELD_TYPE', '%s' % f_type))
+            tokens.append(('FIELD_TYPE', '%s' % f_type, descriptor))
             tokens.append(('SPACE', ' '))
             tokens.append(('NAME_FIELD', '%s' % name, f_type, field))
             value = field_initializer(field)

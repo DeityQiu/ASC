@@ -88,11 +88,20 @@ def _format_encoded_annotation(annotation):
         parts.append("%s=%s" % (element_name, _format_annotation_value(element.get_value())))
     return "@%s(%s)" % (name, ", ".join(parts))
 
-# Compiler bookkeeping with no source form (parameter names and flags)
-_HIDDEN_ANNOTATIONS = frozenset(('Ldalvik/annotation/MethodParameters;',))
+# dalvik.annotation.* are how the compiler stores what a descriptor cannot:
+# generic signatures, checked exceptions, annotation defaults, class nesting.
+# They are turned into source (or ignored), never printed as annotations.
+_SIGNATURE = 'Ldalvik/annotation/Signature;'
+_THROWS = 'Ldalvik/annotation/Throws;'
+_ANNOTATION_DEFAULT = 'Ldalvik/annotation/AnnotationDefault;'
 
 
-def _annotation_set_to_source(cm, annotations_off):
+def _is_system_annotation(type_descriptor):
+    return type_descriptor.startswith('Ldalvik/annotation/')
+
+
+def _annotation_items(cm, annotations_off):
+    """The EncodedAnnotation objects of an annotation_set_item."""
     if annotations_off == 0:
         return []
     annotation_set = cm.get_annotation_set_item(annotations_off)
@@ -101,15 +110,53 @@ def _annotation_set_to_source(cm, annotations_off):
     ret = []
     for off_item in annotation_set.get_annotation_off_item():
         annotation_item = off_item.get_annotation_item()
-        if annotation_item is None:
-            continue
-        annotation = annotation_item.get_annotation()
-        if cm.get_type(annotation.get_type_idx()) in _HIDDEN_ANNOTATIONS:
-            continue
-        ret.append(_format_encoded_annotation(annotation))
+        if annotation_item is not None:
+            ret.append(annotation_item.get_annotation())
     return ret
 
-def _build_method_annotation_map(dvclass):
+
+def _element(annotation, name):
+    cm = annotation.CM
+    for element in annotation.get_elements():
+        if cm.get_raw_string(element.get_name_idx()) == name:
+            return element.get_value()
+    return None
+
+
+class _MemberAnnotations:
+    """One annotation set split into source annotations and compiler data."""
+
+    def __init__(self, cm, annotations_off):
+        self.source = []  # Java text of the annotations written in the source
+        self.signature = None  # raw generic signature
+        self.throws = []  # thrown type descriptors
+        self.defaults = {}  # annotation element name -> Java text
+        for annotation in _annotation_items(cm, annotations_off):
+            type_descriptor = cm.get_type(annotation.get_type_idx())
+            if not _is_system_annotation(type_descriptor):
+                self.source.append(_format_encoded_annotation(annotation))
+                continue
+            value = _element(annotation, 'value')
+            if value is None:
+                continue
+            if type_descriptor == _SIGNATURE:
+                # the signature is stored cut into pieces
+                self.signature = ''.join(
+                    str(piece.get_value()) for piece in value.get_value().get_values()
+                )
+            elif type_descriptor == _THROWS:
+                self.throws = [
+                    str(thrown.get_value()) for thrown in value.get_value().get_values()
+                ]
+            elif type_descriptor == _ANNOTATION_DEFAULT:
+                defaults = value.get_value()
+                for element in defaults.get_elements():
+                    name = defaults.CM.get_raw_string(element.get_name_idx())
+                    self.defaults[name] = _format_annotation_value(element.get_value())
+
+
+def _class_annotation_data(dvclass):
+    """(class, {field_idx: ...}, {method_idx: ...}) as _MemberAnnotations."""
     directory = getattr(dvclass, "annotations_directory_item", None)
     if directory is None:
         # dadguard skips the directory while loading a DEX because the lookup
@@ -118,15 +165,22 @@ def _build_method_annotation_map(dvclass):
         annotations_off = getattr(dvclass, "annotations_off", 0)
         if annotations_off:
             directory = dvclass.CM.get_annotations_directory_item(annotations_off)
-    if directory is None:
-        return {}
-    ret = {}
     cm = dvclass.CM
-    for method_annotation in directory.get_method_annotations():
-        annotations = _annotation_set_to_source(cm, method_annotation.get_annotations_off())
-        if annotations:
-            ret[method_annotation.get_method_idx()] = annotations
-    return ret
+    if directory is None:
+        return _MemberAnnotations(cm, 0), {}, {}
+    fields = {
+        item.get_field_idx(): _MemberAnnotations(cm, item.get_annotations_off())
+        for item in directory.get_field_annotations()
+    }
+    methods = {
+        item.get_method_idx(): _MemberAnnotations(cm, item.get_annotations_off())
+        for item in directory.get_method_annotations()
+    }
+    return (
+        _MemberAnnotations(cm, directory.get_class_annotations_off()),
+        fields,
+        methods,
+    )
 
 # We Monkey Patch DvClass.__init__ to use our fast parser and avoid redundant allocations
 _orig_dvclass_init = decompile.DvClass.__init__
@@ -150,7 +204,29 @@ def patched_dvclass_init(self, dvclass, vma):
     self.interfaces = dvclass.get_interfaces()
     self.superclass = dvclass.get_superclassname()
     self.thisclass = raw_name
-    self._asc_method_annotations = _build_method_annotation_map(dvclass)
+    try:
+        of_class, of_fields, of_methods = _class_annotation_data(dvclass)
+    except Exception:
+        # annotations only refine the output; never lose the class over them
+        of_class, of_fields, of_methods = _MemberAnnotations(dvclass.CM, 0), {}, {}
+    self.class_signature = of_class.signature
+    self.class_annotations = of_class.source
+    self.annotation_defaults = of_class.defaults
+    self.field_signatures = {
+        idx: data.signature for idx, data in of_fields.items() if data.signature
+    }
+    self.field_annotations = {
+        idx: data.source for idx, data in of_fields.items() if data.source
+    }
+    self.method_signatures = {
+        idx: data.signature for idx, data in of_methods.items() if data.signature
+    }
+    self.method_throws = {
+        idx: data.throws for idx, data in of_methods.items() if data.throws
+    }
+    self._asc_method_annotations = {
+        idx: data.source for idx, data in of_methods.items() if data.source
+    }
 
 decompile.DvClass.__init__ = patched_dvclass_init
 

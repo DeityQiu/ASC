@@ -364,7 +364,7 @@ class JavaSyntaxTests(unittest.TestCase):
             'abstract int ap(int p1, int p2);')
         self.assertEqual(
             method(decompile('corpus.dex', 'Basics$Cb'), 'call').strip(),
-            'public abstract void call(int p1);')
+            'public abstract void call(int p1) throws java.io.IOException;')
 
     def test_p3_6_dex_only_flags_are_comments_not_modifiers(self):
         for class_name in ('Basics', 'Flow$Op', 'Flow$Rec', 'Basics$Color'):
@@ -393,7 +393,7 @@ class JavaSyntaxTests(unittest.TestCase):
             'Basics$Ann': '@interface Basics$Ann {',
             'Basics$Cb': 'interface Basics$Cb {',
             'Flow$Def': 'interface Flow$Def {',
-            'Basics': 'public class Basics implements java.lang.Runnable {',
+            'Flow': 'public class Flow {',
         }
         for class_name, header in cases.items():
             with self.subTest(cls=class_name):
@@ -547,6 +547,76 @@ class ConstantTypeTests(unittest.TestCase):
         self.assertEqual((widened.cst2, widened.type), (5, 'J'))
 
 
+class ClassMetadataTests(unittest.TestCase):
+    """Roadmap P4: what descriptors erase is recovered from annotations."""
+
+    def test_generic_class_header(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertEqual(source.split('\n')[1],
+                         'public class Basics<E extends Comparable<E>> implements Runnable {')
+        self.assertEqual(decompile('corpus.dex', 'Basics$1').split('\n')[1],
+                         'class Basics$1 implements java.util.Comparator<String> {')
+
+    def test_generic_field_and_method(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn('    private java.util.List<java.util.Map<String, E>> generic;', source)
+        self.assertIn(
+            '    public static <X> X gen(java.util.List<? extends X> p1, X p2)', source)
+
+    def test_signature_is_ignored_when_parameter_counts_differ(self):
+        # the enum constructor's signature is ()V, its descriptor has the
+        # compiler-added name and ordinal
+        source = decompile('corpus.dex', 'Basics$Color')
+        self.assertIn('    private Basics$Color(String p1, int p2)', source)
+
+    def test_throws_clause(self):
+        self.assertEqual(basics('tryit').split('\n')[0],
+                         '    public String tryit(String p4) throws java.io.IOException')
+        self.assertIn('throws Throwable', flow('poly').split('\n')[0])
+
+    def test_class_and_field_annotations(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn('    @Deprecated\n    public transient volatile int flags;', source)
+        self.assertTrue(decompile('corpus.dex', 'Basics$Rt').startswith(
+            'package corpus;\n@Retention(value=RetentionPolicy.RUNTIME)\n@interface Basics$Rt {'))
+
+    def test_annotation_element_defaults(self):
+        source = decompile('corpus.dex', 'Basics$Rt')
+        for declaration in ('int[] arr() default {};', "char c() default 'c';",
+                            'String s() default "d";', 'long l() default 1L;',
+                            'Class<?> k() default Object.class;',
+                            'float f() default 1.0f;', 'boolean z() default false;'):
+            with self.subTest(declaration=declaration):
+                self.assertIn(declaration, source)
+
+    def test_compiler_annotations_are_not_printed(self):
+        for class_name in FailureVisibilityTests.CLASSES:
+            source = decompile('corpus.dex', class_name)
+            with self.subTest(cls=class_name):
+                for name in ('@Signature', '@Throws', '@MethodParameters', '@InnerClass',
+                             '@EnclosingClass', '@EnclosingMethod', '@MemberClasses',
+                             '@AnnotationDefault'):
+                    self.assertNotIn(name, source)
+
+    def test_signature_grammar(self):
+        from dadguard.decompiler.signature import (
+            parse_class_signature, parse_field_signature, parse_method_signature)
+
+        self.assertEqual(
+            parse_method_signature('(Ljava/util/Map<TK;[I>.Entry<*>;[[J)V^Ljava/io/IOException;^TE;'),
+            ('', ['java.util.Map<K, int[]>.Entry<?>', 'long[][]'], 'void',
+             ['java.io.IOException', 'E']))
+        self.assertEqual(
+            parse_class_signature('<T:Ljava/lang/Object;U::Ljava/lang/Runnable;:Ljava/io/Closeable;>Ljava/lang/Object;'),
+            ('<T, U extends Runnable & java.io.Closeable>', ['Object']))
+        self.assertEqual(parse_field_signature('Ljava/util/List<-Ljava/lang/Number;>;'),
+                         'java.util.List<? super Number>')
+        for malformed in ('Lbroken<', '()', 'Q', 'Ljava/util/List;trailing'):
+            with self.subTest(text=malformed):
+                self.assertIsNone(parse_field_signature(malformed))
+                self.assertIsNone(parse_method_signature(malformed))
+
+
 class KnownBugTests(unittest.TestCase):
     """Bugs listed in docs/ROADMAP.md that are not fixed yet."""
 
@@ -577,14 +647,6 @@ class KnownBugTests(unittest.TestCase):
     @unittest.expectedFailure
     def test_p2_12_boolean_result_assignment_is_kept(self):
         self.assertIsNone(re.search(r'if \([^)]*\) \{\s*\}', basics('cond')))
-
-    @unittest.expectedFailure
-    def test_p4_generic_signatures(self):
-        self.assertIn('java.util.List<', decompile('corpus.dex', 'Basics'))
-
-    @unittest.expectedFailure
-    def test_p4_throws_clause(self):
-        self.assertIn('throws', basics('tryit').split('\n')[0])
 
 
 if __name__ == '__main__':

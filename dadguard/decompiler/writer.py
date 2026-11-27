@@ -203,16 +203,20 @@ class Writer:
         if acc:
             self.write('%s ' % ' '.join(acc))
             self.write_ext(('PROTOTYPE_ACCESS', '%s ' % ' '.join(acc)))
+        # (type parameters, parameter types, return type, thrown types) from
+        # the Signature annotation; descriptors alone are erased
+        generic = getattr(self.method, 'generic', None)
+        if generic and generic[0]:
+            self.write('%s ' % generic[0], data="TYPE_PARAMETERS")
         if self.constructor:
             name = get_type(self.method.cls_name).split('.')[-1]
             self.write(name)
             self.write_ext(('NAME_METHOD_PROTOTYPE', '%s' % name, self.method))
         else:
-            self.write(
-                '{} {}'.format(get_type(self.method.type), self.method.name)
-            )
+            return_type = generic[2] if generic else get_type(self.method.type)
+            self.write('{} {}'.format(return_type, self.method.name))
             self.write_ext(
-                ('PROTOTYPE_TYPE', '%s' % get_type(self.method.type))
+                ('PROTOTYPE_TYPE', '%s' % return_type, self.method.type)
             )
             self.write_ext(('SPACE', ' '))
             self.write_ext(
@@ -225,6 +229,11 @@ class Writer:
         self.write_ext(('PARENTHESIS_START', '('))
         if self.method.params_type:
             java_types = [get_type(p_type) for p_type in self.method.params_type]
+            # A signature lists only source-level parameters; when the
+            # compiler added some (enum constructors, inner classes) the
+            # counts differ and the erased types are the safe choice.
+            if generic and len(generic[1]) == len(java_types):
+                java_types = list(generic[1])
             if 'varargs' in access and java_types[-1].endswith('[]'):
                 java_types[-1] = java_types[-1][:-2] + '...'
             proto = ', '.join(
@@ -248,7 +257,16 @@ class Writer:
                 )
         self.write_ext(('PARENTHESIS_END', ')'))
         self.write('(%s)' % proto)
+        thrown = (generic[3] if generic else None) or getattr(
+            self.method, 'throws', None
+        )
+        if thrown:
+            self.write(' throws %s' % ', '.join(thrown), data="THROWS")
         if self.graph is None:
+            default = getattr(self.method, 'annotation_default', None)
+            if default is not None:
+                # an annotation element with a default value
+                self.write(' default %s' % default, data="ANNOTATION_DEFAULT")
             self.write(';\n')
             self.write_ext(('METHOD_END_NO_CONTENT', ';\n'))
             return
