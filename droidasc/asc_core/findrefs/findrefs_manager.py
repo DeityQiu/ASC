@@ -9,9 +9,11 @@ from .scan.class_def_item_scan import ClassDefItemScan
 
 
 class FindRefManager:
-    def __init__(self, dex, debug = False):
+    def __init__(self, dex, debug = False, regex = False):
         self.dex = dex
         self.debug = debug
+        # string/type/member names are matched literally unless regex is set
+        self.regex = regex
         self.str_locator = None
         self.type_locator = None
         self.method_locator = None
@@ -25,6 +27,7 @@ class FindRefManager:
         if locator is None:
             locator = StringLocator(self.dex)
             locator.set_debug(self.debug)
+            locator.regex = self.regex
             self.str_locator = locator
         if build and not locator.parsed:
             locator._build_map()

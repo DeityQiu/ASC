@@ -135,3 +135,78 @@ class FacadeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HardenedArchiveTests(unittest.TestCase):
+    """Archives that Android loads but a strict ZIP reader rejects."""
+
+    def _apk(self, directory, compression=zipfile.ZIP_STORED, force_zip64=False):
+        apk = Path(directory) / "fixture.apk"
+        with zipfile.ZipFile(apk, "w", compression=compression) as archive:
+            if force_zip64:
+                with archive.open("classes.dex", "w", force_zip64=True) as entry:
+                    entry.write(make_dex())
+            else:
+                archive.writestr("classes.dex", make_dex())
+        return apk
+
+    def test_unknown_compression_method_is_read_as_stored(self):
+        import struct
+
+        payload = bytes(make_dex())
+        with tempfile.TemporaryDirectory() as directory:
+            apk = self._apk(directory)
+            data = bytearray(apk.read_bytes())
+            central = data.rfind(b"PK\x01\x02")
+            local = data.find(b"PK\x03\x04")
+            # method 0x1234 and a wrong compressed size, in both headers
+            for header, method_off, size_off in ((central, 10, 20), (local, 8, 18)):
+                struct.pack_into("<H", data, header + method_off, 0x1234)
+                struct.pack_into("<I", data, header + size_off, 7)
+            apk.write_bytes(data)
+
+            with apk.open("rb") as fp, mmap.mmap(
+                fp.fileno(), 0, access=mmap.ACCESS_READ
+            ) as mm:
+                entry = loader._parse_cd_dex_entries(mm)[0]
+                self.assertEqual(entry[4], 0x1234)
+                self.assertEqual(loader._inflate_dex(mm, entry), payload)
+            self.assertEqual(
+                apk_handler.ApkHandler(str(apk)).list_classes(), ["Lexample/Test;"]
+            )
+
+    def test_zip64_central_directory_is_located(self):
+        import struct
+
+        payload = bytes(make_dex())
+        with tempfile.TemporaryDirectory() as directory:
+            apk = self._apk(directory)
+            data = bytearray(apk.read_bytes())
+            eocd = data.rfind(b"PK\x05\x06")
+            entries, cd_size, cd_off = struct.unpack_from("<HII", data, eocd + 10)
+            record_off = eocd
+            record = struct.pack(
+                "<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, 0, 0,
+                entries, entries, cd_size, cd_off)
+            locator = struct.pack("<4sIQI", b"PK\x06\x07", 0, record_off, 1)
+            # saturate the 32-bit fields so only the ZIP64 record is usable
+            struct.pack_into("<II", data, eocd + 12, 0xFFFFFFFF, 0xFFFFFFFF)
+            apk.write_bytes(bytes(data[:eocd]) + record + locator + bytes(data[eocd:]))
+
+            with apk.open("rb") as fp, mmap.mmap(
+                fp.fileno(), 0, access=mmap.ACCESS_READ
+            ) as mm:
+                entries = loader._parse_cd_dex_entries(mm)
+                self.assertEqual([entry[0] for entry in entries], ["classes.dex"])
+                self.assertEqual(loader._inflate_dex(mm, entries[0]), payload)
+
+    def test_saturated_offsets_without_zip64_record_are_rejected(self):
+        import struct
+
+        with tempfile.TemporaryDirectory() as directory:
+            apk = self._apk(directory)
+            data = bytearray(apk.read_bytes())
+            eocd = data.rfind(b"PK\x05\x06")
+            struct.pack_into("<I", data, eocd + 16, 0xFFFFFFFF)
+            with self.assertRaisesRegex(ValueError, "ZIP64 locator not found"):
+                loader._parse_cd_dex_entries(bytes(data))

@@ -78,6 +78,8 @@ def _findrefs_worker(
     find_type : str,
     find : dict,
     aggregate : bool = True,
+    regex : bool = False,
+    signatures : bool = False,
 ):
     # Keep the decompiler graph out of CLI getclass/listclass startup. Spawned
     # workers import it only after they receive a reference-search task.
@@ -99,6 +101,8 @@ def _findrefs_worker(
                 find_type,
                 find,
                 aggregate=aggregate,
+                regex=regex,
+                signatures=signatures,
             )
         )
     t2 = time.perf_counter()

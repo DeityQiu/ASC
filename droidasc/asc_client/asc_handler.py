@@ -114,12 +114,26 @@ class AscHandler:
         ret = f"{field.cls.fullname}->{field.name}"
         return f"{ret}:{field.type.descriptor}" if include_descriptor else ret
 
-    def findrefs(self, dex_name : str, dex_buf : bytes, find_type : str, find : dict, aggregate : bool = True) -> list:
+    def findrefs(
+        self, dex_name : str, dex_buf : bytes, find_type : str, find : dict,
+        aggregate : bool = True, regex : bool = False, signatures : bool = False,
+    ) -> list:
+        """Search one DEX.
+
+        regex: treat string/type/member names as regular expressions instead
+        of literal text. signatures: in aggregate mode, print method and field
+        descriptors so overloads can be told apart.
+        """
         from droidasc.asc_core.findrefs.findrefs_manager import FindRefManager
         from droidasc.asc_core.utils.tinydex import DEX
 
         dex = DEX.parse(memoryview(dex_buf), dex_name)
-        ref_manager = FindRefManager(dex)
+        ref_manager = FindRefManager(dex, regex=regex)
+        if find_type in ("extends", "impl"):
+            # class hierarchy lookup: the result is the list of subclasses /
+            # implementers, there is no containing method
+            type_idxs = ref_manager.find_ref(copy.deepcopy(find)) or []
+            return [f"{dex_name} | {dex.types[idx].descriptor}" for idx in type_idxs]
         # find_ref rewrites the selected query list with containing method
         # indexes. Keep the caller's query reusable across DEX workers.
         query = copy.deepcopy(find)
@@ -169,11 +183,14 @@ class AscHandler:
 
         ret = []
         for mid in sorted(grouped):
-            matched = "; ".join(
-                self._format_matched_name(dex, find_type, idx)
+            # Without descriptors several overloads print the same text;
+            # list each distinct name once.
+            names = dict.fromkeys(
+                self._format_matched_name(dex, find_type, idx, include_descriptor=signatures)
                 for idx in sorted(grouped[mid])
             )
+            matched = "; ".join(names)
             ret.append(
-                f"{dex_name} | {self._format_method(dex, mid)} | matched=({matched})"
+                f"{dex_name} | {self._format_method(dex, mid, include_descriptor=signatures)} | matched=({matched})"
             )
         return ret

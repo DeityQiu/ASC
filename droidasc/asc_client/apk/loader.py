@@ -8,6 +8,9 @@ _U32_FROM = struct.Struct("<I").unpack_from
 _CD_SIG = b"PK\x01\x02"
 _LH_SIG = b"PK\x03\x04"
 _EOCD_SIG = b"PK\x05\x06"
+_ZIP64_LOCATOR_SIG = b"PK\x06\x07"
+_ZIP64_EOCD_SIG = b"PK\x06\x06"
+_U64_FROM = struct.Struct("<Q").unpack_from
 _DEX_SUFFIX = b".dex"
 _SLASH = ord("/")
 _DEFLATE_CHUNK = 1 << 19
@@ -20,6 +23,19 @@ def _find_eocd(mm : mmap.mmap) -> int:
     return mm.rfind(_EOCD_SIG, search_start)
 
 
+def _zip64_central_directory(mm, eocd_idx : int, cd_off : int, cd_size : int):
+    # ZIP64: the 32-bit EOCD fields are saturated and the real values live in
+    # the ZIP64 end-of-central-directory record, found through the locator
+    # that sits right before the classic EOCD.
+    locator = eocd_idx - 20
+    if locator < 0 or mm[locator:locator + 4] != _ZIP64_LOCATOR_SIG:
+        raise ValueError("ZIP64 locator not found")
+    record = _U64_FROM(mm, locator + 8)[0]
+    if mm[record:record + 4] != _ZIP64_EOCD_SIG:
+        raise ValueError("ZIP64 end of central directory not found")
+    return _U64_FROM(mm, record + 48)[0], _U64_FROM(mm, record + 40)[0]
+
+
 def _parse_cd_dex_entries(mm : mmap.mmap):
     eocd_idx = _find_eocd(mm)
     if eocd_idx < 0:
@@ -27,6 +43,8 @@ def _parse_cd_dex_entries(mm : mmap.mmap):
 
     cd_size = _U32_FROM(mm, eocd_idx + 12)[0]
     cd_off = _U32_FROM(mm, eocd_idx + 16)[0]
+    if cd_off == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
+        cd_off, cd_size = _zip64_central_directory(mm, eocd_idx, cd_off, cd_size)
     cd_end = cd_off + cd_size
     entries = []
     seen_names = set()
@@ -128,16 +146,18 @@ def _inflate_dex(mm : mmap.mmap, entry, stop_event = None):
     # File data starts after the variable local filename and extra fields, not
     # at the corresponding central-directory record.
     data_off = local_header_off + 30 + name_len + extra_len
-    comp_view = memoryview(mm)[data_off:data_off + comp_size]
-
-    if comp_method == 0:
-        data = bytes(comp_view)
-    elif comp_method == 8:
+    if comp_method == 8:
+        comp_view = memoryview(mm)[data_off:data_off + comp_size]
         data = _inflate_deflate_chunks(comp_view, stop_event)
         if data is None:
             return None
     else:
-        raise ValueError(f"unsupported compression method: {comp_method}")
+        # Android only asks "is it DEFLATE?" and reads everything else as
+        # stored, taking the length from the uncompressed size. Hardened APKs
+        # rely on that: they write a bogus method (and compressed size) that
+        # stricter tools reject while the device loads the file normally.
+        size = comp_size if comp_method == 0 else (uncomp_size or comp_size)
+        data = bytes(memoryview(mm)[data_off:data_off + size])
 
     if uncomp_size and len(data) != uncomp_size:
         raise ValueError(f"size mismatch: expect {uncomp_size}, got {len(data)}")

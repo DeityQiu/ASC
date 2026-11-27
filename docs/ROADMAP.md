@@ -12,9 +12,10 @@
   （P1 之前这类方法会被静默丢弃）。
 - 确定性：同一批 42,474 个类用不同 `PYTHONHASHSEED` 跑两遍，输出逐字节一致。
 - 语法合法性（`tests/java_syntax_stats.py`）：Clash.apk 2,613 个类里，P1 完成时
-  1,410 个（54.0%）有语法错误，共 6,479 处；2A 完成后 1,370 个（52.4%），共 5,950 处。
+  1,410 个（54.0%）有语法错误，共 6,479 处；2A 完成后 1,370 个（52.4%），共 5,950 处；
+  P3 完成后 116 个（4.4%），共 1,081 处，其中约 750 处来自 3.13 的关键字标识符。
 - 语义正确性：`tests/test_corpus.py` 里已知 Bug 用例（`expectedFailure`）P1 完成时 25 个，
-  2A 完成后 16 个。
+  2A 完成后 16 个，P3 完成后 11 个。
 
 > CI 注意：`tests/benchmark_compare.py` 要求候选版本与基线的反编译输出逐字节一致才给出
 > 性能结论。修正输出的改动（2A 起）必然让 `core` 和 `cli_getclass` 两项报
@@ -65,6 +66,10 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 
 | 2.14 `this` 被赋值、变量类型错误 ✅ | 两个根因都在 `split_variables`：未被读取的参数寄存器被复用时没有拆成新变量（输出 `this = 0;`）；同一寄存器的所有版本共用"最后一次写入"的类型（输出 `int v = new FileOutputStream(...)`、`catch (int v1)`）。现在每个变量按自己的定义点定型 |
 
+| 2.13 构造函数调用脱离 `new` ✅ | 两种情形：对象建在被复用的 `this` 寄存器里，被误判成 `this()`/`super()` 调用；`invoke-direct/range` 作用在 `new-instance` 寄存器的副本上。都改为保持 `new T(args)` 一个表达式 |
+| 2.16 数组存储的数组和下标互换（新增） ✅ | `ArrayStoreInstruction.replace` 把传播进来的下标赋给了数组槽位，输出 `X.ordinal()[int v] = 1` |
+| 2.17 三路比较、long 字面量（新增） ✅ | `cmp-long` 等作为值使用时输出 `Long.compare(a, b)`；long 常量带 `L` |
+
 顺带完成的 P3 / P4 条目：3.1（字段初值的 Python 值泄漏；`<clinit>` 里赋值的字段不再带 `= None`）、
 3.2（字符串转义，非 BMP 输出代理对）、3.3（多余的 `)`）、3.4（`v = new T[] {...}`）、
 方法注解恢复输出（此前因性能优化被静默关掉）且注解值按 Java 字面量输出。
@@ -73,7 +78,6 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 
 | 项 | 现象 |
 |---|---|
-| 2.13 构造函数调用脱离 `new` | 对象变量在构造后还被使用时，输出 `T v = new T; v(args);`，不是合法 Java。`new` 的定义有两处使用，无法合并进 `<init>` 调用 |
 | 2.15 循环条件落在 try 块里时写出失败 | `'TryBlock' object has no attribute 'visit_cond'`，真实 APK 里已见 2 例（Clash、MT 各一）。do-while 的条件节点被 try 结构包住，需要和 2C 的 try/catch 结构化一起处理 |
 
 ### 2B 常量类型
@@ -102,13 +106,15 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 | 3.2 字符串转义 ✅ | 换成 Java 规则：转义 `"`，非 BMP 输出代理对 |
 | 3.3 多余的 `)` ✅ | `writer.py` 的 `visit_filled_new_array` 写了 `'})'` |
 | 3.4 `v6 = {1,2,3}` ✅ | `visit_fill_array` 改为 `new T[]{...}` |
-| 3.5 abstract / native 方法丢参数 | 无 code item 时从 proto 生成参数列表 |
-| 3.6 修饰符 | 过滤 `varargs`、`declared_synchronized`、`synthetic`；`enum` / `@interface` / `default` / `static {}`；`.class` 字面量；`this.` 与 `super.` |
-| 3.7 findrefs 正则问题 | `string_locator.py` 默认 `re.escape`，新增 `--regex`；匹配限制在单个字符串内 |
-| 3.8 findrefs 输出 | 聚合模式带方法签名，重载去重 |
-| 3.9 暴露已有能力 | CLI 加 `findrefs extends` / `impl` |
-| 3.10 ZIP 容错 | 未知压缩方法按 stored 处理；支持 ZIP64 |
-| 3.11 catch 缺变量名（新增） | 输出 `catch (RuntimeException) {`，应带变量名 |
+| 3.5 abstract / native 方法丢参数 ✅ | 无 code item 时从 proto 生成参数列表 |
+| 3.6 修饰符 ✅ | 过滤 `varargs`、`declared_synchronized`、`synthetic`；`enum` / `@interface` / `default` / `static {}`；`.class` 字面量；`this.` 与 `super.` |
+| 3.7 findrefs 正则问题 ✅ | `string_locator.py` 默认 `re.escape`，新增 `--regex`；匹配限制在单个字符串内 |
+| 3.8 findrefs 输出 ✅ | 聚合模式带方法签名，重载去重 |
+| 3.9 暴露已有能力 ✅ | CLI 加 `findrefs extends` / `impl` |
+| 3.10 ZIP 容错 ✅ | 未知压缩方法按 stored 处理；支持 ZIP64 |
+| 3.11 catch 缺变量名（新增） ✅ | 输出 `catch (RuntimeException) {`，应带变量名 |
+| 3.12 GUI 与 CLI 源码不一致（新增） ✅ | GUI 渲染 token 流，CLI 打印另一份单独拼出的字符串，两者已经漂移（语料库 34 个类里 25 个不同：强转后缺 `)`、`catch ()`、`interface class`）。现在 CLI 文本就是 token 流的拼接 |
+| 3.13 标识符是 Java 关键字或非法字符 | 混淆或 Kotlin 改名后的成员名（`Trace.switch(`、`trySend-JP2dKIU(`）无法直接写成 Java，需要重命名机制，归入 P5 的重命名 |
 
 ## P4 类元信息
 

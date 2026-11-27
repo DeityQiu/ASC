@@ -57,6 +57,21 @@ line. With `-o`, output is written to the selected file instead of stdout.
 `--prefix com.poc` filters by `Lcom/poc`; an already normalized prefix such as
 `Lcom/poc` is kept unchanged.
 
+`findrefs` matches literal text by default, so inner classes and descriptors
+can be typed as they are (`Lcom/poc/Main$Inner;`, `[I`, `foo(`):
+
+```
+droidasc findrefs app.apk type 'com.poc.Main$Inner'
+droidasc findrefs app.apk method notify --exact              # exact member name
+droidasc findrefs --regex app.apk string '^https?://'       # per-string regular expression
+droidasc findrefs --signatures app.apk method append         # show descriptors, tell overloads apart
+droidasc findrefs app.apk extends android.app.Activity       # direct subclasses
+droidasc findrefs app.apk impl java.lang.Runnable            # direct implementers
+```
+
+A method that cannot be decompiled is never dropped: it is emitted as a
+`// ASC: decompile failed: <reason>` comment followed by its bytecode.
+
 You can also use `python main.py` as before — it delegates to the same entry point.
 
 # Sponsors

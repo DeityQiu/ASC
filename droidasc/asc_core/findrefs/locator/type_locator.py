@@ -46,9 +46,9 @@ class TypeLocator(BaseLocator):
         type_maps = self.type_maps
         buf = self.buf
 
-        for type_idx in range(type_ids_size):
-            str_idx = _STRUCT_I.unpack_from(buf, type_ids_off)[0]
-            type_ids_off += 4
+        # one unpack for the whole type_ids table
+        descriptor_idxs = struct.unpack_from('<%dI' % type_ids_size, buf, type_ids_off)
+        for type_idx, str_idx in enumerate(descriptor_idxs):
             type_maps[str_idx].add(type_idx)
         self.parsed = True
         self._debug_log("build_map", t_start, len(type_maps))

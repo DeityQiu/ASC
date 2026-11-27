@@ -30,27 +30,38 @@ def _normalize_class_query(name : str, fuzzy : bool) -> str:
     return _format_class_name(name)
 
 
-def _build_member_find(key : str, clz : str, clz_fuzzy : bool, name : str) -> dict:
+def _build_member_find(key : str, clz : str, clz_fuzzy : bool, name : str, exact : bool = False) -> dict:
     if clz == "":
         clz = None
     if name == "":
         name = None
     if clz is None and name is None:
         raise ValueError(f"{key} query needs at least one of class or {key} name")
+    # the core reads [name, True] as an exact name and a bare string as fuzzy
+    member = [name, True] if exact and name else name
     if clz is None:
-        return {key: {"class": None, key: name}}
+        return {key: {"class": None, key: member}}
     clz = _normalize_class_query(clz, clz_fuzzy)
-    return {key: {"class": [clz, not clz_fuzzy], key: name}}
+    return {key: {"class": [clz, not clz_fuzzy], key: member}}
 
 
 def _get_find_query(args) -> tuple:
+    regex = getattr(args, "regex", False)
     if args.find_type == "string":
         return "string", {"string": args.value}
     if args.find_type == "type":
-        return "type", {"type": args.value}
+        value = args.value
+        # Types are stored as descriptors (Lcom/poc/Main;). A dotted name can
+        # only match once its dots are slashes; a regex is left as written.
+        if not regex and "." in value and "/" not in value:
+            value = value.replace(".", "/")
+        return "type", {"type": value}
+    if args.find_type in ("extends", "impl"):
+        return args.find_type, {args.find_type: _format_class_name(args.value)}
+    exact = getattr(args, "exact", False)
     if args.find_type == "method":
-        return "method", _build_member_find("method", args.class_name, args.fuzzy_class, args.name)
-    return "field", _build_member_find("field", args.class_name, args.fuzzy_class, args.name)
+        return "method", _build_member_find("method", args.class_name, args.fuzzy_class, args.name, exact)
+    return "field", _build_member_find("field", args.class_name, args.fuzzy_class, args.name, exact)
 
 
 def _handle_getclass(args):
@@ -137,7 +148,9 @@ def _handle_findrefs(args):
         output_fp = open(args.output, "w", encoding="utf-8", errors="replace", newline="\n")
 
     out = sys.stdout
-    for _dex_name, lines in apk_handler.for_each_findrefs(find_type, find):
+    for _dex_name, lines in apk_handler.for_each_findrefs(
+        find_type, find, regex=args.regex, signatures=args.signatures,
+    ):
         if not lines:
             continue
         text = "\n".join(lines) + "\n"
@@ -312,12 +325,20 @@ def _build_main_parser():
     )
     findrefs_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
     findrefs_parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker thread count.")
+    findrefs_parser.add_argument(
+        "--regex", action="store_true",
+        help="Treat string, type and member names as regular expressions (default: literal text).",
+    )
+    findrefs_parser.add_argument(
+        "--signatures", action="store_true",
+        help="Print method and field descriptors so overloads can be told apart.",
+    )
     findrefs_parser.add_argument("apk_path", help="Path to the input APK file.")
     find_subparsers = findrefs_parser.add_subparsers(dest="find_type", required=True)
 
     string_parser = find_subparsers.add_parser(
         "string",
-        help="Find references to a fuzzy string.",
+        help="Find references to strings containing the text.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
   droidasc findrefs app.apk string token
@@ -325,7 +346,7 @@ def _build_main_parser():
 """,
     )
     string_parser.add_argument("-o", "--output", help="Also write reference search output to this file.")
-    string_parser.add_argument("value", help="Fuzzy string pattern.")
+    string_parser.add_argument("value", help="Text to look for (a regular expression with --regex).")
 
     type_parser = find_subparsers.add_parser(
         "type",
@@ -337,7 +358,23 @@ def _build_main_parser():
 """,
     )
     type_parser.add_argument("-o", "--output", help="Also write reference search output to this file.")
-    type_parser.add_argument("value", help="Fuzzy type pattern.")
+    type_parser.add_argument("value", help="Part of a type name, dotted or as a descriptor (a regular expression with --regex).")
+
+    for hierarchy, description in (
+        ("extends", "Find classes that directly extend a class."),
+        ("impl", "Find classes that directly implement an interface."),
+    ):
+        hierarchy_parser = find_subparsers.add_parser(
+            hierarchy,
+            help=description,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog=f"""examples:
+  droidasc findrefs app.apk {hierarchy} android.app.Activity
+  droidasc findrefs app.apk {hierarchy} Ljava/lang/Runnable; -o classes.txt
+""",
+        )
+        hierarchy_parser.add_argument("-o", "--output", help="Also write the class list to this file.")
+        hierarchy_parser.add_argument("value", help="Exact class name (dotted or Dalvik descriptor).")
 
     method_parser = find_subparsers.add_parser(
         "method",
@@ -353,6 +390,7 @@ def _build_main_parser():
     method_parser.add_argument("name", nargs="?", default=None, help="Fuzzy method name.")
     method_parser.add_argument("--class", dest="class_name", default=None, help="Dalvik class or fuzzy class pattern.")
     method_parser.add_argument("--fuzzy-class", action="store_true", help="Treat --class as fuzzy match.")
+    method_parser.add_argument("--exact", action="store_true", help="Match the method name exactly instead of as a substring.")
 
     field_parser = find_subparsers.add_parser(
         "field",
@@ -368,6 +406,7 @@ def _build_main_parser():
     field_parser.add_argument("name", nargs="?", default=None, help="Fuzzy field name.")
     field_parser.add_argument("--class", dest="class_name", default=None, help="Dalvik class or fuzzy class pattern.")
     field_parser.add_argument("--fuzzy-class", action="store_true", help="Treat --class as fuzzy match.")
+    field_parser.add_argument("--exact", action="store_true", help="Match the field name exactly instead of as a substring.")
     return parser
 
 
