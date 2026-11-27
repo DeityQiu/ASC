@@ -88,6 +88,10 @@ def _format_encoded_annotation(annotation):
         parts.append("%s=%s" % (element_name, _format_annotation_value(element.get_value())))
     return "@%s(%s)" % (name, ", ".join(parts))
 
+# Compiler bookkeeping with no source form (parameter names and flags)
+_HIDDEN_ANNOTATIONS = frozenset(('Ldalvik/annotation/MethodParameters;',))
+
+
 def _annotation_set_to_source(cm, annotations_off):
     if annotations_off == 0:
         return []
@@ -99,7 +103,10 @@ def _annotation_set_to_source(cm, annotations_off):
         annotation_item = off_item.get_annotation_item()
         if annotation_item is None:
             continue
-        ret.append(_format_encoded_annotation(annotation_item.get_annotation()))
+        annotation = annotation_item.get_annotation()
+        if cm.get_type(annotation.get_type_idx()) in _HIDDEN_ANNOTATIONS:
+            continue
+        ret.append(_format_encoded_annotation(annotation))
     return ret
 
 def _build_method_annotation_map(dvclass):

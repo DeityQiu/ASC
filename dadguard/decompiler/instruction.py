@@ -110,7 +110,9 @@ class Constant(IRForm):
             else:
                 return visitor.visit_constant('true')
         elif self.type == 'Ljava/lang/Class;':
-            return visitor.visit_base_class(self.cst, data=self.cst)
+            visitor.visit_base_class(self.cst, data=self.cst)
+            # a class constant is the literal `T.class`, not the bare name
+            return visitor.visit_class_literal_suffix()
         elif self.type in 'IJB':
             return visitor.visit_constant(self.cst2)
         else:
@@ -185,6 +187,10 @@ class ThisParam(Param):
         super().__init__(value, atype)
         self.this = True
         self.super = False
+        # Types that a new-instance writes into this register. Compilers
+        # reuse the `this` register once `this` is dead; a constructor call on
+        # one of these types builds a new object, it is not this()/super().
+        self.new_types = frozenset()
 
     def visit(self, visitor):
         if self.super:

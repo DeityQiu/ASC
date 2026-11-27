@@ -304,7 +304,7 @@ class CatchBlock(BasicBlock):
         if self.exception_ins:
             visitor.visit_ins(self.exception_ins)
         else:
-            visitor.write(get_type(self.catch_type))
+            visitor.write(get_type(self.catch_type), data="EXCEPTION_TYPE")
 
     def __str__(self):
         return 'Catch(%s)' % self.name

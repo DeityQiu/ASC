@@ -344,6 +344,106 @@ class FixedBugTests(unittest.TestCase):
             '    public void annotated()', source)
 
 
+class JavaSyntaxTests(unittest.TestCase):
+    """P3: the output has to be Java, not a dump of DEX flags."""
+
+    def test_p2_13_constructor_call_stays_attached_to_new(self):
+        # the object lives in the reused `this` register
+        body = basics('thrower')
+        self.assertIn('throw new IllegalArgumentException(', body)
+        self.assertIsNone(re.search(r'^\s*v\w+\(', body, re.M))
+
+    def test_p3_5_bodiless_methods_keep_parameters(self):
+        self.assertEqual(basics('nat').strip(), 'static native int nat(int p0);')
+        self.assertEqual(
+            method(decompile('corpus.dex', 'Flow$Op'), 'ap').strip(),
+            'abstract int ap(int p1, int p2);')
+        self.assertEqual(
+            method(decompile('corpus.dex', 'Basics$Cb'), 'call').strip(),
+            'public abstract void call(int p1);')
+
+    def test_p3_6_dex_only_flags_are_comments_not_modifiers(self):
+        for class_name in ('Basics', 'Flow$Op', 'Flow$Rec', 'Basics$Color'):
+            source = decompile('corpus.dex', class_name)
+            with self.subTest(cls=class_name):
+                code = re.sub(r'/\*.*?\*/', '', source)
+                for leaked in ('synthetic', 'varargs void', 'declared_synchronized',
+                               'bridge', 'constructor', ' enum '):
+                    self.assertNotIn(leaked, code)
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn('    /* synthetic */ static String lambda$lam$0(', source)
+        self.assertIn('    public synchronized void syncm()', source)
+        self.assertIn('    public void varargs(String p3, Object... p4)', source)
+
+    def test_p3_6_static_initialiser_is_a_block(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn('\n    static\n    {\n        corpus.Basics.ARR = new int[] {1, 2, 3, 400000};', source)
+        self.assertNotIn('static Basics()', source)
+
+    def test_p3_6_type_declarations(self):
+        cases = {
+            'Basics$Color': 'enum Basics$Color {',
+            'Flow$Op': 'enum Flow$Op {',
+            # the body of an enum constant extends its enum, so it is a class
+            'Flow$Op$1': '/* enum */ final class Flow$Op$1 extends corpus.Flow$Op {',
+            'Basics$Ann': '@interface Basics$Ann {',
+            'Basics$Cb': 'interface Basics$Cb {',
+            'Flow$Def': 'interface Flow$Def {',
+            'Basics': 'public class Basics implements java.lang.Runnable {',
+        }
+        for class_name, header in cases.items():
+            with self.subTest(cls=class_name):
+                self.assertEqual(decompile('corpus.dex', class_name).split('\n')[1], header)
+        source = decompile('corpus.dex', 'Basics$Color')
+        self.assertIn('    /* enum */ public static final corpus.Basics$Color RED;', source)
+
+    def test_p3_6_interface_default_methods(self):
+        source = decompile('corpus.dex', 'Flow$Def')
+        self.assertIn('    public default int twice(int p1)', source)
+        self.assertIn('    public static int one()', source)
+        self.assertIn('    public abstract int abs(int p1);', source)
+
+    def test_p3_6_class_literals(self):
+        self.assertIn('Enum.valueOf(corpus.Basics$Color.class, p1)',
+                      method(decompile('corpus.dex', 'Basics$Color'), 'valueOf'))
+        self.assertIn('String[].class, corpus.Basics.class}', basics('arrays'))
+
+    def test_p3_6_only_java_lang_itself_is_implicit(self):
+        self.assertIn('java.lang.invoke.MethodHandle p1, String p2', flow('poly'))
+        self.assertIn('java.lang.reflect.Array.newInstance(', basics('arrays'))
+        from dadguard.decompiler.util import get_type
+        self.assertEqual(get_type('Ljava/lang/Number;'), 'Number')
+        self.assertEqual(get_type('Ljava/lang/annotation/Annotation;'),
+                         'java.lang.annotation.Annotation')
+        self.assertEqual(get_type('Ljava/language/X;'), 'java.language.X')
+
+    def test_p3_6_super_only_names_the_constructor_call(self):
+        body = method(decompile('corpus.dex', 'Flow$Op'), 'Flow$Op')
+        self.assertIn('super(p1, p2);', body)
+        self.assertIn('this.sym = p3;', body)
+
+    def test_p3_11_unused_catch_parameter_has_a_name(self):
+        self.assertIn('catch (RuntimeException unused1)', flow('whileTry'))
+        self.assertNotIn('catch ()', decompile('corpus.dex', 'Flow'))
+
+    def test_p3_12_plain_source_is_the_token_stream(self):
+        # the GUI renders the tokens; both views must show the same code
+        handler = AscHandler()
+        for dex_path in sorted(CORPUS.glob('*.dex')):
+            dex = dex_path.read_bytes()
+            for class_name in FailureVisibilityTests.CLASSES:
+                with self.subTest(dex=dex_path.name, cls=class_name):
+                    descriptor = f'Lcorpus/{class_name};'
+                    source, references = handler.getclass_with_metadata(dex, descriptor)
+                    self.assertEqual(source, handler.getclass(dex, descriptor))
+                    for start, end, kind, *_rest in references:
+                        self.assertTrue(0 <= start < end <= len(source))
+
+    def test_p3_12_implicit_super_call_leaves_no_stray_indentation(self):
+        source = decompile('corpus.dex', 'Basics$Nested')
+        self.assertIn('    Basics$Nested()\n    {\n        this.s = "n";\n', source)
+
+
 class KnownBugTests(unittest.TestCase):
     """Bugs listed in docs/ROADMAP.md that are not fixed yet."""
 
@@ -388,32 +488,6 @@ class KnownBugTests(unittest.TestCase):
     @unittest.expectedFailure
     def test_p2_12_boolean_result_assignment_is_kept(self):
         self.assertIsNone(re.search(r'if \([^)]*\) \{\s*\}', basics('cond')))
-
-    @unittest.expectedFailure
-    def test_p2_13_constructor_call_on_reused_variable(self):
-        # `new T; v(args)` is not Java; the constructor call must stay attached
-        self.assertIsNone(re.search(r'^\s*v\w+\(', basics('thrower'), re.M))
-
-    @unittest.expectedFailure
-    def test_p3_5_bodiless_methods_keep_parameters(self):
-        self.assertIn('nat(int', basics('nat'))
-        self.assertIn('ap(int', method(decompile('corpus.dex', 'Flow$Op'), 'ap'))
-
-    @unittest.expectedFailure
-    def test_p3_6_modifiers_are_java_keywords(self):
-        source = decompile('corpus.dex', 'Basics')
-        for leaked in ('varargs void', 'declared_synchronized', 'synthetic'):
-            with self.subTest(modifier=leaked):
-                self.assertNotIn(leaked, source)
-
-    @unittest.expectedFailure
-    def test_p3_6_class_literals(self):
-        self.assertIn('.class', method(decompile('corpus.dex', 'Basics$Color'), 'valueOf'))
-
-    @unittest.expectedFailure
-    def test_p3_6_java_lang_subpackages_keep_their_name(self):
-        self.assertIn('java.lang.invoke.MethodHandle', flow('poly'))
-        self.assertIn('java.lang.reflect.Array', basics('arrays'))
 
     @unittest.expectedFailure
     def test_p4_generic_signatures(self):

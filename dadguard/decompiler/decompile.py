@@ -113,21 +113,30 @@ class DvMethod:
 
         self.exceptions = methanalysis.exceptions.exceptions
 
+        # set by DvClass before process(): default methods need the keyword
+        self.in_interface = False
+
         code = method.get_code()
-        if code is None:
-            pass
-        else:
-            start = code.registers_size - code.ins_size
-            if 'static' not in self.access:
-                self.var_to_name[start] = ThisParam(start, self.cls_name)
-                self.lparams.append(start)
-                start += 1
-            num_param = 0
-            for ptype in self.params_type:
-                param = start + num_param
-                self.lparams.append(param)
-                self.var_to_name[param] = Param(param, ptype)
-                num_param += util.get_type_size(ptype)
+        # abstract and native methods have no registers; number their
+        # parameters from zero so the signature still lists them
+        start = 0 if code is None else code.registers_size - code.ins_size
+        if 'static' not in self.access:
+            this_param = ThisParam(start, self.cls_name)
+            if code is not None:
+                this_param.new_types = frozenset(
+                    ins.get_string()
+                    for ins in method.get_instructions()
+                    if ins.get_op_value() == 0x22 and ins.AA == start
+                )
+            self.var_to_name[start] = this_param
+            self.lparams.append(start)
+            start += 1
+        num_param = 0
+        for ptype in self.params_type:
+            param = start + num_param
+            self.lparams.append(param)
+            self.var_to_name[param] = Param(param, ptype)
+            num_param += util.get_type_size(ptype)
 
         # [slim] Removed a dead `if not __debug__:` block that called
         # bytecode.method2png to dump per-method CFG images to /tmp/dad/graphs.
@@ -280,6 +289,16 @@ def field_initializer(field: EncodedField) -> Union[str, None]:
     return str(value)
 
 
+def _flatten_tokens(tokens, parts: list) -> None:
+    """Append the text of a (possibly nested) source token list to parts."""
+    for token in tokens:
+        value = token[1]
+        if isinstance(value, list):
+            _flatten_tokens(value, parts)
+        else:
+            parts.append(str(value))
+
+
 FAILED_METHOD_MARKER = '// ASC: decompile failed'
 
 
@@ -395,6 +414,7 @@ class DvClass:
         method = self.methods[num]
         if not isinstance(method, DvMethod):
             self.methods[num] = DvMethod(self.vma.get_method(method))
+            self.methods[num].in_interface = 'interface' in self.access
             self.methods[num].process(doAST=doAST)
         else:
             method.process(doAST=doAST)
@@ -433,44 +453,52 @@ class DvClass:
         }
 
     def get_source(self) -> str:
-        source = []
-        if not self.inner and self.package:
-            source.append('package %s;\n' % self.package)
+        # The plain text is the token stream flattened, so the CLI and the
+        # GUI (which reads the tokens) can never show different code.
+        parts = []
+        _flatten_tokens(self.get_source_ext(), parts)
+        return ''.join(parts)
 
-        superclass, prototype = self.superclass, self.prototype
-        if superclass is not None and superclass != 'Ljava/lang/Object;':
-            superclass = superclass[1:-1].replace('/', '.')
-            prototype += ' extends %s' % superclass
+    def _class_header(self):
+        """
+        Java declaration parts for this class: (notes, modifiers, keyword,
+        superclass descriptor or None, interface descriptors, relation word).
 
-        if len(self.interfaces) > 0:
-            prototype += ' implements %s' % ', '.join(
-                [str(n[1:-1].replace('/', '.')) for n in self.interfaces]
-            )
-
-        source.append('%s {\n' % prototype)
-        for field in self.fields:
-            name = field.get_name()
-            access = util.get_access_field(field.get_access_flags())
-            f_type = util.get_type(field.get_descriptor())
-            source.append('    ')
-            if access:
-                source.append(' '.join(access))
-                source.append(' ')
-            value = field_initializer(field)
-            if value is not None:
-                source.append('{} {} = {};\n'.format(f_type, name, value))
-            else:
-                source.append('{} {};\n'.format(f_type, name))
-
-        failures = self.failures or {}
-        for idx, method in enumerate(self.methods):
-            if idx in failures:
-                source.append(failed_method_source(*failures[idx]))
-            elif isinstance(method, DvMethod):
-                source.append(method.get_source())
-
-        source.append('}\n')
-        return ''.join(source)
+        DEX has one flag set for every kind of type; Java spells them as
+        different declarations with different implied modifiers.
+        """
+        access = list(self.access)
+        superclass = self.superclass
+        interfaces = list(self.interfaces)
+        notes = ['synthetic'] if 'synthetic' in access else []
+        relation = ' implements '
+        if 'annotation' in access:
+            keyword = '@interface'
+            drop = {'interface', 'abstract', 'annotation', 'synthetic'}
+            interfaces = [
+                name
+                for name in interfaces
+                if name != 'Ljava/lang/annotation/Annotation;'
+            ]
+        elif 'interface' in access:
+            keyword = 'interface'
+            drop = {'interface', 'abstract', 'synthetic'}
+            relation = ' extends '
+        elif 'enum' in access and superclass == 'Ljava/lang/Enum;':
+            keyword = 'enum'
+            drop = {'enum', 'final', 'abstract', 'synthetic'}
+            superclass = None
+        else:
+            # includes the anonymous bodies of enum constants, which carry
+            # the enum flag but extend their enum rather than java.lang.Enum
+            keyword = 'class'
+            drop = {'enum', 'synthetic'}
+            if 'enum' in access:
+                notes.append('enum')
+        if superclass == 'Ljava/lang/Object;':
+            superclass = None
+        modifiers = [name for name in access if name not in drop]
+        return notes, modifiers, keyword, superclass, interfaces, relation
 
     def get_source_ext(self) -> list[tuple[str, list]]:
         source = []
@@ -485,19 +513,25 @@ class DvClass:
                     ],
                 )
             )
-        list_proto = [
-            ('PROTOTYPE_ACCESS', '%s class ' % ' '.join(self.access)),
-            ('NAME_PROTOTYPE', '%s' % self.name, self.package),
-        ]
-        superclass = self.superclass
-        if superclass is not None and superclass != 'Ljava/lang/Object;':
-            superclass = superclass[1:-1].replace('/', '.')
+        notes, modifiers, keyword, superclass, interfaces, relation = (
+            self._class_header()
+        )
+        list_proto = []
+        if notes:
+            list_proto.append(('COMMENT', '/* %s */ ' % ' '.join(notes)))
+        list_proto.append(
+            ('PROTOTYPE_ACCESS', ' '.join(modifiers + [keyword]) + ' ')
+        )
+        list_proto.append(('NAME_PROTOTYPE', '%s' % self.name, self.package))
+        if superclass is not None:
             list_proto.append(('EXTEND', ' extends '))
-            list_proto.append(('NAME_SUPERCLASS', '%s' % superclass))
+            list_proto.append(
+                ('NAME_SUPERCLASS', superclass[1:-1].replace('/', '.'))
+            )
 
-        if len(self.interfaces) > 0:
-            list_proto.append(('IMPLEMENTS', ' implements '))
-            for i, interface in enumerate(self.interfaces):
+        if len(interfaces) > 0:
+            list_proto.append(('IMPLEMENTS', relation))
+            for i, interface in enumerate(interfaces):
                 if i != 0:
                     list_proto.append(('COMMA', ', '))
                 list_proto.append(
@@ -507,49 +541,25 @@ class DvClass:
         source.append(("PROTOTYPE", list_proto))
 
         for field in self.fields:
-            field_access_flags = field.get_access_flags()
-            access = [
-                util.ACCESS_FLAGS_FIELDS[flag]
-                for flag in util.ACCESS_FLAGS_FIELDS
-                if flag & field_access_flags
-            ]
+            access = util.get_access_field(field.get_access_flags())
+            # not Java modifiers: keep them visible as a comment
+            notes = [name for name in access if name in ('synthetic', 'enum')]
+            access = [name for name in access if name not in notes]
             f_type = util.get_type(field.get_descriptor())
             name = field.get_name()
+            tokens = [('FIELD_INDENT', '    ')]
+            if notes:
+                tokens.append(('COMMENT', '/* %s */ ' % ' '.join(notes)))
             if access:
-                access_str = '    %s ' % ' '.join(access)
-            else:
-                access_str = '    '
-
+                tokens.append(('FIELD_ACCESS', '%s ' % ' '.join(access)))
+            tokens.append(('FIELD_TYPE', '%s' % f_type))
+            tokens.append(('SPACE', ' '))
+            tokens.append(('NAME_FIELD', '%s' % name, f_type, field))
             value = field_initializer(field)
             if value is not None:
-                value = ' = %s' % value
-            if value:
-                source.append(
-                    (
-                        'FIELD',
-                        [
-                            ('FIELD_ACCESS', access_str),
-                            ('FIELD_TYPE', '%s' % f_type),
-                            ('SPACE', ' '),
-                            ('NAME_FIELD', '%s' % name, f_type, field),
-                            ('FIELD_VALUE', value),
-                            ('FIELD_END', ';\n'),
-                        ],
-                    )
-                )
-            else:
-                source.append(
-                    (
-                        'FIELD',
-                        [
-                            ('FIELD_ACCESS', access_str),
-                            ('FIELD_TYPE', '%s' % f_type),
-                            ('SPACE', ' '),
-                            ('NAME_FIELD', '%s' % name, f_type, field),
-                            ('FIELD_END', ';\n'),
-                        ],
-                    )
-                )
+                tokens.append(('FIELD_VALUE', ' = %s' % value))
+            tokens.append(('FIELD_END', ';\n'))
+            source.append(('FIELD', tokens))
 
         failures = self.failures or {}
         for idx, method in enumerate(self.methods):

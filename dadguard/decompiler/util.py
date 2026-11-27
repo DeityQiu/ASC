@@ -209,8 +209,12 @@ def get_type(atype: str, size: int = None) -> str:
     res = TYPE_DESCRIPTOR.get(atype)
     if res is None:
         if atype[0] == 'L':
-            if atype.startswith('Ljava/lang'):
-                res = atype[1:-1].lstrip('java/lang/').replace('/', '.')
+            if atype.startswith('Ljava/lang/') and '/' not in atype[11:]:
+                # Only classes directly in java.lang are implicitly imported.
+                # (This used str.lstrip, which strips characters rather than a
+                # prefix: java.lang.reflect.Array became reflect.Array and
+                # java.lang.annotation.Annotation became otation.Annotation.)
+                res = atype[11:-1]
             else:
                 res = atype[1:-1].replace('/', '.')
         elif atype[0] == '[':

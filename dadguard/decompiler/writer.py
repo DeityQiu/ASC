@@ -46,6 +46,7 @@ class Writer:
     def __init__(self, graph, method):
         self.graph = graph
         self.method = method
+        self.unused_catch_vars = 0
         self.visited_nodes = set()
         self.ind = 4
         self.buffer = []
@@ -155,15 +156,50 @@ class Writer:
 
     def write_method(self):
         acc = []
+        # DEX access flags that are not Java modifiers; kept as a comment
+        # because they are useful when reading compiler-generated code
+        notes = []
         access = self.method.access
         self.constructor = False
         for modifier in access:
             if modifier == 'constructor':
                 self.constructor = True
-                continue
-            acc.append(modifier)
+            elif modifier in ('synthetic', 'bridge'):
+                notes.append(modifier)
+            elif modifier == 'varargs':
+                pass  # shown on the last parameter as `T...`
+            elif modifier == 'declared_synchronized':
+                if 'synchronized' not in access:
+                    acc.append('synchronized')
+            else:
+                acc.append(modifier)
+        static_init = self.method.name == '<clinit>'
+        if (
+            getattr(self.method, 'in_interface', False)
+            and self.graph is not None
+            and 'static' not in access
+            and 'private' not in access
+        ):
+            acc.append('default')
         self.write('\n%s' % self.space())
         self.write_ext(('NEWLINE', '\n%s' % (self.space())))
+        if notes:
+            note = '/* %s */ ' % ' '.join(notes)
+            self.write(note)
+            self.write_ext(('COMMENT', note))
+        if static_init:
+            # a static initialiser is a block, not a method
+            self.write('static')
+            self.write_ext(('PROTOTYPE_ACCESS', 'static'))
+            self.write('\n%s{\n' % self.space())
+            self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
+            self.inc_ind()
+            if self.graph is not None:
+                self.visit_node(self.graph.entry)
+            self.dec_ind()
+            self.write('%s}\n' % self.space())
+            self.write_ext(('METHOD_END', '%s}\n' % self.space()))
+            return
         if acc:
             self.write('%s ' % ' '.join(acc))
             self.write_ext(('PROTOTYPE_ACCESS', '%s ' % ' '.join(acc)))
@@ -188,19 +224,24 @@ class Writer:
         proto = ''
         self.write_ext(('PARENTHESIS_START', '('))
         if self.method.params_type:
+            java_types = [get_type(p_type) for p_type in self.method.params_type]
+            if 'varargs' in access and java_types[-1].endswith('[]'):
+                java_types[-1] = java_types[-1][:-2] + '...'
             proto = ', '.join(
                 [
-                    '{} p{}'.format(get_type(p_type), param)
-                    for p_type, param in zip(self.method.params_type, params)
+                    '{} p{}'.format(java_type, param)
+                    for java_type, param in zip(java_types, params)
                 ]
             )
             first = True
-            for p_type, param in zip(self.method.params_type, params):
+            for p_type, java_type, param in zip(
+                self.method.params_type, java_types, params
+            ):
                 if not first:
                     self.write_ext(('COMMA', ', '))
                 else:
                     first = False
-                self.write_ext(('ARG_TYPE', '%s' % get_type(p_type)))
+                self.write_ext(('ARG_TYPE', '%s' % java_type, p_type))
                 self.write_ext(('SPACE', ' '))
                 self.write_ext(
                     ('NAME_ARG', 'p%s' % param, p_type, self.method)
@@ -437,6 +478,11 @@ class Writer:
     def visit_catch_node(self, catch_node):
         self.write(' catch (', data="CATCH")
         catch_node.visit_exception(self)
+        if not catch_node.exception_ins:
+            # the handler never reads the exception (no move-exception), but
+            # Java still requires a name for it
+            self.unused_catch_vars += 1
+            self.write(' unused%d' % self.unused_catch_vars, data="NAME_VARIABLE")
         self.write(') {\n', data="CATCH_START")
         self.inc_ind()
         self.visit_node(catch_node.catch_start)
@@ -492,14 +538,25 @@ class Writer:
         self.write('this', data="THIS")
 
     def visit_super(self):
-        self.write('super')
+        self.write('super', data="SUPER")
 
     def visit_assign(self, lhs, rhs):
         if lhs is not None:
             return self.write_inplace_if_possible(lhs, rhs)
         self.write_ind()
+        marks = (len(self.buffer), len(self.buffer2))
         rhs.visit(self)
-        if not self.skip:
+        if self.skip:
+            # The statement was dropped (an implicit `super()`), so take back
+            # its indentation. This used to be left in place with a flag
+            # telling the next statement not to indent; space() cleared that
+            # flag on its first call and is called once per output buffer, so
+            # the two buffers disagreed.
+            self.skip = False
+            if marks[0] and marks[1]:
+                del self.buffer[marks[0] - 1 :]
+                del self.buffer2[marks[1] - 1 :]
+        else:
             self.end_ins()
 
     def visit_move_result(self, lhs, rhs):
@@ -554,6 +611,10 @@ class Writer:
                 ):
                     base.super = True
         base.visit(self)
+        if isinstance(base, ThisParam):
+            # `super` only names the constructor call; later uses of the same
+            # parameter (this.field = ...) must print as `this` again
+            base.super = False
         if name != '<init>':
             if isinstance(base, BaseClass):
                 call_name = "{} -> {}".format(base.cls, name)
@@ -600,6 +661,9 @@ class Writer:
             comma = True
             arg.visit(self)
         self.write(')', data="PARAM_END")
+
+    def visit_class_literal_suffix(self):
+        self.write('.class', data="CLASS_LITERAL")
 
     def visit_raw(self, text):
         self.write(text, data="RAW_EXPRESSION")
@@ -746,7 +810,7 @@ class Writer:
     def visit_check_cast(self, arg, atype):
         self.write('((%s) ' % atype, data="CHECKCAST")
         arg.visit(self)
-        self.write(')')
+        self.write(')', data="CHECKCAST_END")
 
     def visit_aload(self, array, index):
         array.visit(self)
@@ -832,7 +896,7 @@ class Writer:
         )
         self.write_ext(('SPACE', ' '))
         self.write_ext(
-            ('NAME_CLASS_EXCEPTION', 'v%s' % var.value(), data.type, data)
+            ('NAME_CLASS_EXCEPTION', 'v%s' % var.name, data.type, data)
         )
 
     def visit_monitor_enter(self, ref):

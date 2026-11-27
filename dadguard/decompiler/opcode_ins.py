@@ -866,7 +866,10 @@ def invokedirect(ins, vmap, ret):
     args = get_args(vmap, param_type, largs)
     base = get_variables(vmap, ins.C)
     if ret_type == 'V':
-        if isinstance(base, ThisParam):
+        if isinstance(base, ThisParam) and not (
+            name == '<init>' and method.get_class_name() in base.new_types
+        ):
+            # this(...) / super(...) or a private method call on `this`
             returned = None
         else:
             returned = base
