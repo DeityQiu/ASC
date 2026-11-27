@@ -18,7 +18,12 @@
 from collections import defaultdict
 
 
-from dadguard.decompiler.instruction import Param, ThisParam, Variable
+from dadguard.decompiler.instruction import (
+    MoveExceptionExpression,
+    Param,
+    ThisParam,
+    Variable,
+)
 from dadguard.decompiler.node import Node
 from dadguard.decompiler.util import build_path, common_dom
 
@@ -331,11 +336,27 @@ def split_variables(graph, lvars, DU, UD):
         nb_vars = max(lvars) + 1
     else:
         nb_vars = 0
+    # (variable, definition locations) of every non-parameter variable, used
+    # below to give each one the type of its own definitions
+    typed = []
     for var, versions in variables.items():
         nversions = len(versions)
-        if nversions == 1:
+        orig_var = lvars[var]
+        # A parameter that is never read has no def-use chain of its own, so a
+        # register reused for a local shows up as a single version. It is still
+        # a different variable: without this the local was printed as the
+        # parameter itself (`this = 0;`, or an int assigned to a String p1).
+        reused_param = (
+            nversions == 1
+            and isinstance(orig_var, Param)
+            and min(versions[0][0]) >= 0
+        )
+        if nversions == 1 and not reused_param:
+            if not isinstance(orig_var, Param):
+                typed.append((orig_var, versions[0][0]))
             continue
-        orig_var = lvars.pop(var)
+        if not reused_param:
+            lvars.pop(var)
         for i, (defs, uses) in enumerate(versions):
             if min(defs) < 0:  # Param
                 if orig_var.this:
@@ -348,6 +369,7 @@ def split_variables(graph, lvars, DU, UD):
                 new_version.type = orig_var.type
                 lvars[nb_vars] = new_version  # add new version to variables
                 nb_vars += 1
+                typed.append((new_version, defs))
             new_version.name = '%d_%d' % (var, i)
 
             for loc in defs:
@@ -360,6 +382,46 @@ def split_variables(graph, lvars, DU, UD):
                 ins = graph.get_ins_from_loc(loc)
                 ins.replace_var(var, new_version)
                 UD[(new_version.value(), loc)] = UD.pop((var, loc))
+
+    retype_variables(graph, typed)
+
+
+def _defined_type(graph, loc):
+    """Type of the value assigned by the instruction at loc, if it has one."""
+    ins = graph.get_ins_from_loc(loc)
+    if isinstance(ins, MoveExceptionExpression):
+        # a catch-all handler has no declared type
+        return ins.type or 'Ljava/lang/Throwable;'
+    try:
+        return ins.get_rhs().get_type()
+    except Exception:
+        return None
+
+
+def retype_variables(graph, typed):
+    """
+    Give each variable the type of the values assigned to it.
+
+    While the IR is built every write to a register sets the type of the one
+    Variable standing for that register, so after splitting, all versions of a
+    register carried the type of whichever write came last in the method
+    (`int v3 = new FileOutputStream(...)`). Types can depend on other
+    variables (moves, array loads), hence the few rounds.
+    """
+    for _ in range(4):
+        changed = False
+        for variable, defs in typed:
+            types = [t for t in (_defined_type(graph, loc) for loc in defs if loc >= 0) if t]
+            if not types:
+                continue
+            # a reference type wins over the int type of a null/0 constant
+            references = [t for t in types if t[0] in 'L[']
+            new_type = (references or types)[0]
+            if new_type != variable.type:
+                variable.type = new_type
+                changed = True
+        if not changed:
+            break
 
 
 def reach_def_analysis(graph, lparams):

@@ -298,6 +298,24 @@ class FixedBugTests(unittest.TestCase):
         self.assertEqual(java_float_literal(0.1, False), '0.1')
         self.assertEqual(java_float_literal(float('inf'), True), 'Float.POSITIVE_INFINITY')
 
+    def test_p2_14_reused_parameter_register_is_a_new_variable(self):
+        for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
+            for class_name in ('Basics', 'Flow'):
+                with self.subTest(dex=dex_name, cls=class_name):
+                    self.assertNotIn('this = ', decompile(dex_name, class_name))
+        self.assertIn('int v1_0 = 0;', flow('whileTry'))
+
+    def test_p2_14_variables_are_typed_by_their_own_definitions(self):
+        body = basics('tryit')
+        self.assertIn('java.io.BufferedReader v1_4 = new java.io.BufferedReader(', body)
+        self.assertIn('String v4_4 = v1_4.readLine();', body)
+        body = basics('arrays')
+        self.assertIn('int[] v0_0 = new int[2];', body)
+        self.assertIn('char[] v0_5 = new char[7];', body)
+        # a catch-all handler binds a Throwable, never a primitive
+        self.assertIn('catch (Throwable v1_1)', basics('syncb'))
+        self.assertNotIn('catch (int', decompile('corpus.dex', 'Basics'))
+
     def test_p3_1_fields_assigned_in_clinit_have_no_initialiser(self):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn('static final int[] ARR;', source)
@@ -375,10 +393,6 @@ class KnownBugTests(unittest.TestCase):
     def test_p2_13_constructor_call_on_reused_variable(self):
         # `new T; v(args)` is not Java; the constructor call must stay attached
         self.assertIsNone(re.search(r'^\s*v\w+\(', basics('thrower'), re.M))
-
-    @unittest.expectedFailure
-    def test_p2_14_this_is_never_assigned(self):
-        self.assertNotIn('this = ', decompile('corpus_nodesugar.dex', 'Basics'))
 
     @unittest.expectedFailure
     def test_p3_5_bodiless_methods_keep_parameters(self):

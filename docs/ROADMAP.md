@@ -12,9 +12,9 @@
   （P1 之前这类方法会被静默丢弃）。
 - 确定性：同一批 42,474 个类用不同 `PYTHONHASHSEED` 跑两遍，输出逐字节一致。
 - 语法合法性（`tests/java_syntax_stats.py`）：Clash.apk 2,613 个类里，P1 完成时
-  1,410 个（54.0%）有语法错误，共 6,479 处；2A 完成后 1,381 个（52.9%），共 6,044 处。
+  1,410 个（54.0%）有语法错误，共 6,479 处；2A 完成后 1,370 个（52.4%），共 5,950 处。
 - 语义正确性：`tests/test_corpus.py` 里已知 Bug 用例（`expectedFailure`）P1 完成时 25 个，
-  2A 完成后 17 个。
+  2A 完成后 16 个。
 
 > CI 注意：`tests/benchmark_compare.py` 要求候选版本与基线的反编译输出逐字节一致才给出
 > 性能结论。修正输出的改动（2A 起）必然让 `core` 和 `cli_getclass` 两项报
@@ -63,6 +63,8 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 | 2.5 `insns_size` 按 16 位读取 ✅ | 改为 32 位，两段重复代码合并为 `_hollow_code_item` |
 | 2.6 payload 不在方法末尾 ✅ | 解释器按长度跳过 payload 继续解码。同时修掉两个连带问题：超过 64KB 的方法在 0xffff 处停止重写；payload 数据被当成指令解码 |
 
+| 2.14 `this` 被赋值、变量类型错误 ✅ | 两个根因都在 `split_variables`：未被读取的参数寄存器被复用时没有拆成新变量（输出 `this = 0;`）；同一寄存器的所有版本共用"最后一次写入"的类型（输出 `int v = new FileOutputStream(...)`、`catch (int v1)`）。现在每个变量按自己的定义点定型 |
+
 顺带完成的 P3 / P4 条目：3.1（字段初值的 Python 值泄漏；`<clinit>` 里赋值的字段不再带 `= None`）、
 3.2（字符串转义，非 BMP 输出代理对）、3.3（多余的 `)`）、3.4（`v = new T[] {...}`）、
 方法注解恢复输出（此前因性能优化被静默关掉）且注解值按 Java 字面量输出。
@@ -72,8 +74,7 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 | 项 | 现象 |
 |---|---|
 | 2.13 构造函数调用脱离 `new` | 对象变量在构造后还被使用时，输出 `T v = new T; v(args);`，不是合法 Java。`new` 的定义有两处使用，无法合并进 `<init>` 调用 |
-| 2.14 `this` 被赋值、catch 变量类型错误 | 输出 `this = 0;`、`catch (int v1)`：寄存器复用时变量归属错误 |
-| 2.15 try 块作为循环头时写出失败 | `'TryBlock' object has no attribute 'visit_cond'`，真实 APK 里已见 2 例（Clash、MT 各一） |
+| 2.15 循环条件落在 try 块里时写出失败 | `'TryBlock' object has no attribute 'visit_cond'`，真实 APK 里已见 2 例（Clash、MT 各一）。do-while 的条件节点被 try 结构包住，需要和 2C 的 try/catch 结构化一起处理 |
 
 ### 2B 常量类型
 
@@ -129,7 +130,8 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 
 ## P6 架构决策
 
-类型推断按寄存器分配、控制流结构化能力有限，这两点是 DAD 的设计上限。
+控制流结构化能力有限是 DAD 的设计上限。类型问题比最初判断的乐观：变量类型错误的主因是
+`split_variables` 的一个缺陷（已在 2.14 修掉），剩下的是常量类型（2B）和分支合并处的类型选择。
 
 - 继续补丁：成本低，常见代码可读，复杂方法始终不可信。
 - 重写 IR 层（SSA + 类型约束求解 + 新的结构化算法）：工作量以月计，是"替代 jadx"的前提。
