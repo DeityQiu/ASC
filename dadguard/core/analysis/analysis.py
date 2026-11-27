@@ -496,16 +496,25 @@ class MethodAnalysis:
 # [perf]                 self.method.get_code_off()
 # [perf]             )
 # [perf]         )
+        move_results = set()
         for idx, ins in self.method.get_instructions_idx():
-            if ins.get_op_value() in BasicOPCODES:
+            op_value = ins.get_op_value()
+            if op_value in BasicOPCODES:
                 v = dex.determineNext(ins, idx, self.method)
                 h[idx] = v
                 l.update(v)
+            elif 0x0A <= op_value <= 0x0C:
+                move_results.add(idx)
 
 # [perf]         logger.debug("Parsing exceptions")
         excepts = dex.determineException(self.__vm, self.method)
         for i in excepts:
             l.add(i[0])
+            # a block must not run past the end of a try range, or the
+            # instructions after it would look protected too
+            # (a move-result stays with the call it completes)
+            end = i[1] + 1
+            l.add(end + 2 if end in move_results else end)
             for handler in i[2:]:
                 l.add(handler[1])
 
@@ -550,7 +559,9 @@ class MethodAnalysis:
         for i in self.basic_blocks.get():
             # setup exception by basic block
             i.set_exception_analysis(
-                self.exceptions.get_exception(i.start, i.end - 1)
+                # blocks begin and end with the try ranges, so where a
+                # block starts tells which range it is in
+                self.exceptions.get_exception(i.start, i.start)
             )
 
     def add_xref_read(

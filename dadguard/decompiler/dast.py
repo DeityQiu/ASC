@@ -292,7 +292,9 @@ class JSONWriter:
 
     def visit_try_node(self, try_node):
         with self as tryb:
-            self.try_follow.append(try_node.follow)
+            # the JSON writer still treats a try as one node with one way
+            # out; regions.py gives it the first exit of the region
+            self.try_follow.append(getattr(try_node, 'ast_follow', None))
             self.visit_node(try_node.try_start)
 
         pairs = []
@@ -317,7 +319,9 @@ class JSONWriter:
             pairs.append((catch_decl, body))
 
         self.add(self.try_stmt(tryb, pairs))
-        self.visit_node(self.try_follow.pop())
+        follow = self.try_follow.pop()
+        if follow is not None:
+            self.visit_node(follow)
 
     def visit_return_node(self, ret):
         self.need_break = False

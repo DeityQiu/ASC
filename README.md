@@ -72,6 +72,16 @@ droidasc findrefs app.apk impl java.lang.Runnable            # direct implemente
 A method that cannot be decompiled is never dropped: it is emitted as a
 `// ASC: decompile failed: <reason>` comment followed by its bytecode.
 
+The other markers that can appear in a method body:
+
+- `// ASC: incomplete: N block(s) ...` at the end of a method, followed by the
+  statements of those blocks: code that is part of the method but could not be
+  placed in the rebuilt `if`/loop/`try` structure.
+- `// monitor-enter(x)` / `// monitor-exit(x)`: a lock that could not be written
+  back as a `synchronized (x) { ... }` block.
+- `label_N:` in front of a statement with `break label_N;` inside it is ordinary
+  Java: the jump leaves that statement, whatever kind it is.
+
 You can also use `python main.py` as before — it delegates to the same entry point.
 
 # Sponsors

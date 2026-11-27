@@ -23,6 +23,10 @@ from dadguard.decompiler.basic_blocks import (
     build_node_from_block,
 )
 from dadguard.decompiler.instruction import Variable
+from dadguard.decompiler.regions import (
+    drop_needless_protection,
+    mark_synchronized,
+)
 
 
 # TODO Could use networkx here, as it has plenty of tools already, no need to reengineer the wheel
@@ -78,10 +82,6 @@ class Graph:
             lpreds.append(e1)
 
     def add_catch_edge(self, e1, e2):
-        # Ensure nodes always inherit non-empty catch types from each other.
-        active_type = e1.catch_type or e2.catch_type
-        e1.set_catch_type(active_type)
-        e2.set_catch_type(active_type)
         lsucs = self.catch_edges[e1]
         if e2 not in lsucs:
             lsucs.append(e2)
@@ -235,6 +235,8 @@ def split_if_nodes(graph):
 
                 pre_node.copy_from(node)
                 cond_node.copy_from(node)
+                pre_node.catch_type = node.catch_type
+                pre_node.catch_types = node.catch_types
                 for var in node.var_to_declare:
                     pre_node.add_variable_declaration(var)
                 pre_node.type.is_stmt = True
@@ -293,10 +295,14 @@ def simplify(graph):
         to_update = set()
         for node in graph.nodes[:]:
             if node.type.is_stmt and node in graph:
-                sucs = graph.all_sucs(node)
+                # Exception edges do not stop a node from being merged or
+                # dropped: what matters is that both halves of a merge are
+                # protected by the same handlers.
+                sucs = graph.sucs(node)
                 if len(sucs) != 1:
                     continue
                 suc = sucs[0]
+                catches = graph.catch_edges.get(node, [])
                 if len(node.get_ins()) == 0:
                     if any(
                         pred.type.is_switch for pred in graph.all_preds(node)
@@ -304,7 +310,21 @@ def simplify(graph):
                         continue
                     if node is suc:
                         continue
+                    if any(
+                        graph.reverse_catch_edges.get(handler) == [node]
+                        for handler in catches
+                    ):
+                        # all that is left of a try block whose contents
+                        # were moved elsewhere; without it the catch block
+                        # would be cut off
+                        continue
                     node_map[node] = suc
+                    if node in graph.reverse_catch_edges:
+                        # suc takes over as the handler
+                        for _type in node.catch_types:
+                            if _type not in suc.catch_types:
+                                suc.catch_types.append(_type)
+                        suc.catch_type = suc.catch_type or node.catch_type
 
                     for pred in graph.all_preds(node):
                         pred.update_attribute_with(node_map)
@@ -319,18 +339,15 @@ def simplify(graph):
                 elif (
                     suc.type.is_stmt
                     and len(graph.all_preds(suc)) == 1
-                    and not (suc in graph.catch_edges)
+                    and set(graph.catch_edges.get(suc, [])) == set(catches)
                     and not ((node is suc) or (suc is graph.entry))
+                    and graph.sucs(suc)
                 ):
                     ins_to_merge = suc.get_ins()
                     node.add_ins(ins_to_merge)
                     for var in suc.var_to_declare:
                         node.add_variable_declaration(var)
-                    new_suc = graph.sucs(suc)[0]
-                    if new_suc:
-                        graph.add_edge(node, new_suc)
-                    for exception_suc in graph.catch_edges.get(suc, []):
-                        graph.add_catch_edge(node, exception_suc)
+                    graph.add_edge(node, graph.sucs(suc)[0])
                     redo = True
                     graph.remove_node(suc)
             else:
@@ -459,6 +476,8 @@ def make_node(graph, block, block_to_node, vmap, gen_ret):
                 block_to_node[exception_target] = exception_node
             node.set_catch_type(_type)
             exception_node.set_catch_type(_type)
+            if _type not in exception_node.catch_types:
+                exception_node.catch_types.append(_type)
             graph.add_catch_edge(node, exception_node)
     for _, _, child_block in block.childs:
         child_node = block_to_node.get(child_block)
@@ -518,6 +537,9 @@ def construct(start_block, vmap, exceptions):
 
     graph.entry = block_to_node[start_block]
     del block_to_node, bfs_blocks
+
+    mark_synchronized(graph)
+    drop_needless_protection(graph)
 
     graph.compute_rpo()
     graph.number_ins()

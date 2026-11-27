@@ -18,6 +18,21 @@
 import dadguard.decompiler.util as util
 
 
+def _replace_nested(v_m, old, new):
+    """
+    Replace the uses of ``old`` inside the operands other than ``old``.
+
+    A variable can be an operand itself and also occur inside another one
+    (``f(v, v.g())``). Replacing only the direct operand left the nested use
+    behind while its definition was removed.
+    """
+    for key, child in list(v_m.items()):
+        if key == old or child.is_ident() or child.is_const():
+            continue
+        if old in child.get_used_vars():
+            child.replace(old, new)
+
+
 class IRForm:
     def __init__(self):
         self.var_map = {}
@@ -372,6 +387,7 @@ class ArrayStoreInstruction(IRForm):
     def replace(self, old, new):
         v_m = self.var_map
         if old in v_m:
+            _replace_nested(v_m, old, new)
             arg = v_m[old]
             if not (arg.is_const() or arg.is_ident()):
                 arg.replace(old, new)
@@ -485,6 +501,7 @@ class InstanceInstruction(IRForm):
     def replace(self, old, new):
         v_m = self.var_map
         if old in v_m:
+            _replace_nested(v_m, old, new)
             arg = v_m[old]
             if not (arg.is_const() or arg.is_ident()):
                 arg.replace(old, new)
@@ -571,6 +588,7 @@ class InvokeInstruction(IRForm):
     def replace(self, old, new):
         v_m = self.var_map
         if old in v_m:
+            _replace_nested(v_m, old, new)
             arg = v_m[old]
             if not (arg.is_ident() or arg.is_const()):
                 arg.replace(old, new)
@@ -863,6 +881,7 @@ class ArrayLoadExpression(ArrayExpression):
     def replace(self, old, new):
         v_m = self.var_map
         if old in v_m:
+            _replace_nested(v_m, old, new)
             arg = v_m[old]
             if not (arg.is_ident() or arg.is_const()):
                 arg.replace(old, new)
@@ -989,6 +1008,7 @@ class FilledArrayExpression(ArrayExpression):
     def replace(self, old, new):
         v_m = self.var_map
         if old in v_m:
+            _replace_nested(v_m, old, new)
             arg = v_m[old]
             if not (arg.is_ident() or arg.is_const()):
                 arg.replace(old, new)
@@ -1114,6 +1134,10 @@ class MonitorEnterExpression(RefExpression):
     def __init__(self, ref):
         super().__init__(ref)
 
+    def has_side_effect(self):
+        # nothing may be moved into or out of the locked region
+        return True
+
     def visit(self, visitor):
         return visitor.visit_monitor_enter(self.var_map[self.ref])
 
@@ -1121,9 +1145,17 @@ class MonitorEnterExpression(RefExpression):
 class MonitorExitExpression(RefExpression):
     def __init__(self, ref):
         super().__init__(ref)
+        # True once the exit is known to close a synchronized block, which
+        # is then what the writer prints instead of this instruction
+        self.matched = False
+
+    def has_side_effect(self):
+        return True
 
     def visit(self, visitor):
-        return visitor.visit_monitor_exit(self.var_map[self.ref])
+        return visitor.visit_monitor_exit(
+            self.var_map[self.ref], self.matched
+        )
 
 
 class ThrowExpression(RefExpression):
@@ -1176,6 +1208,7 @@ class BinaryExpression(IRForm):
     def replace(self, old, new):
         v_m = self.var_map
         if old in v_m:
+            _replace_nested(v_m, old, new)
             arg = v_m[old]
             if not (arg.is_const() or arg.is_ident()):
                 arg.replace(old, new)
@@ -1339,6 +1372,7 @@ class ConditionalExpression(IRForm):
     def replace(self, old, new):
         v_m = self.var_map
         if old in v_m:
+            _replace_nested(v_m, old, new)
             arg = v_m[old]
             if not (arg.is_const() or arg.is_ident()):
                 arg.replace(old, new)

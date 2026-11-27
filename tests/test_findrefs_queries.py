@@ -31,7 +31,7 @@ class LiteralQueryTests(unittest.TestCase):
     def test_regex_metacharacters_are_ordinary_text(self):
         self.assertEqual(methods(search('type', {'type': '[I'})),
                          ['Lcorpus/Basics;-><clinit>', 'Lcorpus/Basics;->arrays',
-                          'Lcorpus/Flow;->instance'])
+                          'Lcorpus/Control;->jagged', 'Lcorpus/Flow;->instance'])
         for text in ('(', ')', '[', '*', '+', '?', '.*', 'a|b', '\\'):
             with self.subTest(text=text):
                 search('string', {'string': text})  # must not raise

@@ -48,6 +48,15 @@ def flow(name):
     return method(decompile('corpus.dex', 'Flow'), name)
 
 
+def control(name):
+    return method(decompile('corpus.dex', 'Control'), name)
+
+
+def squeeze(text):
+    """Source with all runs of whitespace reduced to one space."""
+    return ' '.join(text.split())
+
+
 class FailureVisibilityTests(unittest.TestCase):
     """P1: nothing may be dropped silently."""
 
@@ -304,12 +313,13 @@ class FixedBugTests(unittest.TestCase):
     def test_p2_14_variables_are_typed_by_their_own_definitions(self):
         body = basics('tryit')
         self.assertIn('java.io.BufferedReader v1_4 = new java.io.BufferedReader(', body)
-        self.assertIn('String v4_4 = v1_4.readLine();', body)
+        self.assertIn('String v4_4;', body)
+        self.assertIn('v4_4 = v1_4.readLine();', body)
         body = basics('arrays')
         self.assertIn('int[] v0_0 = new int[2];', body)
         self.assertIn('char[] v0_5 = new char[7];', body)
         # a catch-all handler binds a Throwable, never a primitive
-        self.assertIn('catch (Throwable v1_1)', basics('syncb'))
+        self.assertIn('catch (Throwable v4_6)', body := basics('tryit'))
         self.assertNotIn('catch (int', decompile('corpus.dex', 'Basics'))
 
     def test_p3_1_fields_assigned_in_clinit_have_no_initialiser(self):
@@ -506,7 +516,8 @@ class ConstantTypeTests(unittest.TestCase):
         self.assertNotIn('return 0;', body)
         # a variable that only receives 0/1 and is returned as boolean
         body = basics('cmp')
-        self.assertIn('boolean v0_1 = false;', body)
+        self.assertIn('boolean v0_1;', body)
+        self.assertIn('v0_1 = false;', body)
         self.assertIn('v0_1 = true;', body)
         self.assertIn('boolean v2_0 = true;', basics('cond'))
         self.assertIn('(p1 ^ true)', flow('bools'))
@@ -617,36 +628,158 @@ class ClassMetadataTests(unittest.TestCase):
                 self.assertIsNone(parse_method_signature(malformed))
 
 
-class KnownBugTests(unittest.TestCase):
-    """Bugs listed in docs/ROADMAP.md that are not fixed yet."""
+class ControlFlowTests(unittest.TestCase):
+    """2C: blocks rebuilt from the exception table and from jumps."""
 
-    @unittest.expectedFailure
     def test_p2_9_synchronized_block(self):
         self.assertIn('synchronized (p', basics('syncb'))
+        body = squeeze(basics('syncb'))
+        # both returns are inside the block, the monitor-exits are not shown
+        self.assertIn('synchronized (p2) { this.flags = (this.flags + 2);', body)
+        self.assertNotIn('monitor', body)
+        self.assertNotIn('catch', body)
 
-    @unittest.expectedFailure
+    def test_p2_9_nested_synchronized_blocks(self):
+        body = squeeze(control('syncNested'))
+        self.assertLess(body.index('synchronized (p2) {'), body.index('synchronized (p3) {'))
+        self.assertIn('this.count = (this.count + 1); int v0_3; synchronized (p3) {', body)
+
+    def test_p2_9_synchronized_around_loop_and_try(self):
+        body = squeeze(control('syncLoop'))
+        self.assertIn('synchronized (v3_1) {', body)
+        self.assertLess(body.index('synchronized'), body.index('while ('))
+        body = squeeze(control('syncTry'))
+        self.assertLess(body.index('synchronized (this) {'), body.index('try {'))
+        self.assertIn('catch (NumberFormatException unused1) { this.count = -1; return 0; }', body)
+
     def test_p2_10_nested_try_keeps_division_inside_outer_try(self):
         body = basics('nestedTry')
         division = body.index('10 /')
         self.assertLess(division, body.index('ArithmeticException'))
+        # the inner catch belongs to the inner try
+        self.assertLess(body.index('ArrayIndexOutOfBoundsException'), division)
+        self.assertEqual(body.count('try {'), 2)
 
-    @unittest.expectedFailure
     def test_p2_10_multi_catch_keeps_exception_types(self):
         body = basics('tryit')
-        self.assertIn('FileNotFoundException', body)
-        self.assertIn('IllegalStateException', body)
+        self.assertIn('catch (java.io.FileNotFoundException | IllegalStateException v4_1)', body)
 
-    @unittest.expectedFailure
-    def test_p2_11_labeled_break_does_not_become_an_empty_loop(self):
+    def test_p2_10_try_covers_all_of_its_statements(self):
+        body = squeeze(control('twoStatements'))
+        self.assertIn(
+            'try { int v0_1 = (p1[p2] / p2); int v1_1 = p1[v0_1]; v0_2 = (v0_1 + v1_1); } '
+            'catch (RuntimeException unused1) { v0_2 = -1; } return (v0_2 * 2);',
+            body,
+        )
+        body = squeeze(control('tryIf'))
+        self.assertIn('} v0_1 = (v0_0 + p2); } catch (RuntimeException unused1) { v0_1 = 0; }', body)
+
+    def test_p2_10_catch_clauses_of_one_try(self):
+        body = squeeze(control('separateCatches'))
+        self.assertEqual(body.count('try {'), 1)
+        self.assertIn(
+            '} catch (NumberFormatException unused1) { return -1; } '
+            'catch (ArithmeticException unused2) { return -2; }',
+            body,
+        )
+
+    def test_p2_10_try_and_loops(self):
+        # around the loop
+        body = squeeze(control('tryAroundLoop'))
+        self.assertLess(body.index('try {'), body.index('while ('))
+        self.assertIn('v1_1 = (v1_0 * 2); } catch (NumberFormatException unused1) { v1_1 = -1; }', body)
+        # inside it, leaving it from the catch block
+        body = squeeze(control('tryInLoop'))
+        self.assertLess(body.index('while ('), body.index('try {'))
+        self.assertIn('catch (NumberFormatException unused1) { break; }', body)
+        # a loop that exists only through the catch block
+        body = squeeze(control('retry'))
+        self.assertIn(
+            'do { try { String v0_1 = this.fetch(p1); return v0_1; } '
+            'catch (java.io.IOException unused1) { p1--; } } while(p1 >= 0); return null;',
+            body,
+        )
+        self.assertNotIn('this =', body)
+        body = squeeze(flow('whileTry'))
+        self.assertIn('catch (RuntimeException unused1) { v1_0--; } } return v1_0;', body)
+
+    def test_p2_10_code_after_the_try_stays_outside(self):
+        body = squeeze(control('tryFinally'))
+        self.assertIn('throw v0_1; } p1.close(); return v0_0;', body)
+
+    def test_p2_11_labelled_jumps(self):
         self.assertIsNone(re.search(r'while \([^)]*\) \{\s*\}', basics('loops')))
+        body = squeeze(control('labelledContinue'))
+        self.assertIn('label_1: while (v0 < p6.length) {', body)
+        self.assertIn('v0++; continue label_1; }', body)
+        # leaving both loops for a return needs no label
+        body = squeeze(control('labelledBreak'))
+        self.assertIn('} else { return (v1_0 + 1); } } v1_0++; v0++; }', body)
+        self.assertNotIn('label_', body)
 
-    @unittest.expectedFailure
-    def test_p2_11_continue_in_catch(self):
-        self.assertIn('continue;', flow('whileTry'))
+    def test_p2_11_no_continue_at_the_end_of_a_loop_body(self):
+        for name in ('continues', 'syncLoop'):
+            with self.subTest(method=name):
+                self.assertNotIn('continue;', control(name))
 
-    @unittest.expectedFailure
-    def test_p2_12_boolean_result_assignment_is_kept(self):
+    def test_p2_12_shared_branch_end_is_written_in_each_branch(self):
         self.assertIsNone(re.search(r'if \([^)]*\) \{\s*\}', basics('cond')))
+        self.assertEqual(control('sharedTail').count('v1_0 = false;'), 2)
+
+    def test_p2_18_declaration_is_visible_wherever_the_variable_is_used(self):
+        body = squeeze(basics('nestedTry'))
+        self.assertIn('int v1_2; try { int v0_0; try { v0_0 = p1[p2]; }', body)
+        body = squeeze(control('tryAroundLoop'))
+        self.assertTrue(body.index('int v1_1;') < body.index('try {'))
+
+    def test_p2_19_value_assigned_before_a_try_reaches_its_handler(self):
+        # the handler of r = a[i] may still see the r = 0 before it
+        body = squeeze(basics('nestedTry'))
+        self.assertNotIn('unknownType', body)
+
+    def test_p2_20_array_of_arrays_is_sized_in_its_first_dimension(self):
+        body = method(decompile('corpus.dex', 'Control'), 'jagged')
+        self.assertIn('new int[p4][]', body)
+        self.assertNotIn('[][p4]', body)
+
+    def test_p2_15_no_method_fails(self):
+        for class_name in ('Basics', 'Flow', 'Control'):
+            self.assertNotIn('ASC: decompile failed', decompile('corpus.dex', class_name))
+
+    def test_p2_23_every_block_is_placed(self):
+        for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
+            for class_name in ('Basics', 'Flow', 'Control'):
+                with self.subTest(dex=dex_name, cls=class_name):
+                    source = decompile(dex_name, class_name)
+                    self.assertNotIn('ASC: incomplete', source)
+                    self.assertNotIn('// monitor-', source)
+
+    def test_p2_23_unplaced_block_is_reported(self):
+        # a node the structured walk never reaches is listed, not dropped
+        from dadguard.decompiler import decompile as dad
+        from dadguard.decompiler.writer import Writer
+
+        original = Writer.visit_cond_node
+        seen = []
+
+        def skip_first_branch(writer, cond):
+            if writer.method.name == 'sharedTail' and not seen:
+                seen.append(cond)
+                writer.visit_node(cond.false)
+                return
+            original(writer, cond)
+
+        Writer.visit_cond_node = skip_first_branch
+        try:
+            _sources.pop(('corpus.dex', 'Control'), None)
+            body = control('sharedTail')
+        finally:
+            Writer.visit_cond_node = original
+            _sources.pop(('corpus.dex', 'Control'), None)
+        self.assertTrue(seen)
+        self.assertIn('// ASC: incomplete: 1 block(s) of this method', body)
+        # the condition that was skipped, after the method's last statement
+        self.assertRegex(body, r'return v1_0;\n\s*// ASC: incomplete.*\n\s*// ---\n\s*// p2\n')
 
 
 if __name__ == '__main__':

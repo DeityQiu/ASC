@@ -25,7 +25,9 @@ from dadguard.decompiler.instruction import (
     BinaryExpression,
     Constant,
     InstanceExpression,
+    MonitorExitExpression,
     NewInstance,
+    NopExpression,
     ThisParam,
     Variable,
 )
@@ -35,6 +37,15 @@ from dadguard.decompiler.util import (
     java_char_literal,
     java_float_literal,
 )
+
+
+UNPLACED_MARKER = 'ASC: incomplete'
+
+
+def _region_base(node):
+    while hasattr(node, 'try_start'):
+        node = node.try_start
+    return node
 
 
 class Writer:
@@ -55,7 +66,23 @@ class Writer:
         self.if_follow = [None]
         self.switch_follow = [None]
         self.latch_node = [None]
-        self.try_follow = [None]
+        self.try_follow = [()]
+        # the innermost try/synchronized block being written: its nodes,
+        # the outside nodes it may repeat, and the ones it jumps out to
+        self.try_region = [None]
+        self.try_inline = [()]
+        self.try_exits = [None]
+        # open loops, innermost last: (loop node, its compound slot, depths
+        # of the follow stacks when it was opened, its nodes)
+        self.loops = []
+        # what a plain `break` would leave: 'loop' or 'switch'
+        self.breakable = []
+        self.labels = 0
+        # Open compound statements (if, loop, switch, try), outermost
+        # first. Each has a slot in front of it where the declaration of a
+        # variable first assigned inside but also used outside is moved to.
+        self.compounds = []
+        self.compound_ids = 0
         self.next_case = None
         self.skip = False
         self.need_break = True
@@ -64,7 +91,8 @@ class Writer:
         return ''.join([str(i) for i in self.buffer])
 
     def str_ext(self) -> list[tuple]:
-        return self.buffer2
+        # (label slots that were never needed are empty)
+        return [token for token in self.buffer2 if token[1] != '']
 
     def inc_ind(self, i=1):
         self.ind += 4 * i
@@ -196,6 +224,7 @@ class Writer:
             self.inc_ind()
             if self.graph is not None:
                 self.visit_node(self.graph.entry)
+                self._write_unplaced()
             self.dec_ind()
             self.write('%s}\n' % self.space())
             self.write_ext(('METHOD_END', '%s}\n' % self.space()))
@@ -274,20 +303,126 @@ class Writer:
         self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
         self.inc_ind()
         self.visit_node(self.graph.entry)
+        self._write_unplaced()
         self.dec_ind()
         self.write('%s}\n' % self.space())
         self.write_ext(('METHOD_END', '%s}\n' % self.space()))
 
+    def _write_unplaced(self):
+        """
+        Show the code that the method body above does not contain.
+
+        The body is written by walking the structures found in the control
+        flow graph. Where the graph does not fit them (jumps into the middle
+        of another branch, mostly) a node can end up never being reached by
+        that walk, and its statements used to vanish without a trace. They
+        are listed here as comments so that the gap is visible.
+        """
+        missing = []
+        for node in self.graph.rpo:
+            if node in self.visited_nodes or hasattr(node, 'sync_enter'):
+                continue
+            try:
+                instructions = [
+                    ins
+                    for ins in node.get_ins() or ()
+                    if not isinstance(ins, (NopExpression, MonitorExitExpression))
+                ]
+            except Exception:
+                continue
+            if instructions:
+                missing.append(instructions)
+        if not missing:
+            return
+        lines = [
+            '%s: %d block(s) of this method could not be placed in the'
+            ' structure above' % (UNPLACED_MARKER, len(missing)),
+        ]
+        saved = self.buffer, self.buffer2
+        for instructions in missing:
+            lines.append('---')
+            self.buffer, self.buffer2 = [], []
+            try:
+                for ins in instructions:
+                    self.visit_ins(ins)
+                    if not self.buffer or not str(self.buffer[-1]).endswith('\n'):
+                        # a bare condition or switch value
+                        self.buffer.append('\n')
+                text = ''.join(str(part) for part in self.buffer)
+            except Exception:
+                text = '(could not be written)'
+            lines.extend(line.strip() for line in text.split('\n') if line.strip())
+        self.buffer, self.buffer2 = saved
+        text = ''.join('%s// %s\n' % (self.space(), line) for line in lines)
+        self.write(text, data="COMMENT_UNPLACED")
+
+    def _leave_for(self, node, probe=False):
+        """
+        How to get to node if it is where an enclosing statement continues.
+
+        None: it is not. True: by running off the end of what is being
+        written. Otherwise the statement that jumps there: the code after
+        an `if` is not reached by falling out of a switch or a loop inside
+        that `if`, and used to be skipped silently in that case, leaving
+        the wrong code to run. With probe set nothing is written (no label
+        is created) and any true value just means that a jump is needed.
+        """
+        owner = None
+        for slot in reversed(self.compounds):
+            if slot[6] is node:
+                owner = slot
+                break
+        if owner is None:
+            return None
+        for slot in reversed(self.compounds):
+            kind, follow = slot[5], slot[6]
+            if kind == 'try':
+                continue  # left by reaching its end
+            if kind == 'loop':
+                break  # its end starts the next round
+            if follow is node:
+                return True
+            if follow is not None:
+                break
+        if probe:
+            return 'jump'
+        if owner[5] == 'loop':
+            for depth, entry in enumerate(self.loops):
+                if entry[1] is owner:
+                    return self._break(depth)
+        for slot in reversed(self.compounds):
+            if slot[5] in ('loop', 'switch'):
+                if slot is owner:
+                    return 'break;'
+                break
+        return 'break %s;' % self._label_slot(owner)
+
     def visit_node(self, node):
-        if node in (
-            self.if_follow[-1],
-            self.switch_follow[-1],
-            self.loop_follow[-1],
-            self.latch_node[-1],
-            self.try_follow[-1],
+        if (
+            node is None  # a switch or loop that nothing follows
+            or node is self.latch_node[-1]
+            or node in self.try_follow[-1]
         ):
             return
+        # (a return is not jumped to, it is simply written again)
+        leave = self._leave_for(node, probe=node.type.is_return)
+        if leave is True:
+            return
+        if leave is not None and not node.type.is_return:
+            self.write('%s%s\n' % (self.space(), leave), data="BREAK")
+            return
         if not node.type.is_return and node in self.visited_nodes:
+            if not self._is_shared_tail(node):
+                return
+        region = self.try_region[-1]
+        if (
+            region is not None
+            and _region_base(node) not in region
+            and node not in self.try_inline[-1]
+        ):
+            # the block ends here; the node is written after it
+            if node not in self.try_exits[-1]:
+                self.try_exits[-1].append(node)
             return
         self.visited_nodes.add(node)
         for var in node.var_to_declare:
@@ -295,10 +430,181 @@ class Writer:
             var.declared = True
         node.visit(self)
 
+    def _open_compound(self, kind, follow=None):
+        self.compound_ids += 1
+        # [id, position in each buffer, indentation, declarations moved
+        #  here, kind, node the statement continues at, label]
+        slot = [
+            self.compound_ids,
+            len(self.buffer),
+            len(self.buffer2),
+            self.space(),
+            [],
+            kind,
+            follow,
+            None,
+        ]
+        self.buffer.append('')
+        self.buffer2.append(('DECLARATION', ''))
+        self.compounds.append(slot)
+        return slot
+
+    def _label_slot(self, slot):
+        if slot[7] is None:
+            self.labels += 1
+            slot[7] = 'label_%d' % self.labels
+            self._fill_slot(slot)
+        return slot[7]
+
+    def _close_compound(self):
+        self.compounds.pop()
+
+    def _scope(self):
+        return tuple(self.compounds)
+
+    def _declared_here(self, var, plain_start, token_start):
+        """Remember where var was declared and which output that was."""
+        var.decl_scope = self._scope()
+        var.decl_output = (
+            plain_start,
+            len(self.buffer),
+            token_start,
+            len(self.buffer2),
+        )
+        var.decl_inline = True
+
+    def _check_scope(self, var):
+        """
+        Make sure the declaration of var is visible here.
+
+        A variable is declared where it is first assigned. If that is
+        inside a block and it is used again outside (assigned in a try and
+        in its catch, in both branches of an if, in a loop and read after
+        it) the declaration moves in front of the outermost statement of
+        the first block that does not contain this use.
+        """
+        scope = getattr(var, 'decl_scope', None)
+        if scope is None:
+            return
+        here = self.compounds
+        depth = 0
+        while (
+            depth < len(scope)
+            and depth < len(here)
+            and scope[depth] is here[depth]
+        ):
+            depth += 1
+        if depth == len(scope):
+            return
+        # take back what was written for the declaration
+        old_slot = getattr(var, 'decl_slot', None)
+        if old_slot is not None:
+            old_slot[4].remove(var)
+            self._fill_slot(old_slot)
+        else:
+            plain_start, plain_end, token_start, token_end = var.decl_output
+            for pos in range(plain_start, plain_end):
+                self.buffer[pos] = ''
+            for pos in range(token_start, token_end):
+                self.buffer2[pos] = (self.buffer2[pos][0], '')
+        slot = scope[depth]
+        slot[4].append(var)
+        self._fill_slot(slot)
+        var.decl_slot = slot
+        var.decl_scope = scope[:depth]
+
+    def _fill_slot(self, slot):
+        text = ''.join(
+            '%s%s v%s;\n'
+            % (slot[3], get_type(var.get_type() or 'unknownType'), var.name)
+            for var in slot[4]
+        )
+        if slot[7] is not None:
+            text += '%s%s:\n' % (slot[3], slot[7])
+        self.buffer[slot[1]] = text
+        self.buffer2[slot[2]] = ('DECLARATION', text)
+
+    def _is_shared_tail(self, node):
+        """
+        Whether an already written node may be written again.
+
+        Compilers merge identical ends of branches (`x = false;` before a
+        common return). Written once, the other branch came out empty. A
+        short run of statements that only leads to where the surrounding
+        construct continues anyway can simply be repeated.
+        """
+        if not node.type.is_stmt or node.startloop or len(node.get_ins()) > 6:
+            return False
+        if not hasattr(node, 'ins') or hasattr(node, 'try_start'):
+            return False
+        sucs = self.graph.sucs(node)
+        if len(sucs) != 1:
+            return False
+        suc = sucs[0]
+        return (
+            self._leave_for(suc, True) is not None
+            or suc.type.is_return
+            # the step of a for loop, shared by its `continue`s
+            or suc is self.latch_node[-1]
+            or any(suc is entry[0] for entry in self.loops)
+        )
+
+    def _break(self, depth=None):
+        """
+        The statement leaving the loop at `depth` (default: the innermost).
+        Labelled when a plain break would leave something else.
+        """
+        if depth is None:
+            depth = len(self.loops) - 1
+        if depth < 0:
+            return 'break;'
+        entry = self.loops[depth]
+        if depth == len(self.loops) - 1 and (
+            not self.breakable or self.breakable[-1] == 'loop'
+        ):
+            return 'break;'
+        return 'break %s;' % self._label(entry)
+
+    def _label(self, entry):
+        return self._label_slot(entry[1])
+
+    def _continue_needed(self):
+        """
+        Whether jumping to the top of the innermost loop from here needs
+        a `continue`: true when more of the loop body is still to come once
+        the enclosing if, switch or try has been closed.
+        """
+        if not self.loops:
+            return False
+        loop, marks = self.loops[-1][0], self.loops[-1][2]
+        stop = (None, loop, self.latch_node[-1], self.loop_follow[-1])
+        if any(node not in stop for node in self.if_follow[marks[0]:]):
+            return True
+        if any(node not in stop for node in self.switch_follow[marks[1]:]):
+            return True
+        return any(
+            node not in stop
+            for nodes in self.try_follow[marks[2]:]
+            for node in nodes
+        )
+
     def visit_loop_node(self, loop):
         follow = loop.follow['loop']
-        if follow is None and not loop.looptype.is_endless:
-            pass
+        # (a label is written into its slot later, if a jump needs one)
+        slot = self._open_compound('loop', follow)
+        self.loops.append(
+            (
+                loop,
+                slot,
+                (
+                    len(self.if_follow),
+                    len(self.switch_follow),
+                    len(self.try_follow),
+                ),
+                set(loop.loop_nodes) | {loop, loop.latch},
+            )
+        )
+        self.breakable.append('loop')
         if loop.looptype.is_pretest:
             if loop.true is follow:
                 loop.neg()
@@ -322,6 +628,8 @@ class Writer:
         else:
             self.visit_node(loop.cond)
         self.loop_follow.pop()
+        self.loops.pop()
+        self.breakable.pop()
         self.dec_ind()
         if loop.looptype.is_pretest:
             self.write('%s}\n' % self.space())
@@ -331,6 +639,7 @@ class Writer:
             self.write('%s} while(' % self.space())
             self.write_ext(('WHILE_POSTTEST', '%s} while(' % self.space()))
             loop.latch.visit_cond(self)
+            self.visited_nodes.add(loop.latch)
             self.write(');\n')
             self.write_ext(('POSTTEST_END', ');\n'))
         else:
@@ -339,11 +648,13 @@ class Writer:
             self.dec_ind()
             self.write('%s}\n' % self.space())
             self.write_ext(('END_LOOP', '%s}\n' % self.space()))
+        self._close_compound()
         if follow is not None:
             self.visit_node(follow)
 
     def visit_cond_node(self, cond):
         follow = cond.follow['if']
+        compound = self._open_compound('if')
         if cond.false is cond.true:
             self.write(
                 '%s// Both branches of the condition point to the same'
@@ -365,7 +676,25 @@ class Writer:
             self.visit_node(cond.true)
             self.dec_ind()
             self.write('%s// }\n' % self.space(), data="COMMENT_IF_COND_END")
+            self._close_compound()
             return
+        if (
+            follow is not None
+            and self.loops
+            and follow is not self.loop_follow[-1]
+            and follow not in self.loops[-1][3]
+        ):
+            # The branches meet outside the loop this `if` is in (at a
+            # return shared with the code after the loop, typically): no
+            # join to write after the `if` here, each branch runs to its end.
+            follow = None
+        if follow is not None and self._leave_for(follow, True) not in (
+            None,
+            True,
+        ):
+            # Likewise if they are said to meet where an enclosing
+            # statement continues, but getting there takes a jump.
+            follow = None
         if cond.false is self.loop_follow[-1]:
             cond.neg()
             cond.true, cond.false = cond.false, cond.true
@@ -374,9 +703,10 @@ class Writer:
             cond.visit_cond(self)
             self.write(') {\n', data="IF_TRUE_2")
             self.inc_ind()
-            self.write('%sbreak;\n' % self.space(), data="BREAK")
+            self.write('%s%s\n' % (self.space(), self._break()), data="BREAK")
             self.dec_ind()
             self.write('%s}\n' % self.space(), data="IF_END_2")
+            self._close_compound()
             self.visit_node(cond.false)
         elif follow is not None:
             if (
@@ -387,6 +717,7 @@ class Writer:
                 cond.neg()
                 cond.true, cond.false = cond.false, cond.true
             self.if_follow.append(follow)
+            compound[6] = follow
             if cond.true:  # in self.visited_nodes:
                 self.write('%sif (' % self.space(), data="IF")
                 cond.visit_cond(self)
@@ -402,6 +733,7 @@ class Writer:
                 self.dec_ind()
             self.if_follow.pop()
             self.write('%s}\n' % self.space(), data="IF_END")
+            self._close_compound()
             self.visit_node(follow)
         else:
             self.write('%sif (' % self.space(), data="IF_3")
@@ -410,11 +742,18 @@ class Writer:
             self.inc_ind()
             self.visit_node(cond.true)
             self.dec_ind()
+            marks = (len(self.buffer), len(self.buffer2))
             self.write('%s} else {\n' % self.space(), data="ELSE_3")
             self.inc_ind()
+            body = (len(self.buffer), len(self.buffer2))
             self.visit_node(cond.false)
             self.dec_ind()
+            if body == (len(self.buffer), len(self.buffer2)):
+                # nothing to do otherwise (the loop simply goes on)
+                del self.buffer[marks[0] :]
+                del self.buffer2[marks[1] :]
             self.write('%s}\n' % self.space(), data="IF_END_3")
+            self._close_compound()
 
     def visit_short_circuit_condition(self, nnot, aand, cond1, cond2):
         if nnot:
@@ -429,6 +768,7 @@ class Writer:
         lins = switch.get_ins()
         for ins in lins[:-1]:
             self.visit_ins(ins)
+        self._open_compound('switch', switch.follow['switch'])
         switch_ins = switch.get_ins()[-1]
         self.write('%sswitch (' % self.space(), data="SWITCH")
         self.visit_ins(switch_ins)
@@ -436,6 +776,7 @@ class Writer:
         follow = switch.follow['switch']
         cases = switch.cases
         self.switch_follow.append(follow)
+        self.breakable.append('switch')
         default = switch.default
         for i, node in enumerate(cases):
             if node in self.visited_nodes:
@@ -454,7 +795,10 @@ class Writer:
                 default = None
             self.inc_ind()
             self.visit_node(node)
-            if self.need_break:
+            if str(self.buffer[-1]).strip().startswith(('break', 'continue')):
+                # the case ends in a jump already
+                self.need_break = True
+            elif self.need_break:
                 self.write('%sbreak;\n' % self.space(), data="CASE_BREAK")
             else:
                 self.need_break = True
@@ -467,6 +811,8 @@ class Writer:
             self.dec_ind(2)
         self.write('%s}\n' % self.space(), data="CASE_END")
         self.switch_follow.pop()
+        self.breakable.pop()
+        self._close_compound()
         self.visit_node(follow)
 
     def visit_statement_node(self, stmt):
@@ -475,27 +821,69 @@ class Writer:
             self.visit_ins(ins)
         if len(sucs) == 1:
             if sucs[0] is self.loop_follow[-1]:
-                self.write('%sbreak;\n' % self.space(), data="BREAK_2")
+                self.write(
+                    '%s%s\n' % (self.space(), self._break()), data="BREAK_2"
+                )
+            elif self.loops and (
+                sucs[0] is self.loops[-1][0]
+                or sucs[0] is self.latch_node[-1]
+            ):
+                # back to the top of the loop
+                if self._continue_needed():
+                    self.write('%scontinue;\n' % self.space(), data="CONTINUE")
+            elif any(sucs[0] is entry[0] for entry in self.loops[:-1]):
+                # back to the top of an enclosing loop
+                for entry in self.loops[:-1]:
+                    if sucs[0] is entry[0]:
+                        self.write(
+                            '%scontinue %s;\n'
+                            % (self.space(), self._label(entry)),
+                            data="CONTINUE",
+                        )
             elif sucs[0] is self.next_case:
                 self.need_break = False
             else:
                 self.visit_node(sucs[0])
 
     def visit_try_node(self, try_node):
-        self.write('%stry {\n' % self.space(), data="TRY_START")
-        self.inc_ind()
-        self.try_follow.append(try_node.follow)
+        enter = getattr(try_node, 'sync_enter', None)
+        self._open_compound('try')
+        if enter is not None:
+            self.write('%ssynchronized (' % self.space(), data="SYNCHRONIZED")
+            enter.var_map[enter.ref].visit(self)
+            self.write(') {\n', data="SYNCHRONIZED_END")
+            self.inc_ind()
+        if try_node.catch:
+            self.write('%stry {\n' % self.space(), data="TRY_START")
+            self.inc_ind()
+        self.try_region.append(try_node.region)
+        self.try_inline.append(try_node.inline)
+        self.try_exits.append([])
         self.visit_node(try_node.try_start)
-        self.dec_ind()
-        self.write('%s}' % self.space(), data="TRY_START_END")
-        for catch in try_node.catch:
-            self.visit_node(catch)
-        self.write('\n', data="NEWLINE_END_TRY")
-        self.visit_node(self.try_follow.pop())
+        self.try_region.pop()
+        self.try_inline.pop()
+        exits = self.try_exits.pop()
+        if try_node.catch:
+            self.dec_ind()
+            self.write('%s}' % self.space(), data="TRY_START_END")
+            # a handler stops where the block carries on
+            self.try_follow.append(exits)
+            for catch in try_node.catch:
+                self.visit_catch_node(catch)
+            self.try_follow.pop()
+            self.write('\n', data="NEWLINE_END_TRY")
+        if enter is not None:
+            self.dec_ind()
+            self.write('%s}\n' % self.space(), data="MONITOR_EXIT")
+        self._close_compound()
+        for node in exits:
+            self.visit_node(node)
 
     def visit_catch_node(self, catch_node):
         self.write(' catch (', data="CATCH")
+        self.catch_types = catch_node.catch_types
         catch_node.visit_exception(self)
+        self.catch_types = None
         if not catch_node.exception_ins:
             # the handler never reads the exception (no move-exception), but
             # Java still requires a name for it
@@ -503,7 +891,11 @@ class Writer:
             self.write(' unused%d' % self.unused_catch_vars, data="NAME_VARIABLE")
         self.write(') {\n', data="CATCH_START")
         self.inc_ind()
-        self.visit_node(catch_node.catch_start)
+        if catch_node.catch_start is self.loop_follow[-1]:
+            # the handler is the code after the loop
+            self.write('%s%s\n' % (self.space(), self._break()), data="BREAK")
+        else:
+            self.visit_node(catch_node.catch_start)
         self.dec_ind()
         self.write('%s}' % self.space(), data="CATCH_END")
 
@@ -519,11 +911,13 @@ class Writer:
     def visit_decl(self, var):
         if not var.declared:
             var_type = var.get_type() or 'unknownType'
+            marks = (len(self.buffer), len(self.buffer2))
             self.write(
                 '{}{} v{}'.format(self.space(), get_type(var_type), var.name),
                 data="DECLARATION",
             )
             self.end_ins()
+            self._declared_here(var, *marks)
 
     def visit_constant(self, cst):
         if isinstance(cst, str):
@@ -539,12 +933,16 @@ class Writer:
     def visit_variable(self, var):
         var_type = var.get_type() or 'unknownType'
         if not var.declared:
+            marks = (len(self.buffer), len(self.buffer2))
             self.write('%s ' % get_type(var_type))
             self.write_ext(
                 ('VARIABLE_TYPE', '%s' % get_type(var_type), var_type)
             )
             self.write_ext(('SPACE', ' '))
             var.declared = True
+            self._declared_here(var, *marks)
+        else:
+            self._check_scope(var)
         self.write('v%s' % var.name)
         self.write_ext(('NAME_VARIABLE', 'v%s' % var.name, var, var_type))
 
@@ -841,9 +1239,13 @@ class Writer:
         self.write('.length', data="ARRAY_LENGTH")
 
     def visit_new_array(self, atype, size):
-        self.write('new %s[' % get_type(atype[1:]), data="NEW_ARRAY")
+        # the size belongs to the first dimension: new int[n][], not
+        # new int[][n]
+        element = get_type(atype[1:])
+        base = element.rstrip('[]')
+        self.write('new %s[' % base, data="NEW_ARRAY")
         size.visit(self)
-        self.write(']', data="NEW_ARRAY_END")
+        self.write(']' + element[len(base) :], data="NEW_ARRAY_END")
 
     def visit_filled_new_array(self, atype, size, args):
         self.write('new %s {' % get_type(atype), data="NEW_ARRAY_FILLED")
@@ -908,26 +1310,41 @@ class Writer:
     def visit_move_exception(self, var, data=None):
         var.declared = True
         var_type = var.get_type() or 'unknownType'
-        self.write('{} v{}'.format(get_type(var_type), var.name))
-        self.write_ext(
-            ('EXCEPTION_TYPE', '%s' % get_type(var_type), data.type)
-        )
+        types = getattr(self, 'catch_types', None) or []
+        if len(types) > 1:
+            # catch (A | B e)
+            self.write(
+                '{} v{}'.format(' | '.join(map(get_type, types)), var.name)
+            )
+            for pos, _type in enumerate(types):
+                if pos:
+                    self.write_ext(('OPERATOR', ' | '))
+                self.write_ext(('EXCEPTION_TYPE', get_type(_type), _type))
+        else:
+            self.write('{} v{}'.format(get_type(var_type), var.name))
+            self.write_ext(
+                ('EXCEPTION_TYPE', '%s' % get_type(var_type), data.type)
+            )
         self.write_ext(('SPACE', ' '))
         self.write_ext(
             ('NAME_CLASS_EXCEPTION', 'v%s' % var.name, data.type, data)
         )
 
     def visit_monitor_enter(self, ref):
+        # only reached when no synchronized block could be rebuilt around
+        # it; a comment keeps the lock visible without pretending to be Java
         self.write_ind()
-        self.write('synchronized(', data="SYNCHRONIZED")
+        self.write('// monitor-enter(', data="COMMENT_MONITOR")
         ref.visit(self)
-        self.write(') {\n', data="SYNCHRONIZED_END")
-        self.inc_ind()
+        self.write(')\n', data="COMMENT_MONITOR_END")
 
-    def visit_monitor_exit(self, ref):
-        self.dec_ind()
+    def visit_monitor_exit(self, ref, matched=False):
+        if matched:
+            return  # the closing brace of its synchronized block
         self.write_ind()
-        self.write('}\n', data="MONITOR_EXIT")
+        self.write('// monitor-exit(', data="COMMENT_MONITOR")
+        ref.visit(self)
+        self.write(')\n', data="COMMENT_MONITOR_END")
 
     def visit_throw(self, ref):
         self.write_ind()

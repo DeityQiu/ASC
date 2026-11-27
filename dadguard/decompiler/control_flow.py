@@ -19,14 +19,13 @@ from collections import defaultdict
 
 
 from dadguard.decompiler.basic_blocks import (
-    CatchBlock,
     Condition,
     LoopBlock,
     ShortCircuitBlock,
-    TryBlock,
 )
 from dadguard.decompiler.graph import Graph
 from dadguard.decompiler.node import Interval
+from dadguard.decompiler.regions import catch_struct, drop_self_protection
 from dadguard.decompiler.util import common_dom
 
 
@@ -153,7 +152,7 @@ def loop_type(start, end, nodes_in_loop):
             start.looptype.is_endless = True
 
 
-def loop_follow(start, end, nodes_in_loop):
+def loop_follow(start, end, nodes_in_loop, outer_nodes=()):
     follow = None
     if start.looptype.is_pretest:
         if start.true in nodes_in_loop:
@@ -166,18 +165,25 @@ def loop_follow(start, end, nodes_in_loop):
         else:
             follow = end.true
     else:
-        num_next = float('inf')
+        # An endless loop is left by a break; with several ways out, the
+        # code after the loop is the one that stays in the enclosing loop
+        # (the others leave that too: `break outer`, return), then one that
+        # is more than a return, then the first.
+        exits = []
         for node in nodes_in_loop:
             if node.type.is_cond:
-                if node.true.num < num_next and node.true not in nodes_in_loop:
-                    follow = node.true
-                    num_next = follow.num
-                elif (
-                    node.false.num < num_next
-                    and node.false not in nodes_in_loop
-                ):
-                    follow = node.false
-                    num_next = follow.num
+                for target in (node.true, node.false):
+                    if target not in nodes_in_loop and target not in exits:
+                        exits.append(target)
+        if exits:
+            follow = min(
+                exits,
+                key=lambda node: (
+                    node not in outer_nodes,
+                    node.type.is_return or node.type.is_throw,
+                    node.num,
+                ),
+            )
     start.follow['loop'] = follow
     for node in nodes_in_loop:
         node.follow['loop'] = follow
@@ -198,13 +204,24 @@ def loop_struct(graphs_list, intervals_list):
             head.get_head().loop_nodes = loop_nodes
 
 
+def _is_join(graph, node):
+    """
+    Whether two branches meet at node. The way out of a catch block does not
+    count: the code after a try is not where an `if` inside it ends.
+    """
+    preds = graph.reverse_edges.get(node, [])
+    if not node.in_catch:
+        preds = [pred for pred in preds if not pred.in_catch]
+    return len(preds) > 1
+
+
 def if_struct(graph, idoms):
     unresolved = set()
     for node in graph.post_order():
         if node.type.is_cond:
             ldominates = []
             for n, idom in idoms.items():
-                if node is idom and len(graph.reverse_edges.get(n, [])) > 1:
+                if node is idom and _is_join(graph, n):
                     ldominates.append(n)
             if len(ldominates) > 0:
                 n = max(ldominates, key=lambda x: x.num)
@@ -246,9 +263,17 @@ def short_circuit_struct(graph, idom, node_map):
     def MergeNodes(node1, node2, is_and, is_not):
         lpreds = set()
         ldests = set()
+        handlers = []
+        # the first condition may itself be where a catch block starts
+        protected = list(graph.reverse_catch_edges.get(node1, []))
         for node in (node1, node2):
-            lpreds.update(graph.preds(node))
+            # every way in, also from inside a catch block (leaving those
+            # out cut the merged condition off from the graph)
+            lpreds.update(graph.reverse_edges.get(node, []))
             ldests.update(graph.sucs(node))
+            for handler in graph.catch_edges.get(node, []):
+                if handler not in handlers:
+                    handlers.append(handler)
             graph.remove_node(node)
             done.add(node)
         lpreds.difference_update((node1, node2))
@@ -277,6 +302,13 @@ def short_circuit_struct(graph, idom, node_map):
             graph.add_edge(node_map.get(pred, pred), new_node)
         for dest in ldests:
             graph.add_edge(new_node, node_map.get(dest, dest))
+        for handler in handlers:
+            graph.add_catch_edge(new_node, node_map.get(handler, handler))
+        for pred in protected:
+            if pred not in (node1, node2):
+                graph.add_catch_edge(node_map.get(pred, pred), new_node)
+        new_node.catch_type = node1.catch_type
+        new_node.catch_types = node1.catch_types
         if entry:
             graph.entry = new_node
         return new_node
@@ -291,7 +323,7 @@ def short_circuit_struct(graph, idom, node_map):
                 els = node.false
                 if node in (then, els):
                     continue
-                if then.type.is_cond and len(graph.preds(then)) == 1:
+                if then.type.is_cond and len(graph.reverse_edges.get(then, [])) == 1:
                     if node in (then.true, then.false):
                         continue
                     if then.false is els:  # node && t
@@ -304,7 +336,7 @@ def short_circuit_struct(graph, idom, node_map):
                         merged_node = MergeNodes(node, then, False, True)
                         merged_node.true = els
                         merged_node.false = then.false
-                elif els.type.is_cond and len(graph.preds(els)) == 1:
+                elif els.type.is_cond and len(graph.reverse_edges.get(els, [])) == 1:
                     if node in (els.false, els.true):
                         continue
                     if els.false is then:  # !node && e
@@ -332,8 +364,14 @@ def while_block_struct(graph, node_map):
             new_node.copy_from(node)
 
             entry = node is graph.entry
-            lpreds = graph.preds(node)
+            # every way in, including from a catch block: a handler that
+            # jumps back to the loop header is a `continue`
+            lpreds = list(graph.reverse_edges.get(node, []))
             lsuccs = graph.sucs(node)
+            handlers = list(graph.catch_edges.get(node, []))
+            protected = list(graph.reverse_catch_edges.get(node, []))
+            new_node.catch_type = node.catch_type
+            new_node.catch_types = node.catch_types
 
             for pred in lpreds:
                 graph.add_edge(node_map.get(pred, pred), new_node)
@@ -349,62 +387,36 @@ def while_block_struct(graph, node_map):
 
             graph.add_node(new_node)
             graph.remove_node(node)
+            for handler in handlers:
+                graph.add_catch_edge(new_node, node_map.get(handler, handler))
+            for pred in protected:
+                graph.add_catch_edge(node_map.get(pred, pred), new_node)
+
+    # The header a loop replaced is still what gets written, and for a
+    # statement header the writer follows its edges. They were recorded
+    # before later headers were replaced: a loop starting with another loop
+    # led to the bare condition of the inner one.
+    for node in graph.nodes:
+        if isinstance(node, LoopBlock) and node.cond in graph.edges:
+            graph.edges[node.cond] = [
+                node_map.get(suc, suc) for suc in graph.edges[node.cond]
+            ]
 
     if change:
         graph.compute_rpo()
 
 
-def catch_struct(graph, idoms):
-    block_try_nodes = {}
-    node_map = {}
-    for catch_block in graph.reverse_catch_edges:
-        if catch_block in graph.catch_edges:
-            continue
-        catch_node = CatchBlock(catch_block)
-
-        try_block = idoms[catch_block]
-        try_node = block_try_nodes.get(try_block)
-        if try_node is None:
-            block_try_nodes[try_block] = TryBlock(try_block)
-            try_node = block_try_nodes[try_block]
-
-            node_map[try_block] = try_node
-            for pred in graph.all_preds(try_block):
-                pred.update_attribute_with(node_map)
-                if try_block in graph.sucs(pred):
-                    graph.edges[pred].remove(try_block)
-                graph.add_edge(pred, try_node)
-
-            if try_block.type.is_stmt:
-                follow = graph.sucs(try_block)
-                if follow:
-                    try_node.follow = graph.sucs(try_block)[0]
-                else:
-                    try_node.follow = None
-            elif try_block.type.is_cond:
-                loop_follow = try_block.follow['loop']
-                if loop_follow:
-                    try_node.follow = loop_follow
-                else:
-                    try_node.follow = try_block.follow['if']
-            elif try_block.type.is_switch:
-                try_node.follow = try_block.follow['switch']
-            else:  # return or throw
-                try_node.follow = None
-
-        try_node.add_catch_node(catch_node)
-    for node in graph.nodes:
-        node.update_attribute_with(node_map)
-    if graph.entry in node_map:
-        graph.entry = node_map[graph.entry]
-
-
 def update_dom(idoms, node_map):
     for n, dom in idoms.items():
         idoms[n] = node_map.get(dom, dom)
+    # the nodes that replaced others are dominated as those were
+    for old, new in node_map.items():
+        if old in idoms and new not in idoms:
+            idoms[new] = idoms[old]
 
 
 def identify_structures(graph, idoms):
+    drop_self_protection(graph, idoms)
     Gi, Li = derived_sequence(graph)
     switch_struct(graph, idoms)
     loop_struct(Gi, Li)
@@ -425,7 +437,12 @@ def identify_structures(graph, idoms):
             loop_starts.append(node)
     for node in loop_starts:
         loop_type(node, node.latch, node.loop_nodes)
-        loop_follow(node, node.latch, node.loop_nodes)
+        # the nodes of the loops this one is nested in
+        outer_nodes = set()
+        for other in loop_starts:
+            if other is not node and node in other.loop_nodes:
+                outer_nodes.update(other.loop_nodes)
+        loop_follow(node, node.latch, node.loop_nodes, outer_nodes)
 
     for node in if_unresolved:
         follows = [

@@ -34,6 +34,8 @@ class BasicBlock(Node):
         # in the same order on every run
         self.var_to_declare = {}
         self.catch_type = None
+        # every type this handler is registered for: catch (A | B e)
+        self.catch_types = []
 
     def get_ins(self) -> list:
         return self.ins
@@ -288,7 +290,7 @@ class TryBlock(BasicBlock):
 
 class CatchBlock(BasicBlock):
     def __init__(self, node):
-        first_ins = node.ins[0]
+        first_ins = node.ins[0] if node.ins else None
         self.exception_ins = None
         if isinstance(first_ins, MoveExceptionExpression):
             self.exception_ins = first_ins
@@ -296,6 +298,7 @@ class CatchBlock(BasicBlock):
         super().__init__('Catch-%s' % node.name, node.ins)
         self.catch_start = node
         self.catch_type = node.catch_type
+        self.catch_types = node.catch_types or [node.catch_type]
 
     def visit(self, visitor):
         visitor.visit_catch_node(self)
@@ -304,7 +307,10 @@ class CatchBlock(BasicBlock):
         if self.exception_ins:
             visitor.visit_ins(self.exception_ins)
         else:
-            visitor.write(get_type(self.catch_type), data="EXCEPTION_TYPE")
+            visitor.write(
+                ' | '.join(get_type(_type) for _type in self.catch_types),
+                data="EXCEPTION_TYPE",
+            )
 
     def __str__(self):
         return 'Catch(%s)' % self.name
@@ -397,10 +403,6 @@ def build_node_from_block(block, vmap, gen_ret, exception_type=None):
         # move-exception
         elif opcode == 0xD:
             lins.append(_ins(ins, vmap, exception_type))
-        # monitor-{enter,exit}
-        elif 0x1D <= opcode <= 0x1E:
-            idx += ins.get_length()
-            continue
         else:
             lins.append(_ins(ins, vmap))
         if uninit or opcode == 0x22:

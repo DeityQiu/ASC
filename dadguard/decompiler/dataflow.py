@@ -18,9 +18,12 @@
 from collections import defaultdict
 
 
+from dadguard.decompiler.regions import may_throw, never_throws
 from dadguard.decompiler.instruction import (
+    AssignExpression,
     Constant,
     MoveExceptionExpression,
+    MoveResultExpression,
     Param,
     ThisParam,
     Variable,
@@ -35,6 +38,11 @@ class BasicReachDef:
         self.A = defaultdict(set)
         self.R = defaultdict(set)
         self.DB = defaultdict(set)
+        # definitions a handler may see on top of those reaching the node:
+        # the ones made in the node before its last instruction that can
+        # throw (an assignment has not happened when its own instruction
+        # throws, and after the last throwing one the node is left normally)
+        self.DE = defaultdict(set)
         self.defs = defaultdict(lambda: defaultdict(set))
         self.def_to_loc = defaultdict(set)
         # Deal with special entry node
@@ -45,11 +53,19 @@ class BasicReachDef:
             self.def_to_loc[param].add(-loc)
         # Deal with the other nodes
         for node in graph.rpo:
-            for i, ins in node.get_loc_with_ins():
+            loc_ins = node.get_loc_with_ins()
+            last = None
+            if node in graph.catch_edges:
+                for i, ins in loc_ins:
+                    if not never_throws(ins):
+                        last = i
+            for i, ins in loc_ins:
                 kill = ins.get_lhs()
                 if kill is not None:
                     self.defs[node][kill].add(i)
                     self.def_to_loc[kill].add(i)
+                    if last is not None and i < last:
+                        self.DE[node].add(i)
             for defs, values in self.defs[node].items():
                 self.DB[node].add(max(values))
 
@@ -58,8 +74,16 @@ class BasicReachDef:
         while nodes:
             node = nodes.pop(0)
             newR = set()
-            for pred in self.g.all_preds(node):
+            for pred in self.g.reverse_edges.get(node, ()):
                 newR.update(self.A[pred])
+            # An exception leaves a node part-way: what reaches the handler
+            # is what reached the node plus what the node had assigned by
+            # then, not the node's final state. (Using the final state hid
+            # `r = 0; try { r = f(); } catch (E e) { use(r); }`: the first
+            # assignment looked dead and was removed.)
+            for pred in self.g.reverse_catch_edges.get(node, ()):
+                newR.update(self.R[pred])
+                newR.update(self.DE[pred])
             if newR and newR != self.R[node]:
                 self.R[node] = newR
                 for suc in self.g.all_sucs(node):
@@ -187,6 +211,44 @@ def clear_path(graph, reg, loc1, loc2):
     return True
 
 
+def _fold_move_results(graph, du, ud):
+    """
+    Turn ``tmp = call(); v = tmp`` into ``v = call()``.
+
+    The temporary only links an invoke to its move-result. Propagation gets
+    rid of it as well, but by putting the temporary where v was used and
+    then the call where the temporary is; when the second step is not
+    allowed the temporary is what gets printed.
+    """
+    for node in graph.rpo:
+        for loc, ins in list(node.get_loc_with_ins()):
+            if not isinstance(ins, MoveResultExpression):
+                continue
+            tmp = ins.rhs
+            if not isinstance(tmp, str) or ud.get((tmp, loc)) != [loc - 1]:
+                continue
+            call = graph.get_ins_from_loc(loc - 1)
+            if (
+                graph.get_node_from_loc(loc - 1) is not node
+                or not isinstance(call, AssignExpression)
+                or call.lhs != tmp
+                or du.get((tmp, loc - 1)) != [loc]
+            ):
+                continue
+            target = ins.var_map[ins.lhs]
+            call.replace_lhs(target)
+            call.var_map.pop(tmp, None)
+            du.pop((tmp, loc - 1))
+            ud.pop((tmp, loc))
+            uses = du.pop((ins.lhs, loc), None)
+            if uses is not None:
+                du[ins.lhs, loc - 1] = uses
+                for use in uses:
+                    defs = ud[ins.lhs, use]
+                    defs[defs.index(loc)] = loc - 1
+            graph.remove_ins(loc)
+
+
 def register_propagation(graph, du, ud):
     """
     Propagate the temporary registers between instructions and remove them if
@@ -198,6 +260,7 @@ def register_propagation(graph, du, ud):
     We have to be careful to the side effects some instructions may have.
     To do the propagation, we use the computed DU and UD chains.
     """
+    _fold_move_results(graph, du, ud)
     change = True
     while change:
         change = False
@@ -224,6 +287,18 @@ def register_propagation(graph, du, ud):
                         continue
 
                     if not orig_ins.get_rhs().is_const():
+                        # Something that can throw has to stay under the
+                        # handlers it was compiled with: moved past the end
+                        # of its try block it would no longer be caught.
+                        def_node = graph.get_node_from_loc(loc)
+                        if (
+                            def_node is not node
+                            and set(graph.catch_edges.get(def_node, ()))
+                            != set(graph.catch_edges.get(node, ()))
+                            and may_throw(orig_ins)
+                        ):
+                            continue
+
                         # We only try to propagate constants and definition
                         # points which are used at only one location.
                         if len(du[var, loc]) > 1:
