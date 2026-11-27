@@ -115,8 +115,9 @@ skipped without one. A method added to `Control.java` should get a call in
 
 Method bodies are structured by `dadguard/decompiler/structure.py`; a method it
 refuses falls back to DAD's structuring. `TreeStructureTests` checks the first,
-`ControlFlowTests` runs with `ASC_STRUCTURE=dad` and checks the second, and the
-round-trip test runs once for each. Run any command with `ASC_STRUCTURE=dad` to
+`ControlFlowTests` runs with `ASC_STRUCTURE=dad` and checks the second. The
+round-trip test covers the first only: the fallback marks what it cannot
+express instead of producing code that compiles to the same thing. Run any command with `ASC_STRUCTURE=dad` to
 see the fallback output for everything.
 
 Two scripts measure output quality on real APKs. Neither is part of CI:

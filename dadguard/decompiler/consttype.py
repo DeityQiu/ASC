@@ -135,6 +135,10 @@ class _Typer:
         elif isinstance(node, ReturnInstruction):
             if node.arg is not None:
                 self._child(node, node.arg, self.return_type)
+                node.boolean_as_int = (
+                    self.return_type in ('I', 'B', 'S', 'C', 'J')
+                    and self._type_of(node, node.arg) == 'Z'
+                )
         elif isinstance(node, InvokeInstruction):
             for key, ptype in zip(node.args, node.ptype):
                 self._child(node, key, ptype)

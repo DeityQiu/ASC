@@ -34,7 +34,10 @@ still valid Java that does what the bytecode does.
 
 import sys
 
-from dadguard.decompiler.instruction import MoveExceptionExpression
+from dadguard.decompiler.instruction import (
+    MonitorExitExpression,
+    MoveExceptionExpression,
+)
 from dadguard.decompiler.regions import find_regions
 
 # the translation recurses along the dominator tree
@@ -636,12 +639,12 @@ def _strip(body, breaks, continues, plain):
             statement.then, statement.orelse = statement.orelse, statement.then
         if (
             isinstance(statement, If)
-            and not statement.orelse
             and breaks
             and not plain
             and _ends_in_break(statement.then, breaks)
         ):
-            statement.orelse = body[position + 1 :]
+            # (with an else already there, what follows is its continuation)
+            statement.orelse = statement.orelse + body[position + 1 :]
             del body[position + 1 :]
             break
         position += 1
@@ -990,6 +993,139 @@ def _fold_break_trees(body):
     _walk(body, visit)
 
 
+def _fall_points(body, label):
+    """
+    How many ends a tree of ifs has from which control runs on, or None if
+    it is left in a way that appending to those ends would not cover.
+    """
+    if not body:
+        return 1
+    last = body[-1]
+    if isinstance(last, Break):
+        return 0 if last.label is label else None
+    if _is_jump(last):
+        return 0
+    if isinstance(last, If):
+        then = _fall_points(last.then, label)
+        orelse = _fall_points(last.orelse, label)
+        if then is None or orelse is None:
+            return None
+        return then + orelse
+    if isinstance(last, (Basic,)):
+        return 1
+    return 1 if _completes(body) and not _uses([last], label) else None
+
+
+def _append_at_falls(body, label, tail):
+    if not body:
+        body.extend(tail)
+        return
+    last = body[-1]
+    if isinstance(last, Break):
+        if last.label is label:
+            body.pop()
+        return
+    if _is_jump(last):
+        return
+    if isinstance(last, If):
+        _append_at_falls(last.then, label, tail)
+        _append_at_falls(last.orelse, label, tail)
+        return
+    body.extend(tail)
+
+
+def _repeat_small_tails(body):
+    """
+    L: { if (a) { X; if (b) { T; break L; } } v = 0; }
+      ->  if (a) { X; if (b) { T } else { v = 0; } } else { v = 0; }
+
+    A couple of plain statements shared by the ways out of an if are
+    written at each of them, which is what the source most likely had (the
+    compiler merged them) and removes the label.
+    """
+
+    def small(statements):
+        count = 0
+        for statement in statements:
+            if not isinstance(statement, Basic):
+                return False
+            count += len(statement.instructions)
+        return 0 < count <= 3
+
+    def visit(inner):
+        for position, statement in enumerate(inner):
+            if not isinstance(statement, Block) or len(statement.body) < 2:
+                continue
+            first, rest = statement.body[0], statement.body[1:]
+            if not isinstance(first, If) or not small(rest):
+                continue
+            if _uses(rest, statement.label):
+                continue
+            points = _fall_points([first], statement.label)
+            if points is None or not 0 < points <= 3:
+                continue
+            _append_at_falls(statement.body[:1], statement.label, rest)
+            del statement.body[1:]
+
+    _walk(body, visit)
+
+
+def _count_uses(body, label):
+    count = 0
+    for statement in body:
+        if isinstance(statement, (Break, Continue)):
+            count += statement.label is label
+        else:
+            for inner in _bodies(statement):
+                count += _count_uses(inner, label)
+    return count
+
+
+def _replace_breaks(body, label, replacement):
+    position = 0
+    while position < len(body):
+        statement = body[position]
+        if isinstance(statement, Break) and statement.label is label:
+            body[position : position + 1] = replacement
+            position += len(replacement)
+            continue
+        for inner in _bodies(statement):
+            _replace_breaks(inner, label, replacement)
+        position += 1
+
+
+def _repeat_returns(body):
+    """
+    L: { ... break L; ... } return v;   ->   ... return v; ...
+
+    A short end of the method (compilers share one `return` between all
+    the paths that reach it) is written wherever control would jump to it.
+    """
+
+    def visit(inner):
+        for position, statement in enumerate(inner):
+            if not isinstance(statement, Block):
+                continue
+            rest = inner[position + 1 :]
+            if not rest or not all(isinstance(item, Basic) for item in rest):
+                continue
+            if sum(len(item.instructions) for item in rest) > 3:
+                continue
+            last = rest[-1].node
+            if not (last.type.is_return or last.type.is_throw):
+                continue
+            uses = _count_uses(statement.body, statement.label)
+            if not 0 < uses <= 4:
+                continue
+            _replace_breaks(statement.body, statement.label, rest)
+            if _completes(statement.body):
+                continue  # the block itself still runs on into the rest
+            del inner[position + 1 :]
+            return
+
+    _walk(body, visit)
+
+
 def _flatten_guards(body):
     """if (c) { ...; return; } else { B }  ->  if (c) { ...; return; } B"""
 
@@ -1011,7 +1147,33 @@ def _flatten_guards(body):
     _walk(body, visit)
 
 
+def _drop_silent(body):
+    """
+    Remove the statements that print nothing: a monitor-exit is the closing
+    brace of its synchronized block. Left in, they keep rules from seeing
+    that a branch is empty.
+    """
+
+    def silent(statement):
+        return (
+            isinstance(statement, Basic)
+            and not (
+                statement.node.type.is_return or statement.node.type.is_throw
+            )
+            and all(
+                isinstance(ins, MonitorExitExpression) and ins.matched
+                for ins in statement.instructions
+            )
+        )
+
+    def visit(inner):
+        inner[:] = [item for item in inner if not silent(item)]
+
+    _walk(body, visit)
+
+
 def simplify(tree):
+    _drop_silent(tree)
     for _ in range(4):
         _hoist_loop_exits(tree)
         _strip_all(tree)
@@ -1020,7 +1182,10 @@ def simplify(tree):
         _drop_unused_blocks(tree)
         _fold_conditions(tree)
         _fold_break_trees(tree)
+        _repeat_small_tails(tree)
+        _repeat_returns(tree)
         _loop_conditions(tree)
     _fold_conditions(tree)
     _flatten_guards(tree)
+    _fold_conditions(tree)
     return tree

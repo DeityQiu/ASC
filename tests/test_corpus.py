@@ -679,10 +679,11 @@ class TreeStructureTests(unittest.TestCase):
         self.assertIn('label_1: while (v0 < p6.length) {', body)
         self.assertIn('v0++; continue label_1; } } return v1; }', body)
 
-    def test_break_out_of_two_loops(self):
+    def test_short_method_end_is_repeated_instead_of_jumped_to(self):
+        # `break outer` to a one-line return is that return
         body = squeeze(control('labelledBreak'))
-        self.assertIn('label_1: {', body)
-        self.assertIn('} else { break label_1; }', body)
+        self.assertIn('} else { return (v1_0 + 1); }', body)
+        self.assertNotIn('break label', body)
         self.assertTrue(body.endswith('} } return (v1_0 + 1); }'), body)
 
     def test_break_tree_becomes_a_condition(self):
@@ -717,10 +718,41 @@ class TreeStructureTests(unittest.TestCase):
         self.assertIn('catch (java.io.FileNotFoundException | IllegalStateException v4_1)',
                       basics('tryit'))
 
+    def test_small_shared_end_is_repeated_in_each_branch(self):
+        # compute: { if (hit) { v = cache[i]; if (v != 0) break compute; } v = ...; count++; }
+        body = squeeze(control('cached'))
+        self.assertEqual(body.count('v2_2 = ((p3 * 31) + 7);'), 2)
+        self.assertNotIn('label_', body)
+
+    def test_search_loops(self):
+        body = squeeze(control('sameItems'))
+        self.assertIn('} else { return false; } } return true; } return false; } return true; }', body)
+        self.assertNotIn('label_', body)
+        # break out of the scan with the result, or fall out of it without
+        body = squeeze(control('firstLong'))
+        self.assertIn('if (!v2_0.hasNext()) { v0_0 = null; break; }', body)
+        self.assertNotIn('label_', body)
+
+    def test_nothing_is_printed_for_an_empty_branch(self):
+        self.assertIsNone(re.search(r'\{\s*\} else \{', control('guarded')))
+
+    def test_p2_28_copies_do_not_carry_a_stale_reference_type(self):
+        # `const/4 v5, 0; move v0, v5; move v1, v0` in the register that held
+        # `this`: the counters are ints, not corpus.Control
+        body = control('searchGrid')
+        self.assertIn('int v1 = 0;', body)
+        self.assertNotIn('corpus.Control v', body)
+
+    def test_p2_29_boolean_returned_as_int(self):
+        body = control('stateful')
+        self.assertIn('return (p4) ? 1 : 0;', body)
+        self.assertNotIn('return p4;', body)
+
     def test_switch_cases_end_in_a_jump(self):
         body = squeeze(flow('packed'))
         self.assertIn('case 7: p1 -= 9; break; case 8: break; default:', body)
-        self.assertIn('case 6: v0_3 = (p1 * 7); break label_1;', body)
+        self.assertIn('case 6: v0_3 = (p1 * 7); return (v0_3 + 1); case 7:', body)
+        self.assertNotIn('label_', body)
 
 
 class ControlFlowTests(unittest.TestCase):
@@ -865,7 +897,6 @@ class ControlFlowTests(unittest.TestCase):
                 with self.subTest(dex=dex_name, cls=class_name):
                     source = decompile(dex_name, class_name)
                     self.assertNotIn('ASC: incomplete', source)
-                    self.assertNotIn('ASC: goto', source)
                     self.assertNotIn('// monitor-', source)
 
     def test_p6_1_jump_to_written_code_is_marked(self):

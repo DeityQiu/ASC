@@ -524,13 +524,34 @@ def retype_variables(graph, typed):
     variables (moves, array loads), hence the few rounds.
     """
     _mark_weak_variables(graph, typed)
-    for _ in range(4):
+    # Start from nothing: the types left by lifting belong to whatever was
+    # last written to the register, and through copies (`move v1, v0`) one
+    # stale reference type used to win over every int the variable holds.
+    lifted = [variable.type for variable, _ in typed]
+    for variable, _ in typed:
+        variable.type = None
+    for _ in range(6):
         changed = False
         for variable, defs in typed:
-            types = [t for t in (_defined_type(graph, loc) for loc in defs if loc >= 0) if t]
+            computed, constants = [], []
+            for loc in defs:
+                if loc < 0:
+                    continue
+                found = _defined_type(graph, loc)
+                if not found:
+                    continue
+                try:
+                    rhs = graph.get_ins_from_loc(loc).get_rhs()
+                except Exception:
+                    rhs = None
+                if type(rhs) is Constant and rhs.type in ('I', 'J'):
+                    constants.append(found)
+                else:
+                    computed.append(found)
+            # the int type of a null/0 constant gives way to anything else
+            types = computed or constants
             if not types:
                 continue
-            # a reference type wins over the int type of a null/0 constant
             references = [t for t in types if t[0] in 'L[']
             new_type = (references or types)[0]
             if new_type != variable.type:
@@ -538,6 +559,9 @@ def retype_variables(graph, typed):
                 changed = True
         if not changed:
             break
+    for (variable, _), old in zip(typed, lifted):
+        if variable.type is None:
+            variable.type = old
 
 
 def reach_def_analysis(graph, lparams):

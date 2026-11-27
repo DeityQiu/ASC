@@ -729,8 +729,9 @@ class ReturnInstruction(IRForm):
     def visit(self, visitor):
         if self.arg is None:
             return visitor.visit_return_void()
-        else:
-            return visitor.visit_return(self.var_map[self.arg])
+        if getattr(self, 'boolean_as_int', False):
+            return visitor.visit_return(self.var_map[self.arg], True)
+        return visitor.visit_return(self.var_map[self.arg])
 
     def replace_var(self, old, new):
         self.arg = new.v
