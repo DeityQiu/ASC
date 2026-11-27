@@ -336,7 +336,7 @@ class ArrayStoreInstruction(IRForm):
         lused_vars = v_m[self.array].get_used_vars()
         lused_vars.extend(v_m[self.index].get_used_vars())
         lused_vars.extend(v_m[self.rhs].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
 
     def visit(self, visitor):
         v_m = self.var_map
@@ -448,7 +448,7 @@ class InstanceInstruction(IRForm):
         v_m = self.var_map
         lused_vars = v_m[self.lhs].get_used_vars()
         lused_vars.extend(v_m[self.rhs].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
 
     def get_lhs(self):
         return None
@@ -588,7 +588,7 @@ class InvokeInstruction(IRForm):
         for arg in self.args:
             lused_vars.extend(v_m[arg].get_used_vars())
         lused_vars.extend(v_m[self.base].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
 
     def visit(self, visitor):
         v_m = self.var_map
@@ -626,7 +626,55 @@ class InvokeStaticInstruction(InvokeInstruction):
         lused_vars = []
         for arg in self.args:
             lused_vars.extend(v_m[arg].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
+
+
+class InvokeCustomExpression(InvokeStaticInstruction):
+    """
+    invoke-custom: a call linked at runtime through a bootstrap method.
+
+    ``site`` is an :class:`~dadguard.decompiler.opcode_ins.CallSite`. It is
+    modelled as a static call on the bootstrap class so the dataflow passes
+    treat its arguments like any other invocation; only printing differs.
+    """
+
+    def __init__(self, site, rtype, ptype, args):
+        base = BaseClass(site.bootstrap_class, descriptor=site.bootstrap_desc)
+        super().__init__(
+            site.bootstrap_class,
+            site.name,
+            base,
+            rtype,
+            ptype,
+            args,
+            (site.bootstrap_desc, site.name, site.descriptor),
+        )
+        self.site = site
+
+    def visit(self, visitor):
+        v_m = self.var_map
+        return visitor.visit_invoke_custom(
+            self.site, self.ptype, [v_m[arg] for arg in self.args]
+        )
+
+    def __str__(self):
+        v_m = self.var_map
+        return 'invoke-custom {}({})'.format(
+            self.name, ', '.join('%s' % v_m[i] for i in self.args)
+        )
+
+
+class RawConstant(Constant):
+    """
+    A constant with no Java literal form (const-method-handle,
+    const-method-type); ``text`` is written to the source verbatim.
+    """
+
+    def __init__(self, text, atype):
+        super().__init__(text, atype)
+
+    def visit(self, visitor):
+        return visitor.visit_raw(self.cst)
 
 
 class ReturnInstruction(IRForm):
@@ -780,7 +828,7 @@ class ArrayLoadExpression(ArrayExpression):
         v_m = self.var_map
         lused_vars = v_m[self.array].get_used_vars()
         lused_vars.extend(v_m[self.idx].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
 
     def visit(self, visitor):
         v_m = self.var_map
@@ -910,7 +958,7 @@ class FilledArrayExpression(ArrayExpression):
         lused_vars = []
         for arg in self.args:
             lused_vars.extend(self.var_map[arg].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
 
     def replace_var(self, old, new):
         new_args = []
@@ -1094,7 +1142,7 @@ class BinaryExpression(IRForm):
         v_m = self.var_map
         lused_vars = v_m[self.arg1].get_used_vars()
         lused_vars.extend(v_m[self.arg2].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
 
     def visit(self, visitor):
         v_m = self.var_map
@@ -1243,7 +1291,7 @@ class ConditionalExpression(IRForm):
         v_m = self.var_map
         lused_vars = v_m[self.arg1].get_used_vars()
         lused_vars.extend(v_m[self.arg2].get_used_vars())
-        return list(set(lused_vars))
+        return list(dict.fromkeys(lused_vars))
 
     def neg(self):
         self.op = CONDS[self.op]

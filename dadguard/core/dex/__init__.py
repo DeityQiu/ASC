@@ -2056,6 +2056,63 @@ class AnnotationItem:
         return len(self.get_raw())
 
 
+class CallSiteIds:
+    """
+    The `call_site_id_item` list of a dex file (DEX 038).
+
+    Each id is the offset of an `encoded_array` holding the bootstrap method
+    handle, the method name, the method type and any extra bootstrap arguments.
+    The arrays are parsed on demand: they refer to strings, protos and method
+    handles that may not have been loaded yet when the map item is read.
+    """
+
+    def __init__(self, size: int, buff: BinaryIO, cm: ClassManager) -> None:
+        self.CM = cm
+        self.buff = buff
+        self.offset = buff.tell()
+        self.offsets = list(unpack('<%dI' % size, buff.read(4 * size)))
+        self._values = {}
+
+    def get(self, idx: int) -> Union[list[EncodedValue], None]:
+        if idx in self._values:
+            return self._values[idx]
+        values = None
+        if 0 <= idx < len(self.offsets):
+            buff = self.buff
+            saved = buff.tell()
+            try:
+                buff.seek(self.offsets[idx])
+                values = EncodedArray(buff, self.CM).get_values()
+            finally:
+                buff.seek(saved)
+        self._values[idx] = values
+        return values
+
+    def get_off(self) -> int:
+        return self.offset
+
+
+class MethodHandles:
+    """
+    The `method_handle_item` list of a dex file (DEX 038), as
+    (method_handle_type, field_or_method_id) pairs.
+    """
+
+    def __init__(self, size: int, buff: BinaryIO, cm: ClassManager) -> None:
+        self.CM = cm
+        self.offset = buff.tell()
+        raw = unpack('<%dH' % (4 * size), buff.read(8 * size))
+        self.handles = [(raw[i], raw[i + 2]) for i in range(0, len(raw), 4)]
+
+    def get(self, idx: int) -> Union[tuple[int, int], None]:
+        if 0 <= idx < len(self.handles):
+            return self.handles[idx]
+        return None
+
+    def get_off(self) -> int:
+        return self.offset
+
+
 class EncodedArrayItem:
     """
     This class can parse an `encoded_array_item` of a dex file
@@ -4459,6 +4516,48 @@ class EncodedCatchHandlerList:
         return length
 
 
+# https://source.android.com/docs/core/runtime/dex-format#method-handle-type-codes
+METHOD_HANDLE_KINDS = (
+    'static-put',
+    'static-get',
+    'instance-put',
+    'instance-get',
+    'invoke-static',
+    'invoke-instance',
+    'invoke-constructor',
+    'invoke-direct',
+    'invoke-interface',
+)
+METHOD_HANDLE_FIRST_INVOKE = 4
+
+
+def describe_method_handle(cm: ClassManager, idx: int) -> str:
+    """Disassembly text for ``method_handle@idx``."""
+    handle = cm.get_method_handle(idx)
+    if handle is None:
+        return 'method_handle@%d' % idx
+    handle_type, target = handle
+    if handle_type >= len(METHOD_HANDLE_KINDS):
+        return 'method_handle@%d' % idx
+    kind = METHOD_HANDLE_KINDS[handle_type]
+    if handle_type < METHOD_HANDLE_FIRST_INVOKE:
+        return '{} {}'.format(kind, get_kind(cm, Kind.FIELD, target))
+    return '{} {}'.format(kind, get_kind(cm, Kind.METH, target))
+
+
+def describe_call_site(cm: ClassManager, idx: int) -> str:
+    """Disassembly text for ``call_site@idx``: name, proto and bootstrap method."""
+    values = cm.get_call_site(idx)
+    if not values or len(values) < 3:
+        return 'call_site@%d' % idx
+    return 'call_site@{} {}{} [{}]'.format(
+        idx,
+        values[1].get_value(),
+        cm.get_proto_descriptor(values[2].get_value()),
+        describe_method_handle(cm, values[0].get_value()),
+    )
+
+
 def get_kind(cm: ClassManager, kind: int, value: int) -> str:
     """
     Return the value of the 'kind' argument
@@ -4490,6 +4589,15 @@ def get_kind(cm: ClassManager, kind: int, value: int) -> str:
 
     elif kind == Kind.TYPE:
         return cm.get_type(value)
+
+    elif kind == Kind.PROTO:
+        return cm.get_proto_descriptor(value)
+
+    elif kind == Kind.METHOD_HANDLE:
+        return describe_method_handle(cm, value)
+
+    elif kind == Kind.CALL_SITE:
+        return describe_call_site(cm, value)
 
     elif kind == Kind.VTABLE_OFFSET:
         return "vtable[0x%x]" % value
@@ -6549,25 +6657,12 @@ class Instruction45cc(Instruction):
         )
 
     def get_output(self, idx: int = -1) -> str:
-        # FIXME get_kind of BBBB (method) and HHHH (proto)
-        if self.A == 1:
-            return 'v{}, {}, {}'.format(self.C, self.BBBB, self.HHHH)
-        if self.A == 2:
-            return 'v{}, v{}, {}, {}'.format(
-                self.C, self.D, self.BBBB, self.HHHH
-            )
-        if self.A == 3:
-            return 'v{}, v{}, v{}, {}, {}'.format(
-                self.C, self.D, self.E, self.BBBB, self.HHHH
-            )
-        if self.A == 4:
-            return 'v{}, v{}, v{}, v{}, {}, {}'.format(
-                self.C, self.D, self.E, self.F, self.BBBB, self.HHHH
-            )
-        if self.A == 5:
-            return 'v{}, v{}, v{}, v{}, v{}, {}, {}'.format(
-                self.C, self.D, self.E, self.F, self.G, self.BBBB, self.HHHH
-            )
+        regs = [self.C, self.D, self.E, self.F, self.G][: self.A]
+        return '{}, {}, {}'.format(
+            ', '.join('v%d' % r for r in regs),
+            get_kind(self.cm, Kind.METH, self.BBBB),
+            get_kind(self.cm, Kind.PROTO, self.HHHH),
+        )
 
     def get_operands(self):
         # FIXME
@@ -6595,9 +6690,11 @@ class Instruction4rcc(Instruction):
         )
 
     def get_output(self, idx: int = -1) -> str:
-        # FIXME get_kind of BBBB (meth) and HHHH (proto)
-        return 'v{} .. v{} {} {}'.format(
-            self.CCCC, self.NNNN, self.BBBB, self.HHHH
+        return 'v{} ... v{}, {}, {}'.format(
+            self.CCCC,
+            self.NNNN,
+            get_kind(self.cm, Kind.METH, self.BBBB),
+            get_kind(self.cm, Kind.PROTO, self.HHHH),
         )
 
     def get_operands(self):
@@ -6901,7 +6998,7 @@ DALVIK_OPCODES_FORMAT = {
         Instruction3rc,
         ["invoke-custom/range", Kind.CALL_SITE],
     ],  # Dalvik 038
-    0xFE: [Instruction21c, ["const-method-handle", Kind.METH]],  # Dalvik 039
+    0xFE: [Instruction21c, ["const-method-handle", Kind.METHOD_HANDLE]],  # Dalvik 039
     0xFF: [Instruction21c, ['const-method-type', Kind.PROTO]],  # Dalvik 039
 }
 
@@ -7076,10 +7173,8 @@ class LinearSweepAlgorithm:
                     obj = get_instruction(cm, op_value & 0xFF, insn[idx:])
             except InvalidInstruction as e:
                 raise InvalidInstruction(
-                    "Invalid instruction encountered! Stop parsing bytecode at idx %s. Message: %s",
-                    idx,
-                    e,
-                )
+                    "invalid instruction at 0x%04x: %s" % (idx // 2, e)
+                ) from e
             # emit instruction
             yield obj
             idx += obj.get_length()
@@ -7728,6 +7823,14 @@ class MapItem:
             buff.seek(self.offset)
             self.item = [ClassDataItem(buff, cm) for _ in range(self.size)]
 
+        elif TypeMapItem.CALL_SITE_ITEM == self.type:
+            buff.seek(self.offset)
+            self.item = CallSiteIds(self.size, buff, cm)
+
+        elif TypeMapItem.METHOD_HANDLE_ITEM == self.type:
+            buff.seek(self.offset)
+            self.item = MethodHandles(self.size, buff, cm)
+
         elif TypeMapItem.MAP_LIST == self.type:
             # 4-byte aligned
             buff.seek(self.offset + (self.offset % 4))
@@ -8015,6 +8118,21 @@ class ClassManager:
             proto.get_parameters_off_value(),
             proto.get_return_type_idx_value(),
         ]
+
+    def get_proto_descriptor(self, idx: int) -> str:
+        """Method descriptor of ``proto@idx``, e.g. ``(ILjava/lang/String;)V``."""
+        params, ret = self.get_proto(idx)
+        return params.replace(' ', '') + ret
+
+    def get_call_site(self, idx: int) -> Union[list[EncodedValue], None]:
+        """Bootstrap arguments of ``call_site@idx``, or None if absent."""
+        item = self.__manage_item.get(TypeMapItem.CALL_SITE_ITEM)
+        return item.get(idx) if item is not None else None
+
+    def get_method_handle(self, idx: int) -> Union[tuple[int, int], None]:
+        """(method_handle_type, field_or_method_id) of ``method_handle@idx``."""
+        item = self.__manage_item.get(TypeMapItem.METHOD_HANDLE_ITEM)
+        return item.get(idx) if item is not None else None
 
     def get_field(self, idx: int) -> list[str]:
         field = self.get_field_ref(idx)

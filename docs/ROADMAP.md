@@ -1,0 +1,121 @@
+# Droid ASC 修复路线图
+
+目标：让 ASC 从"快速检索 + 粗看"提升到可以替代 jadx 的反编译器。
+
+排序原则：**先让错误可见，再修会误导结论的错误，然后修可用性，最后补能力。**
+
+执行顺序：P0 → P1 → 2A → P3 → 2B → P4 → 2C → 决策点 → P5 / P6。
+
+## 现状基线（2026-11-26）
+
+- 稳定性：6 个真实 APK 共 42,474 个类批量反编译，0 个类崩溃，2 个方法反编译失败
+  （P1 之前这类方法会被静默丢弃）。
+- 确定性：同一批 42,474 个类用不同 `PYTHONHASHSEED` 跑两遍，输出逐字节一致。
+- 语法合法性（`tests/java_syntax_stats.py`）：语料库 32 个类里 25 个有语法错误；
+  Clash.apk 2,613 个类里 1,410 个（54.0%）有语法错误，共 6,479 处。
+- 语义正确性：`tests/test_corpus.py` 里 25 个已知 Bug 用例（`expectedFailure`）。
+
+度量命令：
+
+```sh
+python tests/decompile_stats.py app.apk --sample 150   # 崩溃数 / 失败方法数 / 警告数
+python tests/java_syntax_stats.py app.apk --sample 50  # 非法 Java 的数量和分类（需要 JDK）
+python tests/run_tests.py --suite unit                 # 含语料库用例
+```
+
+## P0 回归基线 ✅ 已完成
+
+| 项 | 结果 |
+|---|---|
+| 0.1 源码对照语料库 | `tests/corpus/`：Java 源码、`build.py`、两个预编译 DEX（普通 D8 构建和 `--no-desugaring` 构建）。`tests/test_corpus.py` 逐方法断言，已知 Bug 标 `expectedFailure`，修好后会以 unexpected success 提醒去掉标记 |
+| 0.2 失败率统计脚本 | `tests/decompile_stats.py`，`--dump` 可导出逐类摘要用于两个版本对比 |
+| 0.3 输出可编译性检查 | `tests/java_syntax_stats.py`，用 `javac --should-stop=at=PARSE` 只查语法 |
+| 0.4 输出确定性（新增） | 原先同一个类每次运行可能得到不同的源码（6 次运行 6 种结果），原因是图算法遍历按内存地址哈希的集合。已改为按创建顺序编号（`dadguard/decompiler/node.py`），声明顺序和变量使用顺序改为保持插入顺序 |
+
+## P1 让失败可见 ✅ 已完成
+
+| 项 | 结果 |
+|---|---|
+| 1.1 不再静默吞异常 | `DvClass.process` 记录失败；输出 `// ASC: decompile failed: <原因>` 加方法签名 |
+| 1.2 失败方法降级为 smali | 失败时列出指令；字节码本身无法解码时退回原始 code unit 的十六进制 |
+| 1.3 补齐 opcode 表 | `INSTRUCTION_SET` 扩到 0x00–0xff。`invoke-polymorphic` 按普通调用输出；`invoke-custom` 对 `LambdaMetafactory` 输出 lambda 或方法引用，对 `StringConcatFactory` 还原成 `+` 拼接，其他 bootstrap 以注释标明；`const-method-handle` / `const-method-type` 有输出。未分配的 opcode 抛错而不是当 nop |
+| 1.4 重建 DEX 时重映射新索引类型 | proto、call site、method handle 的索引会被重写，重建的 DEX 带 `call_site_ids` 和 `method_handles` 表；`encoded_value` 的 `METHOD_TYPE` / `METHOD_HANDLE` 也会重映射 |
+| 1.5 未知 opcode 报警 | 重建阶段遇到无法解码的 opcode 时，在源码顶部输出 `// ASC: warning: ...` |
+| 1.6 单个方法不再拖垮整个类（新增） | 原先一个方法的字节码无法解码会让整个类报错。方法分析改为按需进行，只有该方法被标记为失败 |
+
+## P2 语义错误
+
+### 2A 单点修复
+
+| 项 | 根因和改动点 |
+|---|---|
+| 2.1 `>>>` 输出成 `>>` | `opcode_ins.py` 的 `Op` 没有无符号右移，`ushr*` 5 处复用了 `SHR` |
+| 2.2 数组元素丢失 | `fillednewarrayrange` 只取了 `[c, n]` 首尾两个寄存器 |
+| 2.3 `long[]` 被当成 double | `writer.py` 的 `visit_fill_array` 里 `{8: 'd'}` |
+| 2.4 静态字段 float/double 初值错误 | `dadguard/core/dex/__init__.py` 的 `EncodedValue` 没做右侧补零 |
+| 2.5 `insns_size` 按 16 位读取 | `dex_constructor.py` 两处 `_STRUCT_H.unpack_from(code_item_head, 12)`（待复现） |
+| 2.6 payload 不在方法末尾 | `dvm_handlers.py` 的 `pc_bound` 遇到第一个 payload 就停（待复现） |
+| 2.13 构造函数调用脱离 `new`（新增） | 对象变量在构造后还被使用时，输出 `T v = new T; v(args);`，不是合法 Java。`new` 的定义有两处使用，无法合并进 `<init>` 调用 |
+| 2.14 `this` 被赋值、catch 变量类型错误（新增） | 输出 `this = 0;`、`catch (int v1)`：寄存器复用时变量归属错误 |
+| 2.15 try 块作为循环头时写出失败（新增） | `'TryBlock' object has no attribute 'visit_cond'`，真实 APK 里已见 2 例（Clash、MT 各一） |
+
+### 2B 常量类型
+
+| 项 | 做法 |
+|---|---|
+| 2.7 float/double 常量输出为比特位 | 数据流阶段按使用点回填常量类型后再格式化 |
+| 2.8 boolean / char / null | 同一机制：0/1 → `false`/`true`，对象上下文的 0 → `null`，char → `'x'` |
+
+### 2C 控制流结构
+
+| 项 | 现象 |
+|---|---|
+| 2.9 `synchronized` 块 | `monitor-enter/exit` 被丢弃 |
+| 2.10 try/catch 归属 | 嵌套 try 的外层 catch 被挂到内层；multi-catch 类型丢失、变量重名 |
+| 2.11 `break label` / `continue` | 生成空死循环或丢跳转 |
+| 2.12 条件分支丢赋值 | 三元加布尔返回的场景 |
+
+2C 做完后进入决策点，见 P6。
+
+## P3 输出合法性和 findrefs
+
+| 项 | 改动点 |
+|---|---|
+| 3.1 Python 值泄漏 | 字段初值格式化：`None`→`null`，`True`→`true`，long 加 `L`，char 加引号 |
+| 3.2 字符串转义 | 换成 Java 规则：转义 `"`，非 BMP 输出代理对 |
+| 3.3 多余的 `)` | `writer.py` 的 `visit_filled_new_array` 写了 `'})'` |
+| 3.4 `v6 = {1,2,3}` | `visit_fill_array` 改为 `new T[]{...}` |
+| 3.5 abstract / native 方法丢参数 | 无 code item 时从 proto 生成参数列表 |
+| 3.6 修饰符 | 过滤 `varargs`、`declared_synchronized`、`synthetic`；`enum` / `@interface` / `default` / `static {}`；`.class` 字面量；`this.` 与 `super.` |
+| 3.7 findrefs 正则问题 | `string_locator.py` 默认 `re.escape`，新增 `--regex`；匹配限制在单个字符串内 |
+| 3.8 findrefs 输出 | 聚合模式带方法签名，重载去重 |
+| 3.9 暴露已有能力 | CLI 加 `findrefs extends` / `impl` |
+| 3.10 ZIP 容错 | 未知压缩方法按 stored 处理；支持 ZIP64 |
+| 3.11 catch 缺变量名（新增） | 输出 `catch (RuntimeException) {`，应带变量名 |
+
+## P4 类元信息
+
+- 泛型：解析 `Signature` 注解。
+- `throws`：解析 `dalvik.annotation.Throws`。
+- 类注解、字段注解、参数注解、注解默认值。
+- import 简化，`$` 内部类名转成 `.`。
+- 搜索范围扩展到静态初值和注解里的字符串。
+
+## P5 相对 jadx 的能力缺口
+
+1. `resources.arsc` 解析：资源 ID 反查，manifest 属性可读。
+2. 更多输入格式：裸 `.dex`、assets 里的 dex、xapk/apks；jar/aar/class 靠后。
+3. 内部类、匿名类、lambda 合并回外层类（依赖 P4）。
+4. 批量导出：`droidasc export app.apk -o out/`。
+5. 重命名和注释持久化，mapping.txt 导入。
+6. 高层语法还原：enum、record、字符串 switch、try-with-resources、Kotlin metadata。
+7. 代码全文搜索（与"零预处理"设计冲突，需单独决策）。
+
+## P6 架构决策
+
+类型推断按寄存器分配、控制流结构化能力有限，这两点是 DAD 的设计上限。
+
+- 继续补丁：成本低，常见代码可读，复杂方法始终不可信。
+- 重写 IR 层（SSA + 类型约束求解 + 新的结构化算法）：工作量以月计，是"替代 jadx"的前提。
+
+走完 P0–P4 后，用 0.2 的统计数据判断补丁路线的天花板，再决定。

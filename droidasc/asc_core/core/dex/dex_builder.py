@@ -159,6 +159,28 @@ class DexBuilder:
             from ...utils.dex_parser import rebuild_encoded_array
             self.out.extend(rebuild_encoded_array(self.hlw.static_values_elements, self.im))
             
+        # Call sites and method handles (invoke-custom / const-method-handle)
+        call_site_ids_off = 0
+        method_handles_off = 0
+        if self.hlw.call_sites:
+            from ...utils.dex_parser import rebuild_encoded_array
+            call_site_offs = []
+            for elements in self.hlw.call_sites:
+                call_site_offs.append(len(self.out))
+                self.out.extend(rebuild_encoded_array(elements, self.im))
+            while len(self.out) & 3 != 0: self.out.append(0)
+            call_site_ids_off = len(self.out)
+            self.out.extend(array.array('I', call_site_offs).tobytes())
+        if self.hlw.method_handles:
+            while len(self.out) & 3 != 0: self.out.append(0)
+            method_handles_off = len(self.out)
+            for handle_type, target in self.hlw.method_handles:
+                if handle_type <= 0x03:
+                    new_target = self.im.field_restruct_idx.get(target, 0)
+                else:
+                    new_target = self.im.method_restruct_idx.get(target, 0)
+                self.out.extend(struct.pack('<HHHH', handle_type, 0, new_target, 0))
+
         if self.debug: t_static_values = time.perf_counter()
             
         # Code Items and Debug Info
@@ -420,6 +442,11 @@ class DexBuilder:
         if static_values_off > 0:
             map_items.append((0x2005, 1, static_values_off))
         
+        if call_site_ids_off > 0:
+            map_items.append((0x0007, len(self.hlw.call_sites), call_site_ids_off))
+        if method_handles_off > 0:
+            map_items.append((0x0008, len(self.hlw.method_handles), method_handles_off))
+
         # Sort map_items by offset
         map_items.sort(key=lambda x: x[2])
         map_items.append((0x1000, 1, map_list_off)) # Map List itself

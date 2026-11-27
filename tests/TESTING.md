@@ -85,3 +85,36 @@ The comparison's unit tests exercise small/large regressions, improvements,
 identical timings, noise, outliers and incomplete/invalid measurements. The
 original absolute startup and 0.0880 s gates remain mandatory. Paired timings,
 base/candidate SHAs, p-values and raw logs are saved in `artifacts/comparison/`.
+
+## Decompiler correctness corpus
+
+`tests/corpus/src` holds Java sources written to exercise specific language
+constructs. `tests/corpus/build.py` compiles them with D8 into two committed
+DEX files: `corpus.dex` (a normal release build) and `corpus_nodesugar.dex`
+(`--no-desugaring`, so lambdas, string concatenation and records stay as
+`invoke-custom` call sites). The suite needs no Java toolchain; rebuild only
+when the sources change:
+
+```sh
+R8_JAR=/path/to/r8.jar python tests/corpus/build.py
+```
+
+`tests/test_corpus.py` runs in the `unit` suite and checks the decompiled text
+method by method. Tests for known, unfixed bugs are marked `expectedFailure`
+and named after their item in `docs/ROADMAP.md`. Fixing a bug turns its test
+into an unexpected success, which fails the suite until the marker is removed.
+
+Two scripts measure output quality on real APKs. Neither is part of CI:
+
+```sh
+python tests/decompile_stats.py app.apk --sample 150
+python tests/java_syntax_stats.py app.apk --sample 50
+```
+
+`decompile_stats.py` reports classes that raised, methods emitted with a
+`// ASC: decompile failed` marker and classes carrying a rebuild warning.
+`--dump` writes a per-class source digest, so the same command run in two
+checkouts shows exactly which classes changed. `java_syntax_stats.py` parses
+the output with `javac --should-stop=at=PARSE` (syntax only, needs a JDK) and
+groups the errors by kind.
+

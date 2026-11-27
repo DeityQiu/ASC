@@ -16,6 +16,8 @@
 # limitations under the License.
 
 
+import itertools
+
 class MakeProperties(type):
     def __init__(cls, name, bases, dct):
 
@@ -81,8 +83,24 @@ class NodeType(metaclass=MakeProperties):
         return res
 
 
+# Nodes are kept in sets whose iteration order decides edge order and with it
+# the shape of the generated source. The default identity hash is a memory
+# address, so that order changed from run to run and the same method could
+# decompile differently each time. Numbering nodes in creation order makes
+# the hash, and therefore the output, reproducible.
+_node_ids = itertools.count()
+
+
+def reset_node_ids() -> None:
+    """Restart node numbering; called once per method so a method's output
+    does not depend on what was decompiled before it."""
+    global _node_ids
+    _node_ids = itertools.count()
+
+
 class Node:
     def __init__(self, name):
+        self._uid = next(_node_ids)
         self.name = name
         self.num = 0
         self.follow = {'if': None, 'loop': None, 'switch': None}
@@ -93,6 +111,14 @@ class Node:
         self.startloop = False
         self.latch = None
         self.loop_nodes = []
+
+    def __hash__(self):
+        try:
+            return self._uid
+        except AttributeError:
+            # subclass that skipped Node.__init__
+            self._uid = next(_node_ids)
+            return self._uid
 
     def copy_from(self, node):
         self.num = node.num
@@ -109,7 +135,10 @@ class Node:
         self.latch = n_map.get(self.latch, self.latch)
         for follow_type, value in self.follow.items():
             self.follow[follow_type] = n_map.get(value, value)
-        self.loop_nodes = list({n_map.get(n, n) for n in self.loop_nodes})
+        # de-duplicate but keep the existing order
+        self.loop_nodes = list(
+            dict.fromkeys(n_map.get(n, n) for n in self.loop_nodes)
+        )
 
     def get_head(self):
         return self
@@ -123,12 +152,18 @@ class Node:
 
 class Interval:
     def __init__(self, head):
+        # numbered like a Node: intervals nest inside other intervals' content
+        # sets, and compute_end depends on that set's iteration order
+        self._uid = next(_node_ids)
         self.name = 'Interval-%s' % head.name
         self.content = {head}
         self.end = None
         self.head = head
         self.in_catch = head.in_catch
         head.interval = self
+
+    def __hash__(self):
+        return self._uid
 
     def __contains__(self, item):
         # If the interval contains nodes, check if the item is one of them

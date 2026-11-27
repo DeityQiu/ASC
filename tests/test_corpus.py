@@ -1,0 +1,365 @@
+"""Decompile DEX files built from known Java sources and check the output.
+
+The sources live in tests/corpus/src; tests/corpus/build.py compiles them.
+Each test names the roadmap item (docs/ROADMAP.md) it covers. Tests for bugs
+that are known but not fixed yet are marked expectedFailure: they document the
+correct output and start failing the suite (as an unexpected success) once the
+bug is fixed, which is the cue to drop the marker.
+"""
+from pathlib import Path
+import re
+import unittest
+
+from droidasc.asc_client.asc_handler import AscHandler
+from dadguard.decompiler.decompile import FAILED_METHOD_MARKER
+
+CORPUS = Path(__file__).resolve().parent / 'corpus'
+_sources = {}
+
+
+def decompile(dex_name, class_name):
+    key = (dex_name, class_name)
+    if key not in _sources:
+        dex = (CORPUS / dex_name).read_bytes()
+        _sources[key] = AscHandler().getclass(dex, f'Lcorpus/{class_name};')
+    return _sources[key]
+
+
+def method(source, name):
+    """Return the text of method `name`: its header line through its closing brace."""
+    lines = source.split('\n')
+    header = re.compile(r'^    \S.*[ .]%s\(' % re.escape(name))
+    for start, line in enumerate(lines):
+        if not header.match(line):
+            continue
+        if line.rstrip().endswith(';'):
+            return line
+        for end in range(start + 1, len(lines)):
+            if lines[end] == '    }':
+                return '\n'.join(lines[start:end + 1])
+    raise AssertionError(f'method {name} not found in:\n{source}')
+
+
+def basics(name):
+    return method(decompile('corpus.dex', 'Basics'), name)
+
+
+def flow(name):
+    return method(decompile('corpus.dex', 'Flow'), name)
+
+
+class FailureVisibilityTests(unittest.TestCase):
+    """P1: nothing may be dropped silently."""
+
+    CLASSES = ('Basics', 'Basics$1', 'Basics$Ann', 'Basics$Cb', 'Basics$Color',
+               'Basics$Inner', 'Basics$Nested', 'Flow', 'Flow$Def', 'Flow$Op',
+               'Flow$Op$1', 'Flow$Op$2', 'Flow$Rec')
+
+    def test_p1_no_method_fails_in_corpus(self):
+        for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
+            for class_name in self.CLASSES:
+                with self.subTest(dex=dex_name, cls=class_name):
+                    source = decompile(dex_name, class_name)
+                    self.assertNotIn(FAILED_METHOD_MARKER, source)
+                    self.assertNotIn('// ASC: warning', source)
+
+    def test_p1_1_every_declared_method_is_emitted(self):
+        source = decompile('corpus.dex', 'Flow')
+        for name in ('fin', 'bools', 'chars', 'fl', 'instance', 'longs', 'packed',
+                     'poly', 'sparse', 'strsw', 'whileTry'):
+            with self.subTest(method=name):
+                method(source, name)
+
+    def test_p1_3_invoke_polymorphic(self):
+        body = flow('poly')
+        self.assertIn('.invokeExact(p2, 3)', body)
+        self.assertIn('.invoke(', body)
+        self.assertIn('"x"', body)
+
+    def test_p1_3_string_concat_call_site(self):
+        body = method(decompile('corpus_nodesugar.dex', 'Basics'), 'concat')
+        self.assertIn('return ("a=" + p1 + ",b=" + p2 + ",c=" + p3);', body)
+
+    def test_p1_3_lambda_call_sites(self):
+        source = decompile('corpus_nodesugar.dex', 'Basics')
+        body = method(source, 'lam')
+        # captured values are bound first, the lambda's own parameter follows
+        self.assertIn('arg0 -> corpus.Basics.lambda$lam$0(p2, p1, arg0)', body)
+        self.assertIn('java.util.ArrayList::new', body)
+        self.assertIn('() -> corpus.Basics.lambda$lam$1(', body)
+        self.assertIn('return (p0 + p2 + p1);', method(source, 'lambda$lam$0'))
+
+    def test_p1_3_unknown_bootstrap_keeps_the_call_visible(self):
+        source = decompile('corpus_nodesugar.dex', 'Flow$Rec')
+        for name in ('equals', 'hashCode', 'toString'):
+            with self.subTest(method=name):
+                body = method(source, name)
+                self.assertIn('ObjectMethods.bootstrap */ %s(this' % name, body)
+
+
+class UndecodableCodeTests(unittest.TestCase):
+    """P1.1 / P1.2 / P1.5: a method that cannot be translated is reported, not dropped."""
+
+    @staticmethod
+    def dex_with_unused_opcode():
+        from dex_fixture import make_dex
+
+        # const-string v0, string@5 ; return-void  ->  <0x3e> ; nop ; return-void
+        dex = bytes(make_dex())
+        code = b'\x1a\x00\x05\x00\x0e\x00'
+        assert dex.count(code) == 1
+        return dex.replace(code, b'\x3e\x00\x00\x00\x0e\x00')
+
+    def test_failed_method_is_reported_with_its_bytecode(self):
+        source = AscHandler().getclass(self.dex_with_unused_opcode(), 'Lexample/Test;')
+        self.assertEqual(source.count(FAILED_METHOD_MARKER), 2)
+        self.assertIn("invalid instruction at 0x0000: Instruction with opcode '0x3e' is unused", source)
+        self.assertIn('Lexample/Test;->first()V', source)
+        self.assertIn('Lexample/Test;->second()V', source)
+        # undecodable bytecode falls back to the raw code units
+        self.assertIn('//   0000: 003e 0000 000e', source)
+
+    def test_untranslatable_instruction_keeps_the_disassembly(self):
+        # A decodable method the decompiler cannot translate lists its instructions.
+        from dadguard.decompiler import opcode_ins
+
+        def fail(ins, vmap):
+            raise opcode_ins.UnsupportedOpcode('forced failure')
+
+        original = opcode_ins.INSTRUCTION_SET[0x1A]
+        opcode_ins.INSTRUCTION_SET[0x1A] = fail
+        try:
+            from dex_fixture import make_dex
+            source = AscHandler().getclass(bytes(make_dex()), 'Lexample/Test;')
+        finally:
+            opcode_ins.INSTRUCTION_SET[0x1A] = original
+        self.assertEqual(source.count(FAILED_METHOD_MARKER + ': UnsupportedOpcode: forced failure'), 2)
+        self.assertIn('//   0000: const-string v0, "token"', source)
+        self.assertIn('//   0002: return-void', source)
+        self.assertNotIn('// ASC: warning', source)
+
+    def test_rebuild_warns_about_unknown_opcode(self):
+        source = AscHandler().getclass(self.dex_with_unused_opcode(), 'Lexample/Test;')
+        self.assertTrue(source.startswith('// ASC: warning: first: unknown opcode 0x3e at 0x0000'))
+
+    def test_metadata_source_matches_plain_source_and_keeps_spans_aligned(self):
+        handler = AscHandler()
+        dex = self.dex_with_unused_opcode()
+        source, references = handler.getclass_with_metadata(dex, 'Lexample/Test;')
+        self.assertEqual(source, handler.getclass(dex, 'Lexample/Test;'))
+        declaration = next(ref for ref in references if ref[2] == 'class' and ref[6])
+        self.assertEqual(source[declaration[0]:declaration[1]], 'Test')
+
+
+class DeterminismTests(unittest.TestCase):
+    """P0: the same input must always decompile to the same text.
+
+    The graph passes iterate over sets of nodes; with identity hashes that
+    order followed memory addresses and one class could come out differently
+    on every run. The corpus methods are too small to show it, so these check
+    the mechanism itself.
+    """
+
+    def test_nodes_and_intervals_hash_by_creation_order(self):
+        from dadguard.decompiler import node
+
+        node.reset_node_ids()
+        first, second = node.Node('a'), node.Node('b')
+        interval = node.Interval(first)
+        self.assertEqual([hash(first), hash(second), hash(interval)], [0, 1, 2])
+        node.reset_node_ids()
+        self.assertEqual(hash(node.Node('c')), 0)
+
+    def test_declarations_keep_insertion_order(self):
+        from dadguard.decompiler.basic_blocks import BasicBlock
+        from dadguard.decompiler.instruction import Variable
+
+        block = BasicBlock('b', [])
+        variables = [Variable(i) for i in range(40)]
+        for variable in variables + variables[:5]:
+            block.add_variable_declaration(variable)
+        self.assertEqual(list(block.var_to_declare), variables)
+
+    def test_used_variables_keep_first_use_order(self):
+        from dadguard.decompiler.instruction import BaseClass, InvokeStaticInstruction, Variable
+
+        args = [Variable(name) for name in ('tmp9', 3, 'tmp1', 3, 'tmp9', 7)]
+        call = InvokeStaticInstruction(
+            'C', 'm', BaseClass('C'), 'V', [], args, ('LC;', 'm', '()V'))
+        self.assertEqual(call.get_used_vars(), ['tmp9', 3, 'tmp1', 7])
+
+    def test_corpus_output_does_not_depend_on_hash_seed(self):
+        import os
+        import subprocess
+        import sys
+
+        script = (
+            "import hashlib, sys\n"
+            "from pathlib import Path\n"
+            "from droidasc.asc_client.asc_handler import AscHandler\n"
+            "from droidasc.asc_client.apk.dex_reader import list_dex_classes\n"
+            "digest = hashlib.sha1()\n"
+            "for dex in sorted(Path(sys.argv[1]).glob('*.dex')):\n"
+            "    buf = dex.read_bytes()\n"
+            "    for name in list_dex_classes(buf):\n"
+            "        digest.update(AscHandler().getclass(buf, name).encode())\n"
+            "print(digest.hexdigest())\n"
+        )
+        digests = set()
+        for seed in ('1', '2', '3'):
+            env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=str(CORPUS.parents[1]))
+            result = subprocess.run(
+                [sys.executable, '-c', script, str(CORPUS)],
+                capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            digests.add(result.stdout.strip())
+        self.assertEqual(len(digests), 1)
+
+
+class SanityTests(unittest.TestCase):
+    """Constructs that already decompile correctly; guards against regressions."""
+
+    def test_packed_switch(self):
+        body = flow('packed')
+        self.assertIn('switch (p1) {', body)
+        for case in range(9):
+            self.assertIn('case %d:' % case, body)
+        self.assertIn('default:', body)
+
+    def test_simple_loops_and_arithmetic(self):
+        self.assertIn('while (v1_1.hasNext())', basics('gen'))
+        self.assertIn('return (p1 * 2);', method(decompile('corpus.dex', 'Flow$Def'), 'twice'))
+        self.assertIn('instanceof int[]', flow('instance'))
+
+    def test_long_constants_keep_their_value(self):
+        body = flow('longs')
+        self.assertIn('4294967296', body)
+        self.assertIn('-9223372036854775808', body)
+
+
+class KnownBugTests(unittest.TestCase):
+    """Bugs listed in docs/ROADMAP.md that are not fixed yet."""
+
+    @unittest.expectedFailure
+    def test_p2_1_unsigned_shift(self):
+        self.assertIn('>>>', basics('math'))
+
+    @unittest.expectedFailure
+    def test_p2_2_filled_new_array_range_keeps_all_elements(self):
+        body = basics('arrays')
+        returned = body[body.rindex('return new Object[]'):]
+        self.assertEqual(returned.count(','), 6)
+
+    @unittest.expectedFailure
+    def test_p2_3_long_array_data_is_not_decoded_as_double(self):
+        self.assertNotIn('e-32', basics('arrays'))
+
+    @unittest.expectedFailure
+    def test_p2_4_float_and_double_static_initial_values(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn('double CD = 3.5', source)
+        self.assertIn('float CF = -1.25', source)
+
+    @unittest.expectedFailure
+    def test_p2_7_float_and_double_constants(self):
+        self.assertNotIn('1056964608', flow('fl'))
+        self.assertNotIn('4611686018427387904', basics('wide'))
+
+    @unittest.expectedFailure
+    def test_p2_8_null_is_not_an_int_operand(self):
+        self.assertNotIn('null', basics('thrower').split('{', 2)[1])
+
+    @unittest.expectedFailure
+    def test_p2_8_boolean_and_char_literals(self):
+        self.assertNotIn('return 0;', method(decompile('corpus.dex', 'Flow$Rec'), '$record$equals'))
+        self.assertIn("'a'", flow('chars'))
+
+    @unittest.expectedFailure
+    def test_p2_9_synchronized_block(self):
+        self.assertIn('synchronized (p', basics('syncb'))
+
+    @unittest.expectedFailure
+    def test_p2_10_nested_try_keeps_division_inside_outer_try(self):
+        body = basics('nestedTry')
+        division = body.index('10 /')
+        self.assertLess(division, body.index('ArithmeticException'))
+
+    @unittest.expectedFailure
+    def test_p2_10_multi_catch_keeps_exception_types(self):
+        body = basics('tryit')
+        self.assertIn('FileNotFoundException', body)
+        self.assertIn('IllegalStateException', body)
+
+    @unittest.expectedFailure
+    def test_p2_11_labeled_break_does_not_become_an_empty_loop(self):
+        self.assertIsNone(re.search(r'while \([^)]*\) \{\s*\}', basics('loops')))
+
+    @unittest.expectedFailure
+    def test_p2_11_continue_in_catch(self):
+        self.assertIn('continue;', flow('whileTry'))
+
+    @unittest.expectedFailure
+    def test_p2_12_boolean_result_assignment_is_kept(self):
+        self.assertIsNone(re.search(r'if \([^)]*\) \{\s*\}', basics('cond')))
+
+    @unittest.expectedFailure
+    def test_p2_13_constructor_call_on_reused_variable(self):
+        # `new T; v(args)` is not Java; the constructor call must stay attached
+        self.assertIsNone(re.search(r'^\s*v\w+\(', basics('thrower'), re.M))
+
+    @unittest.expectedFailure
+    def test_p2_14_this_is_never_assigned(self):
+        self.assertNotIn('this = ', decompile('corpus_nodesugar.dex', 'Basics'))
+
+    @unittest.expectedFailure
+    def test_p3_1_no_python_literals_in_field_initialisers(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertNotIn('= None;', source)
+        self.assertNotIn('= True;', source)
+
+    @unittest.expectedFailure
+    def test_p3_2_string_literals_are_valid_java(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn(r'\"q\"', source)
+        self.assertNotIn(r'\U0001f600', source)
+
+    @unittest.expectedFailure
+    def test_p3_3_no_stray_parenthesis_after_array_initialiser(self):
+        self.assertNotIn('});', decompile('corpus.dex', 'Basics'))
+
+    @unittest.expectedFailure
+    def test_p3_4_fill_array_data_is_an_expression(self):
+        self.assertIsNone(re.search(r'^\s*v\w+ = \{', basics('arrays'), re.M))
+
+    @unittest.expectedFailure
+    def test_p3_5_bodiless_methods_keep_parameters(self):
+        self.assertIn('nat(int', basics('nat'))
+        self.assertIn('ap(int', method(decompile('corpus.dex', 'Flow$Op'), 'ap'))
+
+    @unittest.expectedFailure
+    def test_p3_6_modifiers_are_java_keywords(self):
+        source = decompile('corpus.dex', 'Basics')
+        for leaked in ('varargs void', 'declared_synchronized', 'synthetic'):
+            with self.subTest(modifier=leaked):
+                self.assertNotIn(leaked, source)
+
+    @unittest.expectedFailure
+    def test_p3_6_class_literals(self):
+        self.assertIn('.class', method(decompile('corpus.dex', 'Basics$Color'), 'valueOf'))
+
+    @unittest.expectedFailure
+    def test_p3_6_java_lang_subpackages_keep_their_name(self):
+        self.assertIn('java.lang.invoke.MethodHandle', flow('poly'))
+        self.assertIn('java.lang.reflect.Array', basics('arrays'))
+
+    @unittest.expectedFailure
+    def test_p4_generic_signatures(self):
+        self.assertIn('java.util.List<', decompile('corpus.dex', 'Basics'))
+
+    @unittest.expectedFailure
+    def test_p4_throws_clause(self):
+        self.assertIn('throws', basics('tryit').split('\n')[0])
+
+
+if __name__ == '__main__':
+    unittest.main()

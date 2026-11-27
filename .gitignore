@@ -28,3 +28,4 @@ temp/
 
 # Test fixture exception
 !tests/fixtures/reference-workload.zip
+!tests/corpus/*.dex

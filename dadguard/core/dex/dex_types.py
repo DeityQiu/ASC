@@ -28,6 +28,8 @@ class Kind(IntEnum):
     METH_PROTO = 10
     # indicates call site item
     CALL_SITE = 11
+    # indicates a method handle item (const-method-handle)
+    METHOD_HANDLE = 12
 
     # TODO: not very well documented
     VARIES = 4

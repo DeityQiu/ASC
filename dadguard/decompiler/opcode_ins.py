@@ -38,6 +38,7 @@ from dadguard.decompiler.instruction import (
     FilledArrayExpression,
     InstanceExpression,
     InstanceInstruction,
+    InvokeCustomExpression,
     InvokeDirectInstruction,
     InvokeInstruction,
     InvokeRangeInstruction,
@@ -50,6 +51,7 @@ from dadguard.decompiler.instruction import (
     NewArrayExpression,
     NewInstance,
     NopExpression,
+    RawConstant,
     ReturnInstruction,
     StaticExpression,
     StaticInstruction,
@@ -1560,6 +1562,184 @@ def ushrintlit8(ins, vmap):
 
 # FIXME: Need to add all opcodes here, check for new unused ones.
 # FIXME: The instruction set is dalvik version specific
+class UnsupportedOpcode(Exception):
+    """Raised for opcodes the decompiler has no translation for."""
+
+
+# Opcodes that are unassigned in the Dalvik format (or only exist in odex
+# files). Translating them to a nop would silently drop code, so the method is
+# failed instead and reported with its bytecode.
+def unused(ins, vmap, *_):
+    raise UnsupportedOpcode(
+        'unsupported opcode 0x%02x (%s)' % (ins.get_op_value(), ins.get_name())
+    )
+
+
+# https://source.android.com/docs/core/runtime/dex-format#method-handle-type-codes
+HANDLE_STATIC_PUT = 0
+HANDLE_STATIC_GET = 1
+HANDLE_INSTANCE_PUT = 2
+HANDLE_INSTANCE_GET = 3
+HANDLE_INVOKE_STATIC = 4
+HANDLE_INVOKE_INSTANCE = 5
+HANDLE_INVOKE_CONSTRUCTOR = 6
+HANDLE_INVOKE_DIRECT = 7
+HANDLE_INVOKE_INTERFACE = 8
+
+# encoded_value types that can appear as bootstrap arguments
+_VALUE_METHOD_TYPE = 0x15
+_VALUE_METHOD_HANDLE = 0x16
+_VALUE_STRING = 0x17
+_VALUE_TYPE = 0x18
+
+
+class MethodHandle:
+    """A resolved ``method_handle_item``."""
+
+    def __init__(self, cm, idx):
+        handle = cm.get_method_handle(idx)
+        if handle is None:
+            raise ValueError('method_handle@%d is missing from the DEX' % idx)
+        self.kind, target = handle
+        self.is_field = self.kind <= HANDLE_INSTANCE_GET
+        if self.is_field:
+            self.cls_desc, self.type, self.name = cm.get_field(target)
+            self.ptype, self.rtype = [], self.type
+        else:
+            method = cm.get_method_ref(target)
+            self.cls_desc = method.get_class_name()
+            self.name = method.get_name()
+            params, self.rtype = method.get_proto()
+            self.ptype = util.get_params_type(params)
+        self.cls = util.get_type(self.cls_desc)
+
+
+class CallSite:
+    """
+    A resolved ``call_site_item``: the bootstrap method, the linked method
+    name and type, and the extra bootstrap arguments as plain values.
+
+    ``extra`` holds ``(kind, value)`` pairs where kind is ``'string'``,
+    ``'type'`` (descriptor), ``'proto'`` ((param types, return type)),
+    ``'handle'`` (:class:`MethodHandle`) or ``'const'`` (anything else).
+    """
+
+    def __init__(self, cm, idx):
+        values = cm.get_call_site(idx)
+        if not values or len(values) < 3:
+            raise ValueError('call_site@%d is missing from the DEX' % idx)
+        bootstrap = MethodHandle(cm, values[0].get_value())
+        self.bootstrap_desc = bootstrap.cls_desc
+        self.bootstrap_class = bootstrap.cls
+        self.bootstrap_name = bootstrap.name
+        self.name = str(values[1].get_value())
+        params, self.rtype = cm.get_proto(values[2].get_value())
+        self.ptype = util.get_params_type(params)
+        self.descriptor = params + self.rtype
+        self.extra = [self._resolve(cm, value) for value in values[3:]]
+
+    @staticmethod
+    def _resolve(cm, value):
+        value_type = value.get_value_type()
+        raw = value.get_value()
+        if value_type == _VALUE_STRING:
+            return 'string', str(raw)
+        if value_type == _VALUE_TYPE:
+            return 'type', str(raw)
+        if value_type == _VALUE_METHOD_TYPE:
+            params, rtype = cm.get_proto(raw)
+            return 'proto', (util.get_params_type(params), rtype)
+        if value_type == _VALUE_METHOD_HANDLE:
+            return 'handle', MethodHandle(cm, raw)
+        return 'const', raw
+
+
+# invoke-polymorphic {vC, vD, vE, vF, vG}, meth@BBBB, proto@HHHH
+# The method is a signature-polymorphic one (MethodHandle.invoke, VarHandle
+# accessors); the real parameter and return types come from proto@HHHH.
+def invokepolymorphic(ins, vmap, ret):
+    method = ins.cm.get_method_ref(ins.BBBB)
+    cls_name = util.get_type(method.get_class_name())
+    name = method.get_name()
+    param_type, ret_type = ins.cm.get_proto(ins.HHHH)
+    param_type = util.get_params_type(param_type)
+    largs = [ins.D, ins.E, ins.F, ins.G]
+    args = get_args(vmap, param_type, largs)
+    c = get_variables(vmap, ins.C)
+    returned = None if ret_type == 'V' else ret.new()
+    exp = InvokeInstruction(
+        cls_name, name, c, ret_type, param_type, args, method.get_triple()
+    )
+    return AssignExpression(returned, exp)
+
+
+# invoke-polymorphic/range {vCCCC..vNNNN}, meth@BBBB, proto@HHHH
+def invokepolymorphicrange(ins, vmap, ret):
+    method = ins.cm.get_method_ref(ins.BBBB)
+    cls_name = util.get_type(method.get_class_name())
+    name = method.get_name()
+    param_type, ret_type = ins.cm.get_proto(ins.HHHH)
+    param_type = util.get_params_type(param_type)
+    largs = list(range(ins.CCCC, ins.NNNN + 1))
+    this_arg = get_variables(vmap, largs[0])
+    args = get_args(vmap, param_type, largs[1:])
+    returned = None if ret_type == 'V' else ret.new()
+    exp = InvokeRangeInstruction(
+        cls_name,
+        name,
+        ret_type,
+        param_type,
+        [this_arg] + args,
+        method.get_triple(),
+    )
+    return AssignExpression(returned, exp)
+
+
+def _invoke_custom(ins, vmap, ret, largs):
+    site = CallSite(ins.cm, ins.BBBB)
+    args = get_args(vmap, site.ptype, largs)
+    returned = None if site.rtype == 'V' else ret.new()
+    exp = InvokeCustomExpression(site, site.rtype, site.ptype, args)
+    return AssignExpression(returned, exp)
+
+
+# invoke-custom {vC, vD, vE, vF, vG}, call_site@BBBB
+def invokecustom(ins, vmap, ret):
+    largs = [ins.C, ins.D, ins.E, ins.F, ins.G][: ins.A]
+    return _invoke_custom(ins, vmap, ret, largs)
+
+
+# invoke-custom/range {vCCCC..vNNNN}, call_site@BBBB
+def invokecustomrange(ins, vmap, ret):
+    return _invoke_custom(ins, vmap, ret, list(range(ins.CCCC, ins.NNNN + 1)))
+
+
+# const-method-handle vAA, method_handle@BBBB
+def constmethodhandle(ins, vmap):
+    handle = MethodHandle(ins.cm, ins.BBBB)
+    kind = (
+        'static-put', 'static-get', 'instance-put', 'instance-get',
+        'invoke-static', 'invoke-instance', 'invoke-constructor',
+        'invoke-direct', 'invoke-interface',
+    )[handle.kind]
+    # Java has no literal for a method handle, so name it as a member reference
+    # and keep the handle kind in a comment.
+    text = '/* MethodHandle %s */ %s::%s' % (kind, handle.cls, handle.name)
+    cst = RawConstant(text, 'Ljava/lang/invoke/MethodHandle;')
+    return assign_const(ins.AA, cst, vmap)
+
+
+# const-method-type vAA, proto@BBBB
+def constmethodtype(ins, vmap):
+    descriptor = ins.cm.get_proto_descriptor(ins.BBBB)
+    text = (
+        'java.lang.invoke.MethodType.fromMethodDescriptorString("%s", null)'
+        % descriptor
+    )
+    cst = RawConstant(text, 'Ljava/lang/invoke/MethodType;')
+    return assign_const(ins.AA, cst, vmap)
+
+
 INSTRUCTION_SET = [
     # 0x00
     nop,  # nop
@@ -1627,13 +1807,13 @@ INSTRUCTION_SET = [
     ifgez,  # if-gez
     ifgtz,  # if-gtz
     iflez,  # if-l
-    nop,  # unused
-    nop,  # unused
+    unused,  # unused
+    unused,  # unused
     # 0x40
-    nop,  # unused
-    nop,  # unused
-    nop,  # unused
-    nop,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
     aget,  # aget
     agetwide,  # aget-wide
     agetobject,  # aget-object
@@ -1684,14 +1864,14 @@ INSTRUCTION_SET = [
     invokedirect,  # invoke-direct
     invokestatic,  # invoke-static
     invokeinterface,  # invoke-interface
-    nop,  # unused
+    unused,  # unused
     invokevirtualrange,  # invoke-virtual/range
     invokesuperrange,  # invoke-super/range
     invokedirectrange,  # invoke-direct/range
     invokestaticrange,  # invoke-static/range
     invokeinterfacerange,  # invoke-interface/range
-    nop,  # unused
-    nop,  # unused
+    unused,  # unused
+    unused,  # unused
     negint,  # neg-int
     notint,  # not-int
     neglong,  # neg-long
@@ -1803,4 +1983,37 @@ INSTRUCTION_SET = [
     shlintlit8,  # shl-int/lit8
     shrintlit8,  # shr-int/lit8
     ushrintlit8,  # ushr-int/lit8
+    # 0xe3 - 0xf9
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    unused,  # unused
+    # 0xfa
+    invokepolymorphic,  # invoke-polymorphic
+    invokepolymorphicrange,  # invoke-polymorphic/range
+    invokecustom,  # invoke-custom
+    invokecustomrange,  # invoke-custom/range
+    constmethodhandle,  # const-method-handle
+    constmethodtype,  # const-method-type
 ]
+
+assert len(INSTRUCTION_SET) == 0x100

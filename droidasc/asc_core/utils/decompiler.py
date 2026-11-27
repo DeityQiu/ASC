@@ -1,5 +1,4 @@
 from dadguard.core.dex import DEX
-from dadguard.core.analysis.analysis import Analysis
 import dadguard.core.dex as dadguard_dex
 
 original_header_init = dadguard_dex.HeaderItem.__init__
@@ -248,8 +247,11 @@ decompile.Writer.visit_constant = patched_writer_visit_constant
 #     log.disabled = True
 #     log.addFilter(block_filter)
 
-# Hack: Fake Analysis to avoid slow initialization
-class FakeAnalysis:
+# Analysis stand-in that builds each MethodAnalysis on first use. The real
+# Analysis disassembles every method up front, so one method with undecodable
+# bytecode aborted the whole class; resolved lazily, the error is raised while
+# that method is processed and DvClass.process reports it for that method only.
+class LazyAnalysis:
     def __init__(self, vm):
         self.methods = {}
         self.classes = {}
@@ -269,7 +271,7 @@ def _decompile_class(dex_bytes: bytearray, dalvik_class_fmt: str):
 
     # dadguard requires bytes or bytearray
     d = DEX(bytes(dex_bytes))
-    dx = Analysis(d)
+    dx = LazyAnalysis(d)
 
     target_class = d.get_class(dalvik_class_fmt)
     if not target_class:

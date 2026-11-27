@@ -62,17 +62,34 @@ class AscHandler:
     def __init__(self, debug : bool = False):
         self.debug = debug
 
+    @staticmethod
+    def _warning_header(warnings : list) -> str:
+        # Problems found while rebuilding the class (e.g. an undecodable
+        # opcode) mean the source below may be wrong; say so at the top.
+        return "".join(f"// ASC: warning: {warning}\n" for warning in warnings)
+
     def getclass(self, dex_buf : bytes, dalvik_class : str) -> str:
         _lazy_import()
         manager = _DexManager(memoryview(dex_buf), debug=self.debug)
         new_dex_bytes = manager.extract_and_rebuild(dalvik_class)
-        return _decompile_dex_bytes(new_dex_bytes, dalvik_class)
+        source = _decompile_dex_bytes(new_dex_bytes, dalvik_class)
+        return self._warning_header(manager.warnings) + source
 
     def getclass_with_metadata(self, dex_buf : bytes, dalvik_class : str):
         _lazy_import()
         manager = _DexManager(memoryview(dex_buf), debug=self.debug)
         new_dex_bytes = manager.extract_and_rebuild(dalvik_class)
-        return _decompile_dex_bytes_with_metadata(new_dex_bytes, dalvik_class)
+        source, references = _decompile_dex_bytes_with_metadata(new_dex_bytes, dalvik_class)
+        header = self._warning_header(manager.warnings)
+        if header:
+            shift = len(header)
+            # reference spans are source offsets; keep them aligned with the text
+            references = [
+                (ref[0] + shift, ref[1] + shift) + tuple(ref[2:])
+                for ref in references
+            ]
+            source = header + source
+        return source, references
 
     def _format_method(self, dex, midx : int, include_descriptor : bool = False) -> str:
         method = dex.methods[midx]

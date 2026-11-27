@@ -15,26 +15,23 @@ class IndexHandler(DvmHandler):
             IndexFlag.kIndexTypeRef: "TYPE",
             IndexFlag.kIndexStringRef: "STRING",
             IndexFlag.kIndexMethodRef: "METHOD",
-            IndexFlag.kIndexFieldRef: "FIELD"
+            IndexFlag.kIndexFieldRef: "FIELD",
+            # invoke-polymorphic carries a method at BBBB and a proto at HHHH;
+            # the method goes through the generic path, the proto is handled
+            # separately in call().
+            IndexFlag.kIndexMethodAndProtoRef: "METHOD",
+            IndexFlag.kIndexProtoRef: "PROTO",
+            IndexFlag.kIndexCallSiteRef: "CALLSITE",
+            IndexFlag.kIndexMethodHandleRef: "METHODHANDLE",
     }
+
+    INDEX_KINDS = ("CLASS", "METHOD", "FIELD", "TYPE", "STRING", "PROTO", "CALLSITE", "METHODHANDLE")
 
     def __init__(self):
         super().__init__()
-        self.mapper = {
-            "CLASS": {},
-            "METHOD": {},
-            "FIELD": {},
-            "TYPE": {},
-            "STRING": {}
-        }
-        self.reverse_mapper = {
-            "CLASS": {},
-            "METHOD": {},
-            "FIELD": {},
-            "TYPE": {},
-            "STRING": {}
-        }
-        
+        self.mapper = {kind: {} for kind in self.INDEX_KINDS}
+        self.reverse_mapper = {kind: {} for kind in self.INDEX_KINDS}
+
     def mapIndex(self, origin_idx, idx_type):
         rev = self.reverse_mapper[idx_type]
         if origin_idx not in rev:
@@ -106,5 +103,15 @@ class IndexHandler(DvmHandler):
 
         if new_idx != origin_idx:
             set_index(self.bytecode, pc, new_idx, dvmopcode)
-        
+
+        if idx_fmt is IndexFlag.kIndexMethodAndProtoRef:
+            # proto@HHHH is the fourth code unit of the 45cc / 4rcc formats
+            bytecode = self.bytecode
+            proto_pos = pc + 6
+            origin_proto = bytecode[proto_pos] | (bytecode[proto_pos + 1] << 8)
+            new_proto = self.mapIndex(origin_proto, "PROTO")
+            if new_proto != origin_proto:
+                bytecode[proto_pos] = new_proto & 0xFF
+                bytecode[proto_pos + 1] = (new_proto >> 8) & 0xFF
+
         return new_idx

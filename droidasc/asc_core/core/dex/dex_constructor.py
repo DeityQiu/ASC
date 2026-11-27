@@ -58,6 +58,12 @@ class DexHollower:
         self.hlw_types = set()
         self.hlw_fields = set()
         self.hlw_methods = set()
+        self.hlw_protos = set()
+
+        # invoke-custom / const-method-handle support, filled by hollow_call_sites
+        self.method_handles = [] # [(method_handle_type, origin field_or_method idx), ...] in new-index order
+        self.method_handle_idx = {} # {origin method_handle idx: new idx}
+        self.call_sites = [] # [parsed encoded_array, ...] in new-index order
 
         self.clz_def_offset = self.dex.header.classes[0] + self.clz_idx * 0x20
         self.clz_raw_byte = bytes(self._raw_cache[self.clz_def_offset :
@@ -268,6 +274,71 @@ class DexHollower:
             'method_annotations': method_annotations,
             'parameter_annotations': parameter_annotations,
         }
+
+    def _find_map_section(self, section_type : int):
+        # call_site_ids and method_handles have no header fields; the map list
+        # is the only place that records them. Returns (offset, size).
+        data = self._raw_cache
+        map_off = self.dex.header.mapoff
+        if map_off == 0:
+            return 0, 0
+        count = _STRUCT_I.unpack_from(data, map_off)[0]
+        p = map_off + 4
+        for _ in range(count):
+            item_type, _unused, size, offset = struct.unpack_from('<HHII', data, p)
+            if item_type == section_type:
+                return offset, size
+            p += 12
+        return 0, 0
+
+    def hollow_call_sites(self, mapper : dict):
+        """Collect the call sites and method handles the class bytecode refers to.
+
+        mapper is IndexHandler's {new_idx: origin_idx} table. Bytecode operands
+        were already rewritten to the new indexes, so the rebuilt tables have to
+        list those entries first and in that order. Method handles that are only
+        reachable through a call site's bootstrap arguments are appended after.
+        """
+        callsite_map = mapper.get("CALLSITE") or {}
+        handle_map = mapper.get("METHODHANDLE") or {}
+        if not callsite_map and not handle_map:
+            return
+        data = self._raw_cache
+        call_site_ids_off, call_site_ids_size = self._find_map_section(0x0007)
+        handles_off, handles_size = self._find_map_section(0x0008)
+
+        handle_order = [handle_map[i] for i in range(len(handle_map))]
+        self.method_handle_idx = {origin: new for new, origin in enumerate(handle_order)}
+
+        nested_handles = set()
+        for new_idx in range(len(callsite_map)):
+            origin_idx = callsite_map[new_idx]
+            elements = []
+            if origin_idx < call_site_ids_size:
+                call_site_off = _STRUCT_I.unpack_from(data, call_site_ids_off + origin_idx * 4)[0]
+                elements = parse_encoded_array(
+                    data, call_site_off,
+                    self.hlw_strs, self.hlw_types, self.hlw_fields, self.hlw_methods,
+                    self.hlw_protos, nested_handles,
+                )
+            self.call_sites.append(elements)
+
+        for origin in sorted(nested_handles):
+            if origin not in self.method_handle_idx:
+                self.method_handle_idx[origin] = len(handle_order)
+                handle_order.append(origin)
+
+        for origin in handle_order:
+            if origin >= handles_size:
+                self.method_handles.append((0, 0xffff))
+                continue
+            handle_type, _u1, target, _u2 = struct.unpack_from('<HHHH', data, handles_off + origin * 8)
+            # 0x00-0x03 are field accessors, 0x04-0x08 are method invokers
+            if handle_type <= 0x03:
+                self.hlw_fields.add(target)
+            else:
+                self.hlw_methods.add(target)
+            self.method_handles.append((handle_type, target))
 
     def hollow(self):
         if self.debug:

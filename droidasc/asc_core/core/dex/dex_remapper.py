@@ -169,6 +169,23 @@ class DexIndexMapper:
         desc_idx = self._add_str_restruct(string)
         return self._add_type_restruct(desc_idx, -1)
 
+    def _append_origin_proto(self, origin_proto_idx):
+        # return new proto idx for a proto referenced directly (not via a method)
+        if origin_proto_idx in self.proto_restruct_idx:
+            return self.proto_restruct_idx[origin_proto_idx]
+        short_idx = self._add_str_restruct(
+            self.origin_strings[self._get_proto_shortidx(origin_proto_idx)]
+        )
+        rettypeidx = self._append_origin_type(self._get_proto_rettypeidx(origin_proto_idx))
+        params = self.dex.get_prototype(origin_proto_idx).parameters_type
+        new_prototype = [short_idx, rettypeidx, len(params)]
+        for param in params:
+            if param.type == Type.TYPES.PRIMITIVE:
+                new_prototype.append(self.typeidx_data_types[param.value])
+                continue
+            new_prototype.append(self._append_string_to_types(self._type_to_descriptor(param)))
+        return self._add_proto_restruct(new_prototype, origin_proto_idx)
+
     def _type_to_descriptor(self, typ):
         if typ.type == Type.TYPES.PRIMITIVE:
             m = {
@@ -201,6 +218,14 @@ class DexIndexMapper:
                 self._append_origin_type(origin_type_idx)
 
         self._fill_data_types()
+
+        # === PROTO IDX ===
+        # invoke-polymorphic / const-method-type operands were rewritten to
+        # 0..n-1 by IndexHandler, so these have to be the first protos added,
+        # before any method brings its own.
+        proto_map = self.mapper.get("PROTO") or {}
+        for i in range(len(proto_map)):
+            self._append_origin_proto(proto_map[i])
 
         # === FIELD IDX ===
         for i in range(len(self.mapper["FIELD"])):
@@ -332,6 +357,9 @@ class DexIndexMapper:
                 if t_idx != 0xffffffff:
                     self._append_origin_type(t_idx)
                     
+            for p_idx in self.hollower.hlw_protos:
+                self._append_origin_proto(p_idx)
+
             for f_idx in self.hollower.hlw_fields:
                 if f_idx != 0xffffffff:
                     if f_idx not in self.field_restruct_idx:

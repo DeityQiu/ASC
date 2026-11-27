@@ -597,6 +597,131 @@ class Writer:
             arg.visit(self)
         self.write(')', data="PARAM_END")
 
+    def visit_raw(self, text):
+        self.write(text, data="RAW_EXPRESSION")
+
+    def _write_operands(self, operands):
+        # operands mixes IR nodes with plain names (synthesised lambda params)
+        comma = False
+        for operand in operands:
+            if comma:
+                self.write(', ', data="PARAM_SEPARATOR")
+            comma = True
+            if isinstance(operand, str):
+                self.write(operand, data="NAME_ARG")
+            else:
+                operand.visit(self)
+
+    def visit_invoke_custom(self, site, ptype, args):
+        bootstrap = (site.bootstrap_desc, site.bootstrap_name)
+        extra = site.extra
+        if (
+            bootstrap
+            == ('Ljava/lang/invoke/StringConcatFactory;', 'makeConcatWithConstants')
+            and extra
+            and extra[0][0] == 'string'
+        ):
+            return self._write_string_concat(extra[0][1], extra[1:], ptype, args)
+        if bootstrap == ('Ljava/lang/invoke/StringConcatFactory;', 'makeConcat'):
+            return self._write_string_concat('\x01' * len(args), [], ptype, args)
+        if (
+            site.bootstrap_desc == 'Ljava/lang/invoke/LambdaMetafactory;'
+            and site.bootstrap_name in ('metafactory', 'altMetafactory')
+            and len(extra) >= 3
+            and extra[1][0] == 'handle'
+            and extra[2][0] == 'proto'
+            and not extra[1][1].is_field
+        ):
+            return self._write_lambda(extra[1][1], len(extra[2][1][0]), args)
+        # Unknown bootstrap method: there is no Java source form, so keep the
+        # linkage in a comment and show the call with its dynamic name.
+        self.write(
+            '/* invoke-custom %s.%s */ %s'
+            % (site.bootstrap_class, site.bootstrap_name, site.name),
+            data="INVOKE_CUSTOM",
+        )
+        self.write('(', data="PARAM_START")
+        self._write_operands(args)
+        self.write(')', data="PARAM_END")
+
+    def _write_string_concat(self, recipe, constants, ptype, args):
+        # StringConcatFactory recipe: \x01 takes the next dynamic argument,
+        # \x02 the next bootstrap constant, anything else is literal text.
+        pieces = []
+        literal = []
+        args = list(args)
+        constants = list(constants)
+
+        def flush():
+            if literal:
+                pieces.append(''.join(literal))
+                del literal[:]
+
+        for ch in recipe:
+            if ch == '\x01' and args:
+                flush()
+                pieces.append(args.pop(0))
+            elif ch == '\x02' and constants:
+                literal.append(str(constants.pop(0)[1]))
+            else:
+                literal.append(ch)
+        flush()
+
+        # `a + b` is only string concatenation if one of the first two
+        # operands is a String.
+        first_is_string = bool(pieces) and (
+            isinstance(pieces[0], str)
+            or (ptype and ptype[0] == 'Ljava/lang/String;')
+        )
+        second_is_literal = len(pieces) > 1 and isinstance(pieces[1], str)
+        if not first_is_string and not second_is_literal:
+            pieces.insert(0, '')
+
+        if len(pieces) > 1:
+            self.write('(', data="BRACKET_START")
+        plus = False
+        for piece in pieces:
+            if plus:
+                self.write(' + ', data="CONCAT")
+            plus = True
+            if isinstance(piece, str):
+                self.visit_constant(piece)
+            else:
+                piece.visit(self)
+        if len(pieces) > 1:
+            self.write(')', data="BRACKET_END")
+
+    def _write_lambda(self, impl, lambda_arity, captured):
+        # impl: the opcode_ins.MethodHandle of the lambda body.
+        # captured: values bound at the call site; they come first in the
+        # implementation's parameter list, followed by the lambda's own.
+        static = impl.kind == 4
+        constructor = impl.kind == 6
+        if not captured:
+            # nothing bound: a plain method reference
+            self.write(
+                '%s::%s' % (impl.cls, 'new' if constructor else impl.name),
+                data="METHOD_REFERENCE",
+            )
+            return
+        params = ['arg%d' % i for i in range(lambda_arity)]
+        operands = list(captured) + params
+        if lambda_arity == 1:
+            self.write('%s -> ' % params[0], data="LAMBDA")
+        else:
+            self.write('(%s) -> ' % ', '.join(params), data="LAMBDA")
+        if constructor:
+            self.write('new %s' % impl.cls, data="LAMBDA_TARGET")
+        elif static:
+            self.write('%s.%s' % (impl.cls, impl.name), data="LAMBDA_TARGET")
+        else:
+            receiver = operands.pop(0)
+            self._write_operands([receiver])
+            self.write('.%s' % impl.name, data="LAMBDA_TARGET")
+        self.write('(', data="PARAM_START")
+        self._write_operands(operands)
+        self.write(')', data="PARAM_END")
+
     def visit_return_void(self):
         self.write_ind()
         self.write('return', data="RETURN")

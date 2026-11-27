@@ -27,6 +27,9 @@ class DexManager:
             self.dex_name = os.path.basename(dex_element)
         self.debug = debug
         self.dex = None
+        # Human-readable problems found while rebuilding the last class, e.g.
+        # an undecodable opcode. Callers attach these to the decompiled source.
+        self.warnings = []
         
         self._load_dex()
 
@@ -68,16 +71,26 @@ class DexManager:
         
         # 1. Execute interpreter to collect indices (optional modification step)
         t_interp_start = time.perf_counter()
+        self.warnings = []
+        unknown_opcodes = dvminterp.unknown_opcodes
         for method in clazz.methods:
             bytecode_raw = method.bytecode
             idx_handler.setBytecode(bytecode_raw)
+            seen = len(unknown_opcodes)
             dvminterp.interpret(bytecode_raw)
             modified_bytecodes[method.index] = bytecode_raw
+            if len(unknown_opcodes) != seen:
+                opcode, pc = unknown_opcodes[-1]
+                self.warnings.append(
+                    f"{method.name}: unknown opcode 0x{opcode:02x} at 0x{pc // 2:04x}; "
+                    "code after it is not rewritten and may decompile incorrectly"
+                )
         t_interp_end = time.perf_counter()
 
         # 2. Hollow out necessary data from original DEX
         dexhlw = DexHollower(self.dex, self.dexraw, dalvik_class_fmt, debug=self.debug)
         dexhlw.hollow()
+        dexhlw.hollow_call_sites(idx_handler.getMapper())
         t_hollow_end = time.perf_counter()
 
         # 3. Remap indices to create new continuous index tables

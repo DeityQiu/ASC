@@ -1,6 +1,11 @@
 from .leb128 import read_uleb128_fast, read_sleb128, write_uleb128, write_sleb128
 
-def parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods):
+# hlw_protos / hlw_handles collect VALUE_METHOD_TYPE (0x15) and
+# VALUE_METHOD_HANDLE (0x16) indexes. Both are optional so existing callers that
+# only care about annotations and static values keep their signature; the value
+# is still parsed as an index either way so it can be remapped on rebuild.
+def parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods,
+                        hlw_protos=None, hlw_handles=None):
     start = pos
     header = data[pos]
     pos += 1
@@ -28,12 +33,24 @@ def parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods)
         
         return pos - start, (value_type, idx)
     
+    elif value_type in (0x15, 0x16): # METHOD_TYPE, METHOD_HANDLE
+        size = value_arg + 1
+        idx = 0
+        for i in range(size):
+            idx |= data[pos + i] << (i * 8)
+        pos += size
+        if value_type == 0x15:
+            if hlw_protos is not None: hlw_protos.add(idx)
+        elif hlw_handles is not None:
+            hlw_handles.add(idx)
+        return pos - start, (value_type, idx)
+
     elif value_type == 0x1C: # ARRAY
         size, c = read_uleb128_fast(data, pos)
         pos += c
         elements = []
         for _ in range(size):
-            c, elem = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods)
+            c, elem = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, hlw_protos, hlw_handles)
             pos += c
             elements.append(elem)
         return pos - start, (value_type, elements)
@@ -49,7 +66,7 @@ def parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods)
             name_idx, c = read_uleb128_fast(data, pos)
             pos += c
             hlw_strs.add(name_idx)
-            c, elem = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods)
+            c, elem = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, hlw_protos, hlw_handles)
             pos += c
             elements.append((name_idx, elem))
         return pos - start, (value_type, type_idx, elements)
@@ -64,13 +81,14 @@ def parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods)
         pos += size
         return pos - start, (value_type, val)
 
-def parse_encoded_array(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods):
+def parse_encoded_array(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods,
+                        hlw_protos=None, hlw_handles=None):
     start = pos
     size, c = read_uleb128_fast(data, pos)
     pos += c
     elements = []
     for _ in range(size):
-        c, elem = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods)
+        c, elem = parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods, hlw_protos, hlw_handles)
         pos += c
         elements.append(elem)
     return elements
@@ -136,6 +154,23 @@ def rebuild_encoded_value(elem, im):
             out.append(temp & 0xff)
             temp >>= 8
             
+    elif value_type in (0x15, 0x16):
+        idx = elem[1]
+        if value_type == 0x15:
+            new_idx = im.proto_restruct_idx.get(idx, 0)
+        else:
+            new_idx = im.hollower.method_handle_idx.get(idx, 0)
+        temp = new_idx
+        size = 1
+        while temp > 0xff:
+            temp >>= 8
+            size += 1
+        out.append(((size - 1) << 5) | value_type)
+        temp = new_idx
+        for _ in range(size):
+            out.append(temp & 0xff)
+            temp >>= 8
+
     elif value_type == 0x1C:
         elements = elem[1]
         out.append(value_type) # ARRAY has value_arg = 0

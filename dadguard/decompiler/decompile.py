@@ -49,6 +49,7 @@ from dadguard.decompiler.dataflow import (
 )
 from dadguard.decompiler.graph import construct, simplify, split_if_nodes
 from dadguard.decompiler.instruction import Param, ThisParam
+from dadguard.decompiler.node import reset_node_ids
 from dadguard.decompiler.writer import Writer
 from dadguard.util import readFile
 
@@ -158,6 +159,7 @@ class DvMethod:
             return
 
         # Construct the CFG
+        reset_node_ids()
         graph = construct(self.start_block, self.var_to_name, self.exceptions)
         self.graph = graph
 
@@ -246,6 +248,63 @@ class DvMethod:
         return '<class DvMethod(object): %s>' % self.name
 
 
+FAILED_METHOD_MARKER = '// ASC: decompile failed'
+
+
+def failed_method_source(encoded: dex.EncodedMethod, error: Exception) -> str:
+    """
+    Render a method that could not be decompiled as a block of line comments:
+    the failure reason, the method signature and its Dalvik instructions.
+
+    Line comments are used rather than a block comment so a string operand
+    containing ``*/`` cannot terminate it early.
+    """
+
+    def clean(text) -> str:
+        return str(text).replace('\r', '\\r').replace('\n', '\\n')
+
+    reason = clean(error) or '(no message)'
+    lines = [
+        '',
+        '    %s: %s: %s' % (FAILED_METHOD_MARKER, type(error).__name__, reason),
+        '    // %s %s->%s%s'
+        % (
+            encoded.get_access_flags_string(),
+            encoded.get_class_name(),
+            encoded.get_name(),
+            encoded.get_descriptor(),
+        ),
+    ]
+    offset = 0
+    try:
+        for ins in encoded.get_instructions():
+            try:
+                operands = ins.get_output(offset)
+            except Exception:
+                operands = '<operands unavailable>'
+            lines.append(
+                '    //   %04x: %s %s'
+                % (offset // 2, ins.get_name(), clean(operands or ''))
+            )
+            offset += ins.get_length()
+    except Exception as e:
+        # The bytecode itself could not be decoded; fall back to the raw code
+        # units so the method body is still available to the reader.
+        lines.append('    //   <disassembly failed: %s>' % clean(e))
+        try:
+            raw = bytes(encoded.get_code().get_bc().insn)
+        except Exception:
+            raw = b''
+        for start in range(0, len(raw), 16):
+            chunk = raw[start : start + 16]
+            units = ' '.join(
+                '%02x%02x' % (chunk[i + 1], chunk[i])
+                for i in range(0, len(chunk) - 1, 2)
+            )
+            lines.append('    //   %04x: %s' % (start // 2, units))
+    return '\n'.join(line.rstrip() for line in lines) + '\n'
+
+
 class DvClass:
     """
     This is a wrapper for :class:`~androguard.core.bytecodes.dvm.ClassDefItem` inside the decompiler.
@@ -293,6 +352,10 @@ class DvClass:
         for meth in self.methods:
             pass
 
+    # process() fills this in; kept at class level because droidasc replaces
+    # __init__ with its own faster constructor.
+    failures = None
+
     def get_methods(self) -> list[dex.EncodedMethod]:
         return self.methods
 
@@ -305,12 +368,17 @@ class DvClass:
             method.process(doAST=doAST)
 
     def process(self, doAST: bool = False) -> None:
+        # A method that cannot be decompiled must stay visible: record why it
+        # failed so get_source can emit a marker and its bytecode instead of
+        # silently dropping it from the class.
+        self.failures = {}
         for i in range(len(self.methods)):
+            method = self.methods[i]
+            encoded = method.method if isinstance(method, DvMethod) else method
             try:
                 self.process_method(i, doAST=doAST)
             except Exception as e:
-                # FIXME: too broad exception?
-                pass
+                self.failures[i] = (encoded, e)
 
     def get_ast(self) -> dict:
         fields = [get_field_ast(f) for f in self.fields]
@@ -376,8 +444,11 @@ class DvClass:
             else:
                 source.append('{} {};\n'.format(f_type, name))
 
-        for method in self.methods:
-            if isinstance(method, DvMethod):
+        failures = self.failures or {}
+        for idx, method in enumerate(self.methods):
+            if idx in failures:
+                source.append(failed_method_source(*failures[idx]))
+            elif isinstance(method, DvMethod):
                 source.append(method.get_source())
 
         source.append('}\n')
@@ -479,8 +550,16 @@ class DvClass:
                     )
                 )
 
-        for method in self.methods:
-            if isinstance(method, DvMethod):
+        failures = self.failures or {}
+        for idx, method in enumerate(self.methods):
+            if idx in failures:
+                source.append(
+                    (
+                        "METHOD",
+                        [('COMMENT', failed_method_source(*failures[idx]))],
+                    )
+                )
+            elif isinstance(method, DvMethod):
                 source.append(("METHOD", method.get_source_ext()))
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source

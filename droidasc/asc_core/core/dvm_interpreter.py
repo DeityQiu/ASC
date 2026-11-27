@@ -21,6 +21,8 @@ class DvmInterpreter:
     # handlers
     def __init__(self):
         self.handlers = []
+        # (opcode, byte offset) for each interpret() call that hit an unknown opcode
+        self.unknown_opcodes = []
 
     def addHandler(self, handler : DvmHandler):
         self.handlers.append(handler)
@@ -34,9 +36,12 @@ class DvmInterpreter:
         while flow_len > pc:
             opcode =  bytecode[pc]
             if opcode not in dvm_opcode.opcodes:
-                # We reached a payload data section (like array-data or switch-data)
-                # This should only happen if the handler failed to bound the PC correctly,
-                # or if we actually hit the data block. We should break here.
+                # Not a Dalvik opcode. Payloads are bounded by the handler, so
+                # reaching this means undecodable code: the instruction length
+                # is unknown and everything after it is left unrewritten.
+                # Record it so the caller can surface it instead of silently
+                # producing a method with stale indexes.
+                self.unknown_opcodes.append((opcode, pc))
                 break
                 
             dvmopcode = dvm_opcode.opcodes[opcode]

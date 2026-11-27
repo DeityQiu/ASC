@@ -30,7 +30,9 @@ class BasicBlock(Node):
         self.ins = block_ins
         self.ins_range = None
         self.loc_ins = None
-        self.var_to_declare = set()
+        # dict used as an insertion-ordered set: declarations must come out
+        # in the same order on every run
+        self.var_to_declare = {}
         self.catch_type = None
 
     def get_ins(self) -> list:
@@ -50,7 +52,7 @@ class BasicBlock(Node):
             self.ins.append(new_ins)
 
     def add_variable_declaration(self, variable):
-        self.var_to_declare.add(variable)
+        self.var_to_declare[variable] = None
 
     def number_ins(self, num: int) -> int:
         last_ins_num = num + len(self.ins)
@@ -316,16 +318,20 @@ def build_node_from_block(block, vmap, gen_ret, exception_type=None):
         if opcode == -1:  # FIXME? or opcode in (0x0300, 0x0200, 0x0100):
             idx += ins.get_length()
             continue
-        try:
-            _ins = INSTRUCTION_SET[opcode]
-        except IndexError:
-            _ins = INSTRUCTION_SET[0]
+        # INSTRUCTION_SET covers 0x00-0xff; unassigned opcodes raise rather
+        # than being dropped as a nop.
+        _ins = INSTRUCTION_SET[opcode]
         # fill-array-data
         if opcode == 0x26:
             fillarray = block.get_special_ins(idx)
             lins.append(_ins(ins, vmap, fillarray))
         # invoke-kind[/range]
-        elif 0x6E <= opcode <= 0x72 or 0x74 <= opcode <= 0x78:
+        # invoke-polymorphic[/range], invoke-custom[/range]
+        elif (
+            0x6E <= opcode <= 0x72
+            or 0x74 <= opcode <= 0x78
+            or 0xFA <= opcode <= 0xFD
+        ):
             lins.append(_ins(ins, vmap, gen_ret))
         # filled-new-array[/range]
         elif 0x24 <= opcode <= 0x25:
