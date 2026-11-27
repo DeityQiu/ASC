@@ -226,8 +226,7 @@ class Writer:
             self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
             self.inc_ind()
             if self.graph is not None:
-                self.visit_node(self.graph.entry)
-                self._write_unplaced()
+                self._write_body()
             self.dec_ind()
             self.write('%s}\n' % self.space())
             self.write_ext(('METHOD_END', '%s}\n' % self.space()))
@@ -305,11 +304,14 @@ class Writer:
         self.write('\n%s{\n' % self.space())
         self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
         self.inc_ind()
-        self.visit_node(self.graph.entry)
-        self._write_unplaced()
+        self._write_body()
         self.dec_ind()
         self.write('%s}\n' % self.space())
         self.write_ext(('METHOD_END', '%s}\n' % self.space()))
+
+    def _write_body(self):
+        self.visit_node(self.graph.entry)
+        self._write_unplaced()
 
     def _write_unplaced(self):
         """

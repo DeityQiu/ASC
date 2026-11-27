@@ -72,6 +72,27 @@ droidasc findrefs app.apk impl java.lang.Runnable            # direct implemente
 A method that cannot be decompiled is never dropped: it is emitted as a
 `// ASC: decompile failed: <reason>` comment followed by its bytecode.
 
+Method bodies are rebuilt as a statement tree in which every jump of the bytecode
+is fall-through, a `break` or a `continue`. Where no `if`/`else` or loop condition
+expresses a jump, the output uses a labelled block, which is ordinary Java:
+
+```java
+label_1: {
+    if (cache != null) {
+        value = cache[index];
+        if (value != null) {
+            break label_1;      // continue after the closing brace of label_1
+        }
+    }
+    value = compute();
+}
+```
+
+A few methods cannot be rebuilt this way (a loop with two entries, `try` blocks
+that overlap without nesting). They go through the older structuring, which may
+leave the markers below. `ASC_STRUCTURE=dad` forces the older structuring for
+everything.
+
 The other markers that can appear in a method body:
 
 - `// ASC: incomplete: N block(s) ...` at the end of a method, followed by the

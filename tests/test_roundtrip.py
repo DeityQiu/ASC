@@ -57,6 +57,27 @@ class RoundTripTests(unittest.TestCase):
         return ran.stdout
 
     def test_decompiled_control_flow_behaves_like_the_original(self):
+        self._check()
+
+    def test_fallback_structuring_behaves_like_the_original(self):
+        # what methods the statement tree refuses go through
+        import test_corpus
+
+        mode = os.environ.get('ASC_STRUCTURE')
+        os.environ['ASC_STRUCTURE'] = 'dad'
+        saved = dict(test_corpus._sources)
+        test_corpus._sources.clear()
+        try:
+            self._check()
+        finally:
+            if mode is None:
+                del os.environ['ASC_STRUCTURE']
+            else:
+                os.environ['ASC_STRUCTURE'] = mode
+            test_corpus._sources.clear()
+            test_corpus._sources.update(saved)
+
+    def _check(self):
         with tempfile.TemporaryDirectory() as tmp:
             decompiled = Path(tmp) / 'src' / 'corpus' / 'Control.java'
             decompiled.parent.mkdir(parents=True)

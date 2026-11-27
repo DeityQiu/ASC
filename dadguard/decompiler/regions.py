@@ -266,6 +266,7 @@ def mark_synchronized(graph):
                 continue
             sites.append(node)
         claimed = set()
+        released = set()
         markers = []
         for site in sites:
             # the nodes locked by this enter: forward until the unlock
@@ -280,11 +281,14 @@ def mark_synchronized(graph):
                 if node in seen or node in chain:
                     continue
                 if unlocked and node not in protected_set:
-                    # past the unlock only what the try range still
-                    # covers (a trailing const or goto) belongs to it
                     continue
                 seen.add(node)
-                if node in protected_set:
+                if unlocked:
+                    # The try range may run on past the unlock (a trailing
+                    # const or goto). That accounts for the node, but it
+                    # is not locked: it stays out of the block.
+                    released.add(node)
+                elif node in protected_set:
                     region.append(node)
                 todo.extend(
                     (suc, unlocked) for suc in graph.catch_edges.get(node, [])
@@ -298,7 +302,7 @@ def mark_synchronized(graph):
                 continue
             claimed.update(region)
             markers.append((site, region))
-        if not markers or claimed != protected_set:
+        if not markers or (claimed | released) != protected_set:
             # not the shape of a synchronized block; leave it as it is
             continue
         for site, region in markers:
@@ -543,7 +547,12 @@ def _find_exits(graph, group):
             group.inline.add(node)
 
 
-def catch_struct(graph, idoms):
+def find_regions(graph, loops=()):
+    """
+    The protected regions of graph, as _Group objects: the handlers sharing
+    one set of protected nodes, that set closed into a region, its entry and
+    its exits. Empty if nothing is protected.
+    """
     order = {node: pos for pos, node in enumerate(graph.rpo)}
 
     # handlers that protect the same nodes are the clauses of one try
@@ -559,9 +568,9 @@ def catch_struct(graph, idoms):
             by_region[key] = _Group(list(protected), [])
         by_region[key].handlers.append(handler)
     if not by_region:
-        return
-    # The dominators handed in were computed before conditions were merged
-    # and loop headers replaced, and only partly kept up to date since.
+        return []
+    # (computed here: dominators handed around from before conditions were
+    # merged and loop headers replaced are only partly kept up to date)
     idoms = graph.immediate_dominators()
     groups = list(by_region.values())
     for group in groups:
@@ -573,12 +582,19 @@ def catch_struct(graph, idoms):
             if handler in clause_order
             else len(clause_order)
         )
-
-    loops = [node for node in graph.rpo if isinstance(node, LoopBlock)]
-    loops.sort(key=lambda loop: len(loop.loop_nodes))
     for group in groups:
         _close_region(graph, idoms, group, loops)
         _find_exits(graph, group)
+    return groups
+
+
+def catch_struct(graph, idoms):
+    order = {node: pos for pos, node in enumerate(graph.rpo)}
+    loops = [node for node in graph.rpo if isinstance(node, LoopBlock)]
+    loops.sort(key=lambda loop: len(loop.loop_nodes))
+    groups = find_regions(graph, loops)
+    if not groups:
+        return
 
     # innermost first; a synchronized block opens after the try around it
     groups.sort(

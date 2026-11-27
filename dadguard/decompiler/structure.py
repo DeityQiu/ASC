@@ -1,0 +1,1026 @@
+"""
+Control flow graph to statement tree.
+
+The structuring inherited from DAD recognises shapes (a loop, an if with a
+join, a switch) and writes every node once, wherever the walk over those
+shapes first reaches it. A graph that does not fit loses jumps or whole
+blocks. This module replaces it with a translation that is complete by
+construction, after N. Ramsey, "Beyond Relooper" (ICFP 2022):
+
+* code is laid out along the dominator tree: a node's code contains the
+  code of the nodes it dominates;
+* a node with several forward predecessors (a merge node) is placed after a
+  labelled block that holds its dominator's code, and is reached by
+  ``break label``;
+* a loop header becomes ``while (true)``, a jump back to it ``continue``;
+* a node with one predecessor is written where that predecessor jumps.
+
+Every edge of the graph thus becomes fall-through, a break or a continue;
+nothing can be dropped. Only irreducible graphs (a loop with two entries)
+are refused.
+
+A try or synchronized region (regions.py) is contracted to a single vertex
+before its surroundings are translated, and translated on its own inside
+the ``try``; jumps out of it resolve to labels of the surrounding code,
+which Java allows. Regions therefore nest however deep.
+
+The first result is correct but unreadable: labelled blocks and breaks
+everywhere. ``simplify`` then rewrites it, each rule preserving meaning:
+breaks at the end of their block disappear, ``L: { if (c) { A; break L; } B }``
+becomes if/else, loops get their condition back, nested ifs fold into
+``&&``. What the rules do not catch stays as a labelled break, which is
+still valid Java that does what the bytecode does.
+"""
+
+import sys
+
+from dadguard.decompiler.instruction import MoveExceptionExpression
+from dadguard.decompiler.regions import find_regions
+
+# the translation recurses along the dominator tree
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 100000))
+
+
+class Unsupported(Exception):
+    """The graph has a shape this translation does not handle."""
+
+
+# -- the statement tree -------------------------------------------------------
+#
+# A body is a list of statements.
+
+
+class Label:
+    __slots__ = ('name',)
+
+    def __init__(self):
+        self.name = None
+
+
+class Basic:
+    """The plain instructions of a graph node (not its final branch)."""
+
+    __slots__ = ('node', 'instructions')
+
+    def __init__(self, node, instructions):
+        self.node = node
+        self.instructions = instructions
+
+
+class If:
+    __slots__ = ('cond', 'then', 'orelse')
+
+    def __init__(self, cond, then, orelse):
+        self.cond = cond
+        self.then = then
+        self.orelse = orelse
+
+
+class Loop:
+    """``while (true)``, or with a condition once simplify found one."""
+
+    __slots__ = ('label', 'body', 'cond', 'posttest')
+
+    def __init__(self, label, body):
+        self.label = label
+        self.body = body
+        self.cond = None
+        self.posttest = False
+
+
+class Block:
+    __slots__ = ('label', 'body')
+
+    def __init__(self, label, body):
+        self.label = label
+        self.body = body
+
+
+class Break:
+    """label None: leaves the innermost loop or switch."""
+
+    __slots__ = ('label',)
+
+    def __init__(self, label):
+        self.label = label
+
+
+class Continue:
+    __slots__ = ('label',)
+
+    def __init__(self, label):
+        self.label = label
+
+
+class Switch:
+    """groups: [(case values, is default, body)]"""
+
+    __slots__ = ('node', 'groups')
+
+    def __init__(self, node, groups):
+        self.node = node
+        self.groups = groups
+
+
+class Catch:
+    __slots__ = ('types', 'exception', 'body')
+
+    def __init__(self, types, exception, body):
+        self.types = types
+        self.exception = exception
+        self.body = body
+
+
+class Try:
+    __slots__ = ('body', 'catches')
+
+    def __init__(self, body, catches):
+        self.body = body
+        self.catches = catches
+
+
+class Sync:
+    __slots__ = ('enter', 'body')
+
+    def __init__(self, enter, body):
+        self.enter = enter
+        self.body = body
+
+
+# Conditions: ('ins', node) the test ending node, ('not', c), ('and', a, b),
+# ('or', a, b).
+
+
+def negate(cond):
+    if cond[0] == 'not':
+        return cond[1]
+    return ('not', cond)
+
+
+# -- translation --------------------------------------------------------------
+
+
+class _Super:
+    """A region contracted to one vertex."""
+
+    __slots__ = ('region',)
+
+    def __init__(self, region):
+        self.region = region
+
+
+class _Level:
+    """One single-entry set of nodes with its inner regions contracted."""
+
+    def __init__(self, builder, nodes, entry, candidates, external):
+        self.builder = builder
+        self.graph = builder.graph
+        self.nodes = nodes
+        self.external = external
+        self.candidates = candidates
+        # the outermost regions inside this set
+        self.rep = {}
+        self.inner = {}
+        for position, region in enumerate(candidates):
+            if not region.region <= nodes:
+                continue
+            if any(node in self.rep for node in region.region):
+                continue
+            vertex = _Super(region)
+            self.inner[vertex] = candidates[position + 1 :]
+            for node in region.region:
+                self.rep[node] = vertex
+        self.entry = self.vertex(entry)
+        if isinstance(self.entry, _Super) and self.entry.region.entry is not entry:
+            raise Unsupported('region entered in the middle')
+        self._number()
+        self._dominators()
+        self._classify()
+
+    def vertex(self, node):
+        return self.rep.get(node, node)
+
+    def exits(self, vertex):
+        """The nodes a contracted region jumps out to (not: throws to)."""
+        region = vertex.region
+        found = []
+        for node in sorted(region.region, key=lambda node: node.num):
+            found.extend(
+                suc
+                for suc in self.graph.sucs(node)
+                if suc not in region.region
+            )
+        return list(dict.fromkeys(found))
+
+    def targets(self, vertex):
+        """The graph nodes a vertex jumps to, in order, without repeats."""
+        if isinstance(vertex, _Super):
+            found = self.exits(vertex) + vertex.region.handlers
+        else:
+            found = self.graph.sucs(vertex)
+        return list(dict.fromkeys(found))
+
+    def _successors(self, vertex):
+        found = []
+        for target in self.targets(vertex):
+            if target not in self.nodes:
+                continue
+            if isinstance(vertex, _Super) and hasattr(target, 'sync_enter'):
+                continue  # the marker of a synchronized block
+            suc = self.vertex(target)
+            if isinstance(suc, _Super) and suc.region.entry is not target:
+                raise Unsupported('region entered in the middle')
+            if suc not in found:
+                found.append(suc)
+        return found
+
+    def _number(self):
+        """Reverse postorder numbers, from an iterative depth first walk."""
+        self.sucs = {}
+        order, seen = [], {self.entry}
+        stack = [(self.entry, iter(self._sucs_of(self.entry)))]
+        while stack:
+            vertex, pending = stack[-1]
+            for suc in pending:
+                if suc not in seen:
+                    seen.add(suc)
+                    stack.append((suc, iter(self._sucs_of(suc))))
+                    break
+            else:
+                stack.pop()
+                order.append(vertex)
+        order.reverse()
+        self.order = order
+        self.rpo = {vertex: number for number, vertex in enumerate(order)}
+        expected = {self.vertex(node) for node in self.nodes}
+        expected = {
+            vertex for vertex in expected if not hasattr(vertex, 'sync_enter')
+        }
+        if len(expected - seen):
+            raise Unsupported('code not reachable from the region entry')
+
+    def _sucs_of(self, vertex):
+        if vertex not in self.sucs:
+            self.sucs[vertex] = self._successors(vertex)
+        return self.sucs[vertex]
+
+    def _dominators(self):
+        """Cooper, Harvey, Kennedy: a simple, fast dominance algorithm."""
+        rpo, order = self.rpo, self.order
+        preds = {vertex: [] for vertex in order}
+        for vertex in order:
+            for suc in self.sucs[vertex]:
+                preds[suc].append(vertex)
+        self.preds = preds
+        idom = {self.entry: self.entry}
+        changed = True
+        while changed:
+            changed = False
+            for vertex in order[1:]:
+                new = None
+                for pred in preds[vertex]:
+                    if pred not in idom:
+                        continue
+                    if new is None:
+                        new = pred
+                        continue
+                    a, b = pred, new
+                    while a is not b:
+                        while rpo[a] > rpo[b]:
+                            a = idom[a]
+                        while rpo[b] > rpo[a]:
+                            b = idom[b]
+                    new = a
+                if idom.get(vertex) is not new:
+                    idom[vertex] = new
+                    changed = True
+        self.idom = idom
+        self.children = {vertex: [] for vertex in order}
+        for vertex in order[1:]:
+            self.children[idom[vertex]].append(vertex)
+
+    def _dominates(self, dom, vertex):
+        idom = self.idom
+        while True:
+            if vertex is dom:
+                return True
+            if vertex is self.entry:
+                return False
+            vertex = idom[vertex]
+
+    def _classify(self):
+        rpo = self.rpo
+        self.headers = set()
+        forward = {vertex: 0 for vertex in self.order}
+        self.merges = set()
+        for vertex in self.order:
+            for suc in self.sucs[vertex]:
+                if rpo[suc] <= rpo[vertex]:
+                    if not self._dominates(suc, vertex):
+                        raise Unsupported('irreducible control flow')
+                    self.headers.add(suc)
+                else:
+                    forward[suc] += 1
+            if isinstance(vertex, _Super):
+                # Code after a try is never written inside it, even when
+                # the try is the only way to get there. (That includes a
+                # handler the region also jumps to.)
+                for target in self.exits(vertex):
+                    if target in self.nodes:
+                        self.merges.add(self.vertex(target))
+        self.merges.update(
+            vertex for vertex, count in forward.items() if count > 1
+        )
+        self.merges.discard(self.entry)
+
+    # -- Ramsey's doTree / nodeWithin / doBranch ---------------------------
+
+    def translate(self):
+        return self.tree(self.entry, ())
+
+    def tree(self, vertex, context):
+        # Each vertex is translated once. More means code is being
+        # repeated, which must not happen and can grow without bound.
+        self.builder.budget -= 1
+        if self.builder.budget < 0:
+            raise Unsupported('translation repeats code')
+        rpo = self.rpo
+        merges = sorted(
+            (child for child in self.children[vertex] if child in self.merges),
+            key=lambda child: rpo[child],
+        )
+        labels = [Label() for _ in merges]
+        frames = tuple(
+            ('block', child, label) for child, label in zip(merges, labels)
+        )
+        loop = None
+        if vertex in self.headers:
+            loop = Label()
+            context = (('loop', vertex, loop),) + context
+        # the block of the first merge node is the innermost
+        code = self.code(vertex, frames + context)
+        for position, child in enumerate(merges):
+            code = [Block(labels[position], code)]
+            code.extend(self.tree(child, frames[position + 1 :] + context))
+        if loop is not None:
+            code = [Loop(loop, code)]
+        return code
+
+    def branch(self, source, target, context):
+        """The statements taking control from vertex source to node target."""
+        if target not in self.nodes:
+            if self.external is None:
+                raise Unsupported('jump out of the method')
+            return self.external(target)
+        vertex = self.vertex(target)
+        if isinstance(vertex, _Super) and vertex.region.entry is not target:
+            raise Unsupported('region entered in the middle')
+        if self.rpo[vertex] <= self.rpo[source]:
+            for kind, owner, label in context:
+                if kind == 'loop' and owner is vertex:
+                    return [Continue(label)]
+            raise Unsupported('jump back to a loop that is not open')
+        if vertex in self.merges:
+            for kind, owner, label in context:
+                if kind == 'block' and owner is vertex:
+                    return [Break(label)]
+            raise Unsupported('jump to a block that is not open')
+        return self.tree(vertex, context)
+
+    def code(self, vertex, context):
+        if isinstance(vertex, _Super):
+            return self.region_code(vertex, context)
+        node = vertex
+        instructions = list(node.get_ins() or ())
+        graph = self.graph
+        if node.type.is_return or node.type.is_throw:
+            return [Basic(node, instructions)]
+        if node.type.is_cond:
+            code = [Basic(node, instructions[:-1])] if instructions[1:] else []
+            if node.true is node.false or node.false is None:
+                return code + self.branch(vertex, node.true, context)
+            code.append(
+                If(
+                    ('ins', node),
+                    self.branch(vertex, node.true, context),
+                    self.branch(vertex, node.false, context),
+                )
+            )
+            return code
+        if node.type.is_switch:
+            code = [Basic(node, instructions[:-1])] if instructions[1:] else []
+            code.append(self.switch_code(node, context))
+            return code
+        code = [Basic(node, instructions)] if instructions else []
+        sucs = graph.sucs(node)
+        if len(sucs) > 1:
+            raise Unsupported('statement block with several successors')
+        if sucs:
+            code.extend(self.branch(vertex, sucs[0], context))
+        return code
+
+    def switch_code(self, node, context):
+        values = list(node.switch.get_values())
+        targets = list(node.cases)
+        default = None
+        if len(values) < len(targets):
+            default = targets.pop(0)
+        by_target = {}
+        for value, target in zip(values, targets):
+            by_target.setdefault(target, []).append(value)
+        if default is not None:
+            by_target.setdefault(default, [])
+        groups = []
+        for target, cases in by_target.items():
+            groups.append(
+                (cases, target is default, self.branch(node, target, context))
+            )
+        return Switch(node, groups)
+
+    def region_code(self, vertex, context):
+        region = vertex.region
+        builder = self.builder
+
+        def leave(target):
+            return self.branch(vertex, target, context)
+
+        body = _Level(
+            builder, region.region, region.entry, self.inner[vertex], leave
+        ).translate()
+        catches, enter = [], None
+        for handler in region.handlers:
+            marker = getattr(handler, 'sync_enter', None)
+            if marker is not None:
+                enter = marker
+                continue
+            if handler not in self.nodes:
+                raise Unsupported('catch block outside the code around its try')
+            where = self.vertex(handler)
+            instructions = handler.get_ins() or ()
+            exception = None
+            if instructions and isinstance(
+                instructions[0], MoveExceptionExpression
+            ):
+                if where in self.merges or where in self.headers:
+                    # the parameter would have to be bound on one way in
+                    raise Unsupported('catch block shared with other code')
+                exception = instructions[0]
+                builder.caught.add(exception)
+            # (a handler that ignores the exception can be any code: the
+            # catch block is then just the jump to it)
+            types = list(handler.catch_types) or [handler.catch_type]
+            catches.append(
+                Catch(types, exception, self.branch(vertex, handler, context))
+            )
+        code = [Try(body, catches)] if catches else body
+        if enter is not None:
+            code = [Sync(enter, code)]
+        return code
+
+
+class _Builder:
+    def __init__(self, graph):
+        self.graph = graph
+        # the move-exception instructions written as catch parameters
+        self.caught = set()
+        self.budget = 2 * len(graph.nodes) + 16
+
+
+def build(graph):
+    """
+    The statement tree of graph, and the instructions that became catch
+    parameters. Raises Unsupported.
+    """
+    regions = find_regions(graph)
+    for region in regions:
+        # the marker of an inner synchronized block is not code
+        region.region = {
+            node for node in region.region if not hasattr(node, 'sync_enter')
+        }
+    for region in regions:
+        for other in regions:
+            if other is region:
+                continue
+            shared = region.region & other.region
+            if shared and not (
+                region.region <= other.region or other.region <= region.region
+            ):
+                raise Unsupported('try blocks that overlap without nesting')
+    # outermost first; of two regions with the same nodes the one that
+    # protects more is the outer
+    order = {node: position for position, node in enumerate(graph.rpo)}
+    regions.sort(
+        key=lambda region: (
+            -len(region.region),
+            -len(region.protected),
+            order.get(region.entry, 0),
+        )
+    )
+    builder = _Builder(graph)
+    nodes = {
+        node for node in graph.rpo if not hasattr(node, 'sync_enter')
+    }
+    try:
+        tree = _Level(builder, nodes, graph.entry, regions, None).translate()
+        return simplify(tree), builder.caught
+    except RecursionError:
+        raise Unsupported('nesting too deep') from None
+
+
+# -- simplification -----------------------------------------------------------
+
+
+def _is_jump(statement):
+    if isinstance(statement, (Break, Continue)):
+        return True
+    if isinstance(statement, Basic):
+        return statement.node.type.is_return or statement.node.type.is_throw
+    return False
+
+
+def _completes(body):
+    """Whether control can run off the end of body."""
+    if not body:
+        return True
+    last = body[-1]
+    if _is_jump(last):
+        return False
+    if isinstance(last, If):
+        return _completes(last.then) or _completes(last.orelse)
+    if isinstance(last, Loop):
+        return last.cond is not None or _breaks_plain(last.body)
+    if isinstance(last, Block):
+        return _completes(last.body) or _uses(last.body, last.label)
+    if isinstance(last, Try):
+        return _completes(last.body) or any(
+            _completes(catch.body) for catch in last.catches
+        )
+    if isinstance(last, Sync):
+        return _completes(last.body)
+    if isinstance(last, Switch):
+        return True
+    return True
+
+
+def _bodies(statement):
+    if isinstance(statement, If):
+        return [statement.then, statement.orelse]
+    if isinstance(statement, (Loop, Block, Sync)):
+        return [statement.body]
+    if isinstance(statement, Try):
+        return [statement.body] + [catch.body for catch in statement.catches]
+    if isinstance(statement, Switch):
+        return [group[2] for group in statement.groups]
+    return []
+
+
+def _uses(body, label):
+    for statement in body:
+        if isinstance(statement, (Break, Continue)):
+            if statement.label is label:
+                return True
+        else:
+            for inner in _bodies(statement):
+                if _uses(inner, label):
+                    return True
+    return False
+
+
+def _breaks_plain(body):
+    """Whether body has a plain break that belongs to the loop around it."""
+    for statement in body:
+        if isinstance(statement, Break):
+            if statement.label is None:
+                return True
+        elif not isinstance(statement, (Loop, Switch)):
+            for inner in _bodies(statement):
+                if _breaks_plain(inner):
+                    return True
+    return False
+
+
+def _continues_plain(body):
+    for statement in body:
+        if isinstance(statement, Continue):
+            if statement.label is None:
+                return True
+        elif not isinstance(statement, Loop):
+            for inner in _bodies(statement):
+                if _continues_plain(inner):
+                    return True
+    return False
+
+
+def _strip(body, breaks, continues, plain):
+    """
+    Remove jumps that only say what happens anyway.
+
+    breaks: labels of the blocks ending right after body, so that running
+    off the end of body is the same as ``break`` to them; continues:
+    likewise for loops whose body ends here. plain: labels of blocks ending
+    right after the switch whose case body this is; a break to one of them
+    is the switch's own ``break``.
+    """
+    position = 0
+    while position < len(body) - 1:
+        # L: { ... if (c) { A; break L; } B } -> if (c) { A } else { B }
+        statement = body[position]
+        if (
+            isinstance(statement, If)
+            and breaks
+            and not plain
+            and _ends_in_break(statement.orelse, breaks)
+            and not _ends_in_break(statement.then, breaks)
+        ):
+            statement.cond = negate(statement.cond)
+            statement.then, statement.orelse = statement.orelse, statement.then
+        if (
+            isinstance(statement, If)
+            and not statement.orelse
+            and breaks
+            and not plain
+            and _ends_in_break(statement.then, breaks)
+        ):
+            statement.orelse = body[position + 1 :]
+            del body[position + 1 :]
+            break
+        position += 1
+    while body:
+        last = body[-1]
+        if isinstance(last, Break) and last.label in breaks:
+            if plain:
+                # a case has to end in a jump
+                last.label = None
+                return
+            body.pop()
+            continue
+        if isinstance(last, Break) and last.label in plain:
+            last.label = None
+            return
+        if isinstance(last, Continue) and last.label in continues and not plain:
+            body.pop()
+            continue
+        break
+    if not body:
+        return
+    last = body[-1]
+    if isinstance(last, If):
+        _strip(last.then, breaks, continues, plain)
+        _strip(last.orelse, breaks, continues, plain)
+    elif isinstance(last, Block):
+        if plain:
+            _strip(last.body, {last.label}, set(), set())
+        else:
+            _strip(last.body, breaks | {last.label}, continues, plain)
+    elif isinstance(last, Try):
+        _strip(last.body, breaks, continues, plain)
+        for catch in last.catches:
+            _strip(catch.body, breaks, continues, plain)
+    elif isinstance(last, Sync):
+        _strip(last.body, breaks, continues, plain)
+    elif isinstance(last, Switch):
+        for group in last.groups:
+            _strip(group[2], set(), set(), breaks | plain)
+
+
+def _ends_in_break(body, labels):
+    return bool(body) and isinstance(body[-1], Break) and body[-1].label in labels
+
+
+def _walk(body, visit):
+    """Apply visit to every body, innermost first; visit may edit in place."""
+    for statement in body:
+        for inner in _bodies(statement):
+            _walk(inner, visit)
+    visit(body)
+
+
+def _strip_all(body):
+    def visit(inner):
+        for statement in inner:
+            if isinstance(statement, Block):
+                _strip(statement.body, {statement.label}, set(), set())
+            elif isinstance(statement, Loop):
+                _strip(statement.body, set(), {statement.label}, set())
+            elif isinstance(statement, Switch):
+                for group in statement.groups:
+                    _strip(group[2], set(), set(), set())
+
+    _walk(body, visit)
+    _strip(body, set(), set(), set())
+
+
+def _hoist_loop_exits(body):
+    """
+    while (true) { F: { body } rest }  ->  F: { while (true) { body } } rest
+
+    when rest never goes round the loop again: it is the code after the
+    loop, which the translation leaves inside (the header dominates it).
+    """
+
+    def visit(inner):
+        position = 0
+        while position < len(inner):
+            statement = inner[position]
+            if (
+                isinstance(statement, Loop)
+                and statement.cond is None
+                and len(statement.body) > 1
+                and isinstance(statement.body[0], Block)
+            ):
+                first, rest = statement.body[0], statement.body[1:]
+                if not _uses(rest, statement.label) and not _completes(rest):
+                    statement.body = first.body
+                    first.body = [statement]
+                    inner[position : position + 1] = [first] + rest
+                    continue  # the loop may have more to give
+            position += 1
+
+    _walk(body, visit)
+
+
+def _drop_unused_blocks(body):
+    def visit(inner):
+        position = 0
+        while position < len(inner):
+            statement = inner[position]
+            if isinstance(statement, Block) and not _uses(
+                statement.body, statement.label
+            ):
+                inner[position : position + 1] = statement.body
+                continue
+            position += 1
+
+    _walk(body, visit)
+
+
+def _retarget(body, old, new, kind, depth_ok=True):
+    """
+    Replace jumps of class kind to label old by new, where that is the same
+    jump: a plain break means the innermost loop or switch, a plain
+    continue the innermost loop.
+    """
+    for statement in body:
+        if isinstance(statement, kind):
+            if statement.label is old and depth_ok:
+                statement.label = new
+        elif isinstance(statement, Loop):
+            _retarget(statement.body, old, new, kind, False)
+        elif isinstance(statement, Switch) and kind is Break:
+            for group in statement.groups:
+                _retarget(group[2], old, new, kind, False)
+        else:
+            for inner in _bodies(statement):
+                _retarget(inner, old, new, kind, depth_ok)
+
+
+def _plain_jumps(body):
+    """F: { while (true) { ... break F; ... } }  ->  ... break; ..."""
+
+    def visit(inner):
+        for statement in inner:
+            if isinstance(statement, Loop):
+                _retarget(statement.body, statement.label, None, Continue)
+            if (
+                isinstance(statement, Block)
+                and len(statement.body) == 1
+                and isinstance(statement.body[0], Loop)
+            ):
+                _retarget(statement.body[0].body, statement.label, None, Break)
+
+    _walk(body, visit)
+
+
+def _loop_conditions(body):
+    """Give loops that start or end with a test their condition back."""
+
+    def is_break(statements):
+        return (
+            len(statements) == 1
+            and isinstance(statements[0], Break)
+            and statements[0].label is None
+        )
+
+    def leaves(statements, loop):
+        # code that ends the loop for good and belongs after it
+        return (
+            bool(statements)
+            and not _completes(statements)
+            and not _uses(statements, loop.label)
+            and not _breaks_plain(statements)
+            and not _continues_plain(statements)
+        )
+
+    def visit(inner):
+        position = -1
+        while position + 1 < len(inner):
+            position += 1
+            statement = inner[position]
+            if not isinstance(statement, Loop) or statement.cond is not None:
+                continue
+            loop_body = statement.body
+            if not loop_body:
+                continue
+            first, last = loop_body[0], loop_body[-1]
+            # while (true) { if (c) { ...; return; } B }
+            #   ->  while (!c) { B } ...; return;
+            if isinstance(first, If) and not is_break(first.then) and not is_break(first.orelse):
+                rest = loop_body[1:]
+                after = None
+                if leaves(first.then, statement) and not _breaks_plain(first.orelse + rest):
+                    after, keep, cond = first.then, first.orelse + rest, negate(first.cond)
+                elif leaves(first.orelse, statement) and not rest and not _breaks_plain(first.then):
+                    after, keep, cond = first.orelse, first.then, first.cond
+                if after is not None and keep:
+                    statement.cond = cond
+                    statement.body = keep
+                    inner[position + 1 : position + 1] = after
+                    continue
+            if (
+                isinstance(last, If)
+                and len(loop_body) > 1
+                and not last.orelse
+                and leaves(last.then, statement)
+                and not _breaks_plain(loop_body[:-1])
+                and not _continues_plain(loop_body[:-1])
+                and not _uses(loop_body[:-1], statement.label)
+            ):
+                # while (true) { B; if (c) { ...; return; } }
+                statement.cond = negate(last.cond)
+                statement.posttest = True
+                statement.body = loop_body[:-1]
+                inner[position + 1 : position + 1] = last.then
+                continue
+            if isinstance(first, If) and is_break(first.then) and not first.orelse:
+                # while (true) { if (c) break; B }
+                statement.cond = negate(first.cond)
+                statement.body = loop_body[1:]
+            elif isinstance(first, If) and is_break(first.orelse) and len(loop_body) == 1:
+                statement.cond = first.cond
+                statement.body = first.then
+            elif isinstance(first, If) and is_break(first.then) and len(loop_body) == 1:
+                statement.cond = negate(first.cond)
+                statement.body = first.orelse
+            elif (
+                isinstance(last, If)
+                and not _continues_plain(loop_body[:-1])
+                and not _uses(loop_body[:-1], statement.label)
+                and (
+                    (is_break(last.orelse) and not last.then)
+                    or (is_break(last.then) and not last.orelse)
+                )
+            ):
+                # while (true) { B; if (c) break; }
+                statement.cond = (
+                    last.cond if is_break(last.orelse) else negate(last.cond)
+                )
+                statement.posttest = True
+                statement.body = loop_body[:-1]
+
+    _walk(body, visit)
+
+
+def _same_jump(first, second):
+    return (
+        len(first) == 1
+        and len(second) == 1
+        and type(first[0]) is type(second[0])
+        and isinstance(first[0], (Break, Continue))
+        and first[0].label is second[0].label
+    )
+
+
+def _fold_conditions(body):
+    def visit(inner):
+        position = 0
+        while position < len(inner):
+            statement = inner[position]
+            if isinstance(statement, If):
+                if not statement.then and statement.orelse:
+                    statement.cond = negate(statement.cond)
+                    statement.then, statement.orelse = statement.orelse, []
+                then = statement.then
+                if len(then) == 1 and isinstance(then[0], If):
+                    nested = then[0]
+                    if (not statement.orelse and not nested.orelse) or (
+                        statement.orelse
+                        and _same_jump(statement.orelse, nested.orelse)
+                    ):
+                        # if (a) { if (b) X [else J] } [else J]
+                        statement.cond = ('and', statement.cond, nested.cond)
+                        statement.then = nested.then
+                        statement.orelse = nested.orelse
+                        continue
+                following = inner[position + 1] if position + 1 < len(inner) else None
+                if (
+                    isinstance(following, If)
+                    and not statement.orelse
+                    and not following.orelse
+                    and _same_jump(statement.then, following.then)
+                ):
+                    # if (a) J; if (b) J;
+                    statement.cond = ('or', statement.cond, following.cond)
+                    del inner[position + 1]
+                    continue
+            position += 1
+
+    _walk(body, visit)
+
+
+def _falls(statements, label):
+    """
+    The condition under which a tree made only of ifs and ``break label``
+    runs off its end; None if it contains anything else. True and False
+    stand for themselves.
+    """
+    if not statements:
+        return True
+    if len(statements) != 1:
+        return None
+    statement = statements[0]
+    if isinstance(statement, Break):
+        return False if statement.label is label else None
+    if not isinstance(statement, If):
+        return None
+    then, orelse = _falls(statement.then, label), _falls(statement.orelse, label)
+    if then is None or orelse is None:
+        return None
+    cond = statement.cond
+
+    def both(test, branch):
+        if branch is True:
+            return test
+        if branch is False:
+            return False
+        return ('and', test, branch)
+
+    first, second = both(cond, then), both(negate(cond), orelse)
+    if first is False:
+        return second
+    if second is False:
+        return first
+    if then is True and orelse is True:
+        return True
+    return ('or', first, second)
+
+
+def _fold_break_trees(body):
+    """
+    L: { if (a) { if (b) break L; } else if (c) break L;  S }
+      ->  if ((a && !b) || (!a && !c)) { S }
+    """
+
+    def size(cond):
+        if cond[0] in ('and', 'or'):
+            return size(cond[1]) + size(cond[2])
+        return 1
+
+    def visit(inner):
+        for position, statement in enumerate(inner):
+            if not isinstance(statement, Block) or len(statement.body) < 2:
+                continue
+            first, rest = statement.body[0], statement.body[1:]
+            if not isinstance(first, If) or _uses(rest, statement.label):
+                continue
+            cond = _falls([first], statement.label)
+            if cond in (None, True, False) or size(cond) > 4:
+                continue
+            inner[position] = If(cond, rest, [])
+
+    _walk(body, visit)
+
+
+def _flatten_guards(body):
+    """if (c) { ...; return; } else { B }  ->  if (c) { ...; return; } B"""
+
+    def visit(inner):
+        position = 0
+        while position < len(inner):
+            statement = inner[position]
+            if (
+                isinstance(statement, If)
+                and statement.then
+                and statement.orelse
+                and not _completes(statement.then)
+            ):
+                rest = statement.orelse
+                statement.orelse = []
+                inner[position + 1 : position + 1] = rest
+            position += 1
+
+    _walk(body, visit)
+
+
+def simplify(tree):
+    for _ in range(4):
+        _hoist_loop_exits(tree)
+        _strip_all(tree)
+        _drop_unused_blocks(tree)
+        _plain_jumps(tree)
+        _drop_unused_blocks(tree)
+        _fold_conditions(tree)
+        _fold_break_trees(tree)
+        _loop_conditions(tree)
+    _fold_conditions(tree)
+    _flatten_guards(tree)
+    return tree

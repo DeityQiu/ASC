@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from dadguard.core.analysis.analysis import Analysis, MethodAnalysis
     from dadguard.core.dex import EncodedField
 
+import os
 import struct
 import sys
 from collections import defaultdict
@@ -56,7 +57,10 @@ from dadguard.decompiler.signature import (
     parse_field_signature,
     parse_method_signature,
 )
+from dadguard.decompiler import structure
+from dadguard.decompiler.regions import drop_self_protection
 from dadguard.decompiler.writer import Writer, string as java_string
+from dadguard.decompiler.treewriter import TreeWriter
 from dadguard.util import readFile
 
 
@@ -213,6 +217,24 @@ class DvMethod:
             util.create_png(
                 self.cls_name, self.name, graph, '/tmp/dad/pre-structured'
             )
+
+        # The statement tree of structure.py; a method it refuses (an
+        # irreducible loop, try blocks that do not nest) goes through DAD's
+        # structuring below, as does everything with ASC_STRUCTURE=dad.
+        self.tree = None
+        self.tree_refused = None
+        if not doAST and os.environ.get('ASC_STRUCTURE') != 'dad':
+            idoms = graph.immediate_dominators()
+            drop_self_protection(graph, idoms)
+            try:
+                self.tree = structure.build(graph)
+            except structure.Unsupported as error:
+                self.tree_refused = str(error)
+        if self.tree is not None:
+            tree, caught = self.tree
+            self.writer = TreeWriter(graph, self, tree, caught)
+            self.writer.write_method()
+            return
 
         identify_structures(graph, graph.immediate_dominators())
 

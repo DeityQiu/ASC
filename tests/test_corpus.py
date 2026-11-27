@@ -7,6 +7,7 @@ correct output and start failing the suite (as an unexpected success) once the
 bug is fixed, which is the cue to drop the marker.
 """
 from pathlib import Path
+import os
 import re
 import unittest
 
@@ -628,8 +629,120 @@ class ClassMetadataTests(unittest.TestCase):
                 self.assertIsNone(parse_method_signature(malformed))
 
 
+class TreeStructureTests(unittest.TestCase):
+    """P6: the statement tree of dadguard/decompiler/structure.py."""
+
+    def test_every_corpus_method_is_structured_by_the_tree(self):
+        from dadguard.decompiler import decompile as dad
+
+        refused = []
+        original = dad.DvMethod.process
+
+        def process(method, doAST=False):
+            original(method, doAST=doAST)
+            if getattr(method, 'tree_refused', None):
+                refused.append((method.name, method.tree_refused))
+
+        dad.DvMethod.process = process
+        try:
+            saved = dict(_sources)
+            _sources.clear()
+            for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
+                for class_name in ('Basics', 'Flow', 'Control'):
+                    decompile(dex_name, class_name)
+        finally:
+            dad.DvMethod.process = original
+            _sources.clear()
+            _sources.update(saved)
+        self.assertEqual(refused, [])
+
+    def test_no_markers_and_no_failures(self):
+        for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
+            for class_name in ('Basics', 'Flow', 'Control'):
+                with self.subTest(dex=dex_name, cls=class_name):
+                    source = decompile(dex_name, class_name)
+                    for marker in ('ASC: decompile failed', 'ASC: goto',
+                                   'ASC: incomplete', '// monitor-'):
+                        self.assertNotIn(marker, source)
+
+    def test_loops_get_their_condition_back(self):
+        body = squeeze(control('continues'))
+        self.assertIn('while (v0 < p4.length) {', body)
+        self.assertNotIn('while(true)', body)
+        self.assertNotIn('label_', body)
+        self.assertNotIn('continue', body.replace('continues', ''))
+        body = squeeze(basics('loops'))
+        self.assertIn('do { v0 ^= ((long) v2_0); v2_0--; } while(v2_0 > 0);', body)
+
+    def test_code_after_a_loop_is_written_after_it(self):
+        body = squeeze(control('labelledContinue'))
+        self.assertIn('label_1: while (v0 < p6.length) {', body)
+        self.assertIn('v0++; continue label_1; } } return v1; }', body)
+
+    def test_break_out_of_two_loops(self):
+        body = squeeze(control('labelledBreak'))
+        self.assertIn('label_1: {', body)
+        self.assertIn('} else { break label_1; }', body)
+        self.assertTrue(body.endswith('} } return (v1_0 + 1); }'), body)
+
+    def test_break_tree_becomes_a_condition(self):
+        body = squeeze(control('sharedTail'))
+        self.assertIn('if (((!p2) && (p2)) || ((p2) && (p3 == null))) { v1_0 = false; }', body)
+        self.assertNotIn('label_', body)
+        self.assertIsNone(re.search(r'if \([^)]*\) \{\s*\}', basics('cond')))
+
+    def test_else_if_chain(self):
+        body = squeeze(control('switchInIf'))
+        self.assertIn('} else if (v2_2 == 2) {', body)
+        self.assertIn('} else if (v2_2 != 4) {', body)
+
+    def test_try_and_synchronized(self):
+        body = squeeze(control('syncNested'))
+        self.assertIn('synchronized (p2) { this.count = (this.count + 1); int v0_3; synchronized (p3) {', body)
+        body = squeeze(basics('nestedTry'))
+        self.assertIn(
+            'int v1_2; try { int v0_0; try { v0_0 = p1[p2]; } '
+            'catch (ArrayIndexOutOfBoundsException unused1) { v0_0 = -1; } '
+            'v1_2 = (10 / v0_0); } catch (ArithmeticException unused2) { v1_2 = -2; } return v1_2;',
+            body,
+        )
+        body = squeeze(control('tryInLoop'))
+        self.assertIn('catch (NumberFormatException unused1) { break; }', body)
+        body = squeeze(control('retry'))
+        self.assertIn(
+            'while(true) { try { String v0_1 = this.fetch(p1); return v0_1; } '
+            'catch (java.io.IOException unused1) { p1--; if (p1 < 0) { return null; } } }',
+            body,
+        )
+        self.assertIn('catch (java.io.FileNotFoundException | IllegalStateException v4_1)',
+                      basics('tryit'))
+
+    def test_switch_cases_end_in_a_jump(self):
+        body = squeeze(flow('packed'))
+        self.assertIn('case 7: p1 -= 9; break; case 8: break; default:', body)
+        self.assertIn('case 6: v0_3 = (p1 * 7); break label_1;', body)
+
+
 class ControlFlowTests(unittest.TestCase):
-    """2C: blocks rebuilt from the exception table and from jumps."""
+    """
+    2C: blocks rebuilt from the exception table and from jumps, by DAD's
+    structuring. That is what a method the statement tree refuses still
+    goes through, so it is tested with the tree switched off.
+    """
+
+    def setUp(self):
+        self._mode = os.environ.get('ASC_STRUCTURE')
+        os.environ['ASC_STRUCTURE'] = 'dad'
+        self._saved = dict(_sources)
+        _sources.clear()
+
+    def tearDown(self):
+        if self._mode is None:
+            del os.environ['ASC_STRUCTURE']
+        else:
+            os.environ['ASC_STRUCTURE'] = self._mode
+        _sources.clear()
+        _sources.update(self._saved)
 
     def test_p2_9_synchronized_block(self):
         self.assertIn('synchronized (p', basics('syncb'))
