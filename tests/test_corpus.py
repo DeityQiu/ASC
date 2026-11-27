@@ -752,7 +752,30 @@ class ControlFlowTests(unittest.TestCase):
                 with self.subTest(dex=dex_name, cls=class_name):
                     source = decompile(dex_name, class_name)
                     self.assertNotIn('ASC: incomplete', source)
+                    self.assertNotIn('ASC: goto', source)
                     self.assertNotIn('// monitor-', source)
+
+    def test_p6_1_jump_to_written_code_is_marked(self):
+        # with repeating shared branch ends switched off, the second branch
+        # of sharedTail jumps to code written in the first one
+        from dadguard.decompiler.writer import Writer
+
+        original = Writer._is_shared_tail
+        Writer._is_shared_tail = lambda writer, node: False
+        try:
+            _sources.pop(('corpus.dex', 'Control'), None)
+            body = control('sharedTail')
+        finally:
+            Writer._is_shared_tail = original
+            _sources.pop(('corpus.dex', 'Control'), None)
+        target = re.search(r'// (L_[0-9a-f]+):\n\s*v1_0 = false;', body)
+        self.assertIsNotNone(target, body)
+        self.assertIn('// ASC: goto %s (' % target.group(1), body)
+
+    def test_p2_10_catch_clause_shows_its_own_type(self):
+        body = squeeze(flow('fin'))
+        self.assertIn('catch (NumberFormatException unused1)', body)
+        self.assertIn('catch (Throwable v0_1)', body)
 
     def test_p2_23_unplaced_block_is_reported(self):
         # a node the structured walk never reaches is listed, not dropped

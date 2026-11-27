@@ -77,6 +77,10 @@ The other markers that can appear in a method body:
 - `// ASC: incomplete: N block(s) ...` at the end of a method, followed by the
   statements of those blocks: code that is part of the method but could not be
   placed in the rebuilt `if`/loop/`try` structure.
+- `// ASC: goto L_2c (...)` with a matching `// L_2c:` further up or down: control
+  jumps to code that is already written elsewhere and Java has no statement for
+  it. Read the method as if the jump were there; without it the text shows a
+  different program.
 - `// monitor-enter(x)` / `// monitor-exit(x)`: a lock that could not be written
   back as a `synchronized (x) { ... }` block.
 - `label_N:` in front of a statement with `break label_N;` inside it is ordinary

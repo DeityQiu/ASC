@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from struct import unpack
 
 
@@ -40,6 +41,7 @@ from dadguard.decompiler.util import (
 
 
 UNPLACED_MARKER = 'ASC: incomplete'
+JUMP_MARKER = 'ASC: goto'
 
 
 def _region_base(node):
@@ -83,6 +85,7 @@ class Writer:
         # variable first assigned inside but also used outside is moved to.
         self.compounds = []
         self.compound_ids = 0
+        self.node_slots = {}
         self.next_case = None
         self.skip = False
         self.need_break = True
@@ -411,8 +414,14 @@ class Writer:
         if leave is not None and not node.type.is_return:
             self.write('%s%s\n' % (self.space(), leave), data="BREAK")
             return
-        if not node.type.is_return and node in self.visited_nodes:
+        # a return or a throw ends its path wherever it is written, so it
+        # can be written on each path that reaches it
+        terminal = node.type.is_return or (
+            node.type.is_throw and node not in self.graph.catch_edges
+        )
+        if not terminal and node in self.visited_nodes:
             if not self._is_shared_tail(node):
+                self._jump_to_written(node)
                 return
         region = self.try_region[-1]
         if (
@@ -425,6 +434,10 @@ class Writer:
                 self.try_exits[-1].append(node)
             return
         self.visited_nodes.add(node)
+        # where the node starts, should a jump to it need pointing out
+        self.node_slots[node] = (len(self.buffer), len(self.buffer2), self.space())
+        self.buffer.append('')
+        self.buffer2.append(('COMMENT_JUMP_TARGET', ''))
         for var in node.var_to_declare:
             var.visit_decl(self)
             var.declared = True
@@ -524,6 +537,39 @@ class Writer:
         self.buffer[slot[1]] = text
         self.buffer2[slot[2]] = ('DECLARATION', text)
 
+    def _jump_to_written(self, node):
+        """
+        Control goes to a node whose code is already in the output.
+
+        Back to the top of a loop that is a `continue`. Anything else Java
+        has no statement for: the jump and its target are marked with
+        comments, since writing nothing would show a different program.
+        """
+        for depth in range(len(self.loops) - 1, -1, -1):
+            if node is self.loops[depth][0]:
+                if depth < len(self.loops) - 1:
+                    self.write(
+                        '%scontinue %s;\n'
+                        % (self.space(), self._label(self.loops[depth])),
+                        data="CONTINUE",
+                    )
+                elif self._continue_needed():
+                    self.write('%scontinue;\n' % self.space(), data="CONTINUE")
+                return
+        slot = self.node_slots.get(node)
+        if slot is None:
+            return
+        match = re.search(r'BB@0x([0-9a-f]+)', getattr(node, 'name', '') or '')
+        name = 'L_%s' % (match.group(1) if match else node.num)
+        self.write(
+            '%s// %s %s (written elsewhere, Java has no goto)\n'
+            % (self.space(), JUMP_MARKER, name),
+            data="COMMENT_JUMP",
+        )
+        text = '%s// %s:\n' % (slot[2], name)
+        self.buffer[slot[0]] = text
+        self.buffer2[slot[1]] = ('COMMENT_JUMP_TARGET', text)
+
     def _is_shared_tail(self, node):
         """
         Whether an already written node may be written again.
@@ -543,6 +589,7 @@ class Writer:
         suc = sucs[0]
         return (
             self._leave_for(suc, True) is not None
+            or suc in self.try_follow[-1]
             or suc.type.is_return
             # the step of a for loop, shared by its `continue`s
             or suc is self.latch_node[-1]
@@ -644,7 +691,8 @@ class Writer:
             self.write_ext(('POSTTEST_END', ');\n'))
         else:
             self.inc_ind()
-            self.visit_node(loop.latch)
+            if loop.latch not in self.visited_nodes:
+                self.visit_node(loop.latch)
             self.dec_ind()
             self.write('%s}\n' % self.space())
             self.write_ext(('END_LOOP', '%s}\n' % self.space()))
@@ -1311,6 +1359,10 @@ class Writer:
         var.declared = True
         var_type = var.get_type() or 'unknownType'
         types = getattr(self, 'catch_types', None) or []
+        if len(types) == 1 and types[0]:
+            # the type of this clause; the variable may be shared with
+            # another clause and carry that one's type
+            var_type = types[0]
         if len(types) > 1:
             # catch (A | B e)
             self.write(

@@ -251,7 +251,9 @@ def switch_struct(graph, idoms):
                 n = max(ldominates, key=lambda x: x.num)
                 node.follow['switch'] = n
                 for x in unresolved:
-                    x.follow['switch'] = n
+                    # (a switch is not what comes after itself)
+                    if x is not n:
+                        x.follow['switch'] = n
                 unresolved = set()
             else:
                 unresolved.add(node)

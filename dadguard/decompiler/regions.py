@@ -526,6 +526,21 @@ def _find_exits(graph, group):
         group.inline = set(returns)
         if len(returns) == len(exits):
             group.inline.discard(max(returns, key=lambda node: node.num))
+    # Likewise a few harmless statements on the way to another exit
+    # (`v = null;` shared by a branch of the try and its catch block): the
+    # other exit is where the block continues, these are written in place.
+    for node in exits:
+        sucs = graph.sucs(node)
+        if (
+            node.type.is_stmt
+            and not isinstance(node, (TryBlock, LoopBlock))
+            and len(sucs) == 1
+            and sucs[0] in exits
+            and sucs[0] is not node
+            and len(node.get_ins()) <= 6
+            and not _node_may_throw(node)
+        ):
+            group.inline.add(node)
 
 
 def catch_struct(graph, idoms):
