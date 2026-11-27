@@ -255,6 +255,76 @@ _PLATFORM = (
 _NESTED = re.compile(r'\$(?=[A-Za-z_])')
 
 
+_class_exists = None
+
+
+def set_class_lookup(exists) -> None:
+    """
+    Tell type names which classes the program being decompiled defines.
+
+    `exists(descriptor)` says whether a class is defined there. With it,
+    `La/Outer$Inner;` is written `a.Outer.Inner` when `La/Outer;` exists,
+    which is how the class is declared once member classes are written
+    inside their outer class. Without it (None) every `$` stays: a name
+    alone does not say whether it is a member class.
+    """
+    global _class_exists
+    _class_exists = exists
+    _types.clear()
+    _parents.clear()
+
+
+_parents = {}
+
+
+def nested_parent(atype: str):
+    """
+    (descriptor of the outer class, simple name) if atype is a member class
+    of a class that exists, else None. `Outer$Inner$Deep` belongs to
+    `Outer$Inner` if that exists, else to `Outer` under the name
+    `Inner$Deep`.
+    """
+    if _class_exists is None:
+        return None
+    if atype in _parents:
+        return _parents[atype]
+    found = None
+    start = atype.rfind('/') + 1
+    cut = atype.rfind('$')
+    while cut > start:
+        parent = atype[:cut] + ';'
+        if atype[cut + 1 : -1] and _class_exists(parent):
+            found = (parent, atype[cut + 1 : -1])
+            break
+        cut = atype.rfind('$', start, cut)
+    _parents[atype] = found
+    return found
+
+
+def member_name(atype: str) -> str:
+    """
+    The name a member class is declared under. Java does not let a class
+    be called like one it is inside of (`Outer$1$1` would be `_1` in
+    `_1`), so such a name gets underscores appended until it is free.
+    """
+    nested = nested_parent(atype)
+    if nested is None:
+        return java_name(atype[atype.rfind('/') + 1 : -1])
+    name = java_name(nested[1])
+    taken = set()
+    outer = nested[0]
+    while outer is not None:
+        parent = nested_parent(outer)
+        if parent is None:
+            taken.add(java_name(outer[outer.rfind('/') + 1 : -1]))
+            break
+        taken.add(member_name(outer))
+        outer = parent[0]
+    while name in taken:
+        name += '_'
+    return name
+
+
 def get_type(atype: str, size: int = None) -> str:
     """
     Retrieve the java type of a descriptor (e.g : I)
@@ -278,7 +348,12 @@ def _get_type(atype: str, size: int = None) -> str:
                 # java.lang.annotation.Annotation became otation.Annotation.)
                 res = atype[11:-1]
             else:
-                res = _java_class_name(atype[1:-1].replace('/', '.'))
+                nested = nested_parent(atype) if '$' in atype else None
+                if nested is not None:
+                    # a member class by its source name: Outer.Inner
+                    res = '%s.%s' % (get_type(nested[0]), member_name(atype))
+                else:
+                    res = _java_class_name(atype[1:-1].replace('/', '.'))
             if '$' in res and atype.startswith(_PLATFORM):
                 # A nested class of the platform by its source name
                 # (Map.Entry). The binary name only works for classes

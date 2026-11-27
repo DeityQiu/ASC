@@ -65,13 +65,11 @@ class RoundTripTests(unittest.TestCase):
 
     def _check(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # a nested class is decompiled as a class of its own
-            decompiled = []
-            for name in ('Control', 'Control$Level'):
-                path = Path(tmp) / 'src' / 'corpus' / (name + '.java')
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(decompile('corpus.dex', name), encoding='utf-8')
-                decompiled.append(path)
+            # (member classes are written inside it)
+            path = Path(tmp) / 'src' / 'corpus' / 'Control.java'
+            path.parent.mkdir(parents=True)
+            path.write_text(decompile('corpus.dex', 'Control'), encoding='utf-8')
+            decompiled = [path]
             original = CORPUS / 'src' / 'corpus' / 'Control.java'
             expected = self._run(tmp, 'original', [original])
             self.assertTrue(expected.strip())

@@ -79,6 +79,8 @@ def main():
             if args.sample and len(names) > args.sample:
                 names = random.Random(SEED).sample(names, args.sample)
             for name in names:
+                if handler.member_owner(buf, name) is not None:
+                    continue  # written inside its outer class
                 path = Path(tmp) / ('c%06d.java' % total)
                 path.write_text(handler.getclass(buf, name), encoding='utf-8')
                 files[str(path)] = '%s %s' % (dex_name, name)

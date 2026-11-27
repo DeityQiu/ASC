@@ -155,7 +155,7 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 | 3.16 对象创建与构造函数被拆开（新增） ✅ | `new-instance` 之后、构造函数之前把引用复制到别的寄存器，或者原寄存器被复用，输出 `T v = new T; ... v(args);`。现在把复制推迟到构造函数调用之后，原寄存器被复用时由副本接管 |
 | 3.17 注解里的类型和枚举值没有限定名（新增） ✅ | `@Retention(value=RetentionPolicy.CLASS)` 在没有 import 的输出里无法解析，改为全限定名 |
 | 3.19 桥方法与原方法无法同时声明（新增） ✅ | Java 按名字和参数区分方法，虚拟机还看返回类型，所以 `Object clone()` 旁边的 `Foo clone()` 在源码里是重复定义。每组里第一个（真实方法优先于合成方法）保留名字，其余的声明改名为 `clone_bridge` / `name_2`，调用点不变 |
-| 3.20 平台内部类用源码名（新增） ✅ | `java.util.Map$Entry`、`android.view.View$OnClickListener` 写成 `Map.Entry`、`View.OnClickListener`。只对 `java.` / `javax.` / `android.` / `dalvik.` 等平台包这么做：应用自己的内部类目前各自输出成一个顶层类，名字必须保持 `Outer$Inner` |
+| 3.20 平台内部类用源码名（新增） ✅ | `java.util.Map$Entry`、`android.view.View$OnClickListener` 写成 `Map.Entry`、`View.OnClickListener`。平台包按名字判断；应用自己的成员类见 P5 的 5.3a |
 | 3.21 枚举还原（新增） ✅ | `enums.py`：枚举类写成真正的 enum——常量带各自的构造参数（`LOW(1, "l"), HIGH(9, "h");`），去掉编译器加的 name/ordinal 参数和 `super(name, ordinal)`，不再输出 `values()` / `valueOf` / `$VALUES`。哪两个参数是编译器加的从字节码里看它们流向哪里（R8 会重排参数），构造函数被 R8 删掉、常量直接调 `Enum.<init>` 的情形也覆盖。Clash 的 32 个枚举里 29 个还原成功；常量带方法体（是子类）或常量字段被 R8 删掉一部分的保持原样 |
 | 3.22 对象创建和构造函数不在同一个基本块（新增） ✅ | 构造参数里有分支时，`new-instance` 在前一个块、构造调用在后面的块（常常还经过一次寄存器复制），或者每个分支各调一个构造函数。复制改到构造调用之后；仍然合不到一起的，丢掉单独的分配语句，在每个构造调用处写 `new T(...)` |
 | 3.23 在构造函数之外被赋值的 final 字段（新增） ✅ | R8 把字段初始化移出了构造函数，字段在 DEX 里仍标着 final。类内扫描到这种写入时，声明里的 `final` 改成注释 |
@@ -184,7 +184,16 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 
 1. `resources.arsc` 解析：资源 ID 反查，manifest 属性可读。
 2. 更多输入格式：裸 `.dex`、assets 里的 dex、xapk/apks；jar/aar/class 靠后。
-3. 内部类、匿名类、lambda 合并回外层类（依赖 P4）。
+3. 内部类、匿名类、lambda 合并回外层类。
+   - 5.3a ✅ 成员类写进外层类：`getclass Outer` 输出里包含它的全部成员类（递归），按简单名声明，
+     所有引用写成 `Outer.Inner`。判断依据是同一个 DEX 里是否存在外层类（`Outer$Inner$Deep`
+     在 `Outer$Inner` 存在时属于它，否则属于 `Outer`，名字是 `Inner$Deep`）；外层类不存在的
+     `$` 名字保持原样。成员类一律声明为 `static`，对外层对象的引用就是编译器生成的 `this$0`
+     字段和构造参数，不依赖 Java 的隐式外层实例。匿名类 `Outer$1` 目前写成名为 `_1` 的成员类。
+     单独查看成员类时，输出开头有 `// member class of ...`。Clash 的 2,613 个类合并成 1,518 个顶层类。
+   - 5.3b 匿名类在创建处内联成 `new T() { ... }`，合成的 lambda 类还原成 lambda 表达式：未开始。
+   - 已知限制：外层类和成员类不在同一个 DEX 时不会合并，这时引用它的地方仍写 `Outer$Inner`；
+     成员类的访问修饰符取自类定义，`private` / `protected` 的内部类会显示成包可见。
 4. 批量导出：`droidasc export app.apk -o out/`。
 5. 重命名和注释持久化，mapping.txt 导入。
 6. 高层语法还原：enum、record、字符串 switch、try-with-resources、Kotlin metadata。

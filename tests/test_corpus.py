@@ -346,7 +346,7 @@ class FixedBugTests(unittest.TestCase):
     def test_p4_method_annotations_are_emitted_as_java(self):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn(
-            '    @corpus.Basics$Rt(arr={1, -2}, b=-1, c=\'z\', d=-0.5, e=corpus.Basics$Color.BLUE, '
+            '    @corpus.Basics.Rt(arr={1, -2}, b=-1, c=\'z\', d=-0.5, e=corpus.Basics.Color.BLUE, '
             'f=2.5f, k=String.class, l=-7L, s="q\\"\\n", sh=-300, z=true)\n'
             '    public void annotated()', source)
 
@@ -364,7 +364,7 @@ class JavaSyntaxTests(unittest.TestCase):
         # invoke-direct/range runs on a copy of the new-instance register
         body = flow('manyArgs')
         self.assertIn(
-            'corpus.Flow$Wide v7_1 = new corpus.Flow$Wide(p9, (p9 + 1), (p9 + 2), '
+            'corpus.Flow.Wide v7_1 = new corpus.Flow.Wide(p9, (p9 + 1), (p9 + 2), '
             '(p9 + 3), (p9 + 4), (p9 + 5));', body)
         self.assertEqual(body.count('p8.add(v7_1);'), 2)
 
@@ -383,8 +383,10 @@ class JavaSyntaxTests(unittest.TestCase):
             with self.subTest(cls=class_name):
                 code = re.sub(r'/\*.*?\*/', '', source)
                 for leaked in ('synthetic', 'varargs void', 'declared_synchronized',
-                               'bridge', 'constructor', ' enum '):
+                               'bridge', 'constructor'):
                     self.assertNotIn(leaked, code)
+                # `enum` only as the keyword of a declaration
+                self.assertIsNone(re.search(r'\benum (?!\w+ \{)', code))
         source = decompile('corpus.dex', 'Basics')
         self.assertIn('    /* synthetic */ static String lambda$lam$0(', source)
         self.assertIn('    public synchronized void syncm()', source)
@@ -400,24 +402,27 @@ class JavaSyntaxTests(unittest.TestCase):
 
     def test_p3_6_type_declarations(self):
         cases = {
-            'Basics$Color': 'enum Basics$Color {',
-            'Flow$Op': 'enum Flow$Op {',
+            'Basics$Color': 'enum Color {',
+            'Flow$Op': 'enum Op {',
             # the body of an enum constant extends its enum, so it is a class
-            'Flow$Op$1': '/* enum */ final class Flow$Op$1 extends corpus.Flow$Op {',
-            'Basics$Ann': '@interface Basics$Ann {',
-            'Basics$Cb': 'interface Basics$Cb {',
-            'Flow$Def': 'interface Flow$Def {',
+            'Flow$Op$1': '/* enum */ final static class _1 extends corpus.Flow.Op {',
+            'Basics$Ann': '@interface Ann {',
+            'Basics$Cb': 'interface Cb {',
+            'Flow$Def': 'interface Def {',
             'Flow': 'public class Flow {',
         }
         for class_name, header in cases.items():
             with self.subTest(cls=class_name):
-                self.assertEqual(decompile('corpus.dex', class_name).split('\n')[1], header)
+                lines = decompile('corpus.dex', class_name).split('\n')
+                # (a member class shown on its own says where it belongs)
+                lines = [line for line in lines if not line.startswith('// member class of ')]
+                self.assertEqual(lines[1], header)
         # constants open the body, in declaration order rather than the
         # alphabetical order of the DEX field table
         source = decompile('corpus.dex', 'Basics$Color')
-        self.assertIn('enum Basics$Color {\n    RED, GREEN, BLUE;\n', source)
-        self.assertNotIn('Basics$Color RED;', source)
-        self.assertIn('enum Flow$Op {\n    ADD, SUB;\n', decompile('corpus.dex', 'Flow$Op'))
+        self.assertIn('enum Color {\n    RED, GREEN, BLUE;\n', source)
+        self.assertNotIn('Color RED;', source)
+        self.assertIn('enum Op {\n    ADD, SUB;\n', decompile('corpus.dex', 'Flow$Op'))
 
     def test_p3_6_interface_default_methods(self):
         source = decompile('corpus.dex', 'Flow$Def')
@@ -426,7 +431,7 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertIn('    public abstract int abs(int p1);', source)
 
     def test_p3_6_class_literals(self):
-        self.assertIn('Enum.valueOf(corpus.Flow$Op.class, p1)',
+        self.assertIn('Enum.valueOf(corpus.Flow.Op.class, p1)',
                       method(decompile('corpus.dex', 'Flow$Op'), 'valueOf'))
         self.assertIn('String[].class, corpus.Basics.class}', basics('arrays'))
 
@@ -440,7 +445,7 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertEqual(get_type('Ljava/language/X;'), 'java.language.X')
 
     def test_p3_6_super_only_names_the_constructor_call(self):
-        body = method(decompile('corpus.dex', 'Flow$Op'), 'Flow$Op')
+        body = method(decompile('corpus.dex', 'Flow$Op'), 'Op')
         self.assertIn('super(p1, p2);', body)
         self.assertIn('this.sym = p3;', body)
 
@@ -494,7 +499,7 @@ class JavaSyntaxTests(unittest.TestCase):
 
     def test_p3_12_implicit_super_call_leaves_no_stray_indentation(self):
         source = decompile('corpus.dex', 'Basics$Nested')
-        self.assertIn('    Basics$Nested()\n    {\n        this.s = "n";\n', source)
+        self.assertIn('    Nested()\n    {\n        this.s = "n";\n', source)
 
 
 class ConstantTypeTests(unittest.TestCase):
@@ -569,8 +574,9 @@ class ClassMetadataTests(unittest.TestCase):
         source = decompile('corpus.dex', 'Basics')
         self.assertEqual(source.split('\n')[1],
                          'public class Basics<E extends Comparable<E>> implements Runnable {')
-        self.assertEqual(decompile('corpus.dex', 'Basics$1').split('\n')[1],
-                         'class Basics$1 implements java.util.Comparator<String> {')
+        self.assertEqual(decompile('corpus.dex', 'Basics$1').split('\n')[1:3],
+                         ['// member class of corpus.Basics',
+                          'static class _1 implements java.util.Comparator<String> {'])
 
     def test_generic_field_and_method(self):
         source = decompile('corpus.dex', 'Basics')
@@ -583,7 +589,7 @@ class ClassMetadataTests(unittest.TestCase):
         # compiler-added name and ordinal
         # (an enum that is not rebuilt: its constants have bodies)
         source = decompile('corpus.dex', 'Flow$Op')
-        self.assertIn('    private Flow$Op(String p1, int p2, String p3)', source)
+        self.assertIn('    private Op(String p1, int p2, String p3)', source)
 
     def test_throws_clause(self):
         self.assertEqual(basics('tryit').split('\n')[0],
@@ -594,8 +600,8 @@ class ClassMetadataTests(unittest.TestCase):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn('    @Deprecated\n    public transient volatile int flags;', source)
         self.assertTrue(decompile('corpus.dex', 'Basics$Rt').startswith(
-            'package corpus;\n@java.lang.annotation.Retention('
-            'value=java.lang.annotation.RetentionPolicy.RUNTIME)\n@interface Basics$Rt {'))
+            'package corpus;\n// member class of corpus.Basics\n@java.lang.annotation.Retention('
+            'value=java.lang.annotation.RetentionPolicy.RUNTIME)\n@interface Rt {'))
 
     def test_annotation_element_defaults(self):
         source = decompile('corpus.dex', 'Basics$Rt')
@@ -672,6 +678,82 @@ class IdentifierTests(unittest.TestCase):
             self.assertIsNone(re.search(r'\bvoid v\d\w* = ', decompile('corpus.dex', class_name)))
 
 
+class MemberClassTests(unittest.TestCase):
+    """P5: member classes are written inside their outer class."""
+
+    def test_member_classes_are_nested_and_indented(self):
+        source = decompile('corpus.dex', 'Flow')
+        self.assertIn(
+            '\n    static class Wide {\n'
+            '\n'
+            '        Wide(int p1, int p2, int p3, int p4, int p5, int p6)\n'
+            '        {\n'
+            '            return;\n'
+            '        }\n'
+            '    }\n',
+            source,
+        )
+        # one class, closed once at the left margin
+        self.assertEqual(source.count('\n}\n'), 1)
+        self.assertTrue(source.endswith('    }\n}\n'))
+        self.assertEqual(source.count('package corpus;'), 1)
+
+    def test_members_of_members(self):
+        source = decompile('corpus.dex', 'Flow')
+        # Flow$Op$1 is in Flow$Op, which is in Flow
+        self.assertIn('\n    enum Op {\n', source)
+        self.assertIn('\n        /* enum */ final static class _1 extends corpus.Flow.Op {\n', source)
+
+    def test_references_use_the_source_name(self):
+        source = decompile('corpus.dex', 'Flow')
+        self.assertIn('new corpus.Flow.Wide(', source)
+        self.assertNotIn('Flow$', source.replace('Flow$Rec$$', ''))
+        # a class that only looks like a member (no outer class exists)
+        from dadguard.decompiler import util
+
+        util.set_class_lookup(lambda descriptor: descriptor == 'La/Outer;')
+        try:
+            self.assertEqual(util.get_type('La/Outer$Inner;'), 'a.Outer.Inner')
+            self.assertEqual(util.get_type('La/Outer$Inner$Deep;'), 'a.Outer.Inner$Deep')
+            self.assertEqual(util.get_type('La/Other$Inner;'), 'a.Other$Inner')
+            self.assertEqual(util.get_type('La/Outer$1;'), 'a.Outer._1')
+        finally:
+            util.set_class_lookup(None)
+        self.assertEqual(util.get_type('La/Outer$Inner;'), 'a.Outer$Inner')
+
+    def test_member_named_like_its_outer_class(self):
+        from dadguard.decompiler import util
+
+        known = {'La/B;', 'La/B$1;', 'La/B$1$1;'}
+        util.set_class_lookup(known.__contains__)
+        try:
+            self.assertEqual(util.get_type('La/B$1$1;'), 'a.B._1._1_')
+        finally:
+            util.set_class_lookup(None)
+
+    def test_member_class_on_its_own(self):
+        source = decompile('corpus.dex', 'Flow$Wide')
+        self.assertTrue(source.startswith(
+            'package corpus;\n// member class of corpus.Flow\nstatic class Wide {\n'))
+
+    def test_reference_spans_survive_nesting(self):
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+        source, references = AscHandler().getclass_with_metadata(dex, 'Lcorpus/Flow;')
+        self.assertEqual(source, decompile('corpus.dex', 'Flow'))
+        declared = {}
+        for start, end, kind, owner, name, descriptor, declaration in references:
+            text = source[start:end]
+            if kind == 'method' and declaration and not name.startswith('<'):
+                self.assertEqual(text, name)
+            if kind == 'class' and declaration:
+                declared[owner] = text
+        self.assertEqual(declared.get('Lcorpus/Flow;'), 'Flow')
+        self.assertEqual(declared.get('Lcorpus/Flow$Wide;'), 'Wide')
+        self.assertEqual(declared.get('Lcorpus/Flow$Op$1;'), '_1')
+
+
 class EnumTests(unittest.TestCase):
     """P5: enum classes written as enums (dadguard/decompiler/enums.py)."""
 
@@ -679,10 +761,11 @@ class EnumTests(unittest.TestCase):
         self.assertEqual(
             decompile('corpus.dex', 'Basics$Color'),
             'package corpus;\n'
-            'enum Basics$Color {\n'
+            '// member class of corpus.Basics\n'
+            'enum Color {\n'
             '    RED, GREEN, BLUE;\n'
             '\n'
-            '    private Basics$Color()\n    {\n        return;\n    }\n'
+            '    private Color()\n    {\n        return;\n    }\n'
             '\n'
             '    int rgb()\n    {\n        return (this.ordinal() * 3);\n    }\n'
             '}\n',
@@ -692,19 +775,19 @@ class EnumTests(unittest.TestCase):
         source = decompile('corpus.dex', 'Control$Level')
         self.assertIn('    LOW(1, "l"), MID(5, "m"), HIGH(9, "h");\n', source)
         # name and ordinal are the compiler's: not parameters, not passed on
-        self.assertIn('    private Control$Level(int p3, String p4)\n', source)
+        self.assertIn('    private Level(int p3, String p4)\n', source)
         self.assertNotIn('super(', source)
         self.assertIn('this.weight = p3;', source)
         # nor are these written: the enum declaration provides them
-        for generated in ('$VALUES', ' values()', ' valueOf(', '$values', 'new corpus.Control$Level('):
+        for generated in ('$VALUES', ' values()', ' valueOf(', '$values', 'new corpus.Control.Level('):
             self.assertNotIn(generated, source)
         # what the source put in a static block stays there
         self.assertIn('        TOTAL = v2_2;\n    }\n', source)
 
     def test_enum_with_constant_bodies_is_left_alone(self):
         source = decompile('corpus.dex', 'Flow$Op')
-        self.assertIn('ADD = new corpus.Flow$Op$1("ADD", 0, "+", null);', source)
-        self.assertIn('private Flow$Op(String p1, int p2, String p3)', source)
+        self.assertIn('ADD = new corpus.Flow.Op._1("ADD", 0, "+", null);', source)
+        self.assertIn('private Op(String p1, int p2, String p3)', source)
         self.assertIn('super(p1, p2);', source)
 
 

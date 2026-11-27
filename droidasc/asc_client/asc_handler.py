@@ -68,18 +68,117 @@ class AscHandler:
         # opcode) mean the source below may be wrong; say so at the top.
         return "".join(f"// ASC: warning: {warning}\n" for warning in warnings)
 
+    # the sorted class names of the DEX looked at last: finding the member
+    # classes of one class after another must not list the DEX each time
+    _names_of = (None, [], frozenset())
+
+    @classmethod
+    def _classes_with_prefix(cls, dex_buf, prefix : str) -> list:
+        import bisect
+        from droidasc.asc_client.apk.dex_reader import list_dex_classes
+
+        key = (id(dex_buf), len(dex_buf))
+        if cls._names_of[0] != key:
+            names = sorted(list_dex_classes(dex_buf))
+            cls._names_of = (key, names, frozenset(names))
+        names = cls._names_of[1]
+        start = bisect.bisect_left(names, prefix)
+        end = start
+        while end < len(names) and names[end].startswith(prefix):
+            end += 1
+        return names[start:end]
+
+    def member_owner(self, dex_buf : bytes, dalvik_class : str):
+        """The class this one is written inside of, or None."""
+        start = dalvik_class.rfind("/") + 1
+        cut = dalvik_class.rfind("$")
+        if cut > start:
+            self._classes_with_prefix(dex_buf, "")
+        names = self._names_of[2]
+        while cut > start:
+            parent = dalvik_class[:cut] + ";"
+            if dalvik_class[cut + 1 : -1] and parent in names:
+                return parent
+            cut = dalvik_class.rfind("$", start, cut)
+        return None
+
+    def _class_tree(self, dex_buf : bytes, dalvik_class : str):
+        """
+        Token stream of the class with its member classes written inside
+        it, and the warnings of all the rebuilds. A class is a member of
+        `Outer` if it is called `Outer$Something` and no class between the
+        two exists in this DEX (`Outer$Something$Else` belongs to
+        `Outer$Something` when that exists).
+        """
+        from droidasc.asc_client.apk.dex_reader import _dex_defines_class, list_dex_classes
+        from droidasc.asc_core.utils import decompiler
+        from dadguard.decompiler import util
+
+        view = memoryview(dex_buf)
+        known = {}
+
+        def exists(descriptor):
+            if descriptor not in known:
+                try:
+                    known[descriptor] = _dex_defines_class(
+                        dex_buf, descriptor.encode("utf-8")
+                    )
+                except Exception:
+                    known[descriptor] = False
+            return known[descriptor]
+
+        warnings = []
+
+        def rebuild(descriptor):
+            manager = _DexManager(view, debug=self.debug)
+            rebuilt = manager.extract_and_rebuild(descriptor)
+            warnings.extend(manager.warnings)
+            return rebuilt
+
+        def members_of(descriptor):
+            prefix = descriptor[:-1] + "$"
+            found = []
+            for name in self._classes_with_prefix(dex_buf, prefix):
+                parent = util.nested_parent(name)
+                if parent is not None and parent[0] == descriptor:
+                    found.append(name)
+            return found
+
+        util.set_class_lookup(exists)
+        try:
+            tree = decompiler.decompile_class_tree(rebuild, dalvik_class, members_of)
+            outer = util.nested_parent(dalvik_class)
+            if tree is not None and outer is not None:
+                # shown on its own, out of the class it is declared in
+                note = ("COMMENT", [("COMMENT", "// member class of %s\n" % util.get_type(outer[0]))])
+                position = 1 if tree and tree[0][0] == "PACKAGE" else 0
+                tree = tree[:position] + [note] + tree[position:]
+        finally:
+            util.set_class_lookup(None)
+        return tree, warnings
+
     def getclass(self, dex_buf : bytes, dalvik_class : str) -> str:
         _lazy_import()
-        manager = _DexManager(memoryview(dex_buf), debug=self.debug)
-        new_dex_bytes = manager.extract_and_rebuild(dalvik_class)
-        source = _decompile_dex_bytes(new_dex_bytes, dalvik_class)
-        return self._warning_header(manager.warnings) + source
+        from droidasc.asc_core.utils import decompiler
+
+        tree, warnings = self._class_tree(dex_buf, dalvik_class)
+        if tree is None:
+            return f"Error: Class {dalvik_class} not found in the reconstructed DEX."
+        return self._warning_header(warnings) + decompiler.source_of(tree)
 
     def getclass_with_metadata(self, dex_buf : bytes, dalvik_class : str):
         _lazy_import()
-        manager = _DexManager(memoryview(dex_buf), debug=self.debug)
-        new_dex_bytes = manager.extract_and_rebuild(dalvik_class)
-        source, references = _decompile_dex_bytes_with_metadata(new_dex_bytes, dalvik_class)
+        from droidasc.asc_core.utils import decompiler
+
+        tree, warnings = self._class_tree(dex_buf, dalvik_class)
+        if tree is None:
+            return f"Error: Class {dalvik_class} not found in the reconstructed DEX.", []
+        source, references = decompiler._source_with_member_references(tree)
+
+        class manager:  # (the header code below reads manager.warnings)
+            pass
+
+        manager.warnings = warnings
         header = self._warning_header(manager.warnings)
         if header:
             shift = len(header)

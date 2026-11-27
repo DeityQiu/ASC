@@ -719,12 +719,34 @@ class DvClass:
             list_proto.append(('ANNOTATION', '%s\n' % annotation))
         if notes:
             list_proto.append(('COMMENT', '/* %s */ ' % ' '.join(notes)))
+        if (
+            util.nested_parent(self.thisclass) is not None
+            and keyword == 'class'
+            and 'static' not in modifiers
+        ):
+            # Always static: the reference to the outer object is the
+            # explicit this$0 field and constructor parameter the compiler
+            # made of it, not Java's implicit one.
+            modifiers = modifiers + ['static']
         list_proto.append(
             ('PROTOTYPE_ACCESS', ' '.join(modifiers + [keyword]) + ' ')
         )
-        list_proto.append(
-            ('NAME_PROTOTYPE', '%s' % util.java_name(self.name), self.package)
-        )
+        nested = util.nested_parent(self.thisclass)
+        if nested is not None:
+            # written inside its outer class under its simple name; the
+            # token keeps the descriptor for navigation
+            list_proto.append(
+                (
+                    'NAME_PROTOTYPE',
+                    util.member_name(self.thisclass),
+                    self.package,
+                    self.thisclass,
+                )
+            )
+        else:
+            list_proto.append(
+                ('NAME_PROTOTYPE', '%s' % util.java_name(self.name), self.package)
+            )
         if type_parameters:
             list_proto.append(('TYPE_PARAMETERS', type_parameters))
         if superclass is not None:

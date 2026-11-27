@@ -93,6 +93,14 @@ that overlap without nesting). They go through the older structuring, which may
 leave the markers below. `ASC_STRUCTURE=dad` forces the older structuring for
 everything.
 
+`getclass` shows a class with its member classes inside it, as in source:
+`Outer$Inner` is declared `static class Inner` in the body of `Outer` and
+referred to as `Outer.Inner`. Member classes are always written `static`; the
+link to the outer object is the `this$0` field and constructor parameter the
+compiler made of it. An anonymous class `Outer$1` appears as a member class
+named `_1`. Asking for a member class by itself (`getclass app.apk
+'a.Outer$Inner'`) still works and says which class it belongs to.
+
 DEX allows names Java does not: members called `switch` or `do`, names with a
 `-` in them. They are written as valid identifiers (`switch_`,
 `trySend_JP2dKIU`) with the original name in a comment at the declaration;

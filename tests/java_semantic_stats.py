@@ -84,6 +84,8 @@ def main():
         handler = AscHandler()
         files = []
         for name in list_dex_classes(buf):
+            if handler.member_owner(buf, name) is not None:
+                continue  # written inside its outer class
             path = work / 'src' / (name[1:-1] + '.java')
             path.parent.mkdir(parents=True, exist_ok=True)
             try:

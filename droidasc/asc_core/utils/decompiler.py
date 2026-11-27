@@ -23,7 +23,8 @@ import functools
 # --- dadguard String Operations & Type Parsing Optimizations ---
 # Dalvik bytecode formatting and access flag resolution generates a massive amount
 # of redundant string objects. We wrap them all in LRU caches.
-dadguard_util.get_type = functools.lru_cache(maxsize=4096)(dadguard_util.get_type)
+# (get_type keeps its own cache, which is reset when the set of known
+# classes changes; an lru_cache here would hand out stale names)
 dadguard_util.get_type_size = functools.lru_cache(maxsize=4096)(dadguard_util.get_type_size)
 dadguard_util.get_access_class = functools.lru_cache(maxsize=256)(dadguard_util.get_access_class)
 dadguard_util.get_access_method = functools.lru_cache(maxsize=256)(dadguard_util.get_access_method)
@@ -487,7 +488,9 @@ def _source_with_member_references(source_ext):
             ):
                 raw_name = token[2] if len(token) >= 3 else value
                 declaration = kind == "NAME_PROTOTYPE"
-                if declaration and len(token) >= 3 and token[2]:
+                if declaration and len(token) >= 4:
+                    raw_name = token[3]  # a member class: its descriptor
+                elif declaration and len(token) >= 3 and token[2]:
                     raw_name = f"{token[2]}.{value}"
                 class_name = _dalvik_reference_class(raw_name)
                 if class_name is not None:
@@ -521,6 +524,78 @@ def _source_with_member_references(source_ext):
 
     append_tokens(source_ext)
     return "".join(parts), references
+
+
+def _indented(tokens, indent, state):
+    """
+    tokens with every line moved right by indent. Token values are left as
+    they are where possible (the spans of references are offsets into
+    them): the indentation goes in as tokens of its own, and into a value
+    only after a line break inside it.
+    """
+    result = []
+    for token in tokens:
+        if len(token) < 2:
+            result.append(token)
+            continue
+        value = token[1]
+        if isinstance(value, list):
+            result.append((token[0], _indented(value, indent, state)) + tuple(token[2:]))
+            continue
+        value = str(value)
+        if not value:
+            result.append(token)
+            continue
+        if state[0] and value[0] != "\n":
+            result.append(("NESTED_INDENT", indent))
+        if "\n" in value[:-1]:
+            lines = value.split("\n")
+            value = lines[0] + "".join(
+                "\n" + (indent + line if line else line) for line in lines[1:]
+            )
+            if value.endswith("\n" + indent):
+                value = value[: -len(indent)]
+        state[0] = value.endswith("\n")
+        result.append((token[0], value) + tuple(token[2:]))
+    return result
+
+
+def _nest(outer_ext, member_exts):
+    """The token stream of a class with its member classes written inside."""
+    if not member_exts:
+        return outer_ext
+    body, end = outer_ext[:-1], outer_ext[-1:]
+    for member in member_exts:
+        member = [section for section in member if section[0] != "PACKAGE"]
+        body.append(("NESTED_CLASS", [("NEWLINE", "\n")] + _indented(member, "    ", [True])))
+    return body + end
+
+
+def decompile_class_tree(rebuild, dalvik_class_fmt: str, members_of):
+    """
+    The token stream of a class with its member classes, recursively.
+
+    rebuild(descriptor) gives the single-class DEX bytes of a class;
+    members_of(descriptor) the descriptors of its direct member classes.
+    """
+    c = _decompile_class(rebuild(dalvik_class_fmt), dalvik_class_fmt)
+    if c is None:
+        return None
+    members = []
+    for member in members_of(dalvik_class_fmt):
+        try:
+            tree = decompile_class_tree(rebuild, member, members_of)
+        except Exception as error:
+            tree = [("COMMENT", [("COMMENT", "// ASC: member class %s failed: %s\n" % (member, error))])]
+        if tree is not None:
+            members.append(tree)
+    return _nest(c.get_source_ext(), members)
+
+
+def source_of(source_ext) -> str:
+    parts = []
+    decompile._flatten_tokens(source_ext, parts)
+    return "".join(parts)
 
 
 def decompile_dex_bytes(dex_bytes: bytearray, dalvik_class_fmt: str):
