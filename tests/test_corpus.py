@@ -656,6 +656,17 @@ class IdentifierTests(unittest.TestCase):
         self.assertIn('class Flow_IA', source)
         self.assertNotIn('Flow-IA', source)
 
+    def test_new_stays_with_its_constructor(self):
+        # arguments computed with branches between new-instance and <init>
+        body = control('lateConstructor')
+        self.assertIn('StringBuilder v2_1 = new StringBuilder(v0_1);', body)
+        self.assertIn('java.io.File v0_3 = new java.io.File(p3, v4_1);', body)
+        for class_name in ('Basics', 'Flow', 'Control'):
+            source = decompile('corpus.dex', class_name)
+            # `new T;` without arguments, or a variable called like a method
+            self.assertIsNone(re.search(r'= new [\w.$]+;', source))
+            self.assertIsNone(re.search(r'^\s*v\d\w*\(', source, re.M))
+
     def test_void_call_is_not_assigned(self):
         for class_name in ('Basics', 'Flow', 'Control'):
             self.assertIsNone(re.search(r'\bvoid v\d\w* = ', decompile('corpus.dex', class_name)))

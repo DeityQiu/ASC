@@ -18,7 +18,10 @@
 from collections import defaultdict
 
 
-from dadguard.decompiler.instruction import MoveExceptionExpression
+from dadguard.decompiler.instruction import (
+    MoveExceptionExpression,
+    MoveExpression,
+)
 from dadguard.decompiler.node import Node
 from dadguard.decompiler.opcode_ins import INSTRUCTION_SET
 from dadguard.decompiler.util import get_type
@@ -363,6 +366,10 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
         if call.name == '<init>':
             base = call.base
             root = aliases.get(base)
+            if root is None and base not in uninit:
+                root = _copied_from_earlier_block(lins, base)
+                if root is not None:
+                    uninit.add(root)
             if root is not None and root in vmap:
                 call.replace_var(base, vmap[root])
                 if ir.get_lhs() == base:
@@ -383,6 +390,40 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
         _reroot(lins, vmap, uninit, aliases, deferred, written)
         uninit.discard(written)
         aliases.pop(written, None)
+
+
+def _copied_from_earlier_block(lins, base):
+    """
+    The constructor (the last of lins) runs on a register that got the
+    reference by a copy earlier in this block, while the new-instance is in
+    a block before it (the arguments were computed with branches in
+    between). The register copied from is the one the object lives in: the
+    copy is taken out, to be written after the call, and that register
+    returned. None if this is not what the block does.
+    """
+    for position in range(len(lins) - 2, -1, -1):
+        ir = lins[position]
+        try:
+            written = ir.get_lhs()
+        except Exception:
+            return None
+        if written != base:
+            continue
+        if type(ir) is not MoveExpression or not isinstance(ir.rhs, int):
+            return None
+        source = ir.rhs
+        for later in lins[position + 1 : -1]:
+            try:
+                if later.get_lhs() == source:
+                    return None
+            except Exception:
+                return None
+        call = lins.pop()
+        del lins[position]
+        lins.append(call)
+        lins.append(ir)
+        return source
+    return None
 
 
 def _reroot(lins, vmap, uninit, aliases, deferred, register):
@@ -459,7 +500,7 @@ def build_node_from_block(block, vmap, gen_ret, exception_type=None):
             lins.append(_ins(ins, vmap, exception_type))
         else:
             lins.append(_ins(ins, vmap))
-        if uninit or opcode == 0x22:
+        if uninit or opcode in (0x22, 0x70, 0x76):
             _track_uninitialized(
                 opcode, lins, vmap, uninit, aliases, deferred
             )

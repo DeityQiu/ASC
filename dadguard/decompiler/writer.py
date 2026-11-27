@@ -206,6 +206,8 @@ class Writer:
                     values = self.method.enum_values = {}
                 values[name] = text
             return
+        if getattr(ins, 'silent', False):
+            return  # an allocation written with its constructor call
         ins.visit(self)
 
     def write_method(self):
@@ -1128,7 +1130,11 @@ class Writer:
                     and base.type[1:-1].replace('/', '.') != invokeInstr.cls
                 ):
                     base.super = True
-        base.visit(self)
+        late_new = getattr(invokeInstr, 'late_new', None)
+        if late_new is not None and name == '<init>' and type(base) is Variable:
+            late_new.visit(self)  # `new T`, see _join_late_constructors
+        else:
+            base.visit(self)
         if isinstance(base, ThisParam):
             # `super` only names the constructor call; later uses of the same
             # parameter (this.field = ...) must print as `this` again

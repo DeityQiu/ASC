@@ -1177,6 +1177,30 @@ class BinaryExpression(IRForm):
         self.var_map.update([(arg1.v, arg1), (arg2.v, arg2)])
         self.type = _type
 
+    def get_type(self):
+        # and-int, or-int and xor-int on booleans are boolean operations:
+        # `a ^ b`, `changed |= update()`, `flag ^ true`. Typed int they give
+        # `int v = (a ^ b)` and `(a ^ b) == 0`, neither of which compiles.
+        if self.type == 'I' and self.op in ('&', '|', '^'):
+            first = self._operand_type(self.arg1)
+            second = self._operand_type(self.arg2)
+            if 'Z' in (first, second) and first in ('Z', 'bit') and second in (
+                'Z',
+                'bit',
+            ):
+                return 'Z'
+        return self.type
+
+    def _operand_type(self, key):
+        operand = self.var_map.get(key)
+        if type(operand) is Constant:
+            # 0 and 1 are also false and true
+            return 'bit' if operand.cst2 in (0, 1) else operand.type
+        try:
+            return operand.get_type()
+        except Exception:
+            return None
+
     def has_side_effect(self):
         v_m = self.var_map
         return (

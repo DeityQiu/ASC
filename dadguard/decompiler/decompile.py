@@ -49,7 +49,13 @@ from dadguard.decompiler.dataflow import (
     split_variables,
 )
 from dadguard.decompiler.graph import construct, simplify, split_if_nodes
-from dadguard.decompiler.instruction import Param, ThisParam
+from dadguard.decompiler.instruction import (
+    AssignExpression,
+    InvokeInstruction,
+    NewInstance,
+    Param,
+    ThisParam,
+)
 from dadguard.decompiler.consttype import type_constants
 from dadguard.decompiler.node import reset_node_ids
 from dadguard.decompiler.signature import (
@@ -200,6 +206,7 @@ class DvMethod:
                 self.var_to_name[var] = var.upper()
 
         place_declarations(graph, self.var_to_name, def_uses, use_defs)
+        _join_late_constructors(graph, def_uses)
         enum = getattr(self, 'enum_info', None)
         if enum and self.name == '<clinit>':
             self.enum_plan = enums.plan(graph, self.cls_name, *enum)
@@ -330,6 +337,44 @@ def _flatten_tokens(tokens, parts: list) -> None:
             _flatten_tokens(value, parts)
         else:
             parts.append(str(value))
+
+
+def _join_late_constructors(graph, def_uses) -> None:
+    """
+    `v = new T; if (c) { v.<init>(a) } else { v.<init>(b) }`
+
+    An object created in one block and constructed in others (the
+    arguments were computed with branches in between, or each branch calls
+    a different constructor) cannot be propagated into a single call.
+    Java has no statement for the bare allocation, so it is dropped and
+    each constructor call is written as `new T(...)`.
+    """
+    for (var, loc), uses in list(def_uses.items()):
+        if loc < 0:
+            continue
+        created = graph.get_ins_from_loc(loc)
+        if not isinstance(created, AssignExpression) or not isinstance(
+            created.rhs, NewInstance
+        ):
+            continue
+        calls = []
+        for use in uses:
+            ins = graph.get_ins_from_loc(use)
+            call = getattr(ins, 'rhs', None)
+            if (
+                not isinstance(ins, AssignExpression)
+                or not isinstance(call, InvokeInstruction)
+                or call.name != '<init>'
+                or call.base != var
+                or var in call.args
+            ):
+                calls = None
+                break
+            calls.append(call)
+        if calls:
+            created.silent = True
+            for call in calls:
+                call.late_new = created.rhs
 
 
 FAILED_METHOD_MARKER = '// ASC: decompile failed'
@@ -738,6 +783,10 @@ class DvClass:
             access = util.get_access_field(field.get_access_flags())
             # not Java modifiers: keep them visible as a comment
             notes = [name for name in access if name in ('synthetic', 'enum')]
+            if 'final' in access and field.get_name() in self._reassigned():
+                # final to the VM, but R8 moved its initialisation out of
+                # the constructor, where Java does not allow it
+                notes.append('final')
             access = [name for name in access if name not in notes]
             descriptor = field.get_descriptor()
             raw_signature = self.field_signatures.get(field.get_field_idx())
@@ -781,6 +830,40 @@ class DvClass:
                 source.append(("METHOD", method.get_source_ext()))
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source
+
+    def _reassigned(self) -> set:
+        """
+        Names of this class's fields that are written where Java only lets a
+        non-final field be written: outside the initialisers, or in a
+        constructor through a register other than `this`.
+        """
+        names = getattr(self, '_reassigned_fields', None)
+        if names is not None:
+            return names
+        names = self._reassigned_fields = set()
+        try:
+            for method in self.methods:
+                encoded = method.method if isinstance(method, DvMethod) else method
+                code = encoded.get_code()
+                if code is None:
+                    continue
+                name = encoded.get_name()
+                this = code.get_registers_size() - code.get_ins_size()
+                for ins in encoded.get_instructions():
+                    opcode = ins.get_op_value()
+                    if 0x59 <= opcode <= 0x5F:  # iput*
+                        allowed = name == '<init>' and ins.B == this
+                        cls, _type, field = ins.cm.get_field(ins.CCCC)
+                    elif 0x67 <= opcode <= 0x6D:  # sput*
+                        allowed = name == '<clinit>'
+                        cls, _type, field = ins.cm.get_field(ins.BBBB)
+                    else:
+                        continue
+                    if not allowed and cls == self.thisclass:
+                        names.add(field)
+        except Exception:
+            pass
+        return names
 
     def _enum_generated(self, method) -> bool:
         """values(), valueOf(String), $values() and an emptied initialiser."""

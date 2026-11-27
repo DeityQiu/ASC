@@ -48,6 +48,7 @@ public class RoundTrip {
         try { c.store(new java.io.DataOutputStream(bytes), true, 10); } catch (NullPointerException e) { o.append("npe"); }
         o.append(Arrays.toString(bytes.toByteArray()));
         o.append(' ').append(c.levels("LOW")).append(c.levels("HIGH"));
+        o.append(' ').append(c.lateConstructor(" x ", 3)).append(c.lateConstructor("", 0));
         System.out.println(o);
     }
 }

@@ -244,5 +244,10 @@ public class Control {
         for (int i = 0; i < 4; i++) { sb.append(level.tag).append(level.weight); level = level.next(); }
         return sb.append(Level.TOTAL).append(level.name()).append(level.ordinal()).toString();
     }
+    public String lateConstructor(String s, int n) {
+        StringBuilder sb = new StringBuilder(n > 2 ? s.trim() : s + n);
+        java.io.File f = new java.io.File(s.isEmpty() ? "empty" : s, n > 0 ? "pos" : "neg");
+        return sb.append(f.getName()).append(f.getParent()).toString();
+    }
     String fetch(int n) throws IOException { if (n > 3) throw new IOException("x"); return "ok"; }
 }
