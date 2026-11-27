@@ -12,6 +12,12 @@ public class Basics<E extends Comparable<E>> implements Runnable {
     public static final boolean CB = true;
     public static final char CC = 'x';
     public static final byte CBY = -3;
+    public static final int CNEG = -100000;
+    public static final short CSH = -2;
+    public static final long CLNEG = -5L;
+    public static final float CFNAN = Float.NaN;
+    public static final double CDBIG = 1e100;
+    public static final double CDINF = Double.NEGATIVE_INFINITY;
     static final int[] ARR = {1, 2, 3, 400000};
     static final String[] SARR = {"a", "b"};
     private List<Map<String, E>> generic;
@@ -23,7 +29,18 @@ public class Basics<E extends Comparable<E>> implements Runnable {
     class Inner { int v; int outerFlags() { return flags + v; } }
     static class Nested { String s = "n"; }
 
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    @interface Rt {
+        String s() default "d"; long l() default 1L; char c() default 'c'; float f() default 1f;
+        double d() default 0d; Class<?> k() default Object.class; Color e() default Color.RED;
+        int[] arr() default {}; byte b() default 0; short sh() default 0; boolean z() default false;
+    }
+
     public void run() { }
+
+    @Rt(s = "q\"\n", l = -7L, c = 'z', f = 2.5f, d = -0.5, k = String.class, e = Color.BLUE,
+        arr = {1, -2}, b = -1, sh = -300, z = true)
+    public void annotated() { }
 
     @Ann(value = "x", nums = {1, 2})
     public int sw(int a) {
@@ -109,6 +126,11 @@ public class Basics<E extends Comparable<E>> implements Runnable {
         long[] ls = {1L, 2L, 3L, 4L, 5L, 6L};
         m[0][1] = bs.length + cs[2];
         return new Object[]{m, bs, ss, ls, int.class, String[].class, Basics.class};
+    }
+    public int shifts(int a, int b, long c) {
+        a >>>= b;
+        c >>>= a;
+        return (a >>> 3) + (b >>> a) + (int) (c >>> b) + (a >> 2) + (int) (c >> 5);
     }
     public String concat(int a, String b, long c) { return "a=" + a + ",b=" + b + ",c=" + c; }
     public static <X> X gen(List<? extends X> l, X d) { for (X x : l) if (x != null) return x; return d; }

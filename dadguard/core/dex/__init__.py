@@ -1784,11 +1784,9 @@ class EncodedValue:
         self.raw_value = None
         self.value = ""
 
-        #  TODO: parse floats/doubles correctly
         if VALUE_SHORT <= self.value_type < VALUE_STRING:
-            self.value, self.raw_value = self._getintvalue(
-                buff.read(self.value_arg + 1)
-            )
+            self.raw_value = buff.read(self.value_arg + 1)
+            self.value = self._decode_number(self.value_type, self.raw_value)
         elif self.value_type == VALUE_STRING:
             id, self.raw_value = self._getintvalue(
                 buff.read(self.value_arg + 1)
@@ -1844,6 +1842,23 @@ class EncodedValue:
 
     def get_value_arg(self):
         return self.value_arg
+
+    @staticmethod
+    def _decode_number(value_type, buf):
+        """
+        Decode a variable-length numeric `encoded_value`.
+
+        The format drops redundant bytes, and which ones depends on the type:
+        short/int/long are sign-extended, float/double are zero-extended *to
+        the right* (the stored bytes are the high-order ones), and the rest
+        (char, method type and method handle indexes) are zero-extended.
+        """
+        if value_type == VALUE_FLOAT:
+            return unpack('<f', bytes(buf).rjust(4, b'\x00'))[0]
+        if value_type == VALUE_DOUBLE:
+            return unpack('<d', bytes(buf).rjust(8, b'\x00'))[0]
+        signed = value_type in (VALUE_SHORT, VALUE_INT, VALUE_LONG)
+        return int.from_bytes(bytes(buf), 'little', signed=signed)
 
     def _getintvalue(self, buf):
         ret = 0

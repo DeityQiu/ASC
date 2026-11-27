@@ -106,69 +106,46 @@ class DexHollower:
             p += read_uleb128_len(data, p)
             p += read_uleb128_len(data, p)
 
-        # Direct Methods
-        last_idx = 0
-        for _ in range(d_m_cnt):
-            diff, c = read_uleb128_fast(data, p)
-            last_idx += diff
-            p += c
-            p += read_uleb128_len(data, p) # skip acc
-            
-            # code_off
-            val, c = read_uleb128_fast(data, p)
-            p += c
-            
-            if val > 0:
-                # Let's align code_off to 4 bytes because Dalvik requires code_item to be 4-byte aligned
-                # 20260429 LLM add it, I am not familiar with alignment details...
-                # 20260607 leave the code here, document requires 4 bytes alignment
-                # https://source.android.com/docs/core/runtime/dex-format?hl=zh-cn#type-id-item
-                aligned_val = (val + 3) & ~3
-                code_item_head = data[aligned_val : aligned_val + 16]
-                # 20260827 bugfix for misuse of 2 bytes unpacker, debug_info_off should be 4 bytes..
-                debug_val = _STRUCT_I.unpack_from(code_item_head, 8)[0] # int.from_bytes(code_item_head[8:12], 'little')
-                tries_size = _STRUCT_H.unpack_from(code_item_head, 6)[0] # int.from_bytes(code_item_head[6:8], 'little')
-                try_item_bytes = None
-                encoded_catch_handler_list = None
-                if tries_size != 0: # try catch bugfix 20260730
-                    insns_size = _STRUCT_H.unpack_from(code_item_head, 12)[0] # int.from_bytes(code_item_head[12:16], 'little')
-                    insns_end = aligned_val + 16 + insns_size * 2
-                    try_off = (insns_end + 3) & ~3 # 4 bytes aligned
-                    try_off_end = try_off + tries_size * 8
-                    try_item_bytes = data[try_off : try_off_end]
-                    encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end)
-                self.code_item_hlws[last_idx] = (code_item_head, try_item_bytes, tries_size)
-                self.code_item_metadata_hlws[last_idx] = (debug_val, encoded_catch_handler_list)                
+        # Direct methods, then virtual methods; method_idx_diff restarts per list
+        for count in (d_m_cnt, v_m_cnt):
+            last_idx = 0
+            for _ in range(count):
+                diff, c = read_uleb128_fast(data, p)
+                last_idx += diff
+                p += c
+                p += read_uleb128_len(data, p) # skip acc
 
-        # Virtual Methods
-        last_idx = 0
-        for _ in range(v_m_cnt):
-            diff, c = read_uleb128_fast(data, p)
-            last_idx += diff
-            p += c
-            p += read_uleb128_len(data, p) # skip acc
-            
-            # code_off
-            val, c = read_uleb128_fast(data, p)
-            p += c
-            
-            if val > 0:
-                aligned_val = (val + 3) & ~3
-                code_item_head = data[aligned_val : aligned_val + 16]
-                debug_val = _STRUCT_I.unpack_from(code_item_head, 8)[0]
-                tries_size = _STRUCT_H.unpack_from(code_item_head, 6)[0]
-                try_item_bytes = None
-                encoded_catch_handler_list = None
-                if tries_size != 0:
-                    insns_size = _STRUCT_H.unpack_from(code_item_head, 12)[0]
-                    insns_end = aligned_val + 16 + insns_size * 2
-                    try_off = (insns_end + 3) & ~3 # 4 bytes aligned
-                    try_off_end = try_off + tries_size * 8
-                    try_item_bytes = data[try_off : try_off_end]
-                    encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end)
-                self.code_item_hlws[last_idx] = (code_item_head, try_item_bytes, tries_size)
-                self.code_item_metadata_hlws[last_idx] = (debug_val, encoded_catch_handler_list)                
+                # code_off
+                val, c = read_uleb128_fast(data, p)
+                p += c
+
+                if val > 0:
+                    self._hollow_code_item(data, val, last_idx)
         # self.clz_data_item_bytes = data[off : p]
+
+    def _hollow_code_item(self, data, code_off : int, method_idx : int):
+        # Let's align code_off to 4 bytes because Dalvik requires code_item to be 4-byte aligned
+        # 20260429 LLM add it, I am not familiar with alignment details...
+        # 20260607 leave the code here, document requires 4 bytes alignment
+        # https://source.android.com/docs/core/runtime/dex-format?hl=zh-cn#type-id-item
+        aligned_val = (code_off + 3) & ~3
+        code_item_head = data[aligned_val : aligned_val + 16]
+        # 20260827 bugfix for misuse of 2 bytes unpacker, debug_info_off should be 4 bytes..
+        debug_val = _STRUCT_I.unpack_from(code_item_head, 8)[0]
+        tries_size = _STRUCT_H.unpack_from(code_item_head, 6)[0]
+        try_item_bytes = None
+        encoded_catch_handler_list = None
+        if tries_size != 0: # try catch bugfix 20260730
+            # insns_size is a uint. Reading it as a ushort put the try table of
+            # any method longer than 65535 code units at the wrong offset.
+            insns_size = _STRUCT_I.unpack_from(code_item_head, 12)[0]
+            insns_end = aligned_val + 16 + insns_size * 2
+            try_off = (insns_end + 3) & ~3 # 4 bytes aligned
+            try_off_end = try_off + tries_size * 8
+            try_item_bytes = data[try_off : try_off_end]
+            encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end)
+        self.code_item_hlws[method_idx] = (code_item_head, try_item_bytes, tries_size)
+        self.code_item_metadata_hlws[method_idx] = (debug_val, encoded_catch_handler_list)
 
     # I dont handle try item and catch handler, so decompiler pesudo is not complete
     # change hollow flow to fix try catch issue 20260730

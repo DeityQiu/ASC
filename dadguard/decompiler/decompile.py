@@ -20,7 +20,7 @@
 # see https://peps.python.org/pep-0563/
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
     from dadguard.core.analysis.analysis import Analysis, MethodAnalysis
@@ -50,7 +50,7 @@ from dadguard.decompiler.dataflow import (
 from dadguard.decompiler.graph import construct, simplify, split_if_nodes
 from dadguard.decompiler.instruction import Param, ThisParam
 from dadguard.decompiler.node import reset_node_ids
-from dadguard.decompiler.writer import Writer
+from dadguard.decompiler.writer import Writer, string as java_string
 from dadguard.util import readFile
 
 
@@ -248,6 +248,38 @@ class DvMethod:
         return '<class DvMethod(object): %s>' % self.name
 
 
+def field_initializer(field: EncodedField) -> Union[str, None]:
+    """
+    Java source for a static field's initial value, or None if it has none.
+
+    A null entry is not an initialiser: static_values lists every field up to
+    the last one with a value, so fields assigned in <clinit> show up as null.
+    """
+    init_value = field.get_init_value()
+    if init_value is None:
+        return None
+    value = init_value.value
+    if value is None:
+        return None
+    descriptor = field.get_descriptor()
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, str):
+        return java_string(value)
+    if isinstance(value, float):
+        return util.java_float_literal(value, descriptor == 'F')
+    if not isinstance(value, int):
+        return str(value)
+    if descriptor == 'C':
+        return util.java_char_literal(value)
+    if descriptor == 'B':
+        # VALUE_BYTE is read unsigned; Java bytes are signed
+        return str(struct.unpack('b', struct.pack('B', value & 0xFF))[0])
+    if descriptor == 'J':
+        return '%dL' % value
+    return str(value)
+
+
 FAILED_METHOD_MARKER = '// ASC: decompile failed'
 
 
@@ -424,22 +456,8 @@ class DvClass:
             if access:
                 source.append(' '.join(access))
                 source.append(' ')
-            init_value = field.get_init_value()
-            if init_value:
-                value = init_value.value
-                if f_type == 'String':
-                    if value:
-                        value = '"%s"' % str(value).encode(
-                            "unicode-escape"
-                        ).decode("ascii")
-                    else:
-                        # FIXME we can not check if this value here is null or ""
-                        # In both cases we end up here...
-                        value = '""'
-                elif field.proto == 'B':
-                    # byte value: convert from unsiged int to signed and print as hex
-                    # as bytes are signed in Java
-                    value = hex(struct.unpack("b", struct.pack("B", value))[0])
+            value = field_initializer(field)
+            if value is not None:
                 source.append('{} {} = {};\n'.format(f_type, name, value))
             else:
                 source.append('{} {};\n'.format(f_type, name))
@@ -502,26 +520,9 @@ class DvClass:
             else:
                 access_str = '    '
 
-            value = None
-            init_value = field.get_init_value()
-            if init_value:
-                value = init_value.value
-                if f_type == 'String':
-                    if value:
-                        value = ' = "%s"' % value.encode(
-                            "unicode-escape"
-                        ).decode("ascii")
-                    else:
-                        # FIXME we can not check if this value here is null or ""
-                        # In both cases we end up here...
-                        value = ' = ""'
-                elif field.proto == 'B':
-                    # a byte
-                    value = ' = %s' % hex(
-                        struct.unpack("b", struct.pack("B", value))[0]
-                    )
-                else:
-                    value = ' = %s' % str(value)
+            value = field_initializer(field)
+            if value is not None:
+                value = ' = %s' % value
             if value:
                 source.append(
                     (

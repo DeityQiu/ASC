@@ -8,6 +8,26 @@ from ..models.dvm_opcode import DvmOpcode
 # https://source.android.com/docs/core/runtime/instruction-formats
 WORD = 2
 
+def _payload_size(bytecode, pc, flow_len):
+    """Byte length of the payload pseudo-instruction at pc, 0 if malformed."""
+    if pc + 8 > flow_len:
+        return 0
+    ident = bytecode[pc + 1]
+    size = bytecode[pc + 2] | (bytecode[pc + 3] << 8)
+    if ident == 0x01:    # packed-switch: ident, size, first_key, int targets[size]
+        units = size * 2 + 4
+    elif ident == 0x02:  # sparse-switch: ident, size, int keys[size], int targets[size]
+        units = size * 4 + 2
+    elif ident == 0x03:  # fill-array-data: ident, element_width, uint size, data
+        width = size
+        count = (bytecode[pc + 4] | (bytecode[pc + 5] << 8)
+                 | (bytecode[pc + 6] << 16) | (bytecode[pc + 7] << 24))
+        units = (count * width + 1) // 2 + 4
+    else:
+        return 0
+    return units * WORD
+
+
 class DvmHandler:
     # basic handler class
     def __init__(self):
@@ -35,6 +55,18 @@ class DvmInterpreter:
         pc = 0
         while flow_len > pc:
             opcode =  bytecode[pc]
+            if opcode == 0x00 and pc + 1 < flow_len and bytecode[pc + 1] != 0:
+                # A nop whose high byte is set is a data payload
+                # (packed-switch, sparse-switch or fill-array-data). Step over
+                # it: payloads usually close the method, but code may follow
+                # one, and stopping at the first payload left that code with
+                # indexes of the original DEX.
+                size = _payload_size(bytecode, pc, flow_len)
+                if size == 0:
+                    self.unknown_opcodes.append((opcode, pc))
+                    break
+                pc += size
+                continue
             if opcode not in dvm_opcode.opcodes:
                 # Not a Dalvik opcode. Payloads are bounded by the handler, so
                 # reaching this means undecodable code: the instruction length

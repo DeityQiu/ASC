@@ -49,7 +49,21 @@ def _format_annotation_value(value):
     value_type = value.get_value_type()
     raw_value = value.get_value()
     if value_type == dadguard_dex.VALUE_STRING:
-        return '"%s"' % str(raw_value).encode("unicode-escape").decode("ascii")
+        return dadguard_writer.string(str(raw_value))
+    if value_type == dadguard_dex.VALUE_ENUM:
+        # raw_value is the field reference [class, type, name]
+        return "%s.%s" % (_format_annotation_type(str(raw_value[0])), raw_value[2])
+    if value_type == dadguard_dex.VALUE_CHAR:
+        return dadguard_util.java_char_literal(raw_value)
+    if value_type == dadguard_dex.VALUE_LONG:
+        return "%dL" % raw_value
+    if value_type in (dadguard_dex.VALUE_FLOAT, dadguard_dex.VALUE_DOUBLE):
+        return dadguard_util.java_float_literal(
+            raw_value, value_type == dadguard_dex.VALUE_FLOAT
+        )
+    if value_type == dadguard_dex.VALUE_BYTE:
+        # read unsigned; Java bytes are signed
+        return str(raw_value - 256 if raw_value > 127 else raw_value)
     if value_type == dadguard_dex.VALUE_TYPE:
         return "%s.class" % _format_annotation_type(str(raw_value))
     if value_type == dadguard_dex.VALUE_ARRAY:
@@ -90,6 +104,13 @@ def _annotation_set_to_source(cm, annotations_off):
 
 def _build_method_annotation_map(dvclass):
     directory = getattr(dvclass, "annotations_directory_item", None)
+    if directory is None:
+        # dadguard skips the directory while loading a DEX because the lookup
+        # is a linear scan per class. The rebuilt DEX holds a single class, so
+        # resolving it here costs one comparison.
+        annotations_off = getattr(dvclass, "annotations_off", 0)
+        if annotations_off:
+            directory = dvclass.CM.get_annotations_directory_item(annotations_off)
     if directory is None:
         return {}
     ret = {}

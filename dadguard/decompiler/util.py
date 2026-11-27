@@ -20,6 +20,7 @@
 # see https://peps.python.org/pep-0563/
 from __future__ import annotations
 
+from struct import pack, unpack
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -246,3 +247,45 @@ def create_png(
     m_name = ''.join(x for x in meth_name if x.isalnum())
     name = ''.join((cls_name.split('/')[-1][:-1], '#', m_name))
     graph.draw(name, dir_name)
+
+
+def java_float_literal(value: float, is_float: bool) -> str:
+    """
+    Java source for a float (``is_float``) or double value, including the
+    values that have no numeric literal (NaN and the infinities).
+    """
+    holder = 'Float' if is_float else 'Double'
+    if value != value:
+        return '%s.NaN' % holder
+    if value in (float('inf'), float('-inf')):
+        sign = 'POSITIVE' if value > 0 else 'NEGATIVE'
+        return '{}.{}_INFINITY'.format(holder, sign)
+    if not is_float:
+        return repr(value)
+    # value is a float32 widened to a Python double; repr() would print the
+    # widening noise (0.001f -> 0.0010000000474974513). Use the shortest
+    # decimal that still reads back as the same float32.
+    for digits in range(1, 10):
+        text = '%.*g' % (digits, value)
+        try:
+            if unpack('<f', pack('<f', float(text)))[0] == value:
+                break
+        except OverflowError:
+            # rounded up past the largest float32; more digits will fit
+            continue
+    else:
+        text = repr(value)
+    if 'e' not in text and '.' not in text:
+        text += '.0'
+    return text + 'f'
+
+
+def java_char_literal(code: int) -> str:
+    """Java char literal for a UTF-16 code unit."""
+    escapes = {0x08: '\\b', 0x09: '\\t', 0x0A: '\\n', 0x0C: '\\f',
+               0x0D: '\\r', 0x27: "\\'", 0x5C: '\\\\'}
+    if code in escapes:
+        return "'%s'" % escapes[code]
+    if 0x20 <= code < 0x7F:
+        return "'%s'" % chr(code)
+    return "'\\u%04x'" % (code & 0xFFFF)

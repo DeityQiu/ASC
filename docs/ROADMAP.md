@@ -11,9 +11,14 @@
 - 稳定性：6 个真实 APK 共 42,474 个类批量反编译，0 个类崩溃，2 个方法反编译失败
   （P1 之前这类方法会被静默丢弃）。
 - 确定性：同一批 42,474 个类用不同 `PYTHONHASHSEED` 跑两遍，输出逐字节一致。
-- 语法合法性（`tests/java_syntax_stats.py`）：语料库 32 个类里 25 个有语法错误；
-  Clash.apk 2,613 个类里 1,410 个（54.0%）有语法错误，共 6,479 处。
-- 语义正确性：`tests/test_corpus.py` 里 25 个已知 Bug 用例（`expectedFailure`）。
+- 语法合法性（`tests/java_syntax_stats.py`）：Clash.apk 2,613 个类里，P1 完成时
+  1,410 个（54.0%）有语法错误，共 6,479 处；2A 完成后 1,381 个（52.9%），共 6,044 处。
+- 语义正确性：`tests/test_corpus.py` 里已知 Bug 用例（`expectedFailure`）P1 完成时 25 个，
+  2A 完成后 17 个。
+
+> CI 注意：`tests/benchmark_compare.py` 要求候选版本与基线的反编译输出逐字节一致才给出
+> 性能结论。修正输出的改动（2A 起）必然让 `core` 和 `cli_getclass` 两项报
+> `outputs differ`，需要维护者决定如何处理这条门控。
 
 度量命令：
 
@@ -47,17 +52,28 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 
 ### 2A 单点修复
 
-| 项 | 根因和改动点 |
+已完成：
+
+| 项 | 结果 |
 |---|---|
-| 2.1 `>>>` 输出成 `>>` | `opcode_ins.py` 的 `Op` 没有无符号右移，`ushr*` 5 处复用了 `SHR` |
-| 2.2 数组元素丢失 | `fillednewarrayrange` 只取了 `[c, n]` 首尾两个寄存器 |
-| 2.3 `long[]` 被当成 double | `writer.py` 的 `visit_fill_array` 里 `{8: 'd'}` |
-| 2.4 静态字段 float/double 初值错误 | `dadguard/core/dex/__init__.py` 的 `EncodedValue` 没做右侧补零 |
-| 2.5 `insns_size` 按 16 位读取 | `dex_constructor.py` 两处 `_STRUCT_H.unpack_from(code_item_head, 12)`（待复现） |
-| 2.6 payload 不在方法末尾 | `dvm_handlers.py` 的 `pc_bound` 遇到第一个 payload 就停（待复现） |
-| 2.13 构造函数调用脱离 `new`（新增） | 对象变量在构造后还被使用时，输出 `T v = new T; v(args);`，不是合法 Java。`new` 的定义有两处使用，无法合并进 `<init>` 调用 |
-| 2.14 `this` 被赋值、catch 变量类型错误（新增） | 输出 `this = 0;`、`catch (int v1)`：寄存器复用时变量归属错误 |
-| 2.15 try 块作为循环头时写出失败（新增） | `'TryBlock' object has no attribute 'visit_cond'`，真实 APK 里已见 2 例（Clash、MT 各一） |
+| 2.1 `>>>` 输出成 `>>` ✅ | 新增 `Op.USHR`，`ushr-int` / `ushr-long` 及其 `2addr`、`lit8` 形式共 5 处改用它 |
+| 2.2 数组元素丢失 ✅ | `filled-new-array/range` 展开整个寄存器区间 |
+| 2.3 `long[]` 被当成 double ✅ | `fill-array-data` 按数组元素类型解码：long 带 `L`，float/double、char、boolean 各自输出字面量 |
+| 2.4 静态字段初值错误 ✅ | `EncodedValue` 按类型解码：short/int/long 符号扩展（原先 `-5L` 输出 `251`），float/double 右侧补零。float 输出最短的可还原字面量（`0.001f`） |
+| 2.5 `insns_size` 按 16 位读取 ✅ | 改为 32 位，两段重复代码合并为 `_hollow_code_item` |
+| 2.6 payload 不在方法末尾 ✅ | 解释器按长度跳过 payload 继续解码。同时修掉两个连带问题：超过 64KB 的方法在 0xffff 处停止重写；payload 数据被当成指令解码 |
+
+顺带完成的 P3 / P4 条目：3.1（字段初值的 Python 值泄漏；`<clinit>` 里赋值的字段不再带 `= None`）、
+3.2（字符串转义，非 BMP 输出代理对）、3.3（多余的 `)`）、3.4（`v = new T[] {...}`）、
+方法注解恢复输出（此前因性能优化被静默关掉）且注解值按 Java 字面量输出。
+
+未完成：
+
+| 项 | 现象 |
+|---|---|
+| 2.13 构造函数调用脱离 `new` | 对象变量在构造后还被使用时，输出 `T v = new T; v(args);`，不是合法 Java。`new` 的定义有两处使用，无法合并进 `<init>` 调用 |
+| 2.14 `this` 被赋值、catch 变量类型错误 | 输出 `this = 0;`、`catch (int v1)`：寄存器复用时变量归属错误 |
+| 2.15 try 块作为循环头时写出失败 | `'TryBlock' object has no attribute 'visit_cond'`，真实 APK 里已见 2 例（Clash、MT 各一） |
 
 ### 2B 常量类型
 
@@ -81,10 +97,10 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 
 | 项 | 改动点 |
 |---|---|
-| 3.1 Python 值泄漏 | 字段初值格式化：`None`→`null`，`True`→`true`，long 加 `L`，char 加引号 |
-| 3.2 字符串转义 | 换成 Java 规则：转义 `"`，非 BMP 输出代理对 |
-| 3.3 多余的 `)` | `writer.py` 的 `visit_filled_new_array` 写了 `'})'` |
-| 3.4 `v6 = {1,2,3}` | `visit_fill_array` 改为 `new T[]{...}` |
+| 3.1 Python 值泄漏 ✅ | 字段初值格式化：`None`→`null`，`True`→`true`，long 加 `L`，char 加引号 |
+| 3.2 字符串转义 ✅ | 换成 Java 规则：转义 `"`，非 BMP 输出代理对 |
+| 3.3 多余的 `)` ✅ | `writer.py` 的 `visit_filled_new_array` 写了 `'})'` |
+| 3.4 `v6 = {1,2,3}` ✅ | `visit_fill_array` 改为 `new T[]{...}` |
 | 3.5 abstract / native 方法丢参数 | 无 code item 时从 proto 生成参数列表 |
 | 3.6 修饰符 | 过滤 `varargs`、`declared_synchronized`、`synthetic`；`enum` / `@interface` / `default` / `static {}`；`.class` 字面量；`this.` 与 `super.` |
 | 3.7 findrefs 正则问题 | `string_locator.py` 默认 `re.escape`，新增 `--regex`；匹配限制在单个字符串内 |

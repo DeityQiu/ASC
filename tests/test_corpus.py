@@ -237,28 +237,97 @@ class SanityTests(unittest.TestCase):
         self.assertIn('-9223372036854775808', body)
 
 
-class KnownBugTests(unittest.TestCase):
-    """Bugs listed in docs/ROADMAP.md that are not fixed yet."""
+class FixedBugTests(unittest.TestCase):
+    """Roadmap items that are fixed; these keep them fixed."""
 
-    @unittest.expectedFailure
     def test_p2_1_unsigned_shift(self):
-        self.assertIn('>>>', basics('math'))
+        self.assertIn('(p4 >>> 3)', basics('math'))
+        body = basics('shifts')
+        # int and long, register and literal operands, plus the signed forms
+        self.assertIn('(p3 >>> p4)', body)
+        self.assertIn('(p5 >>> v2_0)', body)
+        self.assertIn('(v2_0 >>> 3)', body)
+        self.assertIn('(v2_0 >> 2)', body)
+        self.assertIn('(v5_1 >> 5)', body)
 
-    @unittest.expectedFailure
     def test_p2_2_filled_new_array_range_keeps_all_elements(self):
         body = basics('arrays')
         returned = body[body.rindex('return new Object[]'):]
         self.assertEqual(returned.count(','), 6)
+        self.assertIn('{v4_1, v5, v6, v7, ', returned)
 
-    @unittest.expectedFailure
-    def test_p2_3_long_array_data_is_not_decoded_as_double(self):
-        self.assertNotIn('e-32', basics('arrays'))
+    def test_p2_3_fill_array_data_uses_the_array_element_type(self):
+        body = basics('arrays')
+        self.assertIn('new long[] {1L, 2L, 3L, 4L, 5L, 6L};', body)
+        self.assertIn("new char[] {'a', 'b', 'c', 'd', 'e', 'f', 'g'};", body)
+        self.assertIn('new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9};', body)
 
-    @unittest.expectedFailure
-    def test_p2_4_float_and_double_static_initial_values(self):
+    def test_p2_4_static_initial_values(self):
         source = decompile('corpus.dex', 'Basics')
-        self.assertIn('double CD = 3.5', source)
-        self.assertIn('float CF = -1.25', source)
+        for declaration in (
+            'double CD = 3.5;',
+            'float CF = -1.25f;',
+            'float CFNAN = Float.NaN;',
+            'double CDBIG = 1e+100;',
+            'double CDINF = Double.NEGATIVE_INFINITY;',
+            # short/int/long values are sign-extended
+            'int CNEG = -100000;',
+            'short CSH = -2;',
+            'long CLNEG = -5L;',
+            'long CL = 1234567890123L;',
+            'byte CBY = -3;',
+            "char CC = 'x';",
+            'boolean CB = true;',
+            'int CI = 42;',
+        ):
+            with self.subTest(declaration=declaration):
+                self.assertIn(declaration, source)
+
+    def test_p2_4_float_literals_are_shortest_round_trip(self):
+        import struct
+        from dadguard.decompiler.util import java_float_literal
+
+        def float32(value):
+            return struct.unpack('<f', struct.pack('<f', value))[0]
+
+        cases = {0.001: '0.001f', 1.0: '1.0f', 16777216.0: '16777216.0f',
+                 3.4028235e38: '3.4028235e+38f', 1e-45: '1e-45f', -0.0: '-0.0f'}
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(java_float_literal(float32(value), True), expected)
+        self.assertEqual(java_float_literal(0.1, False), '0.1')
+        self.assertEqual(java_float_literal(float('inf'), True), 'Float.POSITIVE_INFINITY')
+
+    def test_p3_1_fields_assigned_in_clinit_have_no_initialiser(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn('static final int[] ARR;', source)
+        self.assertIn('static final String[] SARR;', source)
+        self.assertNotIn('None', source)
+        self.assertNotIn('True', source)
+
+    def test_p3_2_string_literals_are_valid_java(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn(r'CS = "hello\n\"q\" \u4e2d\u6587 \ud83d\ude00";', source)
+
+    def test_p3_3_array_initialiser_parentheses_balance(self):
+        for line in decompile('corpus.dex', 'Basics').split('\n'):
+            if '[] {' in line:
+                with self.subTest(line=line.strip()):
+                    self.assertEqual(line.count('('), line.count(')'))
+
+    def test_p3_4_fill_array_data_is_an_expression(self):
+        self.assertIsNone(re.search(r'^\s*v\w+ = \{', basics('arrays'), re.M))
+
+    def test_p4_method_annotations_are_emitted_as_java(self):
+        source = decompile('corpus.dex', 'Basics')
+        self.assertIn(
+            '    @Basics.Rt(arr={1, -2}, b=-1, c=\'z\', d=-0.5, e=Basics.Color.BLUE, '
+            'f=2.5f, k=String.class, l=-7L, s="q\\"\\n", sh=-300, z=true)\n'
+            '    public void annotated()', source)
+
+
+class KnownBugTests(unittest.TestCase):
+    """Bugs listed in docs/ROADMAP.md that are not fixed yet."""
 
     @unittest.expectedFailure
     def test_p2_7_float_and_double_constants(self):
@@ -310,26 +379,6 @@ class KnownBugTests(unittest.TestCase):
     @unittest.expectedFailure
     def test_p2_14_this_is_never_assigned(self):
         self.assertNotIn('this = ', decompile('corpus_nodesugar.dex', 'Basics'))
-
-    @unittest.expectedFailure
-    def test_p3_1_no_python_literals_in_field_initialisers(self):
-        source = decompile('corpus.dex', 'Basics')
-        self.assertNotIn('= None;', source)
-        self.assertNotIn('= True;', source)
-
-    @unittest.expectedFailure
-    def test_p3_2_string_literals_are_valid_java(self):
-        source = decompile('corpus.dex', 'Basics')
-        self.assertIn(r'\"q\"', source)
-        self.assertNotIn(r'\U0001f600', source)
-
-    @unittest.expectedFailure
-    def test_p3_3_no_stray_parenthesis_after_array_initialiser(self):
-        self.assertNotIn('});', decompile('corpus.dex', 'Basics'))
-
-    @unittest.expectedFailure
-    def test_p3_4_fill_array_data_is_an_expression(self):
-        self.assertIsNone(re.search(r'^\s*v\w+ = \{', basics('arrays'), re.M))
 
     @unittest.expectedFailure
     def test_p3_5_bodiless_methods_keep_parameters(self):

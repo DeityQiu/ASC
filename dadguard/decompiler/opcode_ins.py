@@ -83,6 +83,7 @@ class Op:
     NOT = '~'
     INTSHL = '<<'  # '(%s << ( %s & 0x1f ))'
     INTSHR = '>>'  # '(%s >> ( %s & 0x1f ))'
+    USHR = '>>>'  # unsigned shift, same operator for int and long
     LONGSHL = '<<'  # '(%s << ( %s & 0x3f ))'
     LONGSHR = '>>'  # '(%s >> ( %s & 0x3f ))'
 
@@ -375,9 +376,13 @@ def fillednewarray(ins, vmap, ret):
 
 # filled-new-array/range {vCCCC..vNNNN} ( 16b )
 def fillednewarrayrange(ins, vmap, ret):
-    a, c, n = get_variables(vmap, ins.AA, ins.CCCC, ins.NNNN)
+    # AA is the element count, not a register; the elements are every
+    # register from vCCCC to vNNNN, not just the two ends of the range.
+    args = [
+        get_variables(vmap, reg) for reg in range(ins.CCCC, ins.NNNN + 1)
+    ]
     array_type = ins.cm.get_type(ins.BBBB)
-    exp = FilledArrayExpression(a, array_type, [c, n])
+    exp = FilledArrayExpression(ins.AA, array_type, args)
     return AssignExpression(ret, exp)
 
 
@@ -1192,7 +1197,7 @@ def shrint(ins, vmap):
 
 # ushr-int vAA, vBB, vCC ( 8b, 8b, 8b )
 def ushrint(ins, vmap):
-    return assign_binary_exp(ins, Op.INTSHR, 'I', vmap)
+    return assign_binary_exp(ins, Op.USHR, 'I', vmap)
 
 
 # add-long vAA, vBB, vCC ( 8b, 8b, 8b )
@@ -1247,7 +1252,7 @@ def shrlong(ins, vmap):
 
 # ushr-long vAA, vBB, vCC ( 8b, 8b, 8b )
 def ushrlong(ins, vmap):
-    return assign_binary_exp(ins, Op.LONGSHR, 'J', vmap)
+    return assign_binary_exp(ins, Op.USHR, 'J', vmap)
 
 
 # add-float vAA, vBB, vCC ( 8b, 8b, 8b )
@@ -1352,7 +1357,7 @@ def shrint2addr(ins, vmap):
 
 # ushr-int/2addr vA, vB ( 4b, 4b )
 def ushrint2addr(ins, vmap):
-    return assign_binary_2addr_exp(ins, Op.INTSHR, 'I', vmap)
+    return assign_binary_2addr_exp(ins, Op.USHR, 'I', vmap)
 
 
 # add-long/2addr vA, vB ( 4b, 4b )
@@ -1407,7 +1412,7 @@ def shrlong2addr(ins, vmap):
 
 # ushr-long/2addr vA, vB ( 4b, 4b )
 def ushrlong2addr(ins, vmap):
-    return assign_binary_2addr_exp(ins, Op.LONGSHR, 'J', vmap)
+    return assign_binary_2addr_exp(ins, Op.USHR, 'J', vmap)
 
 
 # add-float/2addr vA, vB ( 4b, 4b )
@@ -1557,7 +1562,7 @@ def shrintlit8(ins, vmap):
 
 # ushr-int/lit8 vAA, vBB, #+CC ( 8b, 8b, 8b )
 def ushrintlit8(ins, vmap):
-    return assign_lit(Op.INTSHR, ins.CC, ins.AA, ins.BB, vmap)
+    return assign_lit(Op.USHR, ins.CC, ins.AA, ins.BB, vmap)
 
 
 # FIXME: Need to add all opcodes here, check for new unused ones.

@@ -30,7 +30,11 @@ from dadguard.decompiler.instruction import (
     Variable,
 )
 from dadguard.decompiler.opcode_ins import Op
-from dadguard.decompiler.util import get_type
+from dadguard.decompiler.util import (
+    get_type,
+    java_char_literal,
+    java_float_literal,
+)
 
 
 class Writer:
@@ -765,18 +769,30 @@ class Writer:
             arg.visit(self)
             if idx + 1 < len(args):
                 self.write(', ', data="COMMA")
-        self.write('})', data="NEW_ARRAY_FILLED_END")
+        self.write('}', data="NEW_ARRAY_FILLED_END")
 
     def visit_fill_array(self, array, value):
         self.write_ind()
         array.visit(self)
-        self.write(' = {', data="ARRAY_FILLED")
+        # fill-array-data only says how wide an element is; whether 8 bytes
+        # are a long or a double (4: int or float, 2: short or char) comes
+        # from the array's own type.
+        array_type = array.get_type() if hasattr(array, 'get_type') else None
+        if not (isinstance(array_type, str) and array_type.startswith('[')):
+            array_type = None
+        elem_type = array_type[1:] if array_type else ''
+        if array_type:
+            # `v = {1, 2}` is only legal in a declaration; as a statement the
+            # initialiser needs its array type
+            self.write(' = new %s {' % get_type(array_type), data="ARRAY_FILLED")
+        else:
+            self.write(' = {', data="ARRAY_FILLED")
         data = value.get_data()
         tab = []
         elem_size = value.element_width
 
         # Set type depending on size of elements
-        data_types = {1: 'b', 2: 'h', 4: 'i', 8: 'd'}
+        data_types = {1: 'b', 2: 'h', 4: 'i', 8: 'q'}
 
         if elem_size in data_types:
             elem_id = data_types[elem_size]
@@ -784,9 +800,25 @@ class Writer:
             # FIXME for other types we just assume bytes...
             elem_id = 'b'
             elem_size = 1
+        if (elem_type, elem_size) == ('F', 4):
+            elem_id = 'f'
+        elif (elem_type, elem_size) == ('D', 8):
+            elem_id = 'd'
+        elif (elem_type, elem_size) == ('C', 2):
+            elem_id = 'H'
 
         for i in range(0, value.size * elem_size, elem_size):
-            tab.append('%s' % unpack(elem_id, data[i : i + elem_size])[0])
+            elem = unpack('<' + elem_id, data[i : i + elem_size])[0]
+            if elem_id in 'fd':
+                tab.append(java_float_literal(elem, elem_id == 'f'))
+            elif elem_type == 'C':
+                tab.append(java_char_literal(elem))
+            elif elem_type == 'Z':
+                tab.append('true' if elem else 'false')
+            elif elem_size == 8:
+                tab.append('%dL' % elem)
+            else:
+                tab.append('%s' % elem)
         self.write(', '.join(tab), data="COMMA")
         self.write('}', data="ARRAY_FILLED_END")
         self.end_ins()
@@ -892,6 +924,11 @@ def string(s):
                 ret.append(c.encode('unicode-escape').decode("ascii"))
                 continue
         i = ord(c)
+        if i > 0xFFFF:
+            # Java escapes are UTF-16 code units: write the surrogate pair
+            i -= 0x10000
+            ret.append('\\u%04x\\u%04x' % (0xD800 + (i >> 10), 0xDC00 + (i & 0x3FF)))
+            continue
         ret.append('\\u')
         ret.append('%x' % (i >> 12))
         ret.append('%x' % ((i >> 8) & 0x0F))
