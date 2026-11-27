@@ -35,6 +35,7 @@ from dadguard.decompiler.instruction import (
 from dadguard.decompiler.opcode_ins import Op
 from dadguard.decompiler.util import (
     get_type,
+    java_name,
     java_char_literal,
     java_float_literal,
 )
@@ -245,14 +246,17 @@ class Writer:
             self.write_ext(('NAME_METHOD_PROTOTYPE', '%s' % name, self.method))
         else:
             return_type = generic[2] if generic else get_type(self.method.type)
-            self.write('{} {}'.format(return_type, self.method.name))
+            name = java_name(self.method.name)
+            self.write('{} {}'.format(return_type, name))
             self.write_ext(
                 ('PROTOTYPE_TYPE', '%s' % return_type, self.method.type)
             )
             self.write_ext(('SPACE', ' '))
-            self.write_ext(
-                ('NAME_METHOD_PROTOTYPE', '%s' % self.method.name, self.method)
-            )
+            self.write_ext(('NAME_METHOD_PROTOTYPE', '%s' % name, self.method))
+            if name != self.method.name:
+                self.write(
+                    ' /* %s */' % self.method.name, data="COMMENT_RENAMED"
+                )
         params = self.method.lparams
         if 'static' not in access:
             params = params[1:]
@@ -1043,7 +1047,7 @@ class Writer:
 
     def visit_put_static(self, cls, name, rhs):
         self.write_ind()
-        self.write('{}.{} = '.format(cls, name), data="STATIC_PUT")
+        self.write('{}.{} = '.format(cls, java_name(name)), data="STATIC_PUT")
         rhs.visit(self)
         self.end_ins()
 
@@ -1051,7 +1055,7 @@ class Writer:
         self.write_ind_visit_end_ext(
             lhs,
             '.',
-            '%s' % name,
+            '%s' % java_name(name),
             ' = ',
             rhs,
             data=data,
@@ -1106,12 +1110,12 @@ class Writer:
                 call_name = "{} -> {}".format(base.type, name)
             else:
                 call_name = "UNKNOWN_TODO2"
-            self.write('.%s' % name)
+            self.write('.%s' % java_name(name))
             self.write_ext(('INVOKE', '.'))
             self.write_ext(
                 (
                     'NAME_METHOD_INVOKE',
-                    '%s' % name,
+                    '%s' % java_name(name),
                     call_name,
                     ptype,
                     rtype,
@@ -1234,7 +1238,8 @@ class Writer:
         if not captured:
             # nothing bound: a plain method reference
             self.write(
-                '%s::%s' % (impl.cls, 'new' if constructor else impl.name),
+                '%s::%s'
+                % (impl.cls, 'new' if constructor else java_name(impl.name)),
                 data="METHOD_REFERENCE",
             )
             return
@@ -1247,11 +1252,14 @@ class Writer:
         if constructor:
             self.write('new %s' % impl.cls, data="LAMBDA_TARGET")
         elif static:
-            self.write('%s.%s' % (impl.cls, impl.name), data="LAMBDA_TARGET")
+            self.write(
+                '%s.%s' % (impl.cls, java_name(impl.name)),
+                data="LAMBDA_TARGET",
+            )
         else:
             receiver = operands.pop(0)
             self._write_operands([receiver])
-            self.write('.%s' % impl.name, data="LAMBDA_TARGET")
+            self.write('.%s' % java_name(impl.name), data="LAMBDA_TARGET")
         self.write('(', data="PARAM_START")
         self._write_operands(operands)
         self.write(')', data="PARAM_END")
@@ -1471,12 +1479,12 @@ class Writer:
 
     def visit_get_instance(self, arg, name, data=None):
         arg.visit(self)
-        self.write('.%s' % name)
+        self.write('.%s' % java_name(name))
         self.write_ext(('GET_INSTANCE', '.'))
-        self.write_ext(('NAME_CLASS_INSTANCE', '%s' % name, data))
+        self.write_ext(('NAME_CLASS_INSTANCE', '%s' % java_name(name), data))
 
     def visit_get_static(self, cls, name):
-        self.write('{}.{}'.format(cls, name), data="GET_STATIC")
+        self.write('{}.{}'.format(cls, java_name(name)), data="GET_STATIC")
 
 
 def string(s):

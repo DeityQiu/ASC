@@ -346,7 +346,7 @@ class FixedBugTests(unittest.TestCase):
     def test_p4_method_annotations_are_emitted_as_java(self):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn(
-            '    @Basics.Rt(arr={1, -2}, b=-1, c=\'z\', d=-0.5, e=Basics.Color.BLUE, '
+            '    @corpus.Basics$Rt(arr={1, -2}, b=-1, c=\'z\', d=-0.5, e=corpus.Basics$Color.BLUE, '
             'f=2.5f, k=String.class, l=-7L, s="q\\"\\n", sh=-300, z=true)\n'
             '    public void annotated()', source)
 
@@ -593,7 +593,8 @@ class ClassMetadataTests(unittest.TestCase):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn('    @Deprecated\n    public transient volatile int flags;', source)
         self.assertTrue(decompile('corpus.dex', 'Basics$Rt').startswith(
-            'package corpus;\n@Retention(value=RetentionPolicy.RUNTIME)\n@interface Basics$Rt {'))
+            'package corpus;\n@java.lang.annotation.Retention('
+            'value=java.lang.annotation.RetentionPolicy.RUNTIME)\n@interface Basics$Rt {'))
 
     def test_annotation_element_defaults(self):
         source = decompile('corpus.dex', 'Basics$Rt')
@@ -630,6 +631,33 @@ class ClassMetadataTests(unittest.TestCase):
             with self.subTest(text=malformed):
                 self.assertIsNone(parse_field_signature(malformed))
                 self.assertIsNone(parse_method_signature(malformed))
+
+
+class IdentifierTests(unittest.TestCase):
+    """3.13: names DEX allows and Java does not."""
+
+    def test_keywords_and_illegal_characters(self):
+        from dadguard.decompiler.util import get_type, java_name
+
+        self.assertEqual(java_name('switch'), 'switch_')
+        self.assertEqual(java_name('default'), 'default_')
+        self.assertEqual(java_name('trySend-JP2dKIU'), 'trySend_JP2dKIU')
+        self.assertEqual(java_name('1st'), '_1st')
+        for name in ('value', 'this$0', '$VALUES', '_x', '<init>', '<clinit>', 'Ünï'):
+            self.assertEqual(java_name(name), name)
+        # every part of a qualified class name
+        self.assertEqual(get_type('Lokio/internal/-Buffer;'), 'okio.internal._Buffer')
+        self.assertEqual(get_type('La/do/if/C;'), 'a.do_.if_.C')
+        self.assertEqual(get_type('[Lcorpus/Flow-IA;'), 'corpus.Flow_IA[]')
+
+    def test_class_with_a_dash_in_its_name(self):
+        source = decompile('corpus.dex', 'Flow-IA')
+        self.assertIn('class Flow_IA', source)
+        self.assertNotIn('Flow-IA', source)
+
+    def test_void_call_is_not_assigned(self):
+        for class_name in ('Basics', 'Flow', 'Control'):
+            self.assertIsNone(re.search(r'\bvoid v\d\w* = ', decompile('corpus.dex', class_name)))
 
 
 class TreeStructureTests(unittest.TestCase):

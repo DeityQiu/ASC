@@ -316,7 +316,7 @@ class CatchBlock(BasicBlock):
         return 'Catch(%s)' % self.name
 
 
-def _track_uninitialized(opcode, ir, vmap, uninit, aliases):
+def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
     """
     Keep a constructor call attached to the object it initialises.
 
@@ -331,20 +331,32 @@ def _track_uninitialized(opcode, ir, vmap, uninit, aliases):
     a block, remember such copies and point the constructor call back at the
     register that received the new-instance.
 
+    A copy made for later use (`move-object v5, v15` before the constructor
+    runs on v15) is the same problem from the other side: with two uses the
+    `new` cannot be joined to its constructor call. Such a copy is held
+    back and written right after the call, which changes nothing: until
+    then the reference cannot be used for anything.
+
     uninit: registers holding a reference that is not constructed yet
     aliases: copy register -> the register it was copied from
+    deferred: register -> copies of it that are waiting for its constructor
     """
+    ir = lins[-1]
     if opcode == 0x22:  # new-instance
         register = ir.get_lhs()
+        _reroot(lins, vmap, uninit, aliases, deferred, register)
         aliases.pop(register, None)
         uninit.add(register)
+        deferred[('new', register)] = ir
         return
     if 0x07 <= opcode <= 0x09:  # move-object*
+        _reroot(lins, vmap, uninit, aliases, deferred, ir.lhs)
         source = aliases.get(ir.rhs, ir.rhs)
         uninit.discard(ir.lhs)
         aliases.pop(ir.lhs, None)
         if source in uninit and ir.lhs != source:
             aliases[ir.lhs] = source
+            deferred.setdefault(source, []).append(lins.pop())
         return
     if opcode in (0x70, 0x76):  # invoke-direct[/range]
         call = ir.get_rhs()
@@ -359,6 +371,8 @@ def _track_uninitialized(opcode, ir, vmap, uninit, aliases):
             uninit.discard(base)
             for copy in [c for c, r in aliases.items() if r == base]:
                 del aliases[copy]
+            deferred.pop(('new', base), None)
+            lins.extend(deferred.pop(base, ()))
             return
     # any other write ends whatever the register held before
     try:
@@ -366,14 +380,54 @@ def _track_uninitialized(opcode, ir, vmap, uninit, aliases):
     except Exception:
         written = None
     if written is not None:
+        _reroot(lins, vmap, uninit, aliases, deferred, written)
         uninit.discard(written)
         aliases.pop(written, None)
+
+
+def _reroot(lins, vmap, uninit, aliases, deferred, register):
+    """
+    The register holding an unconstructed object is about to be reused
+    while copies of the reference are still waiting for the constructor
+    (`new-instance v5; move-object v2, v5; move-object v5, v21;
+    invoke-direct/range {v2 ..}`). One of the copies takes over: the
+    new-instance is rewritten to create the object there, just before the
+    instruction (the last of lins) that reuses the register.
+    """
+    if register not in uninit:
+        return
+    copies = [copy for copy, root in aliases.items() if root == register]
+    created = deferred.pop(('new', register), None)
+    if not copies or created is None or copies[0] not in vmap:
+        return
+    heir = copies[0]
+    reuse = lins.pop()
+    if created in lins:
+        lins.remove(created)
+    created.replace_lhs(vmap[heir])
+    lins.append(created)
+    lins.append(reuse)
+    waiting = []
+    for move in deferred.pop(register, ()):
+        if move.lhs != heir:
+            # (the source may be the register or another copy of it)
+            if move.rhs != heir:
+                move.replace_var(move.rhs, vmap[heir])
+            waiting.append(move)
+    if waiting:
+        deferred[heir] = waiting
+    uninit.discard(register)
+    uninit.add(heir)
+    del aliases[heir]
+    for other in copies[1:]:
+        aliases[other] = heir
+    deferred[('new', heir)] = created
 
 
 def build_node_from_block(block, vmap, gen_ret, exception_type=None):
     ins, lins = None, []
     idx = block.get_start()
-    uninit, aliases = set(), {}
+    uninit, aliases, deferred = set(), {}, {}
     for ins in block.get_instructions():
         opcode = ins.get_op_value()
         if opcode == -1:  # FIXME? or opcode in (0x0300, 0x0200, 0x0100):
@@ -406,8 +460,24 @@ def build_node_from_block(block, vmap, gen_ret, exception_type=None):
         else:
             lins.append(_ins(ins, vmap))
         if uninit or opcode == 0x22:
-            _track_uninitialized(opcode, lins[-1], vmap, uninit, aliases)
+            _track_uninitialized(
+                opcode, lins, vmap, uninit, aliases, deferred
+            )
         idx += ins.get_length()
+    if deferred:
+        # the constructor is called in another block: put the copies back
+        # (before the instruction that ends this one)
+        held = [
+            move
+            for key, moves in deferred.items()
+            if not isinstance(key, tuple)
+            for move in moves
+        ]
+        ends = opcode is not None and (
+            0x0E <= opcode <= 0x11 or 0x27 <= opcode <= 0x3D
+        )
+        position = len(lins) - 1 if ends and lins else len(lins)
+        lins[position:position] = held
     name = block.get_name()
     # return*
     if 0xE <= opcode <= 0x11:

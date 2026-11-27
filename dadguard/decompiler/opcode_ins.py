@@ -866,7 +866,11 @@ def invokedirect(ins, vmap, ret):
     args = get_args(vmap, param_type, largs)
     base = get_variables(vmap, ins.C)
     if ret_type == 'V':
-        if isinstance(base, ThisParam) and not (
+        if name != '<init>':
+            # a private method: nothing is assigned (this used to write
+            # `void v = obj.method();`)
+            returned = None
+        elif isinstance(base, ThisParam) and not (
             name == '<init>' and method.get_class_name() in base.new_types
         ):
             # this(...) / super(...) or a private method call on `this`
@@ -951,8 +955,7 @@ def invokesuperrange(ins, vmap, ret):
     if ret_type != 'V':
         returned = ret.new()
     else:
-        returned = base
-        ret.set_to(base)
+        returned = None
     superclass = BaseClass('super')
     exp = InvokeRangeInstruction(
         cls_name,
@@ -978,9 +981,11 @@ def invokedirectrange(ins, vmap, ret):
     base = get_variables(vmap, ins.CCCC)
     if ret_type != 'V':
         returned = ret.new()
-    else:
+    elif name == '<init>':
         returned = base
         ret.set_to(base)
+    else:
+        returned = None
     exp = InvokeRangeInstruction(
         cls_name,
         name,

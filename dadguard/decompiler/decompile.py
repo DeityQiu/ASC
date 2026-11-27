@@ -616,7 +616,9 @@ class DvClass:
         list_proto.append(
             ('PROTOTYPE_ACCESS', ' '.join(modifiers + [keyword]) + ' ')
         )
-        list_proto.append(('NAME_PROTOTYPE', '%s' % self.name, self.package))
+        list_proto.append(
+            ('NAME_PROTOTYPE', '%s' % util.java_name(self.name), self.package)
+        )
         if type_parameters:
             list_proto.append(('TYPE_PARAMETERS', type_parameters))
         if superclass is not None:
@@ -645,7 +647,10 @@ class DvClass:
                     'FIELD',
                     [
                         ('FIELD_INDENT', '    '),
-                        ('ENUM_CONSTANTS', ', '.join(enum_constants)),
+                        (
+                            'ENUM_CONSTANTS',
+                            ', '.join(map(util.java_name, enum_constants)),
+                        ),
                         ('FIELD_END', ';\n'),
                     ],
                 )
@@ -664,7 +669,9 @@ class DvClass:
             f_type = (
                 parse_field_signature(raw_signature) if raw_signature else None
             ) or util.get_type(descriptor)
-            name = field.get_name()
+            name = util.java_name(field.get_name())
+            if name != field.get_name():
+                notes.append(field.get_name())
             tokens = []
             for annotation in self.field_annotations.get(
                 field.get_field_idx(), ()

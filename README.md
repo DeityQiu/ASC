@@ -93,6 +93,11 @@ that overlap without nesting). They go through the older structuring, which may
 leave the markers below. `ASC_STRUCTURE=dad` forces the older structuring for
 everything.
 
+DEX allows names Java does not: members called `switch` or `do`, names with a
+`-` in them. They are written as valid identifiers (`switch_`,
+`trySend_JP2dKIU`) with the original name in a comment at the declaration;
+searching (`findrefs`) still uses the original names.
+
 The other markers that can appear in a method body:
 
 - `// ASC: incomplete: N block(s) ...` at the end of a method, followed by the

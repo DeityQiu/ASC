@@ -20,6 +20,8 @@
 # see https://peps.python.org/pep-0563/
 from __future__ import annotations
 
+import re
+
 from struct import pack, unpack
 from typing import TYPE_CHECKING
 
@@ -202,10 +204,65 @@ def get_type_size(param):
     return TYPE_LEN.get(param, 1)
 
 
+JAVA_KEYWORDS = frozenset(
+    'abstract assert boolean break byte case catch char class const continue '
+    'default do double else enum extends final finally float for goto if '
+    'implements import instanceof int interface long native new package '
+    'private protected public return short static strictfp super switch '
+    'synchronized this throw throws transient try void volatile while '
+    'true false null'.split()
+)
+
+_NOT_IDENTIFIER = re.compile(r'[^\w$]')
+_names = {}
+
+
+def java_name(name: str) -> str:
+    """
+    name as an identifier Java accepts.
+
+    DEX allows more than Java does: R8 and Kotlin produce members called
+    `switch` or `do`, and names with `-` in them (`trySend-JP2dKIU`,
+    `Flow-IA`). Written as they are, the class does not parse. A keyword
+    gets a trailing underscore, every other character an underscore in its
+    place. The mapping is by name only, so a declaration and all its uses
+    agree without knowing about each other; two names could in theory
+    collide (`a-b` and `a_b` in one class).
+    """
+    fixed = _names.get(name)
+    if fixed is None:
+        if name in JAVA_KEYWORDS:
+            fixed = name + '_'
+        elif not name or name[0] == '<':
+            fixed = name  # <init>, <clinit>
+        else:
+            fixed = _NOT_IDENTIFIER.sub('_', name)
+            if fixed[0].isdigit():
+                fixed = '_' + fixed
+        _names[name] = fixed
+    return fixed
+
+
+def _java_class_name(name: str) -> str:
+    return '.'.join(java_name(part) for part in name.split('.'))
+
+
+_types = {}
+
+
 def get_type(atype: str, size: int = None) -> str:
     """
     Retrieve the java type of a descriptor (e.g : I)
     """
+    if size is None:
+        res = _types.get(atype)
+        if res is None:
+            res = _types[atype] = _get_type(atype, None)
+        return res
+    return _get_type(atype, size)
+
+
+def _get_type(atype: str, size: int = None) -> str:
     res = TYPE_DESCRIPTOR.get(atype)
     if res is None:
         if atype[0] == 'L':
@@ -216,7 +273,7 @@ def get_type(atype: str, size: int = None) -> str:
                 # java.lang.annotation.Annotation became otation.Annotation.)
                 res = atype[11:-1]
             else:
-                res = atype[1:-1].replace('/', '.')
+                res = _java_class_name(atype[1:-1].replace('/', '.'))
         elif atype[0] == '[':
             if size is None:
                 res = '%s[]' % get_type(atype[1:])

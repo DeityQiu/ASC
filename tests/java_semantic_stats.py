@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 ERROR = re.compile(r'^(\S+\.java):\d+: error: (.*)$', re.M)
-NESTED = re.compile(r'\b((?:android|java|javax|dalvik)\.[\w.]*[A-Z]\w*(?:\$[A-Z]\w*)+)(?![\w$])')
+NESTED = re.compile(r'(?<![\w.$])((?:android|java|javax|dalvik)\.[\w.]*[A-Z]\w*(?:\$[A-Z]\w*)+)(?![\w$])')
 BATCH = 400
 
 
@@ -97,7 +97,7 @@ def main():
                 '-Xmaxerrs', '1000000', '-d', str(work / 'out')]
         unparsed = set()
         for start in range(0, len(files), BATCH):
-            result = subprocess.run(base + ['--should-stop=at=PARSE'] + files[start:start + BATCH],
+            result = subprocess.run(base + ['--should-stop=ifError=PARSE', '--should-stop=ifNoError=PARSE'] + files[start:start + BATCH],
                                     capture_output=True, text=True)
             unparsed.update(match.group(1) for match in ERROR.finditer(result.stderr))
         parsed = [path for path in files if path not in unparsed]

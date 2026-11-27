@@ -86,7 +86,7 @@ def main():
         paths = sorted(files)
         for start in range(0, len(paths), BATCH):
             result = subprocess.run(
-                [compiler, '-J-Duser.language=en', '--should-stop=at=PARSE', '-proc:none',
+                [compiler, '-J-Duser.language=en', '--should-stop=ifError=PARSE', '--should-stop=ifNoError=PARSE', '-proc:none',
                  '-Xmaxerrs', '1000000', '-encoding', 'UTF-8', '-d', str(Path(tmp) / 'out'),
                  *paths[start:start + BATCH]],
                 capture_output=True, text=True,
