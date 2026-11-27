@@ -49,6 +49,7 @@ from dadguard.decompiler.dataflow import (
 )
 from dadguard.decompiler.graph import construct, simplify, split_if_nodes
 from dadguard.decompiler.instruction import Param, ThisParam
+from dadguard.decompiler.consttype import type_constants
 from dadguard.decompiler.node import reset_node_ids
 from dadguard.decompiler.writer import Writer, string as java_string
 from dadguard.util import readFile
@@ -180,6 +181,8 @@ class DvMethod:
         split_variables(graph, self.var_to_name, def_uses, use_defs)
         dead_code_elimination(graph, def_uses, use_defs)
         register_propagation(graph, def_uses, use_defs)
+        # constants now sit where they are used, which is what types them
+        type_constants(graph, self.type)
 
         # FIXME var_to_name need to contain the created tmp variables.
         # This seems to be a workaround, we add them into the list manually

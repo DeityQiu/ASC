@@ -15,7 +15,7 @@
   1,410 个（54.0%）有语法错误，共 6,479 处；2A 完成后 1,370 个（52.4%），共 5,950 处；
   P3 完成后 116 个（4.4%），共 1,081 处，其中约 750 处来自 3.13 的关键字标识符。
 - 语义正确性：`tests/test_corpus.py` 里已知 Bug 用例（`expectedFailure`）P1 完成时 25 个，
-  2A 完成后 16 个，P3 完成后 11 个。
+  2A 完成后 16 个，P3 完成后 11 个，2B 完成后 8 个。
 
 > CI 注意：`tests/benchmark_compare.py` 要求候选版本与基线的反编译输出逐字节一致才给出
 > 性能结论。修正输出的改动（2A 起）必然让 `core` 和 `cli_getclass` 两项报
@@ -80,12 +80,18 @@ python tests/run_tests.py --suite unit                 # 含语料库用例
 |---|---|
 | 2.15 循环条件落在 try 块里时写出失败 | `'TryBlock' object has no attribute 'visit_cond'`，真实 APK 里已见 2 例（Clash、MT 各一）。do-while 的条件节点被 try 结构包住，需要和 2C 的 try/catch 结构化一起处理 |
 
-### 2B 常量类型
+### 2B 常量类型 ✅ 已完成
 
-| 项 | 做法 |
+Dalvik 的常量指令只带比特位不带类型，常量的含义由使用点决定。新增一遍独立的处理
+（`dadguard/decompiler/consttype.py`），在寄存器传播之后按使用点给常量定型：算术指令的操作数类型、
+方法参数、字段和数组元素、返回类型、比较的另一侧。
+
+| 项 | 结果 |
 |---|---|
-| 2.7 float/double 常量输出为比特位 | 数据流阶段按使用点回填常量类型后再格式化 |
-| 2.8 boolean / char / null | 同一机制：0/1 → `false`/`true`，对象上下文的 0 → `null`，char → `'x'` |
+| 2.7 float/double 常量输出为比特位 ✅ | `a * 0.5f`、`p3 * 2.0`、`Double.NaN`，不再是 `1056964608` |
+| 2.8 boolean / char / null ✅ | `return false`、`flag ^ true`、`c >= 'a'`、`p != null`、`v = null` |
+| 只接收常量的变量（新增） ✅ | `v = 0` / `v = 1` 两个分支再 `return v` 的变量没有自己的类型，按使用点定型（`boolean v = false`） |
+| 参数类型被寄存器复用覆盖（新增） ✅ | int 参数的寄存器后来被对象复用时，参数类型被改写，输出 `p3 < null` |
 
 ### 2C 控制流结构
 

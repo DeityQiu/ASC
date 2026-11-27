@@ -483,22 +483,72 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertIn('    Basics$Nested()\n    {\n        this.s = "n";\n', source)
 
 
+class ConstantTypeTests(unittest.TestCase):
+    """Roadmap 2B: a constant reads as the type of the place it is used."""
+
+    def test_p2_7_float_and_double_operands(self):
+        self.assertIn('return (((0.5f * p2) + (1.0f / p2)) - 3.1415927f);', flow('fl'))
+        self.assertIn('(p3 * 2.0)', basics('wide'))
+        body = basics('math')
+        self.assertIn('/ 3.0)', body)
+        self.assertIn('+ 1e+100) + Double.NaN)', body)
+        self.assertIn('(p5 >= 1.5f) && ((p6 < 2.5) && (p1 != 0L))', basics('cmp'))
+
+    def test_p2_8_null_for_references(self):
+        self.assertIn('(p5 != null)', basics('cond'))
+        self.assertIn('v5_2 = null;', basics('cond'))
+        self.assertIn("Character.valueOf('c'), null}", basics('varargs'))
+        self.assertIn('if (p3 < 0) {', basics('thrower'))
+
+    def test_p2_8_boolean_values(self):
+        body = method(decompile('corpus.dex', 'Flow$Rec'), '$record$equals')
+        self.assertIn('return false;', body)
+        self.assertNotIn('return 0;', body)
+        # a variable that only receives 0/1 and is returned as boolean
+        body = basics('cmp')
+        self.assertIn('boolean v0_1 = false;', body)
+        self.assertIn('v0_1 = true;', body)
+        self.assertIn('boolean v2_0 = true;', basics('cond'))
+        self.assertIn('(p1 ^ true)', flow('bools'))
+
+    def test_p2_8_char_values(self):
+        self.assertIn("(v0_1 >= 'a') && (v0_1 <= 'z')", flow('chars'))
+
+    def test_parameter_type_survives_register_reuse(self):
+        from dadguard.decompiler.instruction import Param
+
+        param = Param(3, 'I')
+        param.set_type('Ljava/lang/String;')
+        self.assertEqual(param.get_type(), 'I')
+
+    def test_typed_constant_conversions(self):
+        from dadguard.decompiler.consttype import typed_constant
+        from dadguard.decompiler.instruction import Constant, RawConstant
+
+        def text(value, raw_type, expected):
+            result = typed_constant(Constant(value, raw_type), expected)
+            return None if result is None else result.cst
+
+        self.assertEqual(text(0x3F800000, 'I', 'F'), '1.0f')
+        self.assertEqual(text(-0x40800000, 'I', 'F'), '-1.0f')  # 0xbf800000 as signed
+        self.assertEqual(text(0x4000000000000000, 'J', 'D'), '2.0')
+        self.assertEqual(text(0, 'I', 'Ljava/lang/String;'), 'null')
+        self.assertEqual(text(0, 'I', '[I'), 'null')
+        self.assertEqual(text(1, 'I', 'Z'), 'true')
+        self.assertEqual(text(65, 'I', 'C'), "'A'")
+        # no change of reading, or not representable: left alone
+        self.assertIsNone(text(7, 'I', 'I'))
+        self.assertIsNone(text(2, 'I', 'Z'))
+        self.assertIsNone(text(5, 'I', 'Ljava/lang/Object;'))
+        self.assertIsNone(text(0x3F800000, 'J', 'F'))
+        self.assertIsNone(typed_constant(Constant('text', 'Ljava/lang/String;'), 'F'))
+        self.assertIsNone(typed_constant(RawConstant('null', 'I'), 'F'))
+        widened = typed_constant(Constant(5, 'I'), 'J')
+        self.assertEqual((widened.cst2, widened.type), (5, 'J'))
+
+
 class KnownBugTests(unittest.TestCase):
     """Bugs listed in docs/ROADMAP.md that are not fixed yet."""
-
-    @unittest.expectedFailure
-    def test_p2_7_float_and_double_constants(self):
-        self.assertNotIn('1056964608', flow('fl'))
-        self.assertNotIn('4611686018427387904', basics('wide'))
-
-    @unittest.expectedFailure
-    def test_p2_8_null_is_not_an_int_operand(self):
-        self.assertNotIn('null', basics('thrower').split('{', 2)[1])
-
-    @unittest.expectedFailure
-    def test_p2_8_boolean_and_char_literals(self):
-        self.assertNotIn('return 0;', method(decompile('corpus.dex', 'Flow$Rec'), '$record$equals'))
-        self.assertIn("'a'", flow('chars'))
 
     @unittest.expectedFailure
     def test_p2_9_synchronized_block(self):

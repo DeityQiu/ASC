@@ -19,6 +19,7 @@ from collections import defaultdict
 
 
 from dadguard.decompiler.instruction import (
+    Constant,
     MoveExceptionExpression,
     Param,
     ThisParam,
@@ -398,6 +399,45 @@ def _defined_type(graph, loc):
         return None
 
 
+def _mark_weak_variables(graph, typed):
+    """
+    Flag variables that have no type of their own: every value they receive
+    is an untyped constant, or a copy of another such variable. consttype
+    gives them the type their use asks for.
+    """
+    sources = {}
+    for variable, defs in typed:
+        feeders = []
+        for loc in defs:
+            if loc < 0:
+                feeders = None
+                break
+            try:
+                rhs = graph.get_ins_from_loc(loc).get_rhs()
+            except Exception:
+                feeders = None
+                break
+            if type(rhs) is Constant and rhs.type in ('I', 'J'):
+                continue
+            if type(rhs) is Variable:
+                feeders.append(rhs)
+                continue
+            feeders = None
+            break
+        if feeders is not None and defs:
+            sources[variable] = feeders
+    # drop variables fed by something that is not weak, until stable
+    changed = True
+    while changed:
+        changed = False
+        for variable, feeders in list(sources.items()):
+            if any(feeder not in sources for feeder in feeders):
+                del sources[variable]
+                changed = True
+    for variable, _defs in typed:
+        variable.weak = variable in sources
+
+
 def retype_variables(graph, typed):
     """
     Give each variable the type of the values assigned to it.
@@ -408,6 +448,7 @@ def retype_variables(graph, typed):
     (`int v3 = new FileOutputStream(...)`). Types can depend on other
     variables (moves, array loads), hence the few rounds.
     """
+    _mark_weak_variables(graph, typed)
     for _ in range(4):
         changed = False
         for variable, defs in typed:

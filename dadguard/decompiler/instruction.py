@@ -174,6 +174,13 @@ class Param(Variable):
         self.type = atype
         self.this = False
 
+    def set_type(self, _type):
+        # A parameter's type is its declaration. Every write to a register
+        # sets the type of the variable standing for it, so without this a
+        # later reuse of the register overwrote the parameter's type (an int
+        # parameter then compared against null instead of 0).
+        pass
+
     def is_const(self):
         return True
 
