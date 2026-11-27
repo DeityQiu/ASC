@@ -1,0 +1,247 @@
+"""
+Enum classes back as enums.
+
+The compiler turns `enum Color { RED, GREEN("g") }` into a final class
+extending java.lang.Enum whose static initialiser does
+
+    RED = new Color("RED", 0);
+    GREEN = new Color("GREEN", 1, "g");
+    $VALUES = new Color[] {RED, GREEN};
+
+with two extra constructor parameters (name, ordinal) passed on to
+`super(name, ordinal)`, and generated `values()` and `valueOf(String)`.
+Written out literally none of that is accepted by javac: an enum cannot be
+instantiated, its constants cannot be assigned, its constructor cannot call
+super.
+
+Two things are worked out here, and only if both succeed is the class
+written as an enum (otherwise as before: constants with a body are
+subclasses, and an optimiser can rearrange the initialiser beyond
+recognition).
+
+`constructor_extras` reads the bytecode of the constructors to find which
+parameters are the compiler's. Usually the first two, but R8 reorders
+parameters, so they are identified by where they go: into
+`Enum.<init>(String, int)`, directly or through `this(...)`.
+
+`plan` checks the static initialiser: each constant is created once by
+`new ThisEnum(...)`, directly in the assignment or through a variable that
+is otherwise only used to fill the `$VALUES` array. It returns the
+instructions to leave out and, for each constant, the call that creates it.
+"""
+
+from dadguard.decompiler import util
+from dadguard.decompiler.instruction import (
+    ArrayStoreInstruction,
+    AssignExpression,
+    Constant,
+    InvokeInstruction,
+    NewInstance,
+    StaticInstruction,
+    Variable,
+)
+
+VALUES_FIELD = '$VALUES'
+GENERATED_METHODS = ('values', 'valueOf', '$values')
+ENUM = 'Ljava/lang/Enum;'
+
+
+# -- constructors -------------------------------------------------------------
+
+
+def key(descriptor):
+    """One spelling for a method descriptor: some sources put spaces between
+    the parameter types."""
+    return str(descriptor).replace(' ', '')
+
+
+def _parameter_types(descriptor):
+    types, position = [], 1
+    descriptor = key(descriptor)
+    while descriptor[position] != ')':
+        start = position
+        while descriptor[position] == '[':
+            position += 1
+        if descriptor[position] == 'L':
+            position = descriptor.index(';', position)
+        position += 1
+        types.append(descriptor[start:position])
+    return types
+
+
+def _slots(types):
+    """Index of the first register slot of each parameter."""
+    slots, position = [], 0
+    for _type in types:
+        slots.append(position)
+        position += util.get_type_size(_type)
+    return slots
+
+
+def _call_registers(ins):
+    if ins.get_op_value() == 0x76:  # invoke-direct/range
+        return list(range(ins.CCCC, ins.NNNN + 1))
+    return [ins.C, ins.D, ins.E, ins.F, ins.G][: ins.A]
+
+
+def constructor_extras(methods, class_descriptor):
+    """
+    {constructor descriptor: indices of its (name, ordinal) parameters},
+    or None if that cannot be told for every constructor.
+    """
+    constructors = {}
+    for encoded in methods:
+        if encoded.get_name() == '<init>':
+            constructors[key(encoded.get_descriptor())] = encoded
+    extras, pending = {}, dict(constructors)
+    for _ in range(len(constructors) + 1):
+        for descriptor, encoded in list(pending.items()):
+            found = _extras_of(encoded, class_descriptor, extras)
+            if found is False:
+                return None
+            if found is not None:
+                extras[descriptor] = found
+                del pending[descriptor]
+        if not pending:
+            return extras
+    return None
+
+
+def _extras_of(encoded, class_descriptor, known):
+    """Indices, None if the constructor it delegates to is not known yet,
+    False if this is not how an enum constructor looks."""
+    code = encoded.get_code()
+    if code is None:
+        return False
+    types = _parameter_types(encoded.get_descriptor())
+    first = code.get_registers_size() - code.get_ins_size() + 1  # after this
+    index_of = {first + slot: index for index, slot in enumerate(_slots(types))}
+    written = set()
+    for ins in encoded.get_instructions():
+        opcode = ins.get_op_value()
+        if opcode not in (0x70, 0x76):
+            # (a parameter register overwritten before the call would make
+            # the mapping wrong; constructors do not do that before super())
+            continue
+        method = ins.cm.get_method_ref(ins.BBBB)
+        if method.get_name() != '<init>':
+            continue
+        target = method.get_class_name()
+        registers = _call_registers(ins)[1:]
+        if target == ENUM:
+            wanted = [0, 1]
+        elif target == class_descriptor:
+            callee = key(method.get_descriptor())
+            if callee not in known:
+                return None
+            slots = _slots(_parameter_types(callee))
+            wanted = [slots[index] for index in known[callee]]
+        else:
+            continue
+        try:
+            found = tuple(index_of[registers[slot]] for slot in wanted)
+        except (KeyError, IndexError):
+            return False
+        return found if len(set(found)) == 2 and not written else False
+    return False
+
+
+def without(items, extras):
+    return [item for index, item in enumerate(items) if index not in extras]
+
+
+# -- the static initialiser ---------------------------------------------------
+
+
+def _creation(value, class_descriptor, constructors):
+    if not isinstance(value, InvokeInstruction) or value.name != '<init>':
+        return False
+    base = value.var_map.get(value.base)
+    if not isinstance(base, NewInstance) or base.type != class_descriptor:
+        return False
+    if value.triple[0] == ENUM[1:-1]:
+        # R8 removes a constructor that only calls super and has the
+        # constant call Enum's own
+        return True
+    return key(value.triple[2]) in constructors
+
+
+class Plan:
+    def __init__(self):
+        self.skip = set()  # instructions that are not written
+        self.creations = {}  # the instruction creating a constant -> its name
+        self.calls = {}  # constant name -> the constructor call
+
+
+def plan(graph, class_descriptor, names, constructors):
+    """A Plan, or None if the initialiser does not have the shape."""
+    instructions = [ins for node in graph.rpo for ins in node.get_ins() or ()]
+    wanted = set(names)
+    result = Plan()
+    definitions = {}
+    for ins in instructions:
+        if isinstance(ins, AssignExpression) and ins.lhs is not None:
+            definitions.setdefault(ins.lhs, []).append(ins)
+    holders = set()  # variables holding a constant
+    arrays = set()  # variables holding the $VALUES array
+    for ins in instructions:
+        if not isinstance(ins, StaticInstruction):
+            continue
+        if ins.clsdesc != class_descriptor:
+            continue
+        value = ins.var_map.get(ins.rhs)
+        if ins.name == VALUES_FIELD:
+            result.skip.add(ins)
+            if type(value) is Variable:
+                arrays.add(ins.rhs)
+            continue
+        if ins.name not in wanted:
+            continue
+        if ins.name in result.calls:
+            return None
+        creator = ins
+        if type(value) is Variable:
+            defined = definitions.get(ins.rhs, [])
+            if len(defined) != 1:
+                return None
+            creator = defined[0]
+            value = creator.rhs
+            holders.add(ins.rhs)
+            result.skip.add(creator)
+        if not _creation(value, class_descriptor, constructors):
+            return None
+        result.skip.add(ins)
+        result.creations[creator] = ins.name
+        result.calls[ins.name] = value
+    if set(result.calls) != wanted or not wanted:
+        return None
+    # the variables may only be used to build the $VALUES array
+    for ins in instructions:
+        if ins in result.skip:
+            continue
+        if isinstance(ins, AssignExpression) and ins.lhs in arrays:
+            result.skip.add(ins)
+            continue
+        if isinstance(ins, ArrayStoreInstruction) and ins.array in arrays:
+            if type(ins.var_map.get(ins.array)) is Variable:
+                result.skip.add(ins)
+                continue
+        try:
+            used = set(ins.get_used_vars())
+        except Exception:
+            return None
+        if used & (holders | arrays):
+            return None
+    return result
+
+
+def own_arguments(call, constructors):
+    """The arguments of a constant without its name and ordinal."""
+    arguments = [call.var_map[name] for name in call.args]
+    if call.triple[0] == ENUM[1:-1]:
+        return arguments[2:]
+    return without(arguments, constructors[key(call.triple[2])])
+
+
+def is_constant(value):
+    return isinstance(value, Constant)

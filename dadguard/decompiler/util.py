@@ -248,6 +248,11 @@ def _java_class_name(name: str) -> str:
 
 
 _types = {}
+_PLATFORM = (
+    'Ljava/', 'Ljavax/', 'Landroid/', 'Ldalvik/', 'Lorg/w3c/', 'Lorg/xml/',
+    'Lorg/json/', 'Lorg/xmlpull/',
+)
+_NESTED = re.compile(r'\$(?=[A-Za-z_])')
 
 
 def get_type(atype: str, size: int = None) -> str:
@@ -274,6 +279,11 @@ def _get_type(atype: str, size: int = None) -> str:
                 res = atype[11:-1]
             else:
                 res = _java_class_name(atype[1:-1].replace('/', '.'))
+            if '$' in res and atype.startswith(_PLATFORM):
+                # A nested class of the platform by its source name
+                # (Map.Entry). The binary name only works for classes
+                # written out as files of their own, as the app's are.
+                res = _NESTED.sub('.', res)
         elif atype[0] == '[':
             if size is None:
                 res = '%s[]' % get_type(atype[1:])

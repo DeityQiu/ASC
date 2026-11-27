@@ -32,6 +32,7 @@ from dadguard.decompiler.instruction import (
     ThisParam,
     Variable,
 )
+from dadguard.decompiler import enums
 from dadguard.decompiler.opcode_ins import Op
 from dadguard.decompiler.util import (
     get_type,
@@ -184,6 +185,27 @@ class Writer:
         return self.write_ind_visit_end(lhs, ' = ', rhs, data=rhs)
 
     def visit_ins(self, ins):
+        plan = getattr(self.method, 'enum_plan', None)
+        if plan is not None and ins in plan.skip:
+            # how the compiler builds an enum (enums.py): not written; a
+            # constant's own constructor arguments go to the class header
+            name = plan.creations.get(ins)
+            if name is not None:
+                call = plan.calls[name]
+                saved = self.buffer, self.buffer2
+                self.buffer, self.buffer2 = [], []
+                try:
+                    self._write_operands(
+                        enums.own_arguments(call, self.method.enum_info[1])
+                    )
+                    text = ''.join(str(part) for part in self.buffer)
+                finally:
+                    self.buffer, self.buffer2 = saved
+                values = getattr(self.method, 'enum_values', None)
+                if values is None:
+                    values = self.method.enum_values = {}
+                values[name] = text
+            return
         ins.visit(self)
 
     def write_method(self):
@@ -206,6 +228,9 @@ class Writer:
             else:
                 acc.append(modifier)
         static_init = self.method.name == '<clinit>'
+        if self.constructor and getattr(self.method, 'enum_rebuilt', False):
+            # an enum constructor is private whatever R8 made of it
+            acc = [name for name in acc if name not in ('public', 'protected')]
         if (
             getattr(self.method, 'in_interface', False)
             and self.graph is not None
@@ -246,7 +271,9 @@ class Writer:
             self.write_ext(('NAME_METHOD_PROTOTYPE', '%s' % name, self.method))
         else:
             return_type = generic[2] if generic else get_type(self.method.type)
-            name = java_name(self.method.name)
+            name = getattr(self.method, 'declared_name', None) or java_name(
+                self.method.name
+            )
             self.write('{} {}'.format(return_type, name))
             self.write_ext(
                 ('PROTOTYPE_TYPE', '%s' % return_type, self.method.type)
@@ -260,10 +287,18 @@ class Writer:
         params = self.method.lparams
         if 'static' not in access:
             params = params[1:]
+        params_type = self.method.params_type
+        if self.constructor and getattr(self.method, 'enum_rebuilt', False):
+            # (name, ordinal): added by the compiler, see enums.py
+            extras = self.method.enum_info[1].get(
+                enums.key(self.method.method.get_descriptor()), ()
+            )
+            params = enums.without(params, extras)
+            params_type = enums.without(params_type, extras)
         proto = ''
         self.write_ext(('PARENTHESIS_START', '('))
-        if self.method.params_type:
-            java_types = [get_type(p_type) for p_type in self.method.params_type]
+        if params_type:
+            java_types = [get_type(p_type) for p_type in params_type]
             # A signature lists only source-level parameters; when the
             # compiler added some (enum constructors, inner classes) the
             # counts differ and the erased types are the safe choice.
@@ -279,7 +314,7 @@ class Writer:
             )
             first = True
             for p_type, java_type, param in zip(
-                self.method.params_type, java_types, params
+                params_type, java_types, params
             ):
                 if not first:
                     self.write_ext(('COMMA', ', '))
@@ -1075,6 +1110,19 @@ class Writer:
                 if self.constructor and len(args) == 0:
                     self.skip = True
                     return
+                if getattr(self.method, 'enum_rebuilt', False):
+                    # an enum constructor: name and ordinal are the
+                    # compiler's, and so is the call passing them on
+                    if invokeInstr is not None and invokeInstr.triple[0] == (
+                        'java/lang/Enum'
+                    ):
+                        self.skip = True
+                        return
+                    extras = self.method.enum_info[1].get(
+                        enums.key(invokeInstr.triple[2]) if invokeInstr else None,
+                        (),
+                    )
+                    args = enums.without(args, extras)
                 if (
                     invokeInstr
                     and base.type[1:-1].replace('/', '.') != invokeInstr.cls

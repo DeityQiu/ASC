@@ -229,5 +229,20 @@ public class Control {
         out.writeBoolean(flag);
         if (level > 9) throw null;
     }
+    public enum Level {
+        LOW(1, "l"), MID(5, "m"), HIGH(9, "h");
+        static final int TOTAL;
+        final int weight;
+        final String tag;
+        static { int t = 0; for (Level l : values()) t += l.weight; TOTAL = t; }
+        Level(int weight, String tag) { this.weight = weight; this.tag = tag; }
+        Level next() { return this == HIGH ? LOW : values()[ordinal() + 1]; }
+    }
+    public String levels(String name) {
+        Level level = Level.valueOf(name);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 4; i++) { sb.append(level.tag).append(level.weight); level = level.next(); }
+        return sb.append(Level.TOTAL).append(level.name()).append(level.ordinal()).toString();
+    }
     String fetch(int n) throws IOException { if (n > 3) throw new IOException("x"); return "ok"; }
 }

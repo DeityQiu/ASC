@@ -57,7 +57,7 @@ from dadguard.decompiler.signature import (
     parse_field_signature,
     parse_method_signature,
 )
-from dadguard.decompiler import structure
+from dadguard.decompiler import enums, structure
 from dadguard.decompiler.regions import drop_self_protection
 from dadguard.decompiler.writer import Writer, string as java_string
 from dadguard.decompiler.treewriter import TreeWriter
@@ -200,6 +200,9 @@ class DvMethod:
                 self.var_to_name[var] = var.upper()
 
         place_declarations(graph, self.var_to_name, def_uses, use_defs)
+        enum = getattr(self, 'enum_info', None)
+        if enum and self.name == '<clinit>':
+            self.enum_plan = enums.plan(graph, self.cls_name, *enum)
         del def_uses, use_defs
         # After the DCE pass, some nodes may be empty, so we can simplify the
         # graph to delete these nodes.
@@ -450,6 +453,39 @@ class DvClass:
     def get_methods(self) -> list[dex.EncodedMethod]:
         return self.methods
 
+    def _declared_names(self) -> dict:
+        """
+        Names for the methods that cannot be declared under their own.
+
+        Java tells methods apart by name and parameters; the VM also by
+        return type. A bridge method (`Object clone()` next to
+        `Foo clone()`) or an obfuscator's overload therefore has no valid
+        declaration next to its twin. The first of each set keeps the
+        name (a real method before a synthetic one), the others get a
+        suffix. Calls are not changed: in source they resolve to the one
+        that kept the name, as they did in the original program.
+        """
+        names = getattr(self, '_method_names', None)
+        if names is None:
+            names = self._method_names = {}
+            groups = {}
+            for method in self.methods:
+                encoded = method.method if isinstance(method, DvMethod) else method
+                descriptor = encoded.get_descriptor()
+                key = (encoded.get_name(), descriptor[: descriptor.index(')') + 1])
+                groups.setdefault(key, []).append(encoded)
+            for (name, _), twins in groups.items():
+                if len(twins) < 2 or name.startswith('<'):
+                    continue
+                twins.sort(key=lambda encoded: bool(encoded.get_access_flags() & 0x1040))
+                for position, encoded in enumerate(twins[1:], 2):
+                    bridge = encoded.get_access_flags() & 0x1040
+                    names[encoded.get_method_idx()] = '%s_%s' % (
+                        util.java_name(name),
+                        'bridge' if bridge and position == 2 else position,
+                    )
+        return names
+
     def process_method(self, num: int, doAST: bool = False) -> None:
         method = self.methods[num]
         if not isinstance(method, DvMethod):
@@ -467,6 +503,10 @@ class DvClass:
             dvmethod.annotation_default = self.annotation_defaults.get(
                 method.get_name()
             )
+            dvmethod.declared_name = self._declared_names().get(method_idx)
+            # (names of the constants, {constructor: its extra parameters})
+            dvmethod.enum_info = getattr(self, '_enum_info', None)
+            dvmethod.enum_rebuilt = getattr(self, 'enum_values', None) is not None
             dvmethod.process(doAST=doAST)
         else:
             method.process(doAST=doAST)
@@ -476,13 +516,34 @@ class DvClass:
         # failed so get_source can emit a marker and its bytecode instead of
         # silently dropping it from the class.
         self.failures = {}
-        for i in range(len(self.methods)):
+        order = list(range(len(self.methods)))
+        self.enum_values = None
+        if 'enum' in self.access and self.superclass == 'Ljava/lang/Enum;':
+            # the static initialiser first: whether it has the shape of an
+            # enum decides how the constructors are written
+            encoded = [
+                method.method if isinstance(method, DvMethod) else method
+                for method in self.methods
+            ]
+            constructors = enums.constructor_extras(encoded, self.thisclass)
+            if constructors is not None:
+                self._enum_info = (self._enum_constants(), constructors)
+            order.sort(key=lambda i: self._method_name(i) != '<clinit>')
+        for i in order:
             method = self.methods[i]
             encoded = method.method if isinstance(method, DvMethod) else method
             try:
                 self.process_method(i, doAST=doAST)
             except Exception as e:
                 self.failures[i] = (encoded, e)
+            if encoded.get_name() == '<clinit>' and self.enum_values is None:
+                processed = self.methods[i]
+                if getattr(processed, 'enum_plan', None):
+                    self.enum_values = getattr(processed, 'enum_values', {})
+
+    def _method_name(self, index):
+        method = self.methods[index]
+        return (method.method if isinstance(method, DvMethod) else method).get_name()
 
     def get_ast(self) -> dict:
         fields = [get_field_ast(f) for f in self.fields]
@@ -639,6 +700,10 @@ class DvClass:
         source.append(("PROTOTYPE", list_proto))
 
         enum_constants = self._enum_constants() if keyword == 'enum' else []
+        # constant -> its constructor arguments, when the enum was rebuilt
+        rebuilt = getattr(self, 'enum_values', None)
+        is_rebuilt = keyword == 'enum' and rebuilt is not None
+        rebuilt = rebuilt or {}
         if keyword == 'enum':
             # An enum body starts with its constants. They are the static
             # fields flagged ACC_ENUM; <clinit> below shows how each is built.
@@ -649,7 +714,15 @@ class DvClass:
                         ('FIELD_INDENT', '    '),
                         (
                             'ENUM_CONSTANTS',
-                            ', '.join(map(util.java_name, enum_constants)),
+                            ', '.join(
+                                util.java_name(name)
+                                + (
+                                    '(%s)' % rebuilt[name]
+                                    if rebuilt.get(name)
+                                    else ''
+                                )
+                                for name in enum_constants
+                            ),
                         ),
                         ('FIELD_END', ';\n'),
                     ],
@@ -659,6 +732,8 @@ class DvClass:
             if field.get_name() in enum_constants and (
                 field.get_access_flags() & 0x4000
             ):
+                continue
+            if is_rebuilt and field.get_name() == enums.VALUES_FIELD:
                 continue
             access = util.get_access_field(field.get_access_flags())
             # not Java modifiers: keep them visible as a comment
@@ -701,9 +776,31 @@ class DvClass:
                     )
                 )
             elif isinstance(method, DvMethod):
+                if is_rebuilt and self._enum_generated(method):
+                    continue
                 source.append(("METHOD", method.get_source_ext()))
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source
+
+    def _enum_generated(self, method) -> bool:
+        """values(), valueOf(String), $values() and an emptied initialiser."""
+        encoded = method.method
+        name = encoded.get_name()
+        if name == '<clinit>':
+            parts = []
+            _flatten_tokens(method.get_source_ext(), parts)
+            return ''.join(''.join(parts).split()) == 'static{}'
+        if name not in enums.GENERATED_METHODS:
+            return False
+        if not encoded.get_access_flags() & 0x8:  # static
+            return False
+        descriptor = encoded.get_descriptor()
+        expected = {
+            'values': '()[%s' % self.thisclass,
+            '$values': '()[%s' % self.thisclass,
+            'valueOf': '(Ljava/lang/String;)%s' % self.thisclass,
+        }[name]
+        return descriptor.replace(' ', '') == expected
 
     def show_source(self) -> None:
         print(self.get_source())

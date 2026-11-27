@@ -90,7 +90,8 @@ class OutputTests(unittest.TestCase):
         # roadmap 3.9
         self.assertEqual(
             search('extends', {'extends': 'Ljava/lang/Enum;'}),
-            ['corpus.dex | Lcorpus/Basics$Color;', 'corpus.dex | Lcorpus/Flow$Op;'])
+            ['corpus.dex | Lcorpus/Basics$Color;', 'corpus.dex | Lcorpus/Control$Level;',
+             'corpus.dex | Lcorpus/Flow$Op;'])
         implementers = search('impl', {'impl': 'Ljava/lang/Runnable;'})
         self.assertIn('corpus.dex | Lcorpus/Basics;', implementers)
         self.assertEqual(search('extends', {'extends': 'Lno/such/Type;'}), [])
@@ -127,7 +128,8 @@ class CommandLineTests(unittest.TestCase):
 
     def test_hierarchy_and_regex_flags(self):
         self.assertEqual(self.run_cli('APK', 'extends', 'java.lang.Enum'),
-                         ['classes.dex | Lcorpus/Basics$Color;', 'classes.dex | Lcorpus/Flow$Op;'])
+                         ['classes.dex | Lcorpus/Basics$Color;',
+                          'classes.dex | Lcorpus/Control$Level;', 'classes.dex | Lcorpus/Flow$Op;'])
         self.assertEqual(
             sorted(line.split(' | ')[1] for line in self.run_cli('--regex', 'APK', 'string', '^fin$')),
             ['Lcorpus/Basics;->tryit'])

@@ -426,8 +426,8 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertIn('    public abstract int abs(int p1);', source)
 
     def test_p3_6_class_literals(self):
-        self.assertIn('Enum.valueOf(corpus.Basics$Color.class, p1)',
-                      method(decompile('corpus.dex', 'Basics$Color'), 'valueOf'))
+        self.assertIn('Enum.valueOf(corpus.Flow$Op.class, p1)',
+                      method(decompile('corpus.dex', 'Flow$Op'), 'valueOf'))
         self.assertIn('String[].class, corpus.Basics.class}', basics('arrays'))
 
     def test_p3_6_only_java_lang_itself_is_implicit(self):
@@ -581,8 +581,9 @@ class ClassMetadataTests(unittest.TestCase):
     def test_signature_is_ignored_when_parameter_counts_differ(self):
         # the enum constructor's signature is ()V, its descriptor has the
         # compiler-added name and ordinal
-        source = decompile('corpus.dex', 'Basics$Color')
-        self.assertIn('    private Basics$Color(String p1, int p2)', source)
+        # (an enum that is not rebuilt: its constants have bodies)
+        source = decompile('corpus.dex', 'Flow$Op')
+        self.assertIn('    private Flow$Op(String p1, int p2, String p3)', source)
 
     def test_throws_clause(self):
         self.assertEqual(basics('tryit').split('\n')[0],
@@ -658,6 +659,42 @@ class IdentifierTests(unittest.TestCase):
     def test_void_call_is_not_assigned(self):
         for class_name in ('Basics', 'Flow', 'Control'):
             self.assertIsNone(re.search(r'\bvoid v\d\w* = ', decompile('corpus.dex', class_name)))
+
+
+class EnumTests(unittest.TestCase):
+    """P5: enum classes written as enums (dadguard/decompiler/enums.py)."""
+
+    def test_plain_enum(self):
+        self.assertEqual(
+            decompile('corpus.dex', 'Basics$Color'),
+            'package corpus;\n'
+            'enum Basics$Color {\n'
+            '    RED, GREEN, BLUE;\n'
+            '\n'
+            '    private Basics$Color()\n    {\n        return;\n    }\n'
+            '\n'
+            '    int rgb()\n    {\n        return (this.ordinal() * 3);\n    }\n'
+            '}\n',
+        )
+
+    def test_constants_with_arguments(self):
+        source = decompile('corpus.dex', 'Control$Level')
+        self.assertIn('    LOW(1, "l"), MID(5, "m"), HIGH(9, "h");\n', source)
+        # name and ordinal are the compiler's: not parameters, not passed on
+        self.assertIn('    private Control$Level(int p3, String p4)\n', source)
+        self.assertNotIn('super(', source)
+        self.assertIn('this.weight = p3;', source)
+        # nor are these written: the enum declaration provides them
+        for generated in ('$VALUES', ' values()', ' valueOf(', '$values', 'new corpus.Control$Level('):
+            self.assertNotIn(generated, source)
+        # what the source put in a static block stays there
+        self.assertIn('        TOTAL = v2_2;\n    }\n', source)
+
+    def test_enum_with_constant_bodies_is_left_alone(self):
+        source = decompile('corpus.dex', 'Flow$Op')
+        self.assertIn('ADD = new corpus.Flow$Op$1("ADD", 0, "+", null);', source)
+        self.assertIn('private Flow$Op(String p1, int p2, String p3)', source)
+        self.assertIn('super(p1, p2);', source)
 
 
 class TreeStructureTests(unittest.TestCase):

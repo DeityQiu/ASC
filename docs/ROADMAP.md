@@ -18,7 +18,7 @@
   3.13 完成后 11 个（0.4%），共 17 处。
 - 可编译性（`tests/java_semantic_stats.py`，需要 Android 框架 jar）：Clash 能通过语法分析的类里，
   零错误通过 javac 类型检查的比例，6D.1 之后 2,088 / 2,529（83%），3.13 之后 2,423 / 2,602（93%），
-  语义错误总数 1,099 → 583。
+  枚举和桥方法之后 2,479 / 2,602（95%）；语义错误总数 1,099 → 583 → 388。
 - 语义正确性：`tests/test_corpus.py` 里已知 Bug 用例（`expectedFailure`）P1 完成时 25 个，
   2A 完成后 16 个，P3 完成后 11 个，2B 完成后 8 个，P4 完成后 6 个，2C 完成后 0 个。
 - 行为一致性（2C 新增）：`tests/test_roundtrip.py` 把反编译出的 `corpus/Control.java` 重新用 javac
@@ -153,6 +153,9 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 | 3.15 void 调用被赋值（新增） ✅ | 私有方法和 `super` 的 range 调用返回 void 时被写成 `void v = obj.m();`，是提升阶段把"构造函数把对象交还给寄存器"的处理套到了所有 void 调用上 |
 | 3.16 对象创建与构造函数被拆开（新增） ✅ | `new-instance` 之后、构造函数之前把引用复制到别的寄存器，或者原寄存器被复用，输出 `T v = new T; ... v(args);`。现在把复制推迟到构造函数调用之后，原寄存器被复用时由副本接管 |
 | 3.17 注解里的类型和枚举值没有限定名（新增） ✅ | `@Retention(value=RetentionPolicy.CLASS)` 在没有 import 的输出里无法解析，改为全限定名 |
+| 3.19 桥方法与原方法无法同时声明（新增） ✅ | Java 按名字和参数区分方法，虚拟机还看返回类型，所以 `Object clone()` 旁边的 `Foo clone()` 在源码里是重复定义。每组里第一个（真实方法优先于合成方法）保留名字，其余的声明改名为 `clone_bridge` / `name_2`，调用点不变 |
+| 3.20 平台内部类用源码名（新增） ✅ | `java.util.Map$Entry`、`android.view.View$OnClickListener` 写成 `Map.Entry`、`View.OnClickListener`。只对 `java.` / `javax.` / `android.` / `dalvik.` 等平台包这么做：应用自己的内部类目前各自输出成一个顶层类，名字必须保持 `Outer$Inner` |
+| 3.21 枚举还原（新增） ✅ | `enums.py`：枚举类写成真正的 enum——常量带各自的构造参数（`LOW(1, "l"), HIGH(9, "h");`），去掉编译器加的 name/ordinal 参数和 `super(name, ordinal)`，不再输出 `values()` / `valueOf` / `$VALUES`。哪两个参数是编译器加的从字节码里看它们流向哪里（R8 会重排参数），构造函数被 R8 删掉、常量直接调 `Enum.<init>` 的情形也覆盖。Clash 的 32 个枚举里 29 个还原成功；常量带方法体（是子类）或常量字段被 R8 删掉一部分的保持原样 |
 | 3.18 语法统计漏报（新增） ✅ | `java_syntax_stats.py` 用的 `--should-stop=at=PARSE` 只在有错误时生效，一批文件全部通过语法分析时 javac 会继续做类型检查并把语义错误算进来 |
 
 ## P4 类元信息

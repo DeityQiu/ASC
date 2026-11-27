@@ -38,13 +38,13 @@ JAVAC, JAVA = _tool('javac'), _tool('java')
 
 @unittest.skipUnless(_works(JAVAC) and _works(JAVA), 'needs a JDK')
 class RoundTripTests(unittest.TestCase):
-    def _run(self, tmp, name, control_source):
+    def _run(self, tmp, name, sources):
         classes = Path(tmp) / name
         classes.mkdir()
         driver = CORPUS / 'roundtrip' / 'RoundTrip.java'
         compiled = subprocess.run(
             [JAVAC, '-J-Duser.language=en', '-nowarn', '-d', str(classes),
-             str(control_source), str(driver)],
+             *map(str, sources), str(driver)],
             capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(compiled.returncode, 0, compiled.stderr)
@@ -65,11 +65,15 @@ class RoundTripTests(unittest.TestCase):
 
     def _check(self):
         with tempfile.TemporaryDirectory() as tmp:
-            decompiled = Path(tmp) / 'src' / 'corpus' / 'Control.java'
-            decompiled.parent.mkdir(parents=True)
-            decompiled.write_text(decompile('corpus.dex', 'Control'), encoding='utf-8')
+            # a nested class is decompiled as a class of its own
+            decompiled = []
+            for name in ('Control', 'Control$Level'):
+                path = Path(tmp) / 'src' / 'corpus' / (name + '.java')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(decompile('corpus.dex', name), encoding='utf-8')
+                decompiled.append(path)
             original = CORPUS / 'src' / 'corpus' / 'Control.java'
-            expected = self._run(tmp, 'original', original)
+            expected = self._run(tmp, 'original', [original])
             self.assertTrue(expected.strip())
             self.assertEqual(self._run(tmp, 'decompiled', decompiled), expected)
 
