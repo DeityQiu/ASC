@@ -231,10 +231,6 @@ class SanityTests(unittest.TestCase):
         self.assertIn('return (p1 * 2);', method(decompile('corpus.dex', 'Flow$Def'), 'twice'))
         self.assertIn('instanceof int[]', flow('instance'))
 
-    def test_long_constants_keep_their_value(self):
-        body = flow('longs')
-        self.assertIn('4294967296', body)
-        self.assertIn('-9223372036854775808', body)
 
 
 class FixedBugTests(unittest.TestCase):
@@ -353,6 +349,14 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertIn('throw new IllegalArgumentException(', body)
         self.assertIsNone(re.search(r'^\s*v\w+\(', body, re.M))
 
+    def test_p2_13_range_constructor_on_a_copied_reference(self):
+        # invoke-direct/range runs on a copy of the new-instance register
+        body = flow('manyArgs')
+        self.assertIn(
+            'corpus.Flow$Wide v7_1 = new corpus.Flow$Wide(p9, (p9 + 1), (p9 + 2), '
+            '(p9 + 3), (p9 + 4), (p9 + 5));', body)
+        self.assertEqual(body.count('p8.add(v7_1);'), 2)
+
     def test_p3_5_bodiless_methods_keep_parameters(self):
         self.assertEqual(basics('nat').strip(), 'static native int nat(int p0);')
         self.assertEqual(
@@ -394,8 +398,12 @@ class JavaSyntaxTests(unittest.TestCase):
         for class_name, header in cases.items():
             with self.subTest(cls=class_name):
                 self.assertEqual(decompile('corpus.dex', class_name).split('\n')[1], header)
+        # constants open the body, in declaration order rather than the
+        # alphabetical order of the DEX field table
         source = decompile('corpus.dex', 'Basics$Color')
-        self.assertIn('    /* enum */ public static final corpus.Basics$Color RED;', source)
+        self.assertIn('enum Basics$Color {\n    RED, GREEN, BLUE;\n', source)
+        self.assertNotIn('Basics$Color RED;', source)
+        self.assertIn('enum Flow$Op {\n    ADD, SUB;\n', decompile('corpus.dex', 'Flow$Op'))
 
     def test_p3_6_interface_default_methods(self):
         source = decompile('corpus.dex', 'Flow$Def')
@@ -421,6 +429,37 @@ class JavaSyntaxTests(unittest.TestCase):
         body = method(decompile('corpus.dex', 'Flow$Op'), 'Flow$Op')
         self.assertIn('super(p1, p2);', body)
         self.assertIn('this.sym = p3;', body)
+
+    def test_three_way_compare_used_as_a_value(self):
+        from dadguard.decompiler.instruction import BinaryCompExpression, Variable
+
+        compare = BinaryCompExpression('cmp', Variable(1), Variable(2), 'J')
+        self.assertEqual(compare.get_type(), 'I')
+
+        class Recorder:
+            def visit_compare(self, atype, arg1, arg2):
+                return ('compare', atype)
+
+            def visit_cond_expression(self, op, arg1, arg2):
+                return ('cond', op)
+
+        self.assertEqual(compare.visit(Recorder()), ('compare', 'J'))
+        compare.op = '<'
+        self.assertEqual(compare.visit(Recorder()), ('cond', '<'))
+
+    def test_long_constants_carry_the_suffix(self):
+        body = flow('longs')
+        self.assertIn('(p3 <= 4294967296L)', body)
+        self.assertIn('-9223372036854775808L', body)
+        self.assertIn('(p3 & 4294967295L)', body)
+
+    def test_array_store_keeps_array_and_index_apart(self):
+        from dadguard.decompiler.instruction import ArrayStoreInstruction, Variable
+
+        value, array, index, other = (Variable(n) for n in (1, 2, 3, 4))
+        store = ArrayStoreInstruction(value, array, index, 'I')
+        store.replace(3, other)
+        self.assertEqual((store.array, store.index, store.rhs), (2, 4, 1))
 
     def test_p3_11_unused_catch_parameter_has_a_name(self):
         self.assertIn('catch (RuntimeException unused1)', flow('whileTry'))

@@ -45,6 +45,15 @@ public class Flow {
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }
+    static class Wide { Wide(int a, int b, int c, int d, int e, int f) { } }
+    public Object manyArgs(List<Object> sink, int a) {
+        // six arguments force invoke-direct/range and a copy of the new reference
+        Wide w = new Wide(a, a + 1, a + 2, a + 3, a + 4, a + 5);
+        sink.add(w);
+        sink.add(w);
+        return w;
+    }
+    public int cmpValue(long a, long b) { return Long.compare(a, b) + 1; }
     public boolean bools(boolean a, boolean b) { boolean c = a ^ b; c &= !a; return c | b; }
     public char chars(String s) { char c = s.charAt(0); if (c >= 'a' && c <= 'z') c = (char) (c - 32); return c; }
     public long longs(long a) { if (a > 0x100000000L) return a & 0xFFFFFFFFL; return a == -1L ? Long.MIN_VALUE : 5L; }

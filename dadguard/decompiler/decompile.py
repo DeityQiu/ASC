@@ -500,6 +500,34 @@ class DvClass:
         modifiers = [name for name in access if name not in drop]
         return notes, modifiers, keyword, superclass, interfaces, relation
 
+    def _enum_constants(self) -> list[str]:
+        """
+        Names of this enum's constants in declaration (ordinal) order.
+
+        The field table is sorted by name, so the order is taken from
+        <clinit>, which creates and stores the constants one after another.
+        """
+        names = [
+            field.get_name()
+            for field in self.fields
+            if field.get_access_flags() & 0x4000
+        ]
+        ordered = []
+        try:
+            for method in self.methods:
+                encoded = method.method if isinstance(method, DvMethod) else method
+                if encoded.get_name() != '<clinit>':
+                    continue
+                for ins in encoded.get_instructions():
+                    if ins.get_op_value() != 0x69:  # sput-object
+                        continue
+                    cls, _type, name = ins.cm.get_field(ins.BBBB)
+                    if cls == self.thisclass and name in names and name not in ordered:
+                        ordered.append(name)
+        except Exception:
+            pass
+        return ordered + [name for name in names if name not in ordered]
+
     def get_source_ext(self) -> list[tuple[str, list]]:
         source = []
         if not self.inner and self.package:
@@ -540,7 +568,25 @@ class DvClass:
         list_proto.append(('PROTOTYPE_END', ' {\n'))
         source.append(("PROTOTYPE", list_proto))
 
+        enum_constants = self._enum_constants() if keyword == 'enum' else []
+        if keyword == 'enum':
+            # An enum body starts with its constants. They are the static
+            # fields flagged ACC_ENUM; <clinit> below shows how each is built.
+            source.append(
+                (
+                    'FIELD',
+                    [
+                        ('FIELD_INDENT', '    '),
+                        ('ENUM_CONSTANTS', ', '.join(enum_constants)),
+                        ('FIELD_END', ';\n'),
+                    ],
+                )
+            )
         for field in self.fields:
+            if field.get_name() in enum_constants and (
+                field.get_access_flags() & 0x4000
+            ):
+                continue
             access = util.get_access_field(field.get_access_flags())
             # not Java modifiers: keep them visible as a comment
             notes = [name for name in access if name in ('synthetic', 'enum')]

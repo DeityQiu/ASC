@@ -310,9 +310,64 @@ class CatchBlock(BasicBlock):
         return 'Catch(%s)' % self.name
 
 
+def _track_uninitialized(opcode, ir, vmap, uninit, aliases):
+    """
+    Keep a constructor call attached to the object it initialises.
+
+    A compiler that needs the constructor arguments in consecutive registers
+    (invoke-direct/range) first copies the new, still uninitialised reference
+    into the range:
+
+        new-instance v10 ; move-object v3, v10 ; invoke-direct/range {v3 ..}
+
+    and carries on using v10. Read literally that is a constructor call on a
+    copy, which leaves `new T` and `v3(args)` as two broken statements. Within
+    a block, remember such copies and point the constructor call back at the
+    register that received the new-instance.
+
+    uninit: registers holding a reference that is not constructed yet
+    aliases: copy register -> the register it was copied from
+    """
+    if opcode == 0x22:  # new-instance
+        register = ir.get_lhs()
+        aliases.pop(register, None)
+        uninit.add(register)
+        return
+    if 0x07 <= opcode <= 0x09:  # move-object*
+        source = aliases.get(ir.rhs, ir.rhs)
+        uninit.discard(ir.lhs)
+        aliases.pop(ir.lhs, None)
+        if source in uninit and ir.lhs != source:
+            aliases[ir.lhs] = source
+        return
+    if opcode in (0x70, 0x76):  # invoke-direct[/range]
+        call = ir.get_rhs()
+        if call.name == '<init>':
+            base = call.base
+            root = aliases.get(base)
+            if root is not None and root in vmap:
+                call.replace_var(base, vmap[root])
+                if ir.get_lhs() == base:
+                    ir.replace_lhs(vmap[root])
+                base = root
+            uninit.discard(base)
+            for copy in [c for c, r in aliases.items() if r == base]:
+                del aliases[copy]
+            return
+    # any other write ends whatever the register held before
+    try:
+        written = ir.get_lhs()
+    except Exception:
+        written = None
+    if written is not None:
+        uninit.discard(written)
+        aliases.pop(written, None)
+
+
 def build_node_from_block(block, vmap, gen_ret, exception_type=None):
     ins, lins = None, []
     idx = block.get_start()
+    uninit, aliases = set(), {}
     for ins in block.get_instructions():
         opcode = ins.get_op_value()
         if opcode == -1:  # FIXME? or opcode in (0x0300, 0x0200, 0x0100):
@@ -348,6 +403,8 @@ def build_node_from_block(block, vmap, gen_ret, exception_type=None):
             continue
         else:
             lins.append(_ins(ins, vmap))
+        if uninit or opcode == 0x22:
+            _track_uninitialized(opcode, lins[-1], vmap, uninit, aliases)
         idx += ins.get_length()
     name = block.get_name()
     # return*

@@ -939,6 +939,21 @@ class Writer:
         self.write(' %s ' % op, data="COND_EXPRESSION")
         arg2.visit(self)
 
+    def visit_compare(self, atype, arg1, arg2):
+        # cmp-long / cmpl-* / cmpg-* as an expression. For floats the two
+        # opcodes differ only in how NaN orders; Float.compare is the nearest
+        # source form.
+        holder = {'J': 'Long', 'F': 'Float', 'D': 'Double'}.get(atype, 'Long')
+        self.write('%s.compare(' % holder, data="COMPARE_START")
+        arg1.visit(self)
+        self.write(', ', data="PARAM_SEPARATOR")
+        arg2.visit(self)
+        self.write(')', data="COMPARE_END")
+
+    def visit_long_constant(self, value):
+        # without the suffix anything outside the int range does not compile
+        self.write('%dL' % value, data="CONSTANT_INTEGER")
+
     def visit_condz_expression(self, op, arg):
         if isinstance(arg, BinaryCompExpression):
             arg.op = op

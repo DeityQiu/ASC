@@ -113,6 +113,8 @@ class Constant(IRForm):
             visitor.visit_base_class(self.cst, data=self.cst)
             # a class constant is the literal `T.class`, not the bare name
             return visitor.visit_class_literal_suffix()
+        elif self.type == 'J' and hasattr(visitor, 'visit_long_constant'):
+            return visitor.visit_long_constant(self.cst2)
         elif self.type in 'IJB':
             return visitor.visit_constant(self.cst2)
         else:
@@ -374,7 +376,7 @@ class ArrayStoreInstruction(IRForm):
                     if self.array == old:
                         self.array = new.value()
                     if self.index == old:
-                        self.array = new.value()
+                        self.index = new.value()
                 else:
                     v_m[old] = new
         else:
@@ -1195,9 +1197,20 @@ class BinaryCompExpression(BinaryExpression):
 
     def visit(self, visitor):
         v_m = self.var_map
+        if self.op == 'cmp' and hasattr(visitor, 'visit_compare'):
+            # still the raw three-way compare: its result is used as a value
+            # rather than tested by an if, so there is no operator to print
+            return visitor.visit_compare(
+                self.type, v_m[self.arg1], v_m[self.arg2]
+            )
         return visitor.visit_cond_expression(
             self.op, v_m[self.arg1], v_m[self.arg2]
         )
+
+    def get_type(self):
+        # self.type is the operand type; the comparison itself yields an int
+        # (-1/0/1) until an if turns it into a condition
+        return 'I' if self.op == 'cmp' else 'Z'
 
 
 class BinaryExpression2Addr(BinaryExpression):
