@@ -1261,17 +1261,16 @@ class Writer:
         self.write('return', data="RETURN")
         self.end_ins()
 
-    def visit_return(self, arg, boolean_as_int=False):
+    def visit_boolean_as_int(self, value):
+        # the same bits to Dalvik, a conversion in Java
+        self.write('((', data="COND_OPEN")
+        value.visit(self)
+        self.write(') ? 1 : 0)', data="COND_CLOSE")
+
+    def visit_return(self, arg):
         self.write_ind()
         self.write('return ', data="RETURN")
-        if boolean_as_int:
-            # a boolean value returned from a method declared to return a
-            # number: the same bits to Dalvik, a conversion in Java
-            self.write('(', data="COND_OPEN")
-            arg.visit(self)
-            self.write(') ? 1 : 0', data="COND_CLOSE")
-        else:
-            arg.visit(self)
+        arg.visit(self)
         self.end_ins()
 
     def visit_nop(self):

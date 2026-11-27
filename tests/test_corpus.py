@@ -392,7 +392,10 @@ class JavaSyntaxTests(unittest.TestCase):
 
     def test_p3_6_static_initialiser_is_a_block(self):
         source = decompile('corpus.dex', 'Basics')
-        self.assertIn('\n    static\n    {\n        corpus.Basics.ARR = new int[] {1, 2, 3, 400000};', source)
+        # final fields by their simple name, and no `return;`: both are what
+        # Java requires of an initialiser block
+        self.assertIn('\n    static\n    {\n        ARR = new int[] {1, 2, 3, 400000};', source)
+        self.assertIn('        SARR = v0_2;\n    }\n', source)
         self.assertNotIn('static Basics()', source)
 
     def test_p3_6_type_declarations(self):
@@ -743,9 +746,22 @@ class TreeStructureTests(unittest.TestCase):
         self.assertIn('int v1 = 0;', body)
         self.assertNotIn('corpus.Control v', body)
 
+    def test_p2_30_throw_null(self):
+        from dadguard.decompiler.consttype import typed_constant
+        from dadguard.decompiler.instruction import Constant
+
+        null = typed_constant(Constant(0, 'I'), 'Ljava/lang/Throwable;')
+        self.assertEqual(null.cst, 'null')
+
+    def test_p2_31_objects_of_unrelated_classes_in_one_variable(self):
+        # declared Object, each use says what it needs
+        body = control('eitherKind')
+        self.assertIn('Object v', body)
+        self.assertRegex(body, r'\(\(StringBuilder\) v\w+\)\.append\(')
+
     def test_p2_29_boolean_returned_as_int(self):
         body = control('stateful')
-        self.assertIn('return (p4) ? 1 : 0;', body)
+        self.assertIn('return ((p4) ? 1 : 0);', body)
         self.assertNotIn('return p4;', body)
 
     def test_switch_cases_end_in_a_jump(self):

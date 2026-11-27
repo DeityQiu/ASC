@@ -286,9 +286,34 @@ def patched_static_expression_visit(self, visitor):
     return visitor.visit_get_static(self.cls, self.name, data=self)
 
 
+_JAVA_KEYWORDS = frozenset(
+    "abstract assert boolean break byte case catch char class const continue "
+    "default do double else enum extends final finally float for goto if "
+    "implements import instanceof int interface long native new package "
+    "private protected public return short static strictfp super switch "
+    "synchronized this throw throws transient try void volatile while "
+    "true false null".split()
+)
+
+
+def keyword_like(name):
+    # an obfuscated field can be called `default` or `if`; that is not a
+    # name Java accepts on its own (docs/ROADMAP.md 3.13)
+    return name in _JAVA_KEYWORDS
+
+
 def patched_writer_put_static(self, cls, name, rhs, data=None):
     self.write_ind()
     value = f"{cls}.{name}"
+    if (
+        self.method.name == "<clinit>"
+        and cls == dadguard_writer.get_type(self.method.cls_name)
+        and name.isidentifier()
+        and not keyword_like(name)
+    ):
+        # Java only lets a static initialiser assign a final field of its
+        # own class by the simple name
+        value = name
     self.write(value)
     self.write_ext(("PUT_STATIC", value, data))
     self.write(" = ")

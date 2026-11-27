@@ -41,6 +41,12 @@ public class RoundTrip {
         for (String s : new String[]{null, "", "abc"}) o.append(c.guarded(s)).append(',');
         int[][] grid = {{1, 2, 3}, {4, -1, 5}, {}, {6, 7}};
         for (int wanted : new int[]{1, 3, 5, 7, 8}) o.append(c.searchGrid(grid, wanted)).append(',');
+        o.append(c.eitherKind(true, 3)).append(c.eitherKind(false, 2)).append(' ');
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        c.store(new java.io.DataOutputStream(bytes), true, 4);
+        c.store(new java.io.DataOutputStream(bytes), false, 7);
+        try { c.store(new java.io.DataOutputStream(bytes), true, 10); } catch (NullPointerException e) { o.append("npe"); }
+        o.append(Arrays.toString(bytes.toByteArray()));
         System.out.println(o);
     }
 }

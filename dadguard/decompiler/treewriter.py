@@ -6,6 +6,7 @@ before; only the walk differs: over the tree instead of over the graph.
 """
 
 from dadguard.decompiler import structure
+from dadguard.decompiler.instruction import ReturnInstruction
 from dadguard.decompiler.util import get_type
 from dadguard.decompiler.writer import Writer
 
@@ -37,7 +38,17 @@ class TreeWriter(Writer):
         self.caught = caught
 
     def _write_body(self):
-        self.body(self.tree)
+        tree = self.tree
+        if self.method.name == '<clinit>' and tree:
+            # an initialiser block is not a method: no `return;` at its end
+            last = tree[-1]
+            if (
+                isinstance(last, structure.Basic)
+                and last.instructions
+                and isinstance(last.instructions[-1], ReturnInstruction)
+            ):
+                last.instructions = last.instructions[:-1]
+        self.body(tree)
 
     # -- helpers -----------------------------------------------------------
 

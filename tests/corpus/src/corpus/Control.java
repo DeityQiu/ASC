@@ -213,5 +213,21 @@ public class Control {
         if (where < 0) steps = -steps;
         return where * 1000 + steps;
     }
+    public String eitherKind(boolean wide, int n) {
+        Object acc;
+        if (wide) { StringBuilder sb = new StringBuilder("w"); sb.append(n); acc = sb; }
+        else { java.util.ArrayList<Integer> list = new java.util.ArrayList<>(); list.add(n); acc = list; }
+        for (int i = 0; i < n; i++) {
+            if (acc instanceof StringBuilder) ((StringBuilder) acc).append(i);
+            else ((List<Integer>) acc).add(i);
+        }
+        return acc.toString();
+    }
+    public void store(java.io.DataOutput out, boolean flag, int level) throws IOException {
+        out.writeInt(flag ? 1 : 0);
+        out.writeInt(level);
+        out.writeBoolean(flag);
+        if (level > 9) throw null;
+    }
     String fetch(int n) throws IOException { if (n > 3) throw new IOException("x"); return "ok"; }
 }

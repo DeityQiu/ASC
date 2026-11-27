@@ -554,6 +554,13 @@ def retype_variables(graph, typed):
                 continue
             references = [t for t in types if t[0] in 'L[']
             new_type = (references or types)[0]
+            # Objects of different classes in one variable: without the
+            # class hierarchy their common type is not known, so the
+            # variable is an Object and each use says what it needs
+            # (consttype.Coerced).
+            variable.vague = len(set(references)) > 1
+            if variable.vague:
+                new_type = 'Ljava/lang/Object;'
             if new_type != variable.type:
                 variable.type = new_type
                 changed = True

@@ -127,6 +127,19 @@ python tests/decompile_stats.py app.apk --sample 150
 python tests/java_syntax_stats.py app.apk --sample 50
 ```
 
+A third script goes past syntax and needs a jar with the Android framework
+classes (`android.jar` of an SDK platform, or `org.robolectric:android-all`
+from Maven Central):
+
+```sh
+python tests/java_semantic_stats.py app.apk --classpath android.jar
+```
+
+It decompiles every class of the first DEX into a source tree, compiles the
+files that parse with javac and groups the type checker's errors: the only
+measure of type errors on real code. `--keep DIR` leaves the sources and
+`errors.txt` behind for a closer look.
+
 `decompile_stats.py` reports classes that raised, methods emitted with a
 `// ASC: decompile failed` marker and classes carrying a rebuild warning.
 `--dump` writes a per-class source digest, so the same command run in two

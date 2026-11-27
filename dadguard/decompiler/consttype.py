@@ -39,6 +39,39 @@ from dadguard.decompiler.instruction import (
     StaticInstruction,
     Variable,
 )
+from dadguard.decompiler.instruction import (
+    InstanceExpression,
+    IRForm,
+    ThisParam,
+    ThrowExpression,
+)
+
+_INTS = ('I', 'B', 'S', 'C', 'J')
+
+
+class Coerced(IRForm):
+    """
+    A value written with the conversion Java needs where Dalvik needs none:
+    a boolean used as a number, or a reference held in a variable that is
+    declared Object because it holds objects of unrelated classes.
+    """
+
+    def __init__(self, value, target):
+        super().__init__()
+        self.value = value
+        self.type = target
+        self.var_map['value'] = value
+
+    def get_used_vars(self):
+        return self.value.get_used_vars()
+
+    def has_side_effect(self):
+        return self.value.has_side_effect()
+
+    def visit(self, visitor):
+        if self.type == 'I':
+            return visitor.visit_boolean_as_int(self.value)
+        return visitor.visit_check_cast(self.value, util.get_type(self.type))
 
 _SHIFTS = ('<<', '>>', '>>>')
 
@@ -95,6 +128,21 @@ class _Typer:
             return
         self._adopt(child, expected)
         self.visit(child)
+        if not expected or isinstance(child, (Constant, Coerced)):
+            return
+        try:
+            actual = child.get_type()
+        except Exception:
+            return
+        if expected in _INTS and actual == 'Z':
+            node.var_map[key] = Coerced(child, 'I')
+        elif (
+            expected[0] in 'L['
+            and expected != 'Ljava/lang/Object;'
+            and type(child) is Variable
+            and getattr(child, 'vague', False)
+        ):
+            node.var_map[key] = Coerced(child, expected)
 
     def _adopt(self, child, expected):
         # a variable fed only by raw constants takes the type its use needs
@@ -135,19 +183,21 @@ class _Typer:
         elif isinstance(node, ReturnInstruction):
             if node.arg is not None:
                 self._child(node, node.arg, self.return_type)
-                node.boolean_as_int = (
-                    self.return_type in ('I', 'B', 'S', 'C', 'J')
-                    and self._type_of(node, node.arg) == 'Z'
-                )
         elif isinstance(node, InvokeInstruction):
             for key, ptype in zip(node.args, node.ptype):
                 self._child(node, key, ptype)
-            self._child(node, node.base, None)
+            owner = None
+            if node.name != '<init>' and isinstance(node.triple[0], str):
+                # (the triple has the class name without L...;)
+                owner = node.triple[0]
+                if owner and owner[0] != '[':
+                    owner = 'L%s;' % owner
+            self._child(node, node.base, owner)
         elif isinstance(node, StaticInstruction):
             self._child(node, node.rhs, node.ftype)
         elif isinstance(node, InstanceInstruction):
             self._child(node, node.rhs, node.atype)
-            self._child(node, node.lhs, None)
+            self._child(node, node.lhs, node.clsdesc)
         elif isinstance(node, ArrayStoreInstruction):
             array_type = self._type_of(node, node.array)
             element = None
@@ -183,6 +233,10 @@ class _Typer:
             type2 = self._type_of(node, node.arg2)
             self._child(node, node.arg1, self._comparable(type2))
             self._child(node, node.arg2, self._comparable(type1))
+        elif isinstance(node, InstanceExpression):
+            self._child(node, node.arg, node.clsdesc)
+        elif isinstance(node, ThrowExpression):
+            self._child(node, node.ref, 'Ljava/lang/Throwable;')
         elif isinstance(node, (ArrayLoadExpression, NewArrayExpression)):
             self._generic(node)
         else:
