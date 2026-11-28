@@ -1,8 +1,9 @@
+import corpus.Basics;
 import corpus.Control;
 import java.io.ByteArrayInputStream;
 import java.util.Arrays;
 
-/** Calls every method of corpus.Control and prints the results on one line. */
+/** Calls the methods of corpus.Control and corpus.Basics and prints the results. */
 public class RoundTrip {
     public static void main(String[] args) throws Exception {
         Control c = new Control();
@@ -52,5 +53,39 @@ public class RoundTrip {
         o.append(' ').append(c.anonymous(1, Arrays.asList("ccc", "a", "bb"))).append(c.anonymous(-2, Arrays.asList("x")));
         o.append(c.lambdas("p", 3)).append(c.lambdas("q", 5));
         System.out.println(o);
+        System.out.println(basics());
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static String basics() throws Exception {
+        Basics<String> b = new Basics<>();
+        StringBuilder o = new StringBuilder();
+        for (int a = 0; a < 6; a++) o.append(b.sw(a)).append(',');
+        for (int a : new int[]{10, 1000, 100000, 7}) o.append(b.sparse(a));
+        for (String s : new String[]{"aa", "bb", "cc", ""}) o.append(b.strsw(s));
+        b.syncm();
+        o.append(' ').append(b.syncb("lock")).append(b.syncb("lock")).append(b.syncb("lock")).append(b.flags);
+        for (int i : new int[]{0, 1, 2, 9}) o.append(b.nestedTry(new int[]{0, 5, -1}, i)).append(',');
+        for (int n : new int[]{3, 7, 150}) o.append(b.loops(n)).append(',');
+        o.append(((java.util.Comparator) b.anon()).compare("abc", "d")).append(' ');
+        for (int a : new int[]{-1, 1, 5}) for (int c : new int[]{0, 1, -1}) for (Object x : new Object[]{null, "s", 3})
+            o.append(b.cond(a, c, x) ? 'T' : 'F');
+        o.append(b.math(3, 99L, 1.5f, 2.25, (byte) -4, 'q', (short) 12)).append(' ');
+        Object[] arrays = b.arrays(2);
+        o.append(Arrays.deepToString(new Object[]{arrays[0], arrays[1], arrays[2], arrays[3]})).append(arrays[4]).append(arrays[5]);
+        o.append(b.shifts(-64, 3, -1L << 40)).append(b.shifts(1 << 20, 2, 12345678901L)).append(' ');
+        o.append(b.concat(4, "x", -9L)).append(Basics.gen(Arrays.asList(null, "g", "h"), "d")).append(Basics.gen(Arrays.asList((String) null), "d"));
+        for (int a : new int[]{-20, -1, 1, 20}) o.append(b.ternNest(a));
+        try { b.thrower(-3); } catch (IllegalArgumentException e) { o.append(e.getMessage()); }
+        b.thrower(8);
+        o.append(b.flags).append(b.wide(1L << 33, 2.5, 7L)).append(' ');
+        o.append(b.cmp(1, 2, 2f, 1.0)).append(b.cmp(0, 0, 2f, 1.0)).append(b.cmp(3, 2, 2f, 1.0)).append(b.cmp(1, 2, 1f, 3.0));
+        java.io.PrintStream saved = System.out;
+        java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+        System.setOut(new java.io.PrintStream(captured));
+        try { b.lam(5, "z").run(); } finally { System.setOut(saved); }
+        o.append(captured.toString().trim());
+        try { b.tryit("/nonexistent/asc-roundtrip"); } catch (java.io.IOException e) { o.append("io"); }
+        return o.toString();
     }
 }

@@ -94,10 +94,10 @@ class FailureVisibilityTests(unittest.TestCase):
         source = decompile('corpus_nodesugar.dex', 'Basics')
         body = method(source, 'lam')
         # captured values are bound first, the lambda's own parameter follows
-        self.assertIn('arg0 -> corpus.Basics.lambda$lam$0(p2, p1, arg0)', body)
+        self.assertIn('arg0 -> corpus.Basics.lambda_lam_0(p2, p1, arg0)', body)
         self.assertIn('java.util.ArrayList::new', body)
-        self.assertIn('() -> corpus.Basics.lambda$lam$1(', body)
-        self.assertIn('return (p0 + p2 + p1);', method(source, 'lambda$lam$0'))
+        self.assertIn('() -> corpus.Basics.lambda_lam_1(', body)
+        self.assertIn('return (p0 + p2 + p1);', method(source, 'lambda_lam_0 /* lambda$lam$0 */'))
 
     def test_p1_3_unknown_bootstrap_keeps_the_call_visible(self):
         source = decompile('corpus_nodesugar.dex', 'Flow$Rec')
@@ -388,7 +388,7 @@ class JavaSyntaxTests(unittest.TestCase):
                 # `enum` only as the keyword of a declaration
                 self.assertIsNone(re.search(r'\benum (?!\w+ \{)', code))
         source = decompile('corpus.dex', 'Basics')
-        self.assertIn('    /* synthetic */ static String lambda$lam$0(', source)
+        self.assertIn('    /* synthetic */ static String lambda_lam_0 /* lambda$lam$0 */(', source)
         self.assertIn('    public synchronized void syncm()', source)
         self.assertIn('    public void varargs(String p3, Object... p4)', source)
 
@@ -779,7 +779,15 @@ class InlineClassTests(unittest.TestCase):
 
     def test_lambda_classes(self):
         body = control('lambdas')
-        self.assertIn('new java.util.function.Function() { // Control$$ExternalSyntheticLambda', body)
+        # one method, one expression: a lambda, with parameters of its own
+        self.assertRegex(
+            body,
+            r'final java\.util\.function\.Function f\$1 = \(\(java\.util\.function\.Function\) '
+            r'\(arg1\) -> corpus\.Control\.\$r8\$lambda\$\w+\(f\$0_2, f\$1_2, f\$2, \(\(Integer\) arg1\)\) '
+            r'/\* Control\$\$ExternalSyntheticLambda0 \*/\);',
+        )
+        # as the object of a call it needs the cast it always gets
+        self.assertIn('((Runnable) () -> corpus.Control.lambda_lambdas_2(f$0_3, f$1_3, f$2_3) /* Control$$ExternalSyntheticLambda2 */).run();', body)
         # a value captured in a loop: copied to a final local in the loop
         self.assertRegex(body, r'while \(v0_2 < p5\) \{\n\s+final StringBuilder f\$0_3 = v3_5;\n\s+final int f\$1_3 = v0_2;')
 
@@ -791,11 +799,29 @@ class InlineClassTests(unittest.TestCase):
         self.assertIn('    public enum Level {\n', source)
 
     def test_bridge_method_is_left_to_the_compiler(self):
+        body = control('anonymous')
+        self.assertIn('public int compare(String p2, String p3)', body)
+        self.assertNotIn('compare(Object ', body)
+
+    def test_anonymous_class_of_one_expression_is_a_lambda_too(self):
         source = decompile('corpus.dex', 'Basics')
-        start = source.index('new java.util.Comparator<String>() { // Basics$1')
-        body = source[start:source.index('};', start)]
-        self.assertIn('public int compare(String p1, String p2)', body)
-        self.assertNotIn('compare(Object p1, Object p2)', body)
+        self.assertIn(
+            '((java.util.Comparator<String>) (arg1, arg2) -> '
+            '((arg1.length() - arg2.length()) + this$0.flags) /* Basics$1 */)',
+            source,
+        )
+
+    def test_class_with_state_or_two_methods_stays_a_class(self):
+        body = control('anonymous')
+        self.assertIn('new java.util.Comparator<String>() { // Control$1', body)
+        self.assertNotIn('->', body.split('new Runnable()')[0])
+
+    def test_synthetic_lambda_method_names(self):
+        from dadguard.decompiler.util import java_name
+
+        self.assertEqual(java_name('lambda$lam$0'), 'lambda_lam_0')
+        self.assertEqual(java_name('lambda$new$1$com-x'), 'lambda_new_1_com_x')
+        self.assertEqual(java_name('$r8$lambda$abc'), '$r8$lambda$abc')
 
     def test_class_named_in_a_signature_keeps_its_name(self):
         from dadguard.decompiler import inline

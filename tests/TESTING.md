@@ -105,13 +105,14 @@ and named after their item in `docs/ROADMAP.md`. Fixing a bug turns its test
 into an unexpected success, which fails the suite until the marker is removed.
 
 `tests/test_roundtrip.py` goes one step further for `corpus/Control.java`
-(control flow: synchronized, try regions, labelled jumps): it compiles the
-decompiled source with `javac`, runs it next to the original through
+(written for it: synchronized, try regions, labelled jumps, anonymous classes,
+lambdas, enums) and `corpus/Basics.java`: it compiles the decompiled source
+with `javac`, runs it next to the original through
 `tests/corpus/roundtrip/RoundTrip.java` and compares what the two print. A
 dropped statement or a block ending in the wrong place is valid Java, so only
 running the code shows it. The test needs a JDK (`JAVA_HOME` or `PATH`) and is
 skipped without one. A method added to `Control.java` should get a call in
-`RoundTrip.java`.
+`RoundTrip.java`, with arguments for which the original terminates.
 
 Method bodies are structured by `dadguard/decompiler/structure.py`; a method it
 refuses falls back to DAD's structuring. `TreeStructureTests` checks the first,

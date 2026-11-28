@@ -233,6 +233,12 @@ def java_name(name: str) -> str:
     if fixed is None:
         if name in JAVA_KEYWORDS:
             fixed = name + '_'
+        elif name.startswith('lambda$'):
+            # javac calls the methods it makes for lambdas lambda$name$0.
+            # The decompiled code has both such a method and a lambda that
+            # calls it, for which javac would make a second one of that
+            # name in the same class.
+            fixed = _NOT_IDENTIFIER.sub('_', name.replace('$', '_'))
         elif not name or name[0] == '<':
             fixed = name  # <init>, <clinit>
         else:

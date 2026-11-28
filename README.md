@@ -113,6 +113,16 @@ java.util.Comparator<String> v0_1 = new java.util.Comparator<String>() { // Cont
 };
 ```
 
+A class that is one method computing one expression is written as a lambda, always
+with its interface as a cast so that it is valid wherever it stands:
+
+```java
+final String f$0 = p3;
+return ((Runnable) () -> corpus.Basics.lambda_lam_1(f$0, p2) /* Basics$$ExternalSyntheticLambda2 */);
+```
+
+(`lambda_lam_1` is the method the DEX calls `lambda$lam$1`; under that name it would
+collide with the method javac generates for the lambda above.)
 Otherwise (R8 often types a field as the anonymous class itself) it stays a member
 class named `_1`. Asking for a member class by itself (`getclass app.apk
 'a.Outer$Inner'`) still works and says which class it belongs to.

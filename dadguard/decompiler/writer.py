@@ -97,6 +97,7 @@ class Writer:
         # (position in each buffer, indentation), see statement()
         self.statement_slot = None
         self.capture_names = set()
+        self.lambda_parameters = 0
         self.node_slots = {}
         self.next_case = None
         self.skip = False
@@ -255,10 +256,30 @@ class Writer:
             slot[0][slot[2]] = text
             slot[1][slot[3]] = ('DECLARATION', text)
         inline.used.add(info.descriptor)
+        binary = info.descriptor[info.descriptor.rfind('/') + 1 : -1]
+        if info.lambda_form is not None:
+            # One method, one expression: a lambda. Its parameters get
+            # names of their own (a lambda may not reuse a name of the
+            # method around it), and the cast gives it its type wherever
+            # it stands, also as the object of a call.
+            parameters = []
+            for _ in info.lambda_form[0]:
+                self.lambda_parameters += 1
+                parameters.append('arg%d' % self.lambda_parameters)
+            tokens = inline.lambda_tokens(info, names, parameters)
+            parts = []
+            inline._flatten(tokens, parts)
+            self.write(
+                '((%s) (%s) -> ' % (info.shown, ', '.join(parameters)),
+                data="LAMBDA",
+            )
+            self.buffer.append(''.join(parts))
+            self.buffer2.append(('LAMBDA_BODY', tokens))
+            self.write(' /* %s */)' % binary, data="LAMBDA_END")
+            return True
         self.write('new %s(' % info.shown, data="NEW_ANONYMOUS")
         self._write_operands([args[index] for index in info.super_args])
         # (its name in the DEX: other classes may still refer to it by that)
-        binary = info.descriptor[info.descriptor.rfind('/') + 1 : -1]
         self.write(') { // %s\n' % binary, data="ANONYMOUS_START")
         indent = self.space()
         tokens = inline.body_tokens(info, names, indent)
@@ -1424,7 +1445,22 @@ class Writer:
     def visit_return(self, arg):
         self.write_ind()
         self.write('return ', data="RETURN")
-        arg.visit(self)
+        generic = getattr(self.method, 'generic', None)
+        variable = generic[2] if generic else None
+        if (
+            variable
+            and re.fullmatch(r'[A-Za-z_]\w*', variable)
+            and variable != get_type(self.method.type)
+            and self.method.type == 'Ljava/lang/Object;'
+            and not (isinstance(arg, Constant) and arg.cst2 in (0, 'null'))
+        ):
+            # The method returns a type variable (`<X> X pick(...)`), which
+            # the bytecode knows as Object: the value needs the cast back.
+            self.write('((%s) ' % variable, data="CHECKCAST")
+            arg.visit(self)
+            self.write(')', data="CHECKCAST_END")
+        else:
+            arg.visit(self)
         self.end_ins()
 
     def visit_nop(self):

@@ -1,6 +1,6 @@
 """
-Decompile, recompile, run: the decompiled corpus.Control must compile and
-behave like the original.
+Decompile, recompile, run: the decompiled corpus.Control and corpus.Basics
+must compile and behave like the originals.
 
 Syntax checks cannot see a dropped statement or a block that ends in the
 wrong place; running the code does. Needs a JDK (JAVA_HOME or PATH) and is
@@ -65,13 +65,15 @@ class RoundTripTests(unittest.TestCase):
 
     def _check(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # (member classes are written inside it)
-            path = Path(tmp) / 'src' / 'corpus' / 'Control.java'
-            path.parent.mkdir(parents=True)
-            path.write_text(decompile('corpus.dex', 'Control'), encoding='utf-8')
-            decompiled = [path]
-            original = CORPUS / 'src' / 'corpus' / 'Control.java'
-            expected = self._run(tmp, 'original', [original])
+            # (member classes are written inside their outer class)
+            decompiled, original = [], []
+            for name in ('Control', 'Basics'):
+                path = Path(tmp) / 'src' / 'corpus' / (name + '.java')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(decompile('corpus.dex', name), encoding='utf-8')
+                decompiled.append(path)
+                original.append(CORPUS / 'src' / 'corpus' / (name + '.java'))
+            expected = self._run(tmp, 'original', original)
             self.assertTrue(expected.strip())
             self.assertEqual(self._run(tmp, 'decompiled', decompiled), expected)
 

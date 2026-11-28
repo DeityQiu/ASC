@@ -48,6 +48,9 @@ class Info:
         self.super_args = []  # constructor parameter indices passed to super
         self.captures = []  # (parameter index, field name, field type)
         self.body = []  # tokens of the members, 4 spaces deep
+        # (parameter names, tokens of the expression) if the class is one
+        # method computing one expression: then it reads better as a lambda
+        self.lambda_form = None
 
 
 def _constructor_shape(encoded, class_descriptor, superclass):
@@ -218,7 +221,89 @@ def info_for(dvclass, source_ext):
     if util.get_type(descriptor) in text:
         return None  # it names itself: it needs its name
     info.body = body
+    if dvclass.superclass == OBJECT:
+        info.lambda_form = _lambda_form(body)
     return info
+
+
+_NOT_IN_A_LAMBDA = (
+    'THIS',  # the object itself: a lambda has none
+    'SUPER',
+    'NAME_VARIABLE',  # a local variable: would have to be declared
+    'VARIABLE_TYPE',
+    'ANONYMOUS_BODY',
+    'LAMBDA',
+)
+
+
+def _lambda_form(body):
+    """
+    (parameter names, expression tokens) for a body that is a single method
+    of the form `return <expression>;` or `<expression>; return;`.
+    """
+    if len(body) != 1 or body[0][0] != 'METHOD':
+        return None
+    tokens = [
+        token
+        for token in body[0][1]
+        if len(token) >= 2 and (isinstance(token[1], list) or token[1] != '')
+    ]
+    kinds = [token[0] for token in tokens]
+    if 'METHOD_START' not in kinds or 'METHOD_END' not in kinds:
+        return None
+    prototype = _first(tokens, 'NAME_METHOD_PROTOTYPE')
+    if prototype is None or prototype[1] in ('toString', 'equals', 'hashCode'):
+        return None
+    start, end = kinds.index('METHOD_START'), kinds.index('METHOD_END')
+    parameters = [token[1] for token in tokens[:start] if token[0] == 'NAME_ARG']
+    statements, current = [], []
+    for token in tokens[start + 1 : end]:
+        if token[0] == 'INDENTATION':
+            continue
+        if token[0] == 'END_INSTRUCTION':
+            statements.append(current)
+            current = []
+        else:
+            current.append(token)
+    if current:
+        return None  # something that is not a plain statement
+
+    def is_return(statement):
+        return bool(statement) and statement[0][0] == 'RETURN'
+
+    if len(statements) == 1 and is_return(statements[0]) and len(statements[0]) > 1:
+        expression = statements[0][1:]
+    elif (
+        len(statements) == 2
+        and not is_return(statements[0])
+        and is_return(statements[1])
+        and len(statements[1]) == 1
+    ):
+        expression = statements[0]
+    else:
+        return None
+    for token in expression:
+        if (
+            isinstance(token[1], list)
+            or token[0] in _NOT_IN_A_LAMBDA
+            or '\n' in str(token[1])
+        ):
+            return None
+    return parameters, expression
+
+
+def lambda_tokens(info, names, parameters):
+    """The expression with captured fields and parameters named."""
+    renamed = dict(zip(info.lambda_form[0], parameters))
+    result = []
+    for token in info.lambda_form[1]:
+        if token[0] == 'CAPTURE':
+            result.append(('NAME_VARIABLE', names[token[1]]))
+        elif token[0] == 'NAME_PARAM' and token[1] in renamed:
+            result.append(('NAME_PARAM', renamed[token[1]]) + tuple(token[2:]))
+        else:
+            result.append(token)
+    return result
 
 
 def _flatten(tokens, parts):
