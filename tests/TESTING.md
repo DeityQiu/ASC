@@ -121,6 +121,11 @@ round-trip test covers the first only: the fallback marks what it cannot
 express instead of producing code that compiles to the same thing. Run any command with `ASC_STRUCTURE=dad` to
 see the fallback output for everything.
 
+`dadguard/decompiler/sugar.py` then puts `finally`, try-with-resources and
+`switch` on a string back (`SugarTests`; `Flow.resources`, `finLoop`,
+`finReturn` and `strsw2` run in the round trip). `ASC_SUGAR=0` switches it
+off, which shows the code as the compiler left it.
+
 Two scripts measure output quality on real APKs. Neither is part of CI:
 
 ```sh

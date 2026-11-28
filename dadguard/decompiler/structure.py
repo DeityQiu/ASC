@@ -32,13 +32,17 @@ becomes if/else, loops get their condition back, nested ifs fold into
 still valid Java that does what the bytecode does.
 """
 
+import os
 import sys
 
 from dadguard.decompiler.instruction import (
+    Constant,
     MonitorExitExpression,
     MoveExceptionExpression,
+    ReturnInstruction,
+    StaticExpression,
 )
-from dadguard.decompiler.regions import find_regions
+from dadguard.decompiler.regions import find_regions, never_throws
 
 # the translation recurses along the dominator tree
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 100000))
@@ -61,13 +65,17 @@ class Label:
 
 
 class Basic:
-    """The plain instructions of a graph node (not its final branch)."""
+    """
+    The plain instructions of a graph node (not its final branch). cut: the
+    return or throw the node ends in is not among them (sugar.py).
+    """
 
-    __slots__ = ('node', 'instructions')
+    __slots__ = ('node', 'instructions', 'cut')
 
-    def __init__(self, node, instructions):
+    def __init__(self, node, instructions, cut=False):
         self.node = node
         self.instructions = instructions
+        self.cut = cut
 
 
 class If:
@@ -116,13 +124,17 @@ class Continue:
 
 
 class Switch:
-    """groups: [(case values, is default, body)]"""
+    """
+    groups: [(case values, is default, body)]. With a subject (sugar.py) the
+    switch is over that string variable and the values are its constants.
+    """
 
-    __slots__ = ('node', 'groups')
+    __slots__ = ('node', 'groups', 'subject')
 
     def __init__(self, node, groups):
         self.node = node
         self.groups = groups
+        self.subject = None
 
 
 class Catch:
@@ -135,11 +147,18 @@ class Catch:
 
 
 class Try:
-    __slots__ = ('body', 'catches')
+    """
+    resources: the declarations of ``try (...)``; final: the body of
+    ``finally``, None without one. Both are found by sugar.py.
+    """
+
+    __slots__ = ('body', 'catches', 'resources', 'final')
 
     def __init__(self, body, catches):
         self.body = body
         self.catches = catches
+        self.resources = []
+        self.final = None
 
 
 class Sync:
@@ -525,7 +544,13 @@ def build(graph):
     }
     try:
         tree = _Level(builder, nodes, graph.entry, regions, None).translate()
-        return simplify(tree), builder.caught
+        tree = simplify(tree)
+        if os.environ.get('ASC_SUGAR') != '0':
+            from dadguard.decompiler import sugar
+
+            if sugar.restore(tree):
+                simplify(tree)
+        return tree, builder.caught
     except RecursionError:
         raise Unsupported('nesting too deep') from None
 
@@ -537,6 +562,8 @@ def _is_jump(statement):
     if isinstance(statement, (Break, Continue)):
         return True
     if isinstance(statement, Basic):
+        if statement.cut:
+            return False
         return statement.node.type.is_return or statement.node.type.is_throw
     return False
 
@@ -555,6 +582,8 @@ def _completes(body):
     if isinstance(last, Block):
         return _completes(last.body) or _uses(last.body, last.label)
     if isinstance(last, Try):
+        if last.final is not None and not _completes(last.final):
+            return False
         return _completes(last.body) or any(
             _completes(catch.body) for catch in last.catches
         )
@@ -571,7 +600,10 @@ def _bodies(statement):
     if isinstance(statement, (Loop, Block, Sync)):
         return [statement.body]
     if isinstance(statement, Try):
-        return [statement.body] + [catch.body for catch in statement.catches]
+        found = [statement.body] + [catch.body for catch in statement.catches]
+        if statement.final is not None:
+            found.append(statement.final)
+        return found
     if isinstance(statement, Switch):
         return [group[2] for group in statement.groups]
     return []
@@ -1081,17 +1113,44 @@ def _count_uses(body, label):
     return count
 
 
-def _replace_breaks(body, label, replacement):
+def _replace_breaks(body, label, replacement, movable=True, guarded=False):
+    """
+    Write replacement in place of every ``break label``. Code that can
+    throw (movable False) does not go into a try or synchronized block:
+    there its exception would be caught, or raised with the lock held.
+    """
     position = 0
     while position < len(body):
         statement = body[position]
         if isinstance(statement, Break) and statement.label is label:
-            body[position : position + 1] = replacement
-            position += len(replacement)
-            continue
-        for inner in _bodies(statement):
-            _replace_breaks(inner, label, replacement)
+            if movable or not guarded:
+                body[position : position + 1] = replacement
+                position += len(replacement)
+                continue
+        elif isinstance(statement, Try):
+            _replace_breaks(statement.body, label, replacement, movable, True)
+            for catch in statement.catches:
+                _replace_breaks(catch.body, label, replacement, movable, guarded)
+            if statement.final is not None:
+                _replace_breaks(
+                    statement.final, label, replacement, movable, guarded
+                )
+        elif isinstance(statement, Sync):
+            _replace_breaks(statement.body, label, replacement, movable, True)
+        else:
+            for inner in _bodies(statement):
+                _replace_breaks(inner, label, replacement, movable, guarded)
         position += 1
+
+
+def _harmless(ins):
+    """Whether ins raises nothing wherever it is written."""
+    if isinstance(ins, MonitorExitExpression) and ins.matched:
+        return True  # prints nothing
+    if isinstance(ins, ReturnInstruction) and ins.arg is not None:
+        if isinstance(ins.var_map[ins.arg], (Constant, StaticExpression)):
+            return True  # (a class that fails to initialise aside)
+    return never_throws(ins)
 
 
 def _repeat_returns(body):
@@ -1111,14 +1170,18 @@ def _repeat_returns(body):
                 continue
             if sum(len(item.instructions) for item in rest) > 3:
                 continue
-            last = rest[-1].node
-            if not (last.type.is_return or last.type.is_throw):
+            if not _is_jump(rest[-1]):
                 continue
             uses = _count_uses(statement.body, statement.label)
             if not 0 < uses <= 4:
                 continue
-            _replace_breaks(statement.body, statement.label, rest)
-            if _completes(statement.body):
+            movable = all(
+                _harmless(ins) for item in rest for ins in item.instructions
+            )
+            _replace_breaks(statement.body, statement.label, rest, movable)
+            if _completes(statement.body) or _uses(
+                statement.body, statement.label
+            ):
                 continue  # the block itself still runs on into the rest
             del inner[position + 1 :]
             return
@@ -1157,9 +1220,7 @@ def _drop_silent(body):
     def silent(statement):
         return (
             isinstance(statement, Basic)
-            and not (
-                statement.node.type.is_return or statement.node.type.is_throw
-            )
+            and not _is_jump(statement)
             and all(
                 isinstance(ins, MonitorExitExpression) and ins.matched
                 for ins in statement.instructions

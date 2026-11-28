@@ -165,12 +165,20 @@ class TreeWriter(Writer):
     def write_Switch(self, statement):
         self._open_compound('switch')
         self.write('%sswitch (' % self.space(), data="SWITCH")
-        self.visit_ins(statement.node.get_ins()[-1])
+        if statement.subject is not None:
+            statement.subject.visit(self)
+        else:
+            self.visit_ins(statement.node.get_ins()[-1])
         self.write(') {\n', data="SWITCH_END")
         self.inc_ind()
         for values, is_default, body in statement.groups:
             for value in values:
-                self.line('case %d:' % value, "CASE_XX")
+                if statement.subject is not None:
+                    self.write('%scase ' % self.space(), data="CASE_XX")
+                    value.visit(self)
+                    self.write(':\n', data="CASE_XX_END")
+                else:
+                    self.line('case %d:' % value, "CASE_XX")
             if is_default:
                 self.line('default:', "CASE_DEFAULT")
             self.block(body)
@@ -180,7 +188,15 @@ class TreeWriter(Writer):
 
     def write_Try(self, statement):
         self._open_compound('try')
-        self.line('try {', "TRY_START")
+        if statement.resources:
+            self.write('%stry (' % self.space(), data="TRY_START")
+            for position, resource in enumerate(statement.resources):
+                if position:
+                    self.write('; ', data="TRY_RESOURCE_NEXT")
+                self.resource(resource)
+            self.write(') {\n', data="TRY_RESOURCE_END")
+        else:
+            self.line('try {', "TRY_START")
         self.block(statement.body)
         self.write('%s}' % self.space(), data="TRY_START_END")
         for catch in statement.catches:
@@ -201,8 +217,26 @@ class TreeWriter(Writer):
             self.write(') {\n', data="CATCH_START")
             self.block(catch.body)
             self.write('%s}' % self.space(), data="CATCH_END")
+        if statement.final is not None:
+            self.write(' finally {\n', data="FINALLY")
+            self.block(statement.final)
+            self.write('%s}' % self.space(), data="FINALLY_END")
         self.write('\n', data="NEWLINE_END_TRY")
         self._close_compound()
+
+    def resource(self, declaration):
+        """`R r = ...` in the header of a try: a statement without its
+        indentation and its semicolon."""
+        plain, tokens = len(self.buffer), len(self.buffer2)
+        self.visit_ins(declaration)
+        space = self.space()
+        if self.buffer[plain] == space:
+            self.buffer[plain] = ''
+            kind = self.buffer2[tokens][0]
+            self.buffer2[tokens] = (kind, '')
+        if self.buffer[-1] == ';\n':
+            self.buffer.pop()
+            self.buffer2.pop()
 
     def write_Sync(self, statement):
         self._open_compound('try')

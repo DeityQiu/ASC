@@ -67,4 +67,51 @@ public class Flow {
     public long longs(long a) { if (a > 0x100000000L) return a & 0xFFFFFFFFL; return a == -1L ? Long.MIN_VALUE : 5L; }
     public float fl(float a) { return a * 0.5f + 1.0f / a - (float) Math.PI; }
     public int instance(Object o) { if (o instanceof int[] arr) return arr.length; if (o instanceof List<?> l) return l.size(); return -1; }
+    static class Res implements AutoCloseable {
+        final StringBuilder log; final String name;
+        Res(StringBuilder log, String name) { this.log = log; this.name = name; log.append('<').append(name); }
+        int use(int v) { if (v < 0) throw new IllegalStateException(name); log.append(v); return v * 2; }
+        public void close() { log.append(name).append('>'); }
+    }
+    public int resources(StringBuilder log, int v) {
+        try (Res a = new Res(log, "a"); Res b = new Res(log, "b")) {
+            if (v == 7) return -7;
+            return a.use(v) + b.use(v + 1);
+        } catch (IllegalStateException e) {
+            log.append('!').append(e.getMessage());
+            return -1;
+        } finally { log.append(';'); }
+    }
+    public int finLoop(StringBuilder log, int n) {
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+            try {
+                if (i == 3) continue;
+                if (i == 5) break;
+                total += 10 / (i - 1);
+            } catch (ArithmeticException e) { log.append('z'); total--; }
+            finally { log.append(i); }
+        }
+        return total;
+    }
+    public int finReturn(StringBuilder log, int[] a, int i) {
+        try {
+            if (i < 0) return -1;
+            log.append(a[i]);
+        } finally { log.append('f'); }
+        return a.length;
+    }
+    public String strsw2(String s, int n) {
+        String r = "";
+        for (int i = 0; i < n; i++) {
+            switch (s) {
+                case "Aa": case "BB": r += "c"; break;   // the two have one hash code
+                case "one": r += 1;                         // falls through
+                case "two": r += 2; break;
+                case "stop": return r + "!";
+                default: r += "?";
+            }
+        }
+        return r;
+    }
 }

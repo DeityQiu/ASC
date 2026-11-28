@@ -331,7 +331,7 @@ class FixedBugTests(unittest.TestCase):
         self.assertIn('int[] v0_0 = new int[2];', body)
         self.assertIn('char[] v0_5 = new char[7];', body)
         # a catch-all handler binds a Throwable, never a primitive
-        self.assertIn('catch (Throwable v4_6)', body := basics('tryit'))
+        self.assertIn('catch (Throwable v0_1)', flow('fin'))
         self.assertNotIn('catch (int', decompile('corpus.dex', 'Basics'))
 
     def test_p3_1_fields_assigned_in_clinit_have_no_initialiser(self):
@@ -858,6 +858,91 @@ class InlineClassTests(unittest.TestCase):
 class _Everything:
     def __contains__(self, item):
         return True
+
+
+class SugarTests(unittest.TestCase):
+    """finally, try-with-resources and switch on a string (sugar.py)."""
+
+    def test_finally_replaces_the_handler_and_its_copies(self):
+        body = squeeze(control('tryFinally'))
+        self.assertIn(
+            'try { v0_0 = p1.read(); } finally { p1.close(); } return v0_0;', body
+        )
+        self.assertNotIn('Throwable', body)
+
+    def test_resource_catch_and_finally_are_one_statement(self):
+        for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
+            with self.subTest(dex=dex_name):
+                body = squeeze(method(decompile(dex_name, 'Basics'), 'tryit'))
+                self.assertRegex(
+                    body,
+                    r'try \(java\.io\.BufferedReader (\w+) = new java\.io\.BufferedReader\('
+                    r'new java\.io\.FileReader\(\w+\)\)\) \{ (\w+) = \1\.readLine\(\); \} '
+                    r'catch \(java\.io\.FileNotFoundException \| IllegalStateException \w+\) \{',
+                )
+                self.assertIn('} finally { System.out.println("fin"); } return ', body)
+                self.assertNotIn('addSuppressed', body)
+                self.assertNotIn('.close()', body)
+
+    def test_two_resources_share_a_header(self):
+        body = squeeze(flow('resources'))
+        self.assertIn(
+            'try (corpus.Flow.Res v0_2 = new corpus.Flow.Res(p4, "a"); '
+            'corpus.Flow.Res v1_3 = new corpus.Flow.Res(p4, "b")) {',
+            body,
+        )
+        self.assertNotIn('addSuppressed', body)
+        self.assertNotIn('.close()', body)
+        self.assertIn("} finally { p4.append(';'); }", body)
+
+    def test_a_guard_in_front_of_the_try_goes_back_inside(self):
+        # `if (i < 0) return -1;` raises nothing, so the try range the
+        # compiler wrote starts after it and the return has its own copy of
+        # the finally block
+        body = squeeze(flow('finReturn'))
+        self.assertIn(
+            "try { if (p3 < 0) { return -1; } p1.append(p2[p3]); } "
+            "finally { p1.append('f'); } return p2.length;",
+            body,
+        )
+        self.assertEqual(body.count("p1.append('f')"), 1)
+
+    def test_finally_in_a_loop_with_break_and_continue(self):
+        body = squeeze(flow('finLoop'))
+        self.assertIn('while (v3_0 < p5) { try { if (v3_0 != 3) { if (v3_0 == 5) { break; }', body)
+        self.assertIn('} finally { p4.append(v3_0); } v3_0++; }', body)
+        self.assertEqual(body.count('p4.append(v3_0)'), 1)
+
+    def test_a_finally_whose_copies_differ_stays_a_handler(self):
+        # the copy after `a = -1` was folded to println(99): not the same
+        # code any more, so nothing is touched
+        body = squeeze(flow('fin'))
+        self.assertIn('catch (Throwable v0_1) { System.out.println((p2 + 100)); throw v0_1; }', body)
+        self.assertNotIn('finally', body)
+
+    def test_switch_on_a_string(self):
+        body = squeeze(flow('strsw'))
+        self.assertIn('switch (p2) { case "eps": return "5"; case "beta": return "2";', body)
+        self.assertIn('default: return "0"; }', body)
+        self.assertNotIn('hashCode', body)
+        self.assertNotIn('equals', body)
+
+    def test_strings_with_one_hash_code_and_shared_cases(self):
+        body = squeeze(flow('strsw2'))
+        self.assertIn('switch (p5) { case "BB": case "Aa": v4_0 =', body)
+        self.assertIn('case "stop": return ', body)
+        self.assertNotIn('hashCode', body)
+        self.assertNotIn('int v3', body)
+
+    def test_the_rules_can_be_switched_off(self):
+        os.environ['ASC_SUGAR'] = '0'
+        try:
+            _sources.pop(('corpus.dex', 'Flow'), None)
+            body = flow('strsw')
+        finally:
+            del os.environ['ASC_SUGAR']
+            _sources.pop(('corpus.dex', 'Flow'), None)
+        self.assertIn('switch (p2.hashCode()) {', body)
 
 
 class EnumTests(unittest.TestCase):

@@ -93,6 +93,13 @@ that overlap without nesting). They go through the older structuring, which may
 leave the markers below. `ASC_STRUCTURE=dad` forces the older structuring for
 everything.
 
+`finally`, try-with-resources and `switch` on a string are written as such
+where the compiled code shows them completely: a handler that runs the block
+and rethrows, with a copy of the block at every other way out of the `try`;
+a hash switch whose cases lead to a second switch. Where the copies were
+optimised apart the code stays as compiled (`catch (Throwable e) { ...; throw e; }`
+and the block repeated), which means the same. `ASC_SUGAR=0` turns this off.
+
 `getclass` shows a class with its member classes inside it, as in source:
 `Outer$Inner` is declared `static class Inner` in the body of `Outer` and
 referred to as `Outer.Inner`. Member classes are always written `static`; the

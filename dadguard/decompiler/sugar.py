@@ -1,0 +1,1450 @@
+"""
+Source forms the compiler took apart, put back on the statement tree.
+
+``finally``: javac writes the block once at every way out of the try and
+once more in a handler for everything, which rethrows. When the handler is
+``{ F; throw e; }`` and every way out of the try is followed by a copy of F,
+the copies go and the handler becomes ``finally { F }``.
+
+try-with-resources: the same, the handler being
+``{ try { r.close(); } catch (Throwable s) { e.addSuppressed(s); } throw e; }``
+and the copies ``r.close();``. The declaration of r right before the try
+moves into its header.
+
+``switch`` on a string: one switch over ``s.hashCode()`` whose cases compare
+with ``equals`` and set a number, and a second switch over that number. The
+first is evaluated here, path by path, to learn which string leads to which
+number; the second then gets the strings as its case labels.
+
+Every rule checks all it relies on and leaves the tree alone otherwise:
+what stays is the code the bytecode has, which is correct as it is.
+"""
+
+from collections import Counter
+
+from dadguard.decompiler.instruction import (
+    AssignExpression,
+    ConditionalZExpression,
+    Constant,
+    InvokeInstruction,
+    IRForm,
+    MoveExceptionExpression,
+    MoveExpression,
+    Param,
+    ReturnInstruction,
+    SwitchExpression,
+    ThrowExpression,
+    Variable,
+)
+from dadguard.decompiler.regions import may_throw, never_throws
+from dadguard.decompiler.structure import (
+    Basic,
+    Block,
+    Break,
+    Continue,
+    If,
+    Loop,
+    Switch,
+    Sync,
+    Try,
+    _bodies,
+    _completes,
+    _count_uses,
+    _harmless,
+    negate,
+)
+
+THROWABLE = 'Ljava/lang/Throwable;'
+
+
+# -- instructions of a tree ---------------------------------------------------
+
+
+def _cond_tests(cond):
+    if cond is None:
+        return
+    if cond[0] == 'ins':
+        yield cond[1].get_ins()[-1]
+    else:
+        for part in cond[1:]:
+            yield from _cond_tests(part)
+
+
+def _forms(body):
+    """Every instruction written for body, tests and headers included."""
+    for statement in body:
+        if isinstance(statement, Basic):
+            yield from statement.instructions
+            continue
+        if isinstance(statement, (If, Loop)):
+            yield from _cond_tests(statement.cond)
+        elif isinstance(statement, Switch):
+            yield statement.node.get_ins()[-1]
+        elif isinstance(statement, Sync):
+            yield statement.enter
+        elif isinstance(statement, Try):
+            yield from statement.resources
+            for catch in statement.catches:
+                if catch.exception is not None:
+                    yield catch.exception
+        for inner in _bodies(statement):
+            yield from _forms(inner)
+
+
+def _defined(form):
+    """The key of the variable a statement assigns, or None."""
+    if isinstance(
+        form, (AssignExpression, MoveExpression, MoveExceptionExpression)
+    ):
+        key = form.get_lhs()
+        if key is not None and isinstance(form.var_map.get(key), Variable):
+            return key
+    return None
+
+
+def _counts(forms):
+    uses, defs = Counter(), Counter()
+    for form in forms:
+        uses.update(form.get_used_vars())
+        key = _defined(form)
+        if key is not None:
+            defs[key] += 1
+    return uses, defs
+
+
+# -- equality of code up to the names of its own variables --------------------
+
+_SKIPPED = frozenset(('var_map',))
+
+
+def _value_shape(value, var_map, local):
+    if isinstance(value, IRForm):
+        return _shape(value, local)
+    if isinstance(value, (list, tuple)):
+        return tuple(_value_shape(item, var_map, local) for item in value)
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, str)):
+        if value in var_map:
+            return _shape(var_map[value], local)
+        return value
+    if isinstance(value, (float, bytes)):
+        return repr(value)
+    return ('object', id(value))
+
+
+def _shape(form, local):
+    if isinstance(form, Constant):
+        return ('constant', repr(form.cst), form.type)
+    if isinstance(form, Variable):
+        return ('variable', local.get(form.v, form.v))
+    var_map = getattr(form, 'var_map', None) or {}
+    parts = [type(form).__name__]
+    for name, value in sorted(vars(form).items()):
+        if name not in _SKIPPED:
+            parts.append((name, _value_shape(value, var_map, local)))
+    return tuple(parts)
+
+
+def _cond_shape(cond, local):
+    if cond is None:
+        return None
+    if cond[0] == 'ins':
+        return ('ins', _shape(cond[1].get_ins()[-1], local))
+    return (cond[0],) + tuple(_cond_shape(part, local) for part in cond[1:])
+
+
+def _body_shape(body, local, labels):
+    return tuple(_statement_shape(item, local, labels) for item in body)
+
+
+def _statement_shape(statement, local, labels):
+    def inner(body):
+        return _body_shape(body, local, labels)
+
+    if isinstance(statement, Basic):
+        return ('basic',) + tuple(
+            _shape(form, local) for form in statement.instructions
+        )
+    if isinstance(statement, (Break, Continue)):
+        label = statement.label
+        return (type(statement).__name__, labels.get(label, label))
+    if isinstance(statement, If):
+        return (
+            'if',
+            _cond_shape(statement.cond, local),
+            inner(statement.then),
+            inner(statement.orelse),
+        )
+    if isinstance(statement, Loop):
+        labels[statement.label] = len(labels)
+        return (
+            'loop',
+            _cond_shape(statement.cond, local),
+            statement.posttest,
+            inner(statement.body),
+        )
+    if isinstance(statement, Block):
+        labels[statement.label] = len(labels)
+        return ('block', inner(statement.body))
+    if isinstance(statement, Switch):
+        return (
+            'switch',
+            _shape(statement.node.get_ins()[-1], local),
+            tuple(
+                (tuple(map(repr, values)), default, inner(body))
+                for values, default, body in statement.groups
+            ),
+        )
+    if isinstance(statement, Sync):
+        return ('sync', _shape(statement.enter, local), inner(statement.body))
+    if isinstance(statement, Try):
+        return (
+            'try',
+            tuple(_shape(form, local) for form in statement.resources),
+            inner(statement.body),
+            tuple(
+                (
+                    tuple(catch.types),
+                    catch.exception is not None
+                    and _shape(catch.exception, local),
+                    inner(catch.body),
+                )
+                for catch in statement.catches
+            ),
+            statement.final is not None and inner(statement.final),
+        )
+    return ('object', id(statement))
+
+
+def _flat(body):
+    """Statements one by one: (statement, instruction or None for all of it)."""
+    for statement in body:
+        if isinstance(statement, Basic):
+            for form in statement.instructions:
+                yield statement, form
+        else:
+            yield statement, None
+
+
+def _signature(items):
+    """What items do, their own variables and labels numbered in order."""
+    local = {}
+    for statement, form in items:
+        forms = [form] if form is not None else _forms([statement])
+        for each in forms:
+            key = _defined(each)
+            if key is not None and key not in local:
+                local[key] = ('local', len(local))
+    labels = {}
+    return tuple(
+        _shape(form, local)
+        if form is not None
+        else _statement_shape(statement, local, labels)
+        for statement, form in items
+    )
+
+
+def _copy_at(pattern, body):
+    """
+    The items at the start of body that repeat pattern (a flat list), or
+    None. A copy may end in the middle of a run of plain statements.
+    """
+    items = []
+    for item in _flat(body):
+        if len(items) == len(pattern):
+            break
+        items.append(item)
+    if len(items) != len(pattern):
+        return None
+    return _same(pattern, items)
+
+
+def _same(pattern, items):
+    for (_, wanted), (_, found) in zip(pattern, items):
+        if (wanted is None) != (found is None):
+            return None
+        if isinstance(found, (ReturnInstruction, ThrowExpression)):
+            return None
+    if _signature(pattern) != _signature(items):
+        return None
+    return items
+
+
+# -- finally and try-with-resources -------------------------------------------
+
+
+def _leaves(body, own, in_loop, in_breakable, outer):
+    """
+    Collect in outer the labels body breaks to that are not its own. False
+    if it is left in another way: a return, a continue, a plain break of a
+    loop around it.
+    """
+    for statement in body:
+        if isinstance(statement, Basic):
+            if any(
+                isinstance(form, ReturnInstruction)
+                for form in statement.instructions
+            ):
+                return False
+        elif isinstance(statement, Break):
+            if statement.label is None:
+                if not in_breakable:
+                    return False
+            elif statement.label not in own:
+                outer.add(statement.label)
+        elif isinstance(statement, Continue):
+            if statement.label is None:
+                if not in_loop:
+                    return False
+            elif statement.label not in own:
+                return False
+        elif isinstance(statement, Loop):
+            own.add(statement.label)
+            if not _leaves(statement.body, own, True, True, outer):
+                return False
+        elif isinstance(statement, Switch):
+            for group in statement.groups:
+                if not _leaves(group[2], own, in_loop, True, outer):
+                    return False
+        else:
+            if isinstance(statement, Block):
+                own.add(statement.label)
+            for inner in _bodies(statement):
+                if not _leaves(inner, own, in_loop, in_breakable, outer):
+                    return False
+    return True
+
+
+def _variable(form, key):
+    found = form.var_map.get(key)
+    return found if isinstance(found, Variable) else None
+
+
+def _call(form, name, count):
+    """The call if form is the statement `x.name(count arguments)`."""
+    if isinstance(form, AssignExpression) and form.lhs is None:
+        form = form.rhs
+    if (
+        isinstance(form, InvokeInstruction)
+        and form.name == name
+        and len(form.args) == count
+    ):
+        return form
+    return None
+
+
+def _close_of(statement, thrown):
+    """
+    The resource r if statement is
+    ``try { r.close(); } catch (Throwable s) { thrown.addSuppressed(s); }``,
+    and its close statement.
+    """
+    if not (
+        isinstance(statement, Try)
+        and statement.final is None
+        and not statement.resources
+        and len(statement.body) == 1
+        and isinstance(statement.body[0], Basic)
+        and len(statement.body[0].instructions) == 1
+        and len(statement.catches) == 1
+    ):
+        return None
+    close = _call(statement.body[0].instructions[0], 'close', 0)
+    catch = statement.catches[0]
+    if close is None or catch.types != [THROWABLE] or catch.exception is None:
+        return None
+    resource = _variable(close, close.base)
+    if resource is None:
+        return None
+    rest = [
+        form for _, form in _flat(catch.body) if form is not catch.exception
+    ]
+    if len(rest) != 1 or rest[0] is None:
+        return None
+    suppressed = catch.exception.ref
+    add = _call(rest[0], 'addSuppressed', 1)
+    if add is not None:
+        pair = (_variable(add, add.base), _variable(add, add.args[0]))
+    else:
+        # desugared: a static helper taking both
+        add = _call(rest[0], 'addSuppressed', 2)
+        if add is None:
+            return None
+        pair = (_variable(add, add.args[0]), _variable(add, add.args[1]))
+    if None in pair or (pair[0].v, pair[1].v) != (thrown, suppressed):
+        return None
+    return resource, statement.body[0]
+
+
+def _handler(catch):
+    """
+    (F, resource) for a handler ``{ F; throw e; }``: the statements of a
+    finally block, or those closing a resource. None for any other.
+    """
+    if catch.types != [THROWABLE] or catch.exception is None:
+        return None
+    thrown = catch.exception.ref
+    body = catch.body
+    if not body or not isinstance(body[-1], Basic):
+        return None
+    last = body[-1].instructions
+    if not (
+        last
+        and isinstance(last[-1], ThrowExpression)
+        and getattr(_variable(last[-1], last[-1].ref), 'v', None) == thrown
+    ):
+        return None
+    final = []
+    for statement in body:
+        if isinstance(statement, Basic):
+            kept = [
+                form
+                for form in statement.instructions
+                if form is not catch.exception and form is not last[-1]
+            ]
+            if kept:
+                final.append(Basic(statement.node, kept, cut=True))
+        else:
+            final.append(statement)
+    if not final:
+        return None
+    if len(final) == 1:
+        # try { r.close(); } catch ..., also under `if (r != null)`
+        guarded = final[0]
+        inner = guarded
+        if (
+            isinstance(guarded, If)
+            and not guarded.orelse
+            and len(guarded.then) == 1
+        ):
+            inner = guarded.then[0]
+        found = _close_of(inner, thrown)
+        if found is not None:
+            resource, close = found
+            if inner is guarded:
+                return [close], resource
+            if list(_cond_uses(guarded.cond)) == [resource.v]:
+                return [If(guarded.cond, [close], [])], resource
+            return None
+    uses, _ = _counts(_forms(final))
+    if uses[thrown]:
+        return None
+    outer = set()
+    if not _leaves(final, set(), False, False, outer) or outer:
+        return None
+    if not _completes(final):
+        return None
+    return final, None
+
+
+def _cond_uses(cond):
+    for test in _cond_tests(cond):
+        yield from test.get_used_vars()
+
+
+def _index(container, statement):
+    for position, item in enumerate(container):
+        if item is statement:
+            return position
+    return -1
+
+
+def _calm(cond):
+    """Whether evaluating cond raises nothing."""
+    return all(never_throws(test) for test in _cond_tests(cond))
+
+
+def _plain_jump(statement):
+    """break, continue, or the return of a value that is already there."""
+    if isinstance(statement, (Break, Continue)):
+        return True
+    if isinstance(statement, Basic) and len(statement.instructions) == 1:
+        form = statement.instructions[0]
+        if isinstance(form, ReturnInstruction):
+            return form.arg is None or isinstance(
+                form.var_map.get(form.arg), (Variable, Constant)
+            )
+    return False
+
+
+def _again(jump):
+    """The same jump as another statement."""
+    if isinstance(jump, Basic):
+        return Basic(jump.node, list(jump.instructions), jump.cut)
+    return type(jump)(jump.label)
+
+
+def _copy_and_jump(pattern, statements):
+    """
+    (the copy as statements of its own, the jump) if statements are a copy
+    of pattern followed by a plain jump and nothing more.
+    """
+    items = list(_flat(statements))
+    if len(items) != len(pattern) + 1:
+        return None
+    statement, form = items[-1]
+    if form is None:
+        jump = statement
+    else:
+        jump = Basic(statement.node, [form])
+    if not _plain_jump(jump) or _same(pattern, items[:-1]) is None:
+        return None
+    copy = []
+    for statement, form in items[:-1]:
+        if form is None:
+            copy.append(statement)
+        elif copy and isinstance(copy[-1], Basic) and copy[-1].node is statement.node:
+            copy[-1].instructions.append(form)
+        else:
+            copy.append(Basic(statement.node, [form], cut=True))
+    return copy, jump
+
+
+class _Finally:
+    """
+    The search for one try at a time. Where the try was narrowed (a test
+    that raises nothing is not protected, so the compiler's range starts
+    after it, and the way out it guards has its copy of the block outside)
+    the try is widened first:
+
+        if (c) { F; return; }  try { B } ...   ->  try { if (c) return; B } ...
+        if (c) { try { B } ... }  F;            ->  try { if (c) { B } } ...  F;
+
+    Each step is taken back when the try does not come out as a finally in
+    the end.
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.changed = False
+        # jumps moved into a try together with their copy of the block
+        self.paid = set()
+
+    def run(self):
+        self.walk(self.root, [])
+        return self.changed
+
+    def walk(self, body, path):
+        position = 0
+        while position < len(body):
+            statement = body[position]
+            for inner in _bodies(statement):
+                self.walk(inner, path + [(statement, body)])
+            if isinstance(statement, Try):
+                self.merge(statement)
+                if statement.final is None and statement.catches:
+                    if self.attempt(statement, body, path, 0):
+                        self.changed = True
+                        self.merge(statement)
+                    self.paid.clear()
+                if statement.final is not None and not statement.resources:
+                    self.widen(statement)
+            # (the list may have changed around the statement)
+            where = _index(body, statement)
+            position = where + 1 if where >= 0 else position
+        return
+
+    def merge(self, outer):
+        """
+        try { try (r) { B } } catch/finally  ->  try (r) { B } catch/finally
+        try { try { B } catch ... } finally  ->  try { B } catch ... finally
+        try (a) { try (b) { B } }            ->  try (a; b) { B }
+        """
+        if len(outer.body) != 1 or not isinstance(outer.body[0], Try):
+            return
+        inner = outer.body[0]
+        if inner.resources and not inner.catches and inner.final is None:
+            pass  # closing comes first either way
+        elif (
+            not outer.resources
+            and not outer.catches
+            and outer.final is not None
+            and inner.final is None
+        ):
+            pass  # only a finally around it
+        else:
+            return
+        outer.resources = outer.resources + inner.resources
+        outer.catches = inner.catches + outer.catches
+        outer.body = inner.body
+        self.changed = True
+
+    # -- widening ----------------------------------------------------------
+
+    def attempt(self, node, body, path, depth):
+        if self.convert(node, body, path):
+            return True
+        if depth >= 6:
+            return False
+        found = _handler(node.catches[-1])
+        if found is None:
+            return False
+        pattern = list(_flat(found[0]))
+        for step in (self.absorb_guard, self.wrap_guard, self.invert_guard):
+            moved = step(node, body, path, pattern)
+            if moved is None:
+                continue
+            undo, new_body, new_path, paid = moved
+            self.paid.update(map(id, paid))
+            if self.attempt(node, new_body, new_path, depth + 1):
+                return True
+            self.paid.difference_update(map(id, paid))
+            undo()
+        return False
+
+    def widen(self, node):
+        """The same steps for a try that has its finally: each is the same
+        code as before, the block just covers what it was written for."""
+        for _ in range(6):
+            place = _find(self.root, node, [])
+            if place is None:
+                return
+            body, path = place
+            pattern = list(_flat(node.final))
+            moved = self.absorb_guard(node, body, path, pattern)
+            if moved is None:
+                moved = self.wrap_guard(node, body, path, pattern)
+                if moved is not None:
+                    # the copy after the guard is the block's own now
+                    undo, container = moved[0], moved[1]
+                    copy = _copy_at(pattern, _after(container, node))
+                    if copy is None or not self.sound(copy):
+                        undo()
+                        moved = None
+                    else:
+                        _delete(container, copy)
+            if moved is None:
+                moved = self.invert_guard(node, body, path, pattern)
+                if moved is not None:
+                    undo, body, path = moved[:3]
+                    if self.absorb_guard(node, body, path, pattern) is None:
+                        undo()
+                        moved = None
+            if moved is None:
+                return
+            self.changed = True
+
+    def absorb_guard(self, node, body, path, pattern):
+        """if (c) { F; jump; }  try { B }  ->  try { if (c) jump; B }"""
+        position = _index(body, node)
+        guard = body[position - 1] if position > 0 else None
+        if not (isinstance(guard, If) and not guard.orelse and _calm(guard.cond)):
+            return None
+        found = _copy_and_jump(pattern, guard.then)
+        if found is None or not self.sound(_flat(found[0])):
+            return None
+        jump = found[1]
+        saved_body, saved_inner = body[:], node.body
+
+        def undo():
+            body[:] = saved_body
+            node.body = saved_inner
+
+        del body[position - 1]
+        node.body = [If(guard.cond, [jump], [])] + node.body
+        return undo, body, path, [jump]
+
+    def wrap_guard(self, node, body, path, pattern):
+        """
+        if (c) { try { B } ... }  F;            ->  try { if (c) { B } } ...  F;
+        if (c) { try { B } ... F; jump; }  F;   ->  try { if (c) { B; jump; } } ...  F;
+        """
+        if not path or not isinstance(path[-1][0], If) or body[0] is not node:
+            return None
+        guard, container = path[-1]
+        if body is guard.then and not guard.orelse:
+            cond = guard.cond
+        elif body is guard.orelse and not guard.then:
+            cond = negate(guard.cond)
+        else:
+            return None
+        if not _calm(cond):
+            return None
+        jump = None
+        if len(body) > 1:
+            if node.final is not None:
+                jump = body[-1]
+                if len(body) != 2 or not _plain_jump(jump):
+                    return None
+            else:
+                found = _copy_and_jump(pattern, body[1:])
+                if found is None or not self.sound(_flat(found[0])):
+                    return None
+                jump = found[1]
+        position = _index(container, guard)
+        parts = [node] + node.catches[:-1]
+        saved = [part.body for part in parts]
+        saved_container = container[:]
+
+        def undo():
+            container[:] = saved_container
+            for part, old in zip(parts, saved):
+                part.body = old
+
+        paid = []
+        if jump is not None:
+            for part in parts:
+                if _completes(part.body):
+                    paid.append(_again(jump))
+                    part.body = part.body + [paid[-1]]
+        node.body = [If(cond, node.body, [])]
+        container[position] = node
+        return undo, container, path[:-1], paid
+
+    def invert_guard(self, node, body, path, pattern):
+        """
+        if (c) { try ...; X } else { F; jump; }  ->  if (!c) { F; jump; } try ...; X
+
+        which is the same code, with the try where absorb_guard finds it.
+        """
+        if not path or not isinstance(path[-1][0], If) or body[0] is not node:
+            return None
+        guard, container = path[-1]
+        if body is not guard.then:
+            return None
+        position = _index(container, guard)
+        rest = container[position + 1 :]
+        if guard.orelse:
+            other, taken = guard.orelse, 0
+        elif rest and not _completes(body):
+            other, taken = rest, len(rest)
+        else:
+            return None
+        found = _copy_and_jump(pattern, other)
+        if found is None:
+            return None
+        saved_container = container[:]
+
+        def undo():
+            container[:] = saved_container
+
+        container[position : position + 1 + taken] = [
+            If(negate(guard.cond), found[0] + [found[1]], [])
+        ] + body
+        return undo, container, path[:-1], []
+
+    def sound(self, items):
+        """Whether nothing a copy sets is read outside of it."""
+        items = list(items)
+        uses, _ = _counts(_forms(self.root))
+        mine_uses, mine_defs = _counts(
+            form
+            for statement, form in items
+            for form in ([form] if form is not None else _forms([statement]))
+        )
+        return all(uses[key] == mine_uses[key] for key in mine_defs)
+
+    # -- the conversion ----------------------------------------------------
+
+    def scan(self, part, state, own, in_loop, in_breakable, guarded):
+        """
+        Find the ways out of part, a piece of the try. One that has its copy
+        of the finally block right in front gets it claimed; a break to an
+        outer label without one is counted, its copy must come after that
+        label's block. False if there is any other.
+
+        guarded: inside a further try or synchronized block, which a copy
+        would have to be moved out of.
+        """
+        pattern, inline, claims, labels = state
+
+        def claim(position, statement=None):
+            if id(part[position]) in self.paid:
+                return True
+            if guarded or not inline:
+                return False
+            copy = _copy_before(pattern, part, position, statement)
+            if copy is None:
+                return False
+            claims.append((part, copy, True))
+            return True
+
+        for position, statement in enumerate(part):
+            if isinstance(statement, Basic):
+                forms = statement.instructions
+                if forms and isinstance(forms[-1], ReturnInstruction):
+                    value = forms[-1].var_map.get(forms[-1].arg)
+                    if not (
+                        forms[-1].arg is None
+                        or isinstance(value, (Variable, Constant))
+                    ):
+                        return False  # evaluated after the block now
+                    if not claim(position, statement):
+                        return False
+            elif isinstance(statement, Break):
+                label = statement.label
+                if label is None:
+                    if not in_breakable and not claim(position):
+                        return False
+                elif label not in own and not claim(position):
+                    labels[label] += 1
+            elif isinstance(statement, Continue):
+                label = statement.label
+                if label is None:
+                    if not in_loop and not claim(position):
+                        return False
+                elif label not in own and not claim(position):
+                    return False
+            elif isinstance(statement, Loop):
+                own.add(statement.label)
+                if not self.scan(statement.body, state, own, True, True, guarded):
+                    return False
+            elif isinstance(statement, Switch):
+                for group in statement.groups:
+                    if not self.scan(group[2], state, own, in_loop, True, guarded):
+                        return False
+            else:
+                if isinstance(statement, Block):
+                    own.add(statement.label)
+                inner_guard = guarded or isinstance(statement, (Try, Sync))
+                for inner in _bodies(statement):
+                    if not self.scan(
+                        inner, state, own, in_loop, in_breakable, inner_guard
+                    ):
+                        return False
+        return True
+
+    def convert(self, node, body, path):
+        found = _handler(node.catches[-1])
+        if found is None:
+            return False
+        final, resource = found
+        pattern = list(_flat(final))
+        # A block that raises nothing is the same block wherever it stands.
+        free = all(
+            form is not None and not may_throw(form) for _, form in pattern
+        )
+        parts = [node.body] + [catch.body for catch in node.catches[:-1]]
+        # [(list, the items of a copy in it, whether inside the try)]
+        claims = []
+        labels = Counter()
+        own = set()
+        for index, part in enumerate(parts):
+            # (the other catch blocks of this try are not protected by the
+            # handler: a copy in one of them is where javac put it)
+            state = (pattern, free or index > 0, claims, labels)
+            if not self.scan(part, state, own, False, False, False):
+                return False
+        # running off the end: the copy comes right after the try, or after
+        # the block the try ends, or is the last thing in each part
+        fall_label = None
+        falling = [index for index, part in enumerate(parts) if _completes(part)]
+        if falling:
+            copy = None
+            if body[-1] is not node:
+                copy = _copy_at(pattern, _after(body, node))
+            if copy is not None:
+                claims.append((body, copy, False))
+            elif (
+                body[-1] is node
+                and path
+                and isinstance(path[-1][0], Block)
+                and path[-1][0].body is body
+            ):
+                fall_label = path[-1][0].label
+                labels[fall_label] += 0
+            else:
+                for index in falling:
+                    part = parts[index]
+                    copy = None
+                    if free or index > 0:
+                        copy = _copy_before(pattern, part, len(part), None)
+                    if copy is None:
+                        return False
+                    claims.append((part, copy, True))
+        for label, count in labels.items():
+            block = None
+            for depth in range(len(path) - 1, -1, -1):
+                ancestor, container = path[depth]
+                if isinstance(ancestor, Block) and ancestor.label is label:
+                    block = ancestor
+                    break
+                if isinstance(ancestor, (Try, Sync)):
+                    return False  # the copy is outside of it, a finally not
+            if block is None:
+                return False
+            if _count_uses(block.body, label) != count + _count_paid(
+                node, label, self.paid
+            ):
+                return False
+            if _completes(block.body) and not (
+                block.body[-1] is node and fall_label is label
+            ):
+                return False
+            copy = _copy_at(pattern, _after(container, block))
+            if copy is None:
+                return False
+            claims.append((container, copy, False))
+        claimed_forms = set()
+        for _, copy, _ in claims:
+            for statement, form in copy:
+                forms = [form] if form is not None else _forms([statement])
+                claimed_forms.update(id(each) for each in forms)
+        for catch in node.catches[:-1]:
+            # what else these do is under the finally from now on: it must
+            # not be able to raise anything
+            for form in _forms(catch.body):
+                if id(form) not in claimed_forms and form is not catch.exception:
+                    if not _harmless(form):
+                        return False
+        uses, defs = _counts(_forms(self.root))
+        outside = Counter()
+        for _, copy, inside in claims:
+            mine_uses, mine_defs = _counts(
+                form
+                for statement, form in copy
+                for form in (
+                    [form] if form is not None else _forms([statement])
+                )
+            )
+            for key in mine_defs:
+                if uses[key] != mine_uses[key]:
+                    return False  # set by the copy, read after it
+            if not inside:
+                outside.update(mine_uses)
+        declaration = None
+        if resource is not None:
+            # R r = ...; right in front (of the blocks the try opens, if
+            # any), and r used for nothing else
+            holder, before = body, None
+            position = _index(body, node)
+            depth = len(path)
+            while (
+                position == 0
+                and depth
+                and isinstance(path[depth - 1][0], Block)
+                and path[depth - 1][0].body is holder
+            ):
+                block, holder = path[depth - 1]
+                position = _index(holder, block)
+                depth -= 1
+            before = holder[position - 1] if position > 0 else None
+            if not (isinstance(before, Basic) and before.instructions):
+                return False
+            declaration = before.instructions[-1]
+            if not (
+                isinstance(declaration, AssignExpression)
+                and _defined(declaration) == resource.v
+                and not isinstance(resource, Param)
+                and defs[resource.v] == 1
+            ):
+                return False
+            within, _ = _counts(_forms([node]))
+            if uses[resource.v] != within[resource.v] + outside[resource.v]:
+                return False
+            before.instructions = before.instructions[:-1]
+            _drop_if_empty(holder, before)
+        for container, copy, _ in claims:
+            _delete(container, copy)
+        node.catches.pop()
+        if resource is not None:
+            # (resources it already has were declared inside, so after)
+            node.resources = [declaration] + node.resources
+        else:
+            node.final = final
+        return True
+
+
+def _find(body, node, path):
+    """(the list node is in, the path to it) in the tree body."""
+    for statement in body:
+        if statement is node:
+            return body, path
+        for inner in _bodies(statement):
+            found = _find(inner, node, path + [(statement, body)])
+            if found is not None:
+                return found
+    return None
+
+
+def _count_paid(node, label, paid):
+    """The breaks to label in the try that came in with their copy."""
+
+    def count(body):
+        total = 0
+        for statement in body:
+            if isinstance(statement, Break):
+                total += statement.label is label and id(statement) in paid
+            else:
+                total += sum(count(inner) for inner in _bodies(statement))
+        return total
+
+    return count(node.body) + sum(count(catch.body) for catch in node.catches)
+
+
+def _after(container, statement):
+    position = next(
+        index for index, item in enumerate(container) if item is statement
+    )
+    return container[position + 1 :]
+
+
+def _copy_before(pattern, body, position, statement):
+    """
+    The copy of pattern that ends right in front of body[position], or of
+    the last instruction of statement when that is given (body[position]).
+    """
+    items = list(_flat(body[:position]))
+    if statement is not None:
+        items.extend((statement, form) for form in statement.instructions[:-1])
+    if len(items) < len(pattern):
+        return None
+    return _same(pattern, items[len(items) - len(pattern) :])
+
+
+def _drop_if_empty(container, statement):
+    if not statement.instructions and not statement.node.var_to_declare:
+        container[:] = [item for item in container if item is not statement]
+
+
+def _delete(container, items):
+    gone = {id(form) for _, form in items if form is not None}
+    whole = {id(statement) for statement, form in items if form is None}
+    partial = {id(statement) for statement, form in items if form is not None}
+    kept = []
+    for statement in container:
+        if id(statement) in whole:
+            continue
+        if id(statement) in partial:
+            statement.instructions = [
+                form for form in statement.instructions if id(form) not in gone
+            ]
+            if not statement.instructions and not statement.node.var_to_declare:
+                continue
+        kept.append(statement)
+    container[:] = kept
+
+
+# -- switch on a string -------------------------------------------------------
+
+
+class _NoMatch(Exception):
+    pass
+
+
+def _number_set(form):
+    """The number if form is ``variable = number``."""
+    value = None
+    if isinstance(form, (AssignExpression, MoveExpression)):
+        value = form.get_rhs()
+    if isinstance(value, Constant) and type(value.get_int_value()) is int:
+        return value.get_int_value()
+    return None
+
+
+def _equals(call, subject):
+    """The constant if call is ``subject.equals("constant")``."""
+    if not (
+        isinstance(call, InvokeInstruction)
+        and call.name == 'equals'
+        and len(call.args) == 1
+    ):
+        return None
+    base = _variable(call, call.base)
+    value = call.var_map.get(call.args[0])
+    if (
+        base is None
+        or subject is None
+        or base.v != subject.v
+        or not isinstance(value, Constant)
+        or not isinstance(value.cst, str)
+        or value.type != 'Ljava/lang/String;'
+    ):
+        return None
+    return value
+
+
+def _equals_test(cond, subject, flags):
+    """
+    (the string, whether cond is true when subject equals it), or None.
+    flags: the variables holding the result of such a comparison.
+    """
+    positive = True
+    while cond[0] == 'not':
+        positive = not positive
+        cond = cond[1]
+    if cond[0] != 'ins':
+        return None
+    test = cond[1].get_ins()[-1]
+    if not isinstance(test, ConditionalZExpression) or test.op not in (
+        '==',
+        '!=',
+    ):
+        return None
+    if test.op == '==':
+        positive = not positive
+    tested = test.var_map.get(test.arg)
+    if isinstance(tested, Variable):
+        value = flags.get(tested.v)
+    else:
+        value = _equals(tested, subject)
+    if value is None:
+        return None
+    return value, positive
+
+
+def _hashed(statement):
+    """The variable s of ``switch (s.hashCode())``."""
+    test = statement.node.get_ins()[-1]
+    if statement.subject is not None or not isinstance(test, SwitchExpression):
+        return None
+    call = test.var_map.get(test.src)
+    if (
+        isinstance(call, InvokeInstruction)
+        and call.name == 'hashCode'
+        and not call.args
+    ):
+        return _variable(call, call.base)
+    return None
+
+
+class _StringSwitch:
+    """The evaluation of the code in front of ``switch (number)``."""
+
+    def __init__(self, number):
+        self.number = number
+        self.subject = None
+        self.hashed = 0
+        self.flags = {}
+
+    def literal(self, cond):
+        found = _equals_test(cond, self.subject, self.flags)
+        if found is None:
+            raise _NoMatch
+        return found
+
+    def run(self, body, states):
+        """
+        states: [(string or None, number or None)] reaching body. Returns
+        [(exit, string, number)]; exit None is running off the end, 'plain'
+        an unlabelled break, else the label broken to.
+        """
+        outcomes = []
+        for statement in body:
+            if not states:
+                raise _NoMatch
+            flowing = []
+            for string, number in states:
+                for exit_, new_string, new_number in self.step(
+                    statement, string, number
+                ):
+                    if exit_ is None:
+                        flowing.append((new_string, new_number))
+                    else:
+                        outcomes.append((exit_, new_string, new_number))
+            states = flowing
+        outcomes.extend((None, string, number) for string, number in states)
+        return outcomes
+
+    def step(self, statement, string, number):
+        if isinstance(statement, Basic):
+            for form in statement.instructions:
+                if isinstance(form, AssignExpression) and form.lhs is not None:
+                    value = _equals(form.rhs, self.subject)
+                    if value is not None and _defined(form) != self.number:
+                        # boolean b = s.equals("..."); tested next
+                        self.flags[_defined(form)] = value
+                        continue
+                if _defined(form) != self.number or _number_set(form) is None:
+                    raise _NoMatch
+                number = _number_set(form)
+            return [(None, string, number)]
+        if isinstance(statement, Break):
+            return [(statement.label or 'plain', string, number)]
+        if isinstance(statement, If):
+            value, positive = self.literal(statement.cond)
+            if string is not None:
+                raise _NoMatch
+            equal, differs = statement.then, statement.orelse
+            if not positive:
+                equal, differs = differs, equal
+            return self.run(equal, [(value, number)]) + self.run(
+                differs, [(None, number)]
+            )
+        if isinstance(statement, Block):
+            return [
+                (None if exit_ is statement.label else exit_, a, b)
+                for exit_, a, b in self.run(statement.body, [(string, number)])
+            ]
+        if isinstance(statement, Switch):
+            self.subject = _hashed(statement)
+            if self.subject is None:
+                raise _NoMatch
+            self.hashed += 1
+            found = []
+            default = False
+            for position, (_, is_default, group) in enumerate(statement.groups):
+                default = default or is_default
+                for exit_, a, b in self.run(group, [(string, number)]):
+                    if exit_ is None and position + 1 < len(statement.groups):
+                        raise _NoMatch  # would run into the next case
+                    found.append((None if exit_ == 'plain' else exit_, a, b))
+            if not default:
+                found.append((None, string, number))
+            return found
+        raise _NoMatch
+
+
+def _string_switch(root, body, position):
+    """
+    body[position] is a switch, or a block that starts with one: over a
+    number set from a string's hash?
+    """
+    second = body[position]
+    while isinstance(second, Block) and second.body:
+        second = second.body[0]
+    if not isinstance(second, Switch):
+        return False
+    test = second.node.get_ins()[-1]
+    if second.subject is not None or not isinstance(test, SwitchExpression):
+        return False
+    number = _variable(test, test.src)
+    if number is None or isinstance(number, Param) or position == 0:
+        return False
+    first = body[position - 1]
+    if not isinstance(first, (Block, Switch)):
+        return False
+    # L: { A; switch (s.hashCode()) ... }: A is in front of it all
+    steps, before = [first], body[position - 2] if position > 1 else None
+    if (
+        isinstance(first, Block)
+        and len(first.body) > 1
+        and isinstance(first.body[0], Basic)
+    ):
+        steps, before = first.body[1:], first.body[0]
+    # the value the number has on the way in: its one assignment elsewhere
+    evaluated = {id(form) for form in _forms(steps)}
+    setters = [
+        (statement, form)
+        for statement, form in _assignments(root)
+        if _defined(form) == number.v and id(form) not in evaluated
+    ]
+    start = None
+    if setters:
+        holder, setter = setters[0]
+        start = _number_set(setter)
+        if len(setters) > 1 or start is None:
+            return False
+    evaluation = _StringSwitch(number.v)
+    try:
+        outcomes = evaluation.run(steps, [(None, start)])
+    except _NoMatch:
+        return False
+    if evaluation.hashed != 1:
+        return False
+    label = first.label if isinstance(first, Block) else None
+    outcomes = [
+        (None if exit_ is label else exit_, string, value)
+        for exit_, string, value in outcomes
+    ]
+    strings, others = {}, set()
+    for exit_, string, value in outcomes:
+        if exit_ is not None or not isinstance(value, int):
+            return False
+        if string is None:
+            others.add(value)
+        else:
+            strings.setdefault(value, []).append(string)
+    if not strings or others & set(strings):
+        return False
+    uses, _ = _counts(_forms(root))
+    if uses[number.v] != 1:
+        return False
+    if any(uses[flag] != 1 for flag in evaluation.flags):
+        return False
+    groups = []
+    has_default = any(group[1] for group in second.groups)
+    for values, is_default, group in second.groups:
+        labels = []
+        for value in values:
+            if value in others:
+                if not is_default and has_default:
+                    return False
+                is_default = has_default = True
+            labels.extend(strings.get(value, ()))
+        if labels or is_default:
+            groups.append((labels, is_default, group))
+    if sum(1 for group in groups if group[1]) > 1:
+        return False
+    second.groups = groups
+    second.subject = evaluation.subject
+    if steps[0] is first:
+        del body[position - 1]
+    else:
+        body[position - 1] = before
+    if setters:
+        holder.instructions.remove(setter)
+    if isinstance(before, Basic) and before.instructions:
+        # s.hashCode(); or s.getClass(); in front: the null check that
+        # switching on s is too
+        check = before.instructions[-1]
+        call = _call(check, 'hashCode', 0) or _call(check, 'getClass', 0)
+        if (
+            call is not None
+            and getattr(_variable(call, call.base), 'v', None)
+            == evaluation.subject.v
+        ):
+            before.instructions.pop()
+    _undeclare(root, number)
+    return True
+
+
+def _assignments(body):
+    """(statement, instruction) for the plain statements of a tree."""
+    for statement in body:
+        if isinstance(statement, Basic):
+            for form in statement.instructions:
+                yield statement, form
+        for inner in _bodies(statement):
+            yield from _assignments(inner)
+
+
+def _undeclare(body, variable):
+    """variable is not written any more: it needs no declaration."""
+    for statement in body:
+        nodes = []
+        if isinstance(statement, (Basic, Switch)):
+            nodes.append(statement.node)
+        elif isinstance(statement, (If, Loop)):
+            nodes.extend(_cond_nodes(statement.cond))
+        for node in nodes:
+            node.var_to_declare.pop(variable, None)
+        for inner in _bodies(statement):
+            _undeclare(inner, variable)
+
+
+def _cond_nodes(cond):
+    if cond is None:
+        return
+    if cond[0] == 'ins':
+        yield cond[1]
+    else:
+        for part in cond[1:]:
+            yield from _cond_nodes(part)
+
+
+def _cases(body, subject, flags):
+    """
+    [(string, statements)] for the body of one hash value:
+    ``if (s.equals("a")) { A } else if (s.equals("b")) { B }``, the ways
+    past it all leaving the switch. None for anything else.
+    """
+    body = list(body)
+    if body and isinstance(body[0], Basic) and len(body[0].instructions) == 1:
+        form = body[0].instructions[0]
+        value = (
+            _equals(form.rhs, subject)
+            if isinstance(form, AssignExpression) and form.lhs is not None
+            else None
+        )
+        if value is not None:
+            flags[_defined(form)] = value
+            body = body[1:]
+    if not body or not isinstance(body[0], If):
+        return None
+    found = _equals_test(body[0].cond, subject, flags)
+    if found is None:
+        return None
+    value, positive = found
+    rest = body[1:]
+    equal, differs = body[0].then, body[0].orelse
+    if not positive:
+        equal, differs = differs, equal
+    if _completes(differs):
+        differs = differs + rest
+        if _completes(equal):
+            equal = equal + rest
+    elif _completes(equal):
+        equal = equal + rest
+    elif rest:
+        return None
+    if not equal:
+        return None
+    if _completes(equal):
+        equal = equal + [Break(None)]
+    if not differs or (
+        len(differs) == 1
+        and isinstance(differs[0], Break)
+        and differs[0].label is None
+    ):
+        return [(value, equal)]
+    further = _cases(differs, subject, flags)
+    if further is None:
+        return None
+    return [(value, equal)] + further
+
+
+def _inline_string_switch(root, statement):
+    """
+    switch (s.hashCode()) { case 97: if (s.equals("a")) { A } break; }
+      ->  switch (s) { case "a": A; break; }
+
+    (what Kotlin makes of `when (s)`, and what is left of javac's pair of
+    switches when the second one was folded into the first)
+    """
+    subject = _hashed(statement)
+    if subject is None:
+        return False
+    groups, flags = [], {}
+    for _, is_default, body in statement.groups:
+        if is_default:
+            if body and not (
+                len(body) == 1
+                and isinstance(body[0], Break)
+                and body[0].label is None
+            ):
+                return False
+            continue
+        cases = _cases(body, subject, flags)
+        if cases is None:
+            return False
+        groups.extend(([value], False, code) for value, code in cases)
+    if not groups:
+        return False
+    uses, defs = _counts(_forms(root))
+    if any(uses[flag] != 1 for flag in flags):
+        return False
+    if defs[subject.v] > 1:
+        return False
+    statement.groups = groups
+    statement.subject = subject
+    return True
+
+
+def _string_switches(root):
+    changed = False
+
+    def inline(body):
+        nonlocal changed
+        for statement in body:
+            for inner in _bodies(statement):
+                inline(inner)
+            if isinstance(statement, Switch) and _inline_string_switch(
+                root, statement
+            ):
+                changed = True
+
+    def walk(body):
+        nonlocal changed
+        for statement in body:
+            for inner in _bodies(statement):
+                walk(inner)
+        position = 0
+        while position < len(body):
+            if isinstance(body[position], (Switch, Block)) and _string_switch(
+                root, body, position
+            ):
+                changed = True
+                position -= 1
+            position += 1
+
+    walk(root)
+    inline(root)
+    return changed
+
+
+def restore(tree):
+    """Rewrite tree in place; whether anything changed."""
+    changed = _Finally(tree).run()
+    return _string_switches(tree) or changed

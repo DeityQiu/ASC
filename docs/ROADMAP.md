@@ -221,7 +221,8 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      （继承 `java.lang.Record`）都认。分量的顺序取自那个"每个参数存进一个字段、别的什么都不做"的
      构造函数；字段、这个构造函数、编译器生成的 `equals` / `hashCode` / `toString` 和 D8 的辅助类
      不再输出。构造函数里还有别的逻辑的保持为普通类。
-   - 字符串 switch、try-with-resources、finally、Kotlin metadata：未开始。
+   - finally、try-with-resources、字符串 switch ✅（6B.4）。Kotlin 的 `use {}`（`closeFinally`）、
+     枚举 switch 的 `$SwitchMap`、Kotlin metadata：未开始。
 7. 代码全文搜索（与"零预处理"设计冲突，需单独决策）。
 
 ## P6 重写 IR 层
@@ -314,5 +315,39 @@ Clash（2,529 个能通过语法分析的类）的结果改变了原来的判断
    标签或重复代码的形状。
 2. 6B.2 不可约流图：节点复制（Kotlin 协程状态机是主要来源）。
 3. 6B.3 重叠的 try 区域：合并成一个区域。
-4. 6B.4 finally、try-with-resources、字符串 switch、三元表达式的还原。
+4. 6B.4 ✅ finally、try-with-resources、字符串 switch 的还原（`dadguard/decompiler/sugar.py`，
+   在语句树上做，`ASC_SUGAR=0` 关闭）。三元表达式未做。
+   - **finally**：处理器是 `{ F; throw e; }`，并且 try 的每个出口后面都跟着一份 F 的副本时，
+     删掉这些副本，处理器改写成 `finally { F }`。副本按结构比较，副本内部自己定义的变量按出现顺序
+     对齐；副本里定义的变量如果在副本之外还被读到，就不动。出口包括：正常走完、`break` 到外层标签块
+     （副本在那个块后面）、同级的其他 catch 块里紧跟着副本的 `return` / `break` / `continue`。
+   - **try 范围被收窄的情况**：不会抛异常的条件判断不在编译器写出的 try 范围里，它守着的那条出路
+     在 try 外面自带一份 F。先把 try 扩回去再转换，转换不成就原样撤回：
+     `if (c) { F; return; } try { B }` → `try { if (c) return; B }`；
+     `if (c) { try { B } } F;` → `try { if (c) { B } } F;`。
+   - **try-with-resources**：处理器是
+     `{ try { r.close(); } catch (Throwable s) { e.addSuppressed(s); } throw e; }`（外面可以套一层
+     `if (r != null)`），副本是 `r.close();`。要求 `R r = ...` 紧挨在 try 前面、r 只赋值一次、
+     在 try 之外没有别的用途，否则整条不动。嵌套的合并成 `try (A a = ...; B b = ...)`，
+     外面只包了一层 catch / finally 的合并成一条语句。
+   - **字符串 switch**：对 `s.hashCode()` 的 switch 逐条路径求值（`equals` 成立时给序号变量赋了几），
+     得到"字符串 → 序号"的表，再把第二个 switch 的 case 换成字符串；序号变量除了第二个 switch
+     不能有别的用途。哈希相同的字符串、共用一个分支的多个 case、R8 把初值挪到别处的写法都认。
+     Kotlin 的 `when (s)` 和被 R8 合并过的只有一个 switch 的形式（分支体直接写在 `equals` 里面）
+     也改成 `switch (s)`。
+   - 实测（Clash，1,518 个顶层类）：`catch (Throwable) { ...; throw }` 从 200 处降到 79 处，
+     还原出 finally 122 处、try-with-resources 9 处、字符串 switch 全部 7 处（59 个 case）。
+     没还原的 79 处主要是 R8 按路径特化过的副本（处理器里是 `if (r != null) r.close()`，
+     正常路径上因为已知非空只剩 `r.close()`）和 Kotlin 协程状态机，语法上不是同一段代码，
+     保持原样（原样是对的，只是啰嗦）。
+   - 同时修了一个已有规则的语义问题：`_repeat_returns` 会把方法结尾的短代码复制到跳转处，
+     如果跳转处在 try 或 synchronized 里面而这段代码可能抛异常，复制进去就改变了谁来接这个异常。
+     现在只有不会抛异常的结尾（`return 变量/常量/静态字段`）才复制进 try。代价是 Clash 里
+     标签块从 854 个变成 936 个（其中一部分随后被 finally 还原消掉）。
+   - 回归：6 个 APK 共 72,789 个类 0 类错误、0 失败方法；Clash 语法错误类仍为 3；javac 语义检查
+     1,515 个可解析文件里 1,435 个无错（不变），语义错误 322 → 321。
+   - 顺带暴露的旧问题（未修）：catch 的异常变量在 catch 块之外被用到时（两个 catch 汇合到同一段
+     代码），变量的声明还留在 catch 头里，javac 报"找不到符号"。Clash 里有 2 处。
+   - 已知不足：副本被常量传播改写过就对不上（`Flow.fin`：`a = -1` 之后的 `a += 100` 被折叠成 99）；
+     第二段是 if 链而不是 switch 的字符串 switch 没处理。
 5. 6B.5 ✅ 回环测试扩大到 `Basics` 和 `Flow`。
