@@ -249,5 +249,25 @@ public class Control {
         java.io.File f = new java.io.File(s.isEmpty() ? "empty" : s, n > 0 ? "pos" : "neg");
         return sb.append(f.getName()).append(f.getParent()).toString();
     }
+    public String anonymous(final int base, List<String> items) {
+        java.util.Comparator<String> byLength = new java.util.Comparator<String>() {
+            int calls;
+            public int compare(String a, String b) { calls++; return a.length() - b.length() + base + count; }
+            public String toString() { return "cmp" + calls + lock.getClass().getSimpleName(); }
+        };
+        java.util.ArrayList<String> sorted = new java.util.ArrayList<>(items);
+        java.util.Collections.sort(sorted, byLength);
+        Runnable bump = new Runnable() { public void run() { count += base; } };
+        bump.run();
+        return sorted + byLength.toString() + count;
+    }
+    public String lambdas(String prefix, int n) {
+        java.util.function.Function<Integer, String> f = v -> prefix + v + n + count;
+        java.util.function.Supplier<String> s = () -> f.apply(n) + fetchQuiet(n);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n; i++) { final int k = i; Runnable r = () -> sb.append(k).append(prefix); r.run(); }
+        return s.get() + sb;
+    }
+    String fetchQuiet(int n) { try { return fetch(n); } catch (IOException e) { return "io"; } }
     String fetch(int n) throws IOException { if (n > 3) throw new IOException("x"); return "ok"; }
 }

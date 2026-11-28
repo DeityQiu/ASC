@@ -88,6 +88,37 @@ class AscHandler:
             end += 1
         return names[start:end]
 
+    _signature_types_of = (None, frozenset())
+
+    @classmethod
+    def _signature_types(cls, dex_buf) -> frozenset:
+        """type_ids indices that occur as a field type or in a method prototype."""
+        import struct
+
+        key = (id(dex_buf), len(dex_buf))
+        if cls._signature_types_of[0] == key:
+            return cls._signature_types_of[1]
+        found = set()
+        try:
+            proto_size, proto_off, field_size, field_off = struct.unpack_from("<4I", dex_buf, 0x48)
+            for _, type_idx, _ in struct.iter_unpack(
+                "<HHI", bytes(dex_buf[field_off : field_off + field_size * 8])
+            ):
+                found.add(type_idx)
+            for _, return_idx, parameters_off in struct.iter_unpack(
+                "<3I", bytes(dex_buf[proto_off : proto_off + proto_size * 12])
+            ):
+                found.add(return_idx)
+                if parameters_off:
+                    (count,) = struct.unpack_from("<I", dex_buf, parameters_off)
+                    found.update(
+                        struct.unpack_from("<%dH" % count, dex_buf, parameters_off + 4)
+                    )
+        except Exception:
+            pass
+        cls._signature_types_of = (key, frozenset(found))
+        return cls._signature_types_of[1]
+
     def member_owner(self, dex_buf : bytes, dalvik_class : str):
         """The class this one is written inside of, or None."""
         start = dalvik_class.rfind("/") + 1
@@ -144,6 +175,17 @@ class AscHandler:
                     found.append(name)
             return found
 
+        from droidasc.asc_client.apk.dex_reader import _find_type_idx
+        from dadguard.decompiler import inline
+
+        def named_in_signatures(descriptor):
+            try:
+                type_idx = _find_type_idx(dex_buf, descriptor.encode("utf-8"))
+            except Exception:
+                return True
+            return type_idx in self._signature_types(dex_buf)
+
+        inline.named_in_signatures = named_in_signatures
         util.set_class_lookup(exists)
         try:
             tree = decompiler.decompile_class_tree(rebuild, dalvik_class, members_of)
@@ -155,6 +197,7 @@ class AscHandler:
                 tree = tree[:position] + [note] + tree[position:]
         finally:
             util.set_class_lookup(None)
+            inline.named_in_signatures = None
         return tree, warnings
 
     def getclass(self, dex_buf : bytes, dalvik_class : str) -> str:

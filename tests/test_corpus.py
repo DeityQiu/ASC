@@ -754,6 +754,72 @@ class MemberClassTests(unittest.TestCase):
         self.assertEqual(declared.get('Lcorpus/Flow$Op$1;'), '_1')
 
 
+class InlineClassTests(unittest.TestCase):
+    """P5: anonymous and lambda classes written where they are created."""
+
+    def test_anonymous_class_with_captures(self):
+        body = control('anonymous')
+        self.assertIn(
+            '        final int val$base = p3;\n'
+            '        final corpus.Control this$0 = this;\n'
+            '        java.util.Comparator<String> v0_1 = new java.util.Comparator<String>() { // Control$1\n'
+            '            int calls;\n',
+            body,
+        )
+        # the captured fields are those locals in the body, its own field is not
+        self.assertIn('return (((p2.length() - p3.length()) + val$base) + this$0.count);', body)
+        self.assertIn('this.calls = (this.calls + 1);', body)
+        # neither the synthetic fields nor the constructor are written
+        self.assertNotIn('/* synthetic */', body)
+        self.assertNotIn('_1(', body)
+        # a second class capturing the same names gets names of its own
+        self.assertIn('final int val$base_2 = p3;', body)
+        self.assertIn('new Runnable() { // Control$2\n', body)
+        self.assertIn('        }.run();\n', body)
+
+    def test_lambda_classes(self):
+        body = control('lambdas')
+        self.assertIn('new java.util.function.Function() { // Control$$ExternalSyntheticLambda', body)
+        # a value captured in a loop: copied to a final local in the loop
+        self.assertRegex(body, r'while \(v0_2 < p5\) \{\n\s+final StringBuilder f\$0_3 = v3_5;\n\s+final int f\$1_3 = v0_2;')
+
+    def test_inlined_classes_are_not_member_classes_too(self):
+        source = decompile('corpus.dex', 'Control')
+        self.assertNotIn('static class _1', source)
+        self.assertNotIn('class $ExternalSyntheticLambda', source)
+        # the enum is a member class and stays one
+        self.assertIn('    public enum Level {\n', source)
+
+    def test_bridge_method_is_left_to_the_compiler(self):
+        source = decompile('corpus.dex', 'Basics')
+        start = source.index('new java.util.Comparator<String>() { // Basics$1')
+        body = source[start:source.index('};', start)]
+        self.assertIn('public int compare(String p1, String p2)', body)
+        self.assertNotIn('compare(Object p1, Object p2)', body)
+
+    def test_class_named_in_a_signature_keeps_its_name(self):
+        from dadguard.decompiler import inline
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+        handler = AscHandler()
+        original = handler._signature_types
+        try:
+            # pretend every type is used as a field or parameter type
+            AscHandler._signature_types = classmethod(lambda cls, buf: _Everything())
+            source = handler.getclass(dex, 'Lcorpus/Control;')
+        finally:
+            AscHandler._signature_types = original
+        self.assertIn('static class _1 implements java.util.Comparator<String> {', source)
+        self.assertIn(' = new corpus.Control._1(', source)
+        self.assertIsNone(inline.named_in_signatures)
+
+
+class _Everything:
+    def __contains__(self, item):
+        return True
+
+
 class EnumTests(unittest.TestCase):
     """P5: enum classes written as enums (dadguard/decompiler/enums.py)."""
 

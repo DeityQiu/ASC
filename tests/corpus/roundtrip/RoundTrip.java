@@ -49,6 +49,8 @@ public class RoundTrip {
         o.append(Arrays.toString(bytes.toByteArray()));
         o.append(' ').append(c.levels("LOW")).append(c.levels("HIGH"));
         o.append(' ').append(c.lateConstructor(" x ", 3)).append(c.lateConstructor("", 0));
+        o.append(' ').append(c.anonymous(1, Arrays.asList("ccc", "a", "bb"))).append(c.anonymous(-2, Arrays.asList("x")));
+        o.append(c.lambdas("p", 3)).append(c.lambdas("q", 5));
         System.out.println(o);
     }
 }

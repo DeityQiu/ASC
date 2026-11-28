@@ -526,38 +526,7 @@ def _source_with_member_references(source_ext):
     return "".join(parts), references
 
 
-def _indented(tokens, indent, state):
-    """
-    tokens with every line moved right by indent. Token values are left as
-    they are where possible (the spans of references are offsets into
-    them): the indentation goes in as tokens of its own, and into a value
-    only after a line break inside it.
-    """
-    result = []
-    for token in tokens:
-        if len(token) < 2:
-            result.append(token)
-            continue
-        value = token[1]
-        if isinstance(value, list):
-            result.append((token[0], _indented(value, indent, state)) + tuple(token[2:]))
-            continue
-        value = str(value)
-        if not value:
-            result.append(token)
-            continue
-        if state[0] and value[0] != "\n":
-            result.append(("NESTED_INDENT", indent))
-        if "\n" in value[:-1]:
-            lines = value.split("\n")
-            value = lines[0] + "".join(
-                "\n" + (indent + line if line else line) for line in lines[1:]
-            )
-            if value.endswith("\n" + indent):
-                value = value[: -len(indent)]
-        state[0] = value.endswith("\n")
-        result.append((token[0], value) + tuple(token[2:]))
-    return result
+_indented = dadguard_util.indent_tokens
 
 
 def _nest(outer_ext, member_exts):
@@ -578,18 +547,45 @@ def decompile_class_tree(rebuild, dalvik_class_fmt: str, members_of):
     rebuild(descriptor) gives the single-class DEX bytes of a class;
     members_of(descriptor) the descriptors of its direct member classes.
     """
-    c = _decompile_class(rebuild(dalvik_class_fmt), dalvik_class_fmt)
-    if c is None:
-        return None
-    members = []
+    tree, _ = _class_tree(rebuild, dalvik_class_fmt, members_of)
+    return tree
+
+
+def _class_tree(rebuild, dalvik_class_fmt: str, members_of):
+    """(token stream, DvClass); (None, None) if the class is not there."""
+    from dadguard.decompiler import inline
+
+    # The members first: an anonymous or lambda class among them is written
+    # where the outer class creates it (inline.py), which the outer class
+    # can only do once the member is decompiled.
+    members, infos = [], {}
     for member in members_of(dalvik_class_fmt):
         try:
-            tree = decompile_class_tree(rebuild, member, members_of)
+            tree, member_class = _class_tree(rebuild, member, members_of)
         except Exception as error:
             tree = [("COMMENT", [("COMMENT", "// ASC: member class %s failed: %s\n" % (member, error))])]
-        if tree is not None:
-            members.append(tree)
-    return _nest(c.get_source_ext(), members)
+            member_class = None
+        if tree is None:
+            continue
+        members.append((member, tree))
+        if member_class is not None:
+            try:
+                info = inline.info_for(member_class, tree)
+            except Exception:
+                info = None
+            if info is not None:
+                infos[member] = info
+    saved = inline.registry, inline.used, inline.kept
+    inline.registry, inline.used, inline.kept = infos, set(), set()
+    try:
+        c = _decompile_class(rebuild(dalvik_class_fmt), dalvik_class_fmt)
+        if c is None:
+            return None, None
+        source_ext = c.get_source_ext()
+        written = inline.used - inline.kept
+    finally:
+        inline.registry, inline.used, inline.kept = saved
+    return _nest(source_ext, [tree for member, tree in members if member not in written]), c
 
 
 def source_of(source_ext) -> str:

@@ -97,7 +97,7 @@ class TreeWriter(Writer):
             var.declared = True
         for ins in statement.instructions:
             if ins not in self.caught:
-                self.visit_ins(ins)
+                self.statement(ins)
 
     def write_If(self, statement):
         self._open_compound('if')

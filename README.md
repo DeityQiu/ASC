@@ -97,8 +97,24 @@ everything.
 `Outer$Inner` is declared `static class Inner` in the body of `Outer` and
 referred to as `Outer.Inner`. Member classes are always written `static`; the
 link to the outer object is the `this$0` field and constructor parameter the
-compiler made of it. An anonymous class `Outer$1` appears as a member class
-named `_1`. Asking for a member class by itself (`getclass app.apk
+compiler made of it.
+
+An anonymous class or a lambda's synthetic class is written where it is created,
+when nothing else needs its name:
+
+```java
+final int val$base = p3;                 // what the body captures
+final corpus.Control this$0 = this;
+java.util.Comparator<String> v0_1 = new java.util.Comparator<String>() { // Control$1
+    public int compare(String p2, String p3)
+    {
+        return (((p2.length() - p3.length()) + val$base) + this$0.count);
+    }
+};
+```
+
+Otherwise (R8 often types a field as the anonymous class itself) it stays a member
+class named `_1`. Asking for a member class by itself (`getclass app.apk
 'a.Outer$Inner'`) still works and says which class it belongs to.
 
 DEX allows names Java does not: members called `switch` or `do`, names with a

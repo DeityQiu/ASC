@@ -258,6 +258,40 @@ _NESTED = re.compile(r'\$(?=[A-Za-z_])')
 _class_exists = None
 
 
+def indent_tokens(tokens, indent, state):
+    """
+    tokens with every line moved right by indent. Token values are left as
+    they are where possible (the spans of references are offsets into
+    them): the indentation goes in as tokens of its own, and into a value
+    only after a line break inside it.
+    """
+    result = []
+    for token in tokens:
+        if len(token) < 2:
+            result.append(token)
+            continue
+        value = token[1]
+        if isinstance(value, list):
+            result.append((token[0], indent_tokens(value, indent, state)) + tuple(token[2:]))
+            continue
+        value = str(value)
+        if not value:
+            result.append(token)
+            continue
+        if state[0] and value[0] != "\n":
+            result.append(("NESTED_INDENT", indent))
+        if "\n" in value[:-1]:
+            lines = value.split("\n")
+            value = lines[0] + "".join(
+                "\n" + (indent + line if line else line) for line in lines[1:]
+            )
+            if value.endswith("\n" + indent):
+                value = value[: -len(indent)]
+        state[0] = value.endswith("\n")
+        result.append((token[0], value) + tuple(token[2:]))
+    return result
+
+
 def set_class_lookup(exists) -> None:
     """
     Tell type names which classes the program being decompiled defines.

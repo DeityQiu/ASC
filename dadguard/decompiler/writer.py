@@ -32,7 +32,7 @@ from dadguard.decompiler.instruction import (
     ThisParam,
     Variable,
 )
-from dadguard.decompiler import enums
+from dadguard.decompiler import enums, inline
 from dadguard.decompiler.opcode_ins import Op
 from dadguard.decompiler.util import (
     get_type,
@@ -66,6 +66,12 @@ class Writer:
         self.ind = 4
         self.buffer = []
         self.buffer2 = []
+        # The output proper. self.buffer / self.buffer2 are swapped for
+        # temporary lists while an expression is written aside (a captured
+        # value, an enum constant's arguments); positions remembered for
+        # later edits always refer to these two.
+        self.main_buffer = self.buffer
+        self.main_buffer2 = self.buffer2
         self.loop_follow = [None]
         self.if_follow = [None]
         self.switch_follow = [None]
@@ -87,6 +93,10 @@ class Writer:
         # variable first assigned inside but also used outside is moved to.
         self.compounds = []
         self.compound_ids = 0
+        # where declarations needed by the statement being written go:
+        # (position in each buffer, indentation), see statement()
+        self.statement_slot = None
+        self.capture_names = set()
         self.node_slots = {}
         self.next_case = None
         self.skip = False
@@ -183,6 +193,81 @@ class Writer:
                 lhs, ' %s= ' % rhs.op, exp_rhs, data=rhs
             )
         return self.write_ind_visit_end(lhs, ' = ', rhs, data=rhs)
+
+    def statement(self, ins):
+        """Write ins as a statement of its own."""
+        # (the buffers themselves: an argument is written into temporary
+        # ones, and what it needs declared still belongs in front of this
+        # statement)
+        self.statement_slot = (
+            self.buffer,
+            self.buffer2,
+            len(self.buffer),
+            len(self.buffer2),
+            self.space(),
+        )
+        self.buffer.append('')
+        self.buffer2.append(('DECLARATION', ''))
+        self.visit_ins(ins)
+        self.statement_slot = None
+
+    def _shown_type(self, descriptor):
+        """The Java type of a variable: an anonymous class has no name, so a
+        variable holding one is declared as what the class implements."""
+        info = inline.registry.get(descriptor)
+        return info.shown if info is not None else get_type(descriptor)
+
+    def _write_inline(self, info, args, call):
+        """
+        `new Iface() { ... }` for a class of inline.registry; False if it
+        cannot be written here (then it is created by name, as a member
+        class).
+        """
+        slot = self.statement_slot
+        if enums.key(call.triple[2]) != info.constructor or (
+            info.captures and slot is None
+        ):
+            inline.kept.add(info.descriptor)
+            return False
+        names, lines = {}, []
+        for index, field, field_type in info.captures:
+            name = java_name(field)
+            number = 1
+            while name in self.capture_names:
+                number += 1
+                name = '%s_%d' % (java_name(field), number)
+            self.capture_names.add(name)
+            names[field] = name
+            saved = self.buffer, self.buffer2
+            self.buffer, self.buffer2 = [], []
+            try:
+                args[index].visit(self)
+                value = ''.join(str(part) for part in self.buffer)
+            finally:
+                self.buffer, self.buffer2 = saved
+            lines.append(
+                '%sfinal %s %s = %s;\n'
+                % (slot[4], self._shown_type(field_type), name, value)
+            )
+        if lines:
+            # (after the captures of anything created in the arguments)
+            text = slot[0][slot[2]] + ''.join(lines)
+            slot[0][slot[2]] = text
+            slot[1][slot[3]] = ('DECLARATION', text)
+        inline.used.add(info.descriptor)
+        self.write('new %s(' % info.shown, data="NEW_ANONYMOUS")
+        self._write_operands([args[index] for index in info.super_args])
+        # (its name in the DEX: other classes may still refer to it by that)
+        binary = info.descriptor[info.descriptor.rfind('/') + 1 : -1]
+        self.write(') { // %s\n' % binary, data="ANONYMOUS_START")
+        indent = self.space()
+        tokens = inline.body_tokens(info, names, indent)
+        parts = []
+        inline._flatten(tokens, parts)
+        self.buffer.append(''.join(parts))
+        self.buffer2.append(('ANONYMOUS_BODY', tokens))
+        self.write('%s}' % indent, data="ANONYMOUS_END")
+        return True
 
     def visit_ins(self, ins):
         plan = getattr(self.method, 'enum_plan', None)
@@ -520,6 +605,8 @@ class Writer:
 
     def _declared_here(self, var, plain_start, token_start):
         """Remember where var was declared and which output that was."""
+        if self.buffer is not self.main_buffer:
+            return  # written aside: the positions would mean nothing later
         var.decl_scope = self._scope()
         var.decl_output = (
             plain_start,
@@ -560,9 +647,9 @@ class Writer:
         else:
             plain_start, plain_end, token_start, token_end = var.decl_output
             for pos in range(plain_start, plain_end):
-                self.buffer[pos] = ''
+                self.main_buffer[pos] = ''
             for pos in range(token_start, token_end):
-                self.buffer2[pos] = (self.buffer2[pos][0], '')
+                self.main_buffer2[pos] = (self.main_buffer2[pos][0], '')
         slot = scope[depth]
         slot[4].append(var)
         self._fill_slot(slot)
@@ -577,8 +664,8 @@ class Writer:
         )
         if slot[7] is not None:
             text += '%s%s:\n' % (slot[3], slot[7])
-        self.buffer[slot[1]] = text
-        self.buffer2[slot[2]] = ('DECLARATION', text)
+        self.main_buffer[slot[1]] = text
+        self.main_buffer2[slot[2]] = ('DECLARATION', text)
 
     def _jump_to_written(self, node):
         """
@@ -610,8 +697,8 @@ class Writer:
             data="COMMENT_JUMP",
         )
         text = '%s// %s:\n' % (slot[2], name)
-        self.buffer[slot[0]] = text
-        self.buffer2[slot[1]] = ('COMMENT_JUMP_TARGET', text)
+        self.main_buffer[slot[0]] = text
+        self.main_buffer2[slot[1]] = ('COMMENT_JUMP_TARGET', text)
 
     def _is_shared_tail(self, node):
         """
@@ -909,7 +996,7 @@ class Writer:
     def visit_statement_node(self, stmt):
         sucs = self.graph.sucs(stmt)
         for ins in stmt.get_ins():
-            self.visit_ins(ins)
+            self.statement(ins)
         if len(sucs) == 1:
             if sucs[0] is self.loop_follow[-1]:
                 self.write(
@@ -993,18 +1080,18 @@ class Writer:
     def visit_return_node(self, ret):
         self.need_break = False
         for ins in ret.get_ins():
-            self.visit_ins(ins)
+            self.statement(ins)
 
     def visit_throw_node(self, throw):
         for ins in throw.get_ins():
-            self.visit_ins(ins)
+            self.statement(ins)
 
     def visit_decl(self, var):
         if not var.declared:
             var_type = var.get_type() or 'unknownType'
             marks = (len(self.buffer), len(self.buffer2))
             self.write(
-                '{}{} v{}'.format(self.space(), get_type(var_type), var.name),
+                '{}{} v{}'.format(self.space(), self._shown_type(var_type), var.name),
                 data="DECLARATION",
             )
             self.end_ins()
@@ -1025,9 +1112,9 @@ class Writer:
         var_type = var.get_type() or 'unknownType'
         if not var.declared:
             marks = (len(self.buffer), len(self.buffer2))
-            self.write('%s ' % get_type(var_type))
+            self.write('%s ' % self._shown_type(var_type))
             self.write_ext(
-                ('VARIABLE_TYPE', '%s' % get_type(var_type), var_type)
+                ('VARIABLE_TYPE', '%s' % self._shown_type(var_type), var_type)
             )
             self.write_ext(('SPACE', ' '))
             var.declared = True
@@ -1131,6 +1218,11 @@ class Writer:
                 ):
                     base.super = True
         late_new = getattr(invokeInstr, 'late_new', None)
+        if name == '<init>' and invokeInstr is not None and inline.registry:
+            created = base if isinstance(base, NewInstance) else late_new
+            info = inline.registry.get(getattr(created, 'type', None))
+            if info is not None and self._write_inline(info, args, invokeInstr):
+                return
         if late_new is not None and name == '<init>' and type(base) is Variable:
             late_new.visit(self)  # `new T`, see _join_late_constructors
         else:
