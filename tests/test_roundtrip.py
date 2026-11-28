@@ -1,6 +1,6 @@
 """
-Decompile, recompile, run: the decompiled corpus.Control and corpus.Basics
-must compile and behave like the originals.
+Decompile, recompile, run: the decompiled corpus classes (Control, Basics,
+Flow) must compile and behave like the originals.
 
 Syntax checks cannot see a dropped statement or a block that ends in the
 wrong place; running the code does. Needs a JDK (JAVA_HOME or PATH) and is
@@ -67,12 +67,17 @@ class RoundTripTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             # (member classes are written inside their outer class)
             decompiled, original = [], []
-            for name in ('Control', 'Basics'):
+            for name in ('Control', 'Basics', 'Flow'):
                 path = Path(tmp) / 'src' / 'corpus' / (name + '.java')
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(decompile('corpus.dex', name), encoding='utf-8')
                 decompiled.append(path)
                 original.append(CORPUS / 'src' / 'corpus' / (name + '.java'))
+            # a synthetic class javac makes for Flow's enum (Flow-IA in the
+            # DEX): the decompiled Flow refers to it
+            path = Path(tmp) / 'src' / 'corpus' / 'Flow_IA.java'
+            path.write_text(decompile('corpus.dex', 'Flow-IA'), encoding='utf-8')
+            decompiled.append(path)
             expected = self._run(tmp, 'original', original)
             self.assertTrue(expected.strip())
             self.assertEqual(self._run(tmp, 'decompiled', decompiled), expected)

@@ -53,6 +53,14 @@ public class Flow {
         sink.add(w);
         return w;
     }
+    public String members(int x, int y) {
+        Rec r = new Rec(x, "r" + y);
+        Rec q = new Rec(x, "r" + y);
+        Def d = v -> v < 0 ? -v : v;
+        return Op.ADD.ap(x, y) + "," + Op.valueOf("SUB").ap(x, y) + Op.SUB.sym + Op.values().length
+            + r + r.equals(q) + (r.hashCode() == q.hashCode()) + r.equals(new Rec(y, "z")) + r.a() + r.b()
+            + d.twice(d.abs(y - x)) + Def.one() + Op.ADD.name() + Op.SUB.ordinal();
+    }
     public int cmpValue(long a, long b) { return Long.compare(a, b) + 1; }
     public boolean bools(boolean a, boolean b) { boolean c = a ^ b; c &= !a; return c | b; }
     public char chars(String s) { char c = s.charAt(0); if (c >= 'a' && c <= 'z') c = (char) (c - 32); return c; }

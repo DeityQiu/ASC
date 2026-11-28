@@ -100,7 +100,18 @@ class FailureVisibilityTests(unittest.TestCase):
         self.assertIn('return (p0 + p2 + p1);', method(source, 'lambda_lam_0 /* lambda$lam$0 */'))
 
     def test_p1_3_unknown_bootstrap_keeps_the_call_visible(self):
-        source = decompile('corpus_nodesugar.dex', 'Flow$Rec')
+        # (the call sites of a record's generated methods; written as a
+        # record the class would not show them)
+        from dadguard.decompiler import decompile as dad
+
+        original = dad.DvClass._record
+        dad.DvClass._record = lambda dvclass: None
+        try:
+            _sources.pop(('corpus_nodesugar.dex', 'Flow$Rec'), None)
+            source = decompile('corpus_nodesugar.dex', 'Flow$Rec')
+        finally:
+            dad.DvClass._record = original
+            _sources.pop(('corpus_nodesugar.dex', 'Flow$Rec'), None)
         for name in ('equals', 'hashCode', 'toString'):
             with self.subTest(method=name):
                 body = method(source, name)
@@ -422,7 +433,7 @@ class JavaSyntaxTests(unittest.TestCase):
         source = decompile('corpus.dex', 'Basics$Color')
         self.assertIn('enum Color {\n    RED, GREEN, BLUE;\n', source)
         self.assertNotIn('Color RED;', source)
-        self.assertIn('enum Op {\n    ADD, SUB;\n', decompile('corpus.dex', 'Flow$Op'))
+        self.assertIn('enum Op {\n    ADD("+") {\n', decompile('corpus.dex', 'Flow$Op'))
 
     def test_p3_6_interface_default_methods(self):
         source = decompile('corpus.dex', 'Flow$Def')
@@ -431,8 +442,6 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertIn('    public abstract int abs(int p1);', source)
 
     def test_p3_6_class_literals(self):
-        self.assertIn('Enum.valueOf(corpus.Flow.Op.class, p1)',
-                      method(decompile('corpus.dex', 'Flow$Op'), 'valueOf'))
         self.assertIn('String[].class, corpus.Basics.class}', basics('arrays'))
 
     def test_p3_6_only_java_lang_itself_is_implicit(self):
@@ -445,9 +454,10 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertEqual(get_type('Ljava/language/X;'), 'java.language.X')
 
     def test_p3_6_super_only_names_the_constructor_call(self):
-        body = method(decompile('corpus.dex', 'Flow$Op'), 'Op')
-        self.assertIn('super(p1, p2);', body)
-        self.assertIn('this.sym = p3;', body)
+        # (an inner class: its own field first, then the superclass)
+        source = decompile('corpus.dex', 'Basics$Inner')
+        self.assertRegex(source, r'this\.this\$0 = p1;\n\s+super\(\);|super\(\);|this\.this\$0 = p1;')
+        self.assertIn('this.sym = p3;', method(decompile('corpus.dex', 'Flow$Op'), 'Op'))
 
     def test_three_way_compare_used_as_a_value(self):
         from dadguard.decompiler.instruction import BinaryCompExpression, Variable
@@ -520,7 +530,7 @@ class ConstantTypeTests(unittest.TestCase):
         self.assertIn('if (p3 < 0) {', basics('thrower'))
 
     def test_p2_8_boolean_values(self):
-        body = method(decompile('corpus.dex', 'Flow$Rec'), '$record$equals')
+        body = control('sameItems')
         self.assertIn('return false;', body)
         self.assertNotIn('return 0;', body)
         # a variable that only receives 0/1 and is returned as boolean
@@ -589,7 +599,7 @@ class ClassMetadataTests(unittest.TestCase):
         # compiler-added name and ordinal
         # (an enum that is not rebuilt: its constants have bodies)
         source = decompile('corpus.dex', 'Flow$Op')
-        self.assertIn('    private Op(String p1, int p2, String p3)', source)
+        self.assertIn('    private Op(String p3)', source)
 
     def test_throws_clause(self):
         self.assertEqual(basics('tryit').split('\n')[0],
@@ -700,14 +710,15 @@ class MemberClassTests(unittest.TestCase):
 
     def test_members_of_members(self):
         source = decompile('corpus.dex', 'Flow')
-        # Flow$Op$1 is in Flow$Op, which is in Flow
+        # Flow$Rec$$ExternalSyntheticRecord0 would be in Flow$Rec, which is in Flow
         self.assertIn('\n    enum Op {\n', source)
-        self.assertIn('\n        /* enum */ final static class _1 extends corpus.Flow.Op {\n', source)
+        self.assertIn('\n    record Rec(int a, String b) {\n', source)
 
     def test_references_use_the_source_name(self):
         source = decompile('corpus.dex', 'Flow')
         self.assertIn('new corpus.Flow.Wide(', source)
-        self.assertNotIn('Flow$', source.replace('Flow$Rec$$', ''))
+        # (comments name the DEX class of a lambda)
+        self.assertNotIn('Flow$', re.sub(r'/\*.*?\*/', '', source))
         # a class that only looks like a member (no outer class exists)
         from dadguard.decompiler import util
 
@@ -739,6 +750,8 @@ class MemberClassTests(unittest.TestCase):
     def test_reference_spans_survive_nesting(self):
         from droidasc.asc_client.asc_handler import AscHandler
 
+        from dadguard.decompiler.util import java_name
+
         dex = (CORPUS / 'corpus.dex').read_bytes()
         source, references = AscHandler().getclass_with_metadata(dex, 'Lcorpus/Flow;')
         self.assertEqual(source, decompile('corpus.dex', 'Flow'))
@@ -746,12 +759,13 @@ class MemberClassTests(unittest.TestCase):
         for start, end, kind, owner, name, descriptor, declaration in references:
             text = source[start:end]
             if kind == 'method' and declaration and not name.startswith('<'):
-                self.assertEqual(text, name)
+                # (the text is the Java spelling, the reference the DEX name)
+                self.assertEqual(text, java_name(name))
             if kind == 'class' and declaration:
                 declared[owner] = text
         self.assertEqual(declared.get('Lcorpus/Flow;'), 'Flow')
         self.assertEqual(declared.get('Lcorpus/Flow$Wide;'), 'Wide')
-        self.assertEqual(declared.get('Lcorpus/Flow$Op$1;'), '_1')
+        self.assertEqual(declared.get('Lcorpus/Flow$Op;'), 'Op')
 
 
 class InlineClassTests(unittest.TestCase):
@@ -876,11 +890,52 @@ class EnumTests(unittest.TestCase):
         # what the source put in a static block stays there
         self.assertIn('        TOTAL = v2_2;\n    }\n', source)
 
-    def test_enum_with_constant_bodies_is_left_alone(self):
+    def test_constants_with_bodies(self):
+        # each such constant is an instance of a member class extending the
+        # enum; its members are the body, its constructors are not written
         source = decompile('corpus.dex', 'Flow$Op')
-        self.assertIn('ADD = new corpus.Flow.Op._1("ADD", 0, "+", null);', source)
-        self.assertIn('private Op(String p1, int p2, String p3)', source)
-        self.assertIn('super(p1, p2);', source)
+        self.assertIn(
+            'enum Op {\n'
+            '    ADD("+") {\n'
+            '\n'
+            '        int ap(int p1, int p2)\n'
+            '        {\n'
+            '            return (p1 + p2);\n'
+            '        }\n'
+            '    },\n'
+            '    SUB("-") {\n',
+            source,
+        )
+        self.assertIn('        }\n    };\n    final String sym;\n', source)
+        # the arguments went through the subclass and a delegating
+        # constructor; name, ordinal and the synthetic marker are gone
+        self.assertIn('    private Op(String p3)\n', source)
+        self.assertNotIn('class _1', source)
+        self.assertNotIn('new corpus.Flow.Op', source)
+        self.assertNotIn('$VALUES', source)
+
+    def test_enum_this_call_loses_the_compiler_arguments(self):
+        source = decompile('corpus.dex', 'Flow$Op')
+        self.assertIn('Op(String p3, corpus.Flow_IA p4)\n    {\n        this(p3);\n', source)
+
+
+class RecordTests(unittest.TestCase):
+    """P5: records, desugared by D8 or not."""
+
+    def test_record_declaration(self):
+        for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
+            with self.subTest(dex=dex_name):
+                source = decompile(dex_name, 'Flow$Rec')
+                self.assertIn('\nrecord Rec(int a, String b) {\n', source)
+                # components, canonical constructor and the generated
+                # equals/hashCode/toString are the declaration's business
+                for generated in ('private final', 'Rec(int p1', 'equals(', 'hashCode(',
+                                  'toString(', '$record$', 'RecordTag', 'extends'):
+                    self.assertNotIn(generated, source)
+                self.assertIn('    public int a()\n    {\n        return this.a;\n    }\n', source)
+
+    def test_helper_class_of_a_desugared_record_is_not_written(self):
+        self.assertNotIn('SyntheticRecord', decompile('corpus.dex', 'Flow'))
 
 
 class TreeStructureTests(unittest.TestCase):

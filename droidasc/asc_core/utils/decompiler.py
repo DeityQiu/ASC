@@ -558,7 +558,7 @@ def _class_tree(rebuild, dalvik_class_fmt: str, members_of):
     # The members first: an anonymous or lambda class among them is written
     # where the outer class creates it (inline.py), which the outer class
     # can only do once the member is decompiled.
-    members, infos = [], {}
+    members, infos, classes = [], {}, {}
     for member in members_of(dalvik_class_fmt):
         try:
             tree, member_class = _class_tree(rebuild, member, members_of)
@@ -569,14 +569,18 @@ def _class_tree(rebuild, dalvik_class_fmt: str, members_of):
             continue
         members.append((member, tree))
         if member_class is not None:
+            classes[member] = (member_class, tree)
             try:
                 info = inline.info_for(member_class, tree)
             except Exception:
                 info = None
             if info is not None:
                 infos[member] = info
-    saved = inline.registry, inline.used, inline.kept
+    from dadguard.decompiler import enums
+
+    saved = inline.registry, inline.used, inline.kept, enums.members
     inline.registry, inline.used, inline.kept = infos, set(), set()
+    enums.members = classes
     try:
         c = _decompile_class(rebuild(dalvik_class_fmt), dalvik_class_fmt)
         if c is None:
@@ -584,7 +588,7 @@ def _class_tree(rebuild, dalvik_class_fmt: str, members_of):
         source_ext = c.get_source_ext()
         written = inline.used - inline.kept
     finally:
-        inline.registry, inline.used, inline.kept = saved
+        inline.registry, inline.used, inline.kept, enums.members = saved
     return _nest(source_ext, [tree for member, tree in members if member not in written]), c
 
 

@@ -206,15 +206,22 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      保持匿名类形式。`lambda$name$0` 这类合成方法在输出里改名为 `lambda_name_0`：javac 会给
      我们写出的 lambda 生成同名方法，不改名就会重复定义（回环测试发现的）。
    - 5.3d 返回类型是类型变量的方法（`<X> X pick(...)`）里 `return` 补上 `(X)` 转换。
-   - 回环测试现在覆盖 `Control` 和 `Basics` 两个类。`Flow` 还不行：常量带方法体的枚举
-     （每个常量是一个子类）和 D8 脱糖后的 record 没有还原，见下面的 6。
+   - 回环测试覆盖语料库的全部三个类：`Control`、`Basics`、`Flow`。
    - 已知限制：别的类直接引用被内联的匿名类时（R8 的类合并会造成），引用处会找不到这个名字。
      内联处的注释（`{ // Outer$1`）给出了它在 DEX 里的名字。Clash 里有 14 处。
    - 已知限制：外层类和成员类不在同一个 DEX 时不会合并，这时引用它的地方仍写 `Outer$Inner`；
      成员类的访问修饰符取自类定义，`private` / `protected` 的内部类会显示成包可见。
 4. 批量导出：`droidasc export app.apk -o out/`。
 5. 重命名和注释持久化，mapping.txt 导入。
-6. 高层语法还原：enum、record、字符串 switch、try-with-resources、Kotlin metadata。
+6. 高层语法还原：
+   - enum ✅（3.21）；常量带方法体的 ✅：`ADD("+") { int ap(...) { ... } }`。每个这样的常量是枚举的一个
+     成员子类的实例，子类去掉构造函数后就是方法体；常量的参数沿着"子类构造函数 → 枚举的合成构造函数 →
+     枚举自己的构造函数"这条委托链从字节码里追出来。
+   - record ✅：`record Rec(int a, String b) { ... }`。D8 脱糖过的（继承 `RecordTag`）和没脱糖的
+     （继承 `java.lang.Record`）都认。分量的顺序取自那个"每个参数存进一个字段、别的什么都不做"的
+     构造函数；字段、这个构造函数、编译器生成的 `equals` / `hashCode` / `toString` 和 D8 的辅助类
+     不再输出。构造函数里还有别的逻辑的保持为普通类。
+   - 字符串 switch、try-with-resources、finally、Kotlin metadata：未开始。
 7. 代码全文搜索（与"零预处理"设计冲突，需单独决策）。
 
 ## P6 重写 IR 层
@@ -308,4 +315,4 @@ Clash（2,529 个能通过语法分析的类）的结果改变了原来的判断
 2. 6B.2 不可约流图：节点复制（Kotlin 协程状态机是主要来源）。
 3. 6B.3 重叠的 try 区域：合并成一个区域。
 4. 6B.4 finally、try-with-resources、字符串 switch、三元表达式的还原。
-5. 6B.5 扩大回环测试：`Basics` ✅；`Flow` 需要先还原带方法体的枚举常量和 record。
+5. 6B.5 ✅ 回环测试扩大到 `Basics` 和 `Flow`。

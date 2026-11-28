@@ -1,11 +1,12 @@
 import corpus.Basics;
 import corpus.Control;
+import corpus.Flow;
 import java.io.ByteArrayInputStream;
 import java.util.Arrays;
 
 /** Calls the methods of corpus.Control and corpus.Basics and prints the results. */
 public class RoundTrip {
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) throws Throwable {
         Control c = new Control();
         StringBuilder o = new StringBuilder();
         c.syncPlain(new Object());
@@ -54,6 +55,33 @@ public class RoundTrip {
         o.append(c.lambdas("p", 3)).append(c.lambdas("q", 5));
         System.out.println(o);
         System.out.println(basics());
+        System.out.println(flow());
+    }
+
+    static String flow() throws Throwable {
+        Flow f = new Flow();
+        StringBuilder o = new StringBuilder();
+        for (int a = -1; a < 10; a++) o.append(f.packed(a)).append(',');
+        for (int a : new int[]{-100, 0, 7, 1000, 5000}) o.append(f.sparse(a));
+        for (String s : new String[]{"alpha", "beta", "gamma", "delta", "eps", "zeta", ""}) o.append(f.strsw(s));
+        java.lang.invoke.MethodHandle length = java.lang.invoke.MethodHandles.lookup().findVirtual(
+            String.class, "length", java.lang.invoke.MethodType.methodType(int.class));
+        try { o.append(f.poly(length, "four")); } catch (Throwable e) { o.append(e.getClass().getSimpleName()); }
+        java.io.PrintStream saved = System.out;
+        java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+        System.setOut(new java.io.PrintStream(captured));
+        try { for (int a : new int[]{1, 3, 4, 9}) o.append(Flow.fin(a)).append(','); } finally { System.setOut(saved); }
+        o.append(captured.toString().replace('\n', '|'));
+        o.append(f.whileTry(Arrays.asList("1", "x", "30", "40", "5").iterator()));
+        java.util.ArrayList<Object> sink = new java.util.ArrayList<>();
+        o.append(f.manyArgs(sink, 3) != null).append(sink.size()).append(' ');
+        o.append(f.cmpValue(1, 2)).append(f.cmpValue(2, 2)).append(f.cmpValue(3, 2));
+        for (boolean a : new boolean[]{true, false}) for (boolean b : new boolean[]{true, false}) o.append(f.bools(a, b) ? 'T' : 'F');
+        o.append(f.chars("q")).append(f.chars("Q")).append(f.chars("{"));
+        o.append(f.longs(1L << 40)).append(f.longs(-1L)).append(f.longs(3L)).append(' ').append(f.fl(2f)).append(f.fl(-0.5f));
+        o.append(f.instance(new int[4])).append(f.instance(Arrays.asList(1, 2))).append(f.instance("s"));
+        o.append(' ').append(f.members(3, 5)).append(f.members(9, -2));
+        return o.toString();
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

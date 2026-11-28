@@ -146,6 +146,110 @@ def _extras_of(encoded, class_descriptor, known):
     return False
 
 
+# member classes of the class being written: descriptor -> (DvClass, token
+# stream). Set by whoever decompiles a class together with its members.
+members = {}
+
+
+def _literal(ins):
+    for name in ('B', 'BBBB', 'BBBBBBBB'):
+        if hasattr(ins, name):
+            return getattr(ins, name)
+    return None
+
+
+def _forwarding(encoded):
+    """
+    Where a constructor sends its parameters: (class, descriptor key,
+    sources) of the constructor it calls first, each source ('param', i)
+    or ('const', value). None if that cannot be told.
+    """
+    code = encoded.get_code()
+    if code is None:
+        return None
+    types = _parameter_types(encoded.get_descriptor())
+    first = code.get_registers_size() - code.get_ins_size() + 1
+    index_of = {first + slot: index for index, slot in enumerate(_slots(types))}
+    constants = {}
+    for ins in encoded.get_instructions():
+        opcode = ins.get_op_value()
+        if 0x12 <= opcode <= 0x15:  # const
+            value = _literal(ins)
+            if value is None:
+                return None
+            constants[ins.AA if hasattr(ins, 'AA') else ins.A] = value
+            continue
+        if opcode not in (0x70, 0x76):
+            continue
+        method = ins.cm.get_method_ref(ins.BBBB)
+        if method.get_name() != '<init>':
+            continue
+        registers = _call_registers(ins)[1:]
+        callee = key(method.get_descriptor())
+        sources = []
+        for slot in _slots(_parameter_types(callee)):
+            register = registers[slot] if slot < len(registers) else None
+            if register in index_of:
+                sources.append(('param', index_of[register]))
+            elif register in constants:
+                sources.append(('const', constants[register]))
+            else:
+                return None
+        return method.get_class_name(), callee, sources
+    return None
+
+
+def resolve(methods, enum_descriptor, cls, descriptor, count):
+    """
+    What a constant passes to the enum's own constructor, name and ordinal
+    left out: a list of ('arg', i), the i-th argument of the call that
+    creates it, or ('const', value, type). The call may go through a
+    subclass (a constant with a body) and through delegating constructors.
+    None if the chain cannot be followed to Enum's constructor.
+    """
+    values = [('arg', index) for index in range(count)]
+    for _ in range(8):
+        encoded = methods.get((cls, key(descriptor)))
+        if encoded is None:
+            return None
+        forward = _forwarding(encoded)
+        if forward is None:
+            return None
+        target, callee, sources = forward
+        types = _parameter_types(encoded.get_descriptor())
+        if target == ENUM:
+            if cls != enum_descriptor:
+                return None
+            extras = {source[1] for source in sources if source[0] == 'param'}
+            if len(extras) != 2 or len(values) != len(types):
+                return None
+            return [
+                value + (types[index],) if value[0] == 'const' else value
+                for index, value in enumerate(values)
+                if index not in extras
+            ]
+        passed = []
+        for source in sources:
+            if source[0] == 'param':
+                if source[1] >= len(values):
+                    return None
+                passed.append(values[source[1]])
+            else:
+                passed.append(source)
+        values, cls, descriptor = passed, target, callee
+    return None
+
+
+def constant_text(value, _type):
+    if _type == 'Z':
+        return 'true' if value else 'false'
+    if _type[0] in 'L[' and value == 0:
+        return 'null'
+    if _type in ('F', 'D'):
+        return None
+    return str(value) + ('L' if _type == 'J' else '')
+
+
 def without(items, extras):
     return [item for index, item in enumerate(items) if index not in extras]
 
@@ -153,17 +257,44 @@ def without(items, extras):
 # -- the static initialiser ---------------------------------------------------
 
 
-def _creation(value, class_descriptor, constructors):
+def _creation(value, class_descriptor, methods):
+    """
+    (arguments, class of the body) for a call creating a constant, else
+    None. The arguments are those of `resolve`; the class is that of the
+    constant's body if it has one.
+    """
     if not isinstance(value, InvokeInstruction) or value.name != '<init>':
-        return False
+        return None
     base = value.var_map.get(value.base)
-    if not isinstance(base, NewInstance) or base.type != class_descriptor:
-        return False
+    if not isinstance(base, NewInstance):
+        return None
+    count = len(value.args)
     if value.triple[0] == ENUM[1:-1]:
         # R8 removes a constructor that only calls super and has the
         # constant call Enum's own
-        return True
-    return key(value.triple[2]) in constructors
+        if base.type != class_descriptor:
+            return None
+        return [('arg', index) for index in range(2, count)], None
+    body = None
+    if base.type != class_descriptor:
+        # a constant with a body is an instance of a member class
+        # extending the enum
+        member = members.get(base.type)
+        if member is None or member[0].superclass != class_descriptor:
+            return None
+        if any(section[0] not in _BODY_SECTIONS for section in member[1]):
+            return None
+        body = base.type
+    arguments = resolve(methods, class_descriptor, base.type, value.triple[2], count)
+    if arguments is None:
+        return None
+    for argument in arguments:
+        if argument[0] == 'const' and constant_text(argument[1], argument[2]) is None:
+            return None
+    return arguments, body
+
+
+_BODY_SECTIONS = ('PACKAGE', 'PROTOTYPE', 'CLASS_END', 'FIELD', 'METHOD')
 
 
 class Plan:
@@ -171,9 +302,11 @@ class Plan:
         self.skip = set()  # instructions that are not written
         self.creations = {}  # the instruction creating a constant -> its name
         self.calls = {}  # constant name -> the constructor call
+        self.arguments = {}  # constant name -> its arguments, see resolve
+        self.bodies = {}  # constant name -> member class that is its body
 
 
-def plan(graph, class_descriptor, names, constructors):
+def plan(graph, class_descriptor, names, constructors, methods):
     """A Plan, or None if the initialiser does not have the shape."""
     instructions = [ins for node in graph.rpo for ins in node.get_ins() or ()]
     wanted = set(names)
@@ -208,11 +341,15 @@ def plan(graph, class_descriptor, names, constructors):
             value = creator.rhs
             holders.add(ins.rhs)
             result.skip.add(creator)
-        if not _creation(value, class_descriptor, constructors):
+        created = _creation(value, class_descriptor, methods)
+        if created is None:
             return None
         result.skip.add(ins)
         result.creations[creator] = ins.name
         result.calls[ins.name] = value
+        result.arguments[ins.name] = created[0]
+        if created[1] is not None:
+            result.bodies[ins.name] = created[1]
     if set(result.calls) != wanted or not wanted:
         return None
     # the variables may only be used to build the $VALUES array
@@ -235,12 +372,38 @@ def plan(graph, class_descriptor, names, constructors):
     return result
 
 
-def own_arguments(call, constructors):
-    """The arguments of a constant without its name and ordinal."""
-    arguments = [call.var_map[name] for name in call.args]
-    if call.triple[0] == ENUM[1:-1]:
-        return arguments[2:]
-    return without(arguments, constructors[key(call.triple[2])])
+def own_arguments(plan, name):
+    """What the constant is declared with: operands and literal texts."""
+    call = plan.calls[name]
+    operands = []
+    for argument in plan.arguments[name]:
+        if argument[0] == 'arg':
+            operands.append(call.var_map[call.args[argument[1]]])
+        else:
+            operands.append(constant_text(argument[1], argument[2]))
+    return operands
+
+
+def body_tokens(descriptor):
+    """The members of a constant's body: its class without constructors."""
+    sections = []
+    for section in members[descriptor][1]:
+        if section[0] == 'FIELD':
+            sections.append(section)
+        elif section[0] == 'METHOD':
+            prototype = None
+            stack = list(section[1])
+            while stack and prototype is None:
+                token = stack.pop(0)
+                if token[0] == 'NAME_METHOD_PROTOTYPE':
+                    prototype = token
+                elif len(token) >= 2 and isinstance(token[1], list):
+                    stack = list(token[1]) + stack
+            method = prototype[2] if prototype is not None and len(prototype) >= 3 else None
+            if method is not None and method.name == '<init>':
+                continue
+            sections.append(section)
+    return sections
 
 
 def is_constant(value):

@@ -297,13 +297,10 @@ class Writer:
             # constant's own constructor arguments go to the class header
             name = plan.creations.get(ins)
             if name is not None:
-                call = plan.calls[name]
                 saved = self.buffer, self.buffer2
                 self.buffer, self.buffer2 = [], []
                 try:
-                    self._write_operands(
-                        enums.own_arguments(call, self.method.enum_info[1])
-                    )
+                    self._write_operands(enums.own_arguments(plan, name))
                     text = ''.join(str(part) for part in self.buffer)
                 finally:
                     self.buffer, self.buffer2 = saved
@@ -1233,10 +1230,9 @@ class Writer:
                         (),
                     )
                     args = enums.without(args, extras)
-                if (
-                    invokeInstr
-                    and base.type[1:-1].replace('/', '.') != invokeInstr.cls
-                ):
+                # (by descriptor: the Java name of a member class is not its
+                # descriptor with dots)
+                if invokeInstr and base.type[1:-1] != invokeInstr.triple[0]:
                     base.super = True
         late_new = getattr(invokeInstr, 'late_new', None)
         if name == '<init>' and invokeInstr is not None and inline.registry:

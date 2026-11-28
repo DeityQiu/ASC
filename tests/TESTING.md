@@ -104,14 +104,14 @@ method by method. Tests for known, unfixed bugs are marked `expectedFailure`
 and named after their item in `docs/ROADMAP.md`. Fixing a bug turns its test
 into an unexpected success, which fails the suite until the marker is removed.
 
-`tests/test_roundtrip.py` goes one step further for `corpus/Control.java`
-(written for it: synchronized, try regions, labelled jumps, anonymous classes,
-lambdas, enums) and `corpus/Basics.java`: it compiles the decompiled source
+`tests/test_roundtrip.py` goes one step further for the three corpus classes
+(`Control.java` was written for it: synchronized, try regions, labelled jumps,
+anonymous classes, lambdas, enums): it compiles the decompiled source
 with `javac`, runs it next to the original through
 `tests/corpus/roundtrip/RoundTrip.java` and compares what the two print. A
 dropped statement or a block ending in the wrong place is valid Java, so only
 running the code shows it. The test needs a JDK (`JAVA_HOME` or `PATH`) and is
-skipped without one. A method added to `Control.java` should get a call in
+skipped without one. A method added to one of them should get a call in
 `RoundTrip.java`, with arguments for which the original terminates.
 
 Method bodies are structured by `dadguard/decompiler/structure.py`; a method it

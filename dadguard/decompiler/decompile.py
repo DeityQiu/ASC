@@ -63,7 +63,7 @@ from dadguard.decompiler.signature import (
     parse_field_signature,
     parse_method_signature,
 )
-from dadguard.decompiler import enums, structure
+from dadguard.decompiler import enums, inline, structure
 from dadguard.decompiler.regions import drop_self_protection
 from dadguard.decompiler.writer import Writer, string as java_string
 from dadguard.decompiler.treewriter import TreeWriter
@@ -572,7 +572,24 @@ class DvClass:
             ]
             constructors = enums.constructor_extras(encoded, self.thisclass)
             if constructors is not None:
-                self._enum_info = (self._enum_constants(), constructors)
+                # every constructor a constant may go through: the enum's
+                # and those of the member classes extending it
+                methods = {}
+                for owner, methods_of in [(self.thisclass, encoded)] + [
+                    (
+                        descriptor,
+                        [
+                            m.method if isinstance(m, DvMethod) else m
+                            for m in member[0].methods
+                        ],
+                    )
+                    for descriptor, member in enums.members.items()
+                    if member[0].superclass == self.thisclass
+                ]:
+                    for method in methods_of:
+                        if method.get_name() == '<init>':
+                            methods[owner, enums.key(method.get_descriptor())] = method
+                self._enum_info = (self._enum_constants(), constructors, methods)
             order.sort(key=lambda i: self._method_name(i) != '<clinit>')
         for i in order:
             method = self.methods[i]
@@ -585,6 +602,7 @@ class DvClass:
                 processed = self.methods[i]
                 if getattr(processed, 'enum_plan', None):
                     self.enum_values = getattr(processed, 'enum_values', {})
+                    self.enum_bodies = processed.enum_plan.bodies
 
     def _method_name(self, index):
         method = self.methods[index]
@@ -645,6 +663,10 @@ class DvClass:
         elif 'enum' in access and superclass == 'Ljava/lang/Enum;':
             keyword = 'enum'
             drop = {'enum', 'final', 'abstract', 'synthetic'}
+            superclass = None
+        elif self._record() is not None:
+            keyword = 'record'
+            drop = {'final', 'synthetic'}
             superclass = None
         else:
             # includes the anonymous bodies of enum constants, which carry
@@ -749,6 +771,27 @@ class DvClass:
             )
         if type_parameters:
             list_proto.append(('TYPE_PARAMETERS', type_parameters))
+        record = self._record() if keyword == 'record' else None
+        if record is not None:
+            list_proto.append(
+                (
+                    'RECORD_COMPONENTS',
+                    '(%s)'
+                    % ', '.join(
+                        '%s %s' % (shown, util.java_name(name))
+                        for shown, name in record[0]
+                    ),
+                )
+            )
+            # the helper class D8 generates for equals/hashCode/toString
+            for descriptor in enums.members:
+                parent = util.nested_parent(descriptor)
+                if (
+                    parent is not None
+                    and parent[0] == self.thisclass
+                    and 'SyntheticRecord' in parent[1]
+                ):
+                    inline.used.add(descriptor)
         if superclass is not None:
             raw = superclass[1:-1].replace('/', '.')
             list_proto.append(('EXTEND', ' extends '))
@@ -774,27 +817,41 @@ class DvClass:
         if keyword == 'enum':
             # An enum body starts with its constants. They are the static
             # fields flagged ACC_ENUM; <clinit> below shows how each is built.
-            source.append(
-                (
-                    'FIELD',
-                    [
-                        ('FIELD_INDENT', '    '),
-                        (
-                            'ENUM_CONSTANTS',
-                            ', '.join(
-                                util.java_name(name)
-                                + (
-                                    '(%s)' % rebuilt[name]
-                                    if rebuilt.get(name)
-                                    else ''
-                                )
-                                for name in enum_constants
-                            ),
-                        ),
-                        ('FIELD_END', ';\n'),
-                    ],
-                )
-            )
+            bodies = getattr(self, 'enum_bodies', None) if is_rebuilt else None
+            declared = [
+                util.java_name(name)
+                + ('(%s)' % rebuilt[name] if rebuilt.get(name) else '')
+                for name in enum_constants
+            ]
+            if not bodies:
+                tokens = [
+                    ('FIELD_INDENT', '    '),
+                    ('ENUM_CONSTANTS', ', '.join(declared)),
+                    ('FIELD_END', ';\n'),
+                ]
+            else:
+                # a constant with a body: the member class extending the
+                # enum, without its constructors, in braces after it
+                tokens = []
+                for position, name in enumerate(enum_constants):
+                    last = position == len(enum_constants) - 1
+                    tokens.append(('FIELD_INDENT', '    '))
+                    tokens.append(('ENUM_CONSTANTS', declared[position]))
+                    body = bodies.get(name)
+                    if body is not None:
+                        inline.used.add(body)
+                        tokens.append(('ENUM_BODY_START', ' {\n'))
+                        tokens.append(
+                            (
+                                'ENUM_BODY',
+                                util.indent_tokens(
+                                    enums.body_tokens(body), '    ', [True]
+                                ),
+                            )
+                        )
+                        tokens.append(('ENUM_BODY_END', '    }'))
+                    tokens.append(('FIELD_END', ';\n' if last else ',\n'))
+            source.append(('FIELD', tokens))
         for field in self.fields:
             if field.get_name() in enum_constants and (
                 field.get_access_flags() & 0x4000
@@ -802,6 +859,8 @@ class DvClass:
                 continue
             if is_rebuilt and field.get_name() == enums.VALUES_FIELD:
                 continue
+            if record is not None and not field.get_access_flags() & 0x8:
+                continue  # a component
             access = util.get_access_field(field.get_access_flags())
             # not Java modifiers: keep them visible as a comment
             notes = [name for name in access if name in ('synthetic', 'enum')]
@@ -849,9 +908,82 @@ class DvClass:
             elif isinstance(method, DvMethod):
                 if is_rebuilt and self._enum_generated(method):
                     continue
+                if record is not None and self._record_generated(method):
+                    continue
                 source.append(("METHOD", method.get_source_ext()))
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source
+
+    _RECORD_SUPERS = ('Ljava/lang/Record;', 'Lcom/android/tools/r8/RecordTag;')
+
+    def _record(self):
+        """
+        (components, canonical constructor) if the class is a record, else
+        None. A record is a final class extending java.lang.Record (or
+        the RecordTag D8 puts in its place) whose instance fields are all
+        set, one from each parameter, by one constructor that does nothing
+        else: that constructor gives the components their order. A
+        constructor that does more would have to be written with the
+        component names as its parameters, so such a class stays a class.
+        """
+        found = getattr(self, '_record_info', False)
+        if found is not False:
+            return found
+        self._record_info = None
+        if self.superclass not in self._RECORD_SUPERS or 'final' not in self.access:
+            return None
+        fields = {
+            field.get_name(): field
+            for field in self.fields
+            if not field.get_access_flags() & 0x8
+        }
+        for method in self.methods:
+            encoded = method.method if isinstance(method, DvMethod) else method
+            if encoded.get_name() != '<init>':
+                continue
+            try:
+                shape = inline._constructor_shape(
+                    encoded, self.thisclass, self.superclass
+                )
+            except Exception:
+                shape = None
+            if shape is None or shape[1]:
+                continue
+            captures = sorted(shape[0])
+            if [index for index, _, _ in captures] != list(range(len(fields))):
+                continue
+            if {name for _, name, _ in captures} != set(fields):
+                continue
+            components = []
+            for _, name, descriptor in captures:
+                raw = self.field_signatures.get(fields[name].get_field_idx())
+                shown = (parse_field_signature(raw) if raw else None) or util.get_type(
+                    descriptor
+                )
+                components.append((shown, name))
+            self._record_info = (components, encoded.get_method_idx())
+            break
+        return self._record_info
+
+    def _record_generated(self, method) -> bool:
+        """What a record declaration provides by itself."""
+        encoded = method.method
+        name = encoded.get_name()
+        if encoded.get_method_idx() == self._record()[1]:
+            return True
+        if name.startswith('$record$'):
+            return True
+        if name in ('equals', 'hashCode', 'toString'):
+            parts = []
+            _flatten_tokens(method.get_source_ext(), parts)
+            text = ''.join(parts)
+            # generated: the ObjectMethods call site, or what D8 makes of it
+            return (
+                'ObjectMethods.bootstrap' in text
+                or '$record$' in text
+                or 'SyntheticRecord' in text
+            )
+        return False
 
     def _reassigned(self) -> set:
         """
