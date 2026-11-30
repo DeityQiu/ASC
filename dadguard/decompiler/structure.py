@@ -265,6 +265,51 @@ def _takes_exception(handler):
     )
 
 
+def _kind(region):
+    if any(hasattr(handler, 'sync_enter') for handler in region.handlers):
+        return 'a synchronized block'
+    return 'a try'
+
+
+def _middle(graph, source, target, region):
+    """Which case of 'region entered in the middle' a jump from source
+    (a node, or None for the entry of the code around) to target is."""
+    protected = set(region.protected)
+    at = 'at code it protects' if target in protected else 'at code it only encloses'
+    if target in region.handlers or target in graph.reverse_catch_edges:
+        at = 'at a catch block inside it'
+    if source is None:
+        came = 'the code around starts there'
+    elif isinstance(source, _Super):
+        came = 'from %s before it' % _kind(source.region)
+    else:
+        node = source.original if isinstance(source, _Copy) else source
+        if graph.reverse_catch_edges.get(node):
+            came = 'from a catch block'
+        elif node.type.is_cond or node.type.is_switch:
+            came = 'from a branch'
+        else:
+            came = 'from code that runs on into it'
+    return 'region entered in the middle: %s, %s, of %s' % (came, at, _kind(region))
+
+
+def _overlap(first, second):
+    """Which case of 'try blocks that overlap without nesting' this is."""
+    kinds = sorted((_kind(first), _kind(second)))
+    one, two = set(first.protected), set(second.protected)
+    if one & two:
+        what = 'both protect the shared code'
+    elif (one & second.region) and (two & first.region):
+        what = 'each encloses code the other protects'
+    elif (one & second.region) or (two & first.region):
+        what = 'one encloses code the other protects'
+    else:
+        what = 'the shared code is protected by neither'
+    return 'try blocks that overlap without nesting: %s and %s, %s' % (
+        kinds[0], kinds[1], what
+    )
+
+
 class _Irreducible(Unsupported):
     def __init__(self, source, target):
         super().__init__('irreducible control flow')
@@ -299,7 +344,9 @@ class _Level:
                 self.rep[node] = vertex
         self.entry = self.vertex(entry)
         if isinstance(self.entry, _Super) and self.entry.region.entry is not entry:
-            raise Unsupported('region entered in the middle')
+            raise Unsupported(
+                _middle(self.graph, None, entry, self.entry.region)
+            )
         # {(vertex, node it jumps to): the copy that jump goes to instead}
         self.redirect = {}
         self.splits = 0
@@ -433,7 +480,9 @@ class _Level:
                 continue  # the marker of a synchronized block
             suc = self.redirect.get((vertex, target)) or self.vertex(target)
             if isinstance(suc, _Super) and suc.region.entry is not target:
-                raise Unsupported('region entered in the middle')
+                raise Unsupported(
+                    _middle(self.graph, vertex, target, suc.region)
+                )
             if suc not in found:
                 found.append(suc)
         return found
@@ -580,7 +629,9 @@ class _Level:
             return self.external(target)
         vertex = self.redirect.get((source, target)) or self.vertex(target)
         if isinstance(vertex, _Super) and vertex.region.entry is not target:
-            raise Unsupported('region entered in the middle')
+            raise Unsupported(
+                _middle(self.graph, source, target, vertex.region)
+            )
         if self.rpo[vertex] <= self.rpo[source]:
             for kind, owner, label in context:
                 if kind == 'loop' and owner is vertex:
@@ -751,7 +802,7 @@ def build(graph):
             if shared and not (
                 region.region <= other.region or other.region <= region.region
             ):
-                raise Unsupported('try blocks that overlap without nesting')
+                raise Unsupported(_overlap(region, other))
     # outermost first; of two regions with the same nodes the one that
     # protects more is the outer
     order = {node: position for position, node in enumerate(graph.rpo)}
