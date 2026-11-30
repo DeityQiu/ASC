@@ -200,7 +200,7 @@ def _handler_chain(graph, handler):
             return None, None
         nodes.append(node)
         instructions.extend(node.get_ins())
-        if len(instructions) > 3:
+        if len(instructions) > 12:
             return None, None
         sucs = graph.sucs(node)
         if not sucs:
@@ -211,20 +211,37 @@ def _handler_chain(graph, handler):
 
 
 def _monitor_handler(graph, handler):
-    """(lock register, chain nodes) if handler only unlocks and rethrows."""
+    """
+    (lock register, chain nodes, what else it does) if handler unlocks and
+    rethrows. What else: None for nothing (mostly), 'locked' for
+    statements before the unlock (a logging call an instrumenting tool put
+    there): the body of a catch block inside the synchronized block;
+    'unlocked' for statements after it: a catch block around the block.
+    """
     nodes, instructions = _handler_chain(graph, handler)
-    if not nodes or len(instructions) != 3:
-        return None, None
-    caught, unlock, rethrow = instructions
+    if not nodes or len(instructions) < 3:
+        return None, None, None
+    caught, rethrow = instructions[0], instructions[-1]
+    unlocks = [
+        position
+        for position, ins in enumerate(instructions)
+        if isinstance(ins, (MonitorEnterExpression, MonitorExitExpression))
+    ]
+    if len(unlocks) != 1:
+        return None, None, None
+    unlock = instructions[unlocks[0]]
+    before, after = instructions[1 : unlocks[0]], instructions[unlocks[0] + 1 : -1]
     if (
         isinstance(caught, MoveExceptionExpression)
         and isinstance(unlock, MonitorExitExpression)
         and isinstance(rethrow, ThrowExpression)
         and rethrow.ref == caught.ref
         and unlock.ref != caught.ref
+        and not (before and after)
     ):
-        return unlock.ref, nodes
-    return None, None
+        extra = 'locked' if before else 'unlocked' if after else None
+        return unlock.ref, nodes, extra
+    return None, None, None
 
 
 def _has_monitor(node, kind, register):
@@ -248,15 +265,28 @@ def mark_synchronized(graph):
     for handler in handlers:
         if handler not in graph.reverse_catch_edges:
             continue  # part of a chain that is already gone
-        register, chain = _monitor_handler(graph, handler)
+        register, chain, between = _monitor_handler(graph, handler)
         if register is None:
             continue
+        kept, outside = [], False
+        if between:
+            # the handler stays, as a catch block
+            for node in chain:
+                # (the range of a catch-all covers its own handler, up to
+                # the unlock: javac writes it so)
+                if handler in graph.catch_edges.get(node, ()):
+                    graph.catch_edges[node].remove(handler)
+                    graph.reverse_catch_edges[handler].remove(node)
+            if between == 'locked':
+                kept, chain = chain, []
+            else:
+                outside, chain = True, []
         protected = [
             node
             for node in graph.reverse_catch_edges[handler]
             if node not in chain
         ]
-        protected_set = set(protected)
+        protected_set = set(protected) | set(kept)
         # every monitor-enter on the register that leads into the region
         sites = []
         for node in graph.nodes:
@@ -268,6 +298,7 @@ def mark_synchronized(graph):
         claimed = set()
         released = set()
         markers = []
+        again = []
         for site in sites:
             # the nodes locked by this enter: forward until the unlock
             # (through the handlers of the try blocks inside it as well)
@@ -283,7 +314,11 @@ def mark_synchronized(graph):
                 if unlocked and node not in protected_set:
                     continue
                 seen.add(node)
-                if unlocked:
+                if node in kept:
+                    # (its `throw` comes after the unlock; leaving the
+                    # block by it unlocks just the same)
+                    region.append(node)
+                elif unlocked:
                     # The try range may run on past the unlock (a trailing
                     # const or goto). That accounts for the node, but it
                     # is not locked: it stays out of the block.
@@ -299,12 +334,24 @@ def mark_synchronized(graph):
                 todo.extend((suc, unlocked) for suc in graph.sucs(node))
             region = [node for node in region if node not in claimed]
             if not region:
+                if site in claimed:
+                    # taken again where it is already held: nothing happens
+                    again.append(site)
                 continue
             claimed.update(region)
             markers.append((site, region))
         if not markers or (claimed | released) != protected_set:
             # not the shape of a synchronized block; leave it as it is
             continue
+        for site in again:
+            site.get_ins()[:] = [
+                ins
+                for ins in site.get_ins()
+                if not (
+                    isinstance(ins, MonitorEnterExpression)
+                    and ins.ref == register
+                )
+            ]
         for site, region in markers:
             enter = [
                 ins
@@ -316,6 +363,9 @@ def mark_synchronized(graph):
             marker = StatementBlock('%s-sync' % site.name, [enter])
             marker.in_catch = True
             marker.sync_enter = enter
+            marker.sync_site = site
+            # the catch blocks of the same try are around the block
+            marker.sync_inner = outside
             graph.add_node(marker)
             for node in sorted(region, key=graph.nodes.index):
                 graph.add_catch_edge(node, marker)

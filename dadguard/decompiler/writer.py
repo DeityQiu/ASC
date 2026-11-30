@@ -1576,7 +1576,27 @@ class Writer:
             ('NAME_CLASS_EXCEPTION', 'v%s' % var.name, data.type, data)
         )
 
+    def _own_lock(self, ref):
+        """
+        Whether ref is the lock of this method's `synchronized` modifier.
+        A method compiled by dx is marked as declared synchronized and
+        takes its lock with instructions around the whole body; the
+        modifier says all of it.
+        """
+        access = self.method.access
+        if 'declared_synchronized' not in access:
+            return False
+        if 'static' in access:
+            return (
+                isinstance(ref, Constant)
+                and ref.get_type() == 'Ljava/lang/Class;'
+                and getattr(ref, 'clsdesc', None) == self.method.cls_name
+            )
+        return isinstance(ref, ThisParam)
+
     def visit_monitor_enter(self, ref):
+        if self._own_lock(ref):
+            return
         # only reached when no synchronized block could be rebuilt around
         # it; a comment keeps the lock visible without pretending to be Java
         self.write_ind()
@@ -1585,7 +1605,7 @@ class Writer:
         self.write(')\n', data="COMMENT_MONITOR_END")
 
     def visit_monitor_exit(self, ref, matched=False):
-        if matched:
+        if matched or self._own_lock(ref):
             return  # the closing brace of its synchronized block
         self.write_ind()
         self.write('// monitor-exit(', data="COMMENT_MONITOR")

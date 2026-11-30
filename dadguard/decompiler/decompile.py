@@ -231,15 +231,25 @@ class DvMethod:
         # The statement tree of structure.py; a method it refuses (an
         # irreducible loop, try blocks that do not nest) goes through DAD's
         # structuring below, as does everything with ASC_STRUCTURE=dad.
+        # What the tree refuses is written as a state machine
+        # (structure.dispatch), which says any graph; ASC_STRUCTURE=dispatch
+        # does that to every method, which is how it is tested.
         self.tree = None
         self.tree_refused = None
-        if not doAST and os.environ.get('ASC_STRUCTURE') != 'dad':
+        mode = os.environ.get('ASC_STRUCTURE')
+        if not doAST and mode != 'dad':
             idoms = graph.immediate_dominators()
             drop_self_protection(graph, idoms)
             try:
+                if mode == 'dispatch' and not self.name.startswith('<'):
+                    raise structure.Unsupported('ASC_STRUCTURE=dispatch')
                 self.tree = structure.build(graph)
             except structure.Unsupported as error:
                 self.tree_refused = str(error)
+                try:
+                    self.tree = structure.dispatch(graph)
+                except structure.Unsupported:
+                    self.tree = None
         if self.tree is not None:
             tree, caught = self.tree
             self.writer = TreeWriter(graph, self, tree, caught)

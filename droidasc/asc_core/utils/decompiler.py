@@ -548,6 +548,13 @@ def decompile_class_tree(rebuild, dalvik_class_fmt: str, members_of):
     members_of(descriptor) the descriptors of its direct member classes.
     """
     tree, _ = _class_tree(rebuild, dalvik_class_fmt, members_of)
+    if tree:
+        from dadguard.decompiler import treewriter
+
+        if treewriter.RETHROW + "(" in source_of(tree):
+            # (once, in the outermost class: its member classes see it)
+            helper = ("ASC_HELPER", [("COMMENT", treewriter.RETHROW_SOURCE)])
+            tree = tree[:-1] + [helper] + tree[-1:]
     return tree
 
 

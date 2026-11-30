@@ -1290,6 +1290,54 @@ class IrreducibleTests(unittest.TestCase):
             st.MAX_COPIES = saved
 
 
+class StateMachineTests(unittest.TestCase):
+    """structure.dispatch; test_roundtrip.py runs what it writes."""
+
+    def _dispatched(self, class_name):
+        os.environ['ASC_STRUCTURE'] = 'dispatch'
+        try:
+            _sources.pop(('corpus.dex', class_name), None)
+            return decompile('corpus.dex', class_name)
+        finally:
+            del os.environ['ASC_STRUCTURE']
+            _sources.pop(('corpus.dex', class_name), None)
+
+    def test_one_case_for_each_block(self):
+        body = squeeze(method(self._dispatched('Control'), 'tryFinally'))
+        self.assertIn('// ASC: control flow no Java statement can say', body)
+        # every variable is declared at the top, with a value
+        self.assertIn('int v0_0 = 0; Throwable v0_1 = null; int asc_pc = 1;', body)
+        self.assertIn(
+            'case 1: try { v0_0 = p1.read(); asc_pc = 3; continue label_1; } '
+            'catch (Throwable caught1) { v0_1 = caught1; asc_pc = 2; continue label_1; }',
+            body,
+        )
+        self.assertIn('case 3: p1.close(); return v0_0;', body)
+
+    def test_a_held_exception_is_rethrown_through_the_helper(self):
+        source = self._dispatched('Control')
+        self.assertIn('p1.close(); throw asc_rethrow(v0_1);', squeeze(method(source, 'tryFinally')))
+        self.assertEqual(source.count('RuntimeException asc_rethrow(Throwable t) throws T'), 1)
+        self.assertIn('// ASC: not in the DEX.', source)
+        # and only where it is used
+        self.assertNotIn('asc_rethrow', decompile('corpus.dex', 'Control'))
+
+    def test_handlers_are_tried_innermost_first(self):
+        body = squeeze(method(self._dispatched('Flow'), 'finLoop'))
+        self.assertRegex(
+            body,
+            r'catch \(Throwable caught\d+\) \{ if \(caught\d+ instanceof ArithmeticException\) '
+            r'\{ asc_pc = \d+; continue label_1; \} v5_1 = caught\d+; asc_pc = \d+; continue label_1; \}',
+        )
+
+    def test_constructors_and_initialisers_are_left_alone(self):
+        source = self._dispatched('Basics')
+        self.assertIn('asc_pc', source)
+        for header in ('static\n', 'public Basics()'):
+            start = source.index(header)
+            self.assertNotIn('asc_pc', source[start:source.index('\n    }', start)])
+
+
 class RegionSplitTests(unittest.TestCase):
     def test_protected_nodes_fall_into_runs(self):
         from dadguard.decompiler import regions

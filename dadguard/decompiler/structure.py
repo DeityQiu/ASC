@@ -169,6 +169,53 @@ class Sync:
         self.body = body
 
 
+class Dispatch:
+    """
+    The method as a state machine:
+
+        int pc = entry;
+        L: while (true) switch (pc) { case 3: ...; pc = 7; continue L; ... }
+
+    cases: [(node number, body)], each body ending in a Jump, a return or a
+    throw. What no arrangement of blocks can say (see dispatch below).
+    """
+
+    __slots__ = ('label', 'entry', 'cases')
+
+    def __init__(self, label, entry, cases):
+        self.label = label
+        self.entry = entry
+        self.cases = cases
+
+
+class Guarded:
+    """
+    A protected node in a Dispatch. routes: [(exception types, the
+    instruction binding the exception or None, case to go on at)], in the
+    order the VM tries them. Written as one `catch (Throwable)` that tests
+    the types itself: javac rejects a clause for a checked exception the
+    few statements of one node cannot throw, and a clause after one that
+    already caught its type.
+    """
+
+    __slots__ = ('body', 'routes', 'dispatch')
+
+    def __init__(self, body, routes, dispatch):
+        self.body = body
+        self.routes = routes
+        self.dispatch = dispatch
+
+
+class Jump:
+    """Go on at another case of a Dispatch."""
+
+    __slots__ = ('dispatch', 'target')
+
+    def __init__(self, dispatch, target):
+        self.dispatch = dispatch
+        self.target = target
+
+
 # Conditions: ('ins', node) the test ending node, ('not', c), ('and', a, b),
 # ('or', a, b).
 
@@ -584,11 +631,12 @@ class _Level:
         body = _Level(
             builder, region.region, region.entry, self.inner[vertex], leave
         ).translate()
-        catches, enter = [], None
+        catches, enter, inner = [], None, False
         for handler in region.handlers:
             marker = getattr(handler, 'sync_enter', None)
             if marker is not None:
                 enter = marker
+                inner = getattr(handler, 'sync_inner', False)
                 continue
             instructions = handler.get_ins() or ()
             if handler not in self.nodes:
@@ -626,6 +674,9 @@ class _Level:
             catches.append(
                 Catch(types, exception, self.branch(vertex, handler, context))
             )
+        if enter is not None and inner and catches:
+            # (the handler unlocks first and does the rest after)
+            return [Try([Sync(enter, body)], catches)]
         code = [Try(body, catches)] if catches else body
         if enter is not None:
             code = [Sync(enter, code)]
@@ -692,11 +743,113 @@ def build(graph):
         raise Unsupported('nesting too deep') from None
 
 
+def dispatch(graph):
+    """
+    The statement tree of any graph at all, as a state machine: one case
+    for each node, a variable saying which comes next. A node that is
+    protected is in a try of its own whose catch clauses go on at the
+    handlers. Correct for whatever build() refuses, and compiles; it reads
+    like the bytecode it is. Returns (tree, catch parameters).
+
+    A synchronized block cannot be said this way (the lock would have to
+    be held from one case to another): its monitor instructions are
+    written as comments.
+    """
+    machine = Dispatch(Label(), graph.entry.num, [])
+    caught = set()
+    entered = {}
+    for node in graph.rpo:
+        if hasattr(node, 'sync_enter'):
+            entered.setdefault(getattr(node, 'sync_site', None), []).append(
+                node.sync_enter
+            )
+    for node in graph.rpo:
+        if hasattr(node, 'sync_enter'):
+            continue
+        instructions = list(node.get_ins() or ())
+        for ins in instructions:
+            if isinstance(ins, MonitorExitExpression):
+                ins.matched = False
+        if instructions and isinstance(instructions[0], MoveExceptionExpression):
+            caught.add(instructions[0])
+        after = entered.get(node, [])
+        if node.type.is_return or node.type.is_throw:
+            body = [Basic(node, instructions)]
+        elif node.type.is_cond:
+            plain = instructions[:-1] + after
+            body = [Basic(node, plain, cut=True)] if plain else []
+            if node.true is node.false or node.false is None:
+                body.append(Jump(machine, node.true.num))
+            else:
+                body.append(
+                    If(
+                        ('ins', node),
+                        [Jump(machine, node.true.num)],
+                        [Jump(machine, node.false.num)],
+                    )
+                )
+        elif node.type.is_switch:
+            plain = instructions[:-1] + after
+            body = [Basic(node, plain, cut=True)] if plain else []
+            values = list(node.switch.get_values())
+            targets = list(node.cases)
+            default = None
+            if len(values) < len(targets):
+                default = targets.pop(0)
+            by_target = {}
+            for value, target in zip(values, targets):
+                by_target.setdefault(target, []).append(value)
+            if default is not None:
+                by_target.setdefault(default, [])
+            body.append(
+                Switch(
+                    node,
+                    [
+                        (cases, target is default, [Jump(machine, target.num)])
+                        for target, cases in by_target.items()
+                    ],
+                )
+            )
+            if default is None:
+                for target in graph.sucs(node):
+                    if target not in by_target:
+                        body.append(Jump(machine, target.num))
+                        break
+        else:
+            plain = instructions + after
+            body = [Basic(node, plain, cut=True)] if plain else []
+            sucs = graph.sucs(node)
+            if len(sucs) > 1:
+                raise Unsupported('statement block with several successors')
+            if sucs:
+                body.append(Jump(machine, sucs[0].num))
+        routes = []
+        # The VM takes the first clause that fits: those of the innermost
+        # try, which protects the fewest nodes, come first. (The edges of
+        # one try are in the order of its clauses; those of different
+        # tries are in no order.)
+        handlers = sorted(
+            graph.catch_edges.get(node, ()),
+            key=lambda handler: len(graph.reverse_catch_edges.get(handler, ())),
+        )
+        for handler in handlers:
+            if hasattr(handler, 'sync_enter'):
+                continue
+            first = (handler.get_ins() or [None])[0]
+            exception = first if isinstance(first, MoveExceptionExpression) else None
+            types = list(handler.catch_types) or [handler.catch_type]
+            routes.append((types, exception, handler.num))
+        if routes:
+            body = [Guarded(body, routes, machine)]
+        machine.cases.append((node.num, body))
+    return [machine], caught
+
+
 # -- simplification -----------------------------------------------------------
 
 
 def _is_jump(statement):
-    if isinstance(statement, (Break, Continue)):
+    if isinstance(statement, (Break, Continue, Jump)):
         return True
     if isinstance(statement, Basic):
         if statement.cut:
@@ -728,10 +881,16 @@ def _completes(body):
         return _completes(last.body)
     if isinstance(last, Switch):
         return True
+    if isinstance(last, Dispatch):
+        return False
     return True
 
 
 def _bodies(statement):
+    if isinstance(statement, Dispatch):
+        return [body for _, body in statement.cases]
+    if isinstance(statement, Guarded):
+        return [statement.body]
     if isinstance(statement, If):
         return [statement.then, statement.orelse]
     if isinstance(statement, (Loop, Block, Sync)):

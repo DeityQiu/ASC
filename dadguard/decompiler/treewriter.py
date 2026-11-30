@@ -6,9 +6,30 @@ before; only the walk differs: over the tree instead of over the graph.
 """
 
 from dadguard.decompiler import structure
-from dadguard.decompiler.instruction import ReturnInstruction
+from dadguard.decompiler.instruction import (
+    MonitorEnterExpression,
+    MonitorExitExpression,
+    ReturnInstruction,
+    Variable,
+)
 from dadguard.decompiler.util import get_type
 from dadguard.decompiler.writer import Writer
+
+
+# the helper method visit_throw relies on, and its text
+THROWABLE = 'Ljava/lang/Throwable;'
+RETHROW = 'asc_rethrow'
+RETHROW_SOURCE = (
+    '\n'
+    '    // ASC: not in the DEX. Throws t as it is: the bytecode rethrows an\n'
+    '    // exception held in a variable, which javac accepts for a catch\n'
+    '    // parameter only.\n'
+    '    @SuppressWarnings("unchecked")\n'
+    '    private static <T extends Throwable> RuntimeException %s(Throwable t) throws T\n'
+    '    {\n'
+    '        throw (T) t;\n'
+    '    }\n' % RETHROW
+)
 
 
 def _normal(cond):
@@ -38,8 +59,10 @@ class TreeWriter(Writer):
         self.caught = caught
         self.escaping = self._escaping_catch_variables()
         self.caught_names = 0
+        # the label that ends a state machine in a static initialiser
+        self.leave = None
 
-    def _escaping_catch_variables(self):
+    def _escaping_catch_variables(self, every=False):
         """
         {variable key: type} for the catch parameters that are read outside
         their catch block, or bound by several blocks: code two handlers
@@ -62,6 +85,7 @@ class TreeWriter(Writer):
                     collect(inner)
 
         collect(self.tree)
+        self.catch_parameters = {catch.exception.ref for catch in catches}
         if not catches:
             return {}
         uses, _ = _counts(_forms(self.tree))
@@ -73,7 +97,7 @@ class TreeWriter(Writer):
             inside[key] = inside.get(key, 0) + own[key]
         escaping = {}
         for key, found in types.items():
-            if len(found) == 1 and uses[key] == inside[key]:
+            if len(found) == 1 and uses[key] == inside[key] and not every:
                 continue
             first = found[0]
             if len(first) == 1 and first[0] and all(each == first for each in found):
@@ -82,8 +106,173 @@ class TreeWriter(Writer):
                 escaping[key] = 'Ljava/lang/Throwable;'
         return escaping
 
+    def _declare_everything(self):
+        """
+        In a state machine a variable set in one case is read in another,
+        and nothing tells javac that the first ran before the second: all
+        are declared at the top, with a value.
+        """
+        from dadguard.decompiler.instruction import IRForm, Param, Variable
+
+        found = {}
+
+        def collect(form, depth=0):
+            if isinstance(form, Variable):
+                if not isinstance(form, Param):
+                    found.setdefault(form.v, form)
+                return
+            if depth > 60 or not isinstance(form, IRForm):
+                return
+            for value in list(vars(form).values()):
+                if isinstance(value, dict):
+                    value = list(value.values())
+                if isinstance(value, (list, tuple)):
+                    for item in value:
+                        collect(item, depth + 1)
+                else:
+                    collect(value, depth + 1)
+
+        for node in self.graph.rpo:
+            for ins in node.get_ins() or ():
+                collect(ins)
+        # what a handler's variable is declared as: the type it catches
+        # if that is one type in all the places that set it
+        bound = {}
+
+        def routes(body):
+            for statement in body:
+                if isinstance(statement, structure.Guarded):
+                    for types, exception, _ in statement.routes:
+                        if exception is not None:
+                            bound.setdefault(exception.ref, set()).add(
+                                types[0] if len(types) == 1 and types[0] else THROWABLE
+                            )
+                for inner in structure._bodies(statement):
+                    routes(inner)
+
+        routes(self.tree)
+        self.escaping = {
+            key: types.pop() if len(types) == 1 else THROWABLE
+            for key, types in bound.items()
+        }
+        for key, descriptor in self.escaping.items():
+            if key in found:
+                found[key].set_type(descriptor)
+        for variable in sorted(found.values(), key=lambda var: str(var.name)):
+            if variable.declared:
+                continue
+            descriptor = variable.get_type() or 'unknownType'
+            if descriptor == 'Z':
+                value = 'false'
+            elif descriptor in ('B', 'S', 'C', 'I', 'J', 'F', 'D'):
+                value = '0'
+            else:
+                value = 'null'
+            self.line(
+                '%s v%s = %s;' % (self._shown_type(descriptor), variable.name, value),
+                "DECLARATION",
+            )
+            variable.declared = True
+
+    def visit_throw(self, ref):
+        """
+        `throw v;` of a Throwable held in a variable. javac wants every
+        checked exception a statement can throw declared, and knows what a
+        catch parameter can be but not what a variable can: the bytecode's
+        rethrow does not compile as written. RETHROW (appended to the class
+        when used) throws it unseen by that check.
+        """
+        if (
+            type(ref) is Variable
+            and ref.get_type() in ('Ljava/lang/Throwable;', 'Ljava/lang/Exception;')
+            and (ref.v in self.escaping or ref.v not in self.catch_parameters)
+        ):
+            self.write_ind()
+            self.write('throw %s(' % RETHROW, data="THROW")
+            ref.visit(self)
+            self.write(')', data="THROW_END")
+            self.end_ins()
+            return
+        super().visit_throw(ref)
+
+    def write_Dispatch(self, statement):
+        self._open_compound('loop')
+        name = self.label(statement.label)
+        if self.method.name == '<clinit>':
+            self.leave = name
+        self.line('int asc_pc = %d;' % statement.entry, "DECLARATION")
+        self.line('%s:' % name, "LABEL")
+        self.line('while (true) {', "WHILE_TRUE")
+        self.inc_ind()
+        self.line('switch (asc_pc) {', "SWITCH")
+        self.inc_ind()
+        for number, body in statement.cases:
+            self.line('case %d:' % number, "CASE_XX")
+            self.block(body)
+        self.line('default:', "CASE_DEFAULT")
+        self.inc_ind()
+        self.line('throw new IllegalStateException();', "THROW")
+        self.dec_ind()
+        self.dec_ind()
+        self.line('}', "CASE_END")
+        self.dec_ind()
+        self.line('}', "END_LOOP")
+        self._close_compound()
+
+    def write_Guarded(self, statement):
+        self._open_compound('try')
+        self.line('try {', "TRY_START")
+        self.block(statement.body)
+        self.caught_names += 1
+        name = 'caught%d' % self.caught_names
+        self.line('} catch (Throwable %s) {' % name, "CATCH")
+        self.inc_ind()
+        label = self.label(statement.dispatch.label)
+        rethrow = True
+        for types, exception, target in statement.routes:
+            every = any(_type in (None, THROWABLE) for _type in types)
+            if not every:
+                self.line(
+                    'if (%s) {'
+                    % ' || '.join(
+                        '%s instanceof %s' % (name, get_type(_type)) for _type in types
+                    ),
+                    "IF",
+                )
+                self.inc_ind()
+            if exception is not None:
+                variable = exception.var_map[exception.ref]
+                self.write_ind()
+                variable.visit(self)
+                declared = self.escaping.get(exception.ref, THROWABLE)
+                cast = '' if declared == THROWABLE else '(%s) ' % get_type(declared)
+                self.write(' = %s%s' % (cast, name), data="NAME_VARIABLE")
+                self.end_ins()
+            self.line('asc_pc = %d;' % target, "DISPATCH_NEXT")
+            self.line('continue %s;' % label, "CONTINUE")
+            if every:
+                rethrow = False
+                break
+            self.dec_ind()
+            self.line('}', "IF_END")
+        if rethrow:
+            self.line('throw %s(%s);' % (RETHROW, name), "THROW")
+        self.dec_ind()
+        self.line('}', "CATCH_END")
+        self._close_compound()
+
+    def write_Jump(self, statement):
+        self.line('asc_pc = %d;' % statement.target, "DISPATCH_NEXT")
+        self.line('continue %s;' % self.label(statement.dispatch.label), "CONTINUE")
+
     def _write_body(self):
         tree = self.tree
+        if tree and isinstance(tree[0], structure.Dispatch):
+            self.line(
+                '// ASC: control flow no Java statement can say, written as a state machine',
+                "COMMENT",
+            )
+            self._declare_everything()
         if self.method.name == '<clinit>' and tree:
             # an initialiser block is not a method: no `return;` at its end
             last = tree[-1]
@@ -140,9 +329,46 @@ class TreeWriter(Writer):
         for var in statement.node.var_to_declare:
             var.visit_decl(self)
             var.declared = True
-        for ins in statement.instructions:
-            if ins not in self.caught:
-                self.statement(ins)
+        closing = {}
+        for position, ins in enumerate(statement.instructions):
+            if id(ins) in closing:
+                self.dec_ind()
+                self.line('}', "MONITOR_EXIT")
+                self._close_compound()
+                continue
+            if isinstance(ins, MonitorEnterExpression):
+                end = self._unlock_after(statement.instructions, position)
+                if end is not None:
+                    # a block that cannot throw has no handler to know it by
+                    closing[id(end)] = True
+                    self._open_compound('try')
+                    self.write('%ssynchronized (' % self.space(), data="SYNCHRONIZED")
+                    ins.var_map[ins.ref].visit(self)
+                    self.write(') {\n', data="SYNCHRONIZED_END")
+                    self.inc_ind()
+                    continue
+            if ins in self.caught:
+                continue
+            if self.leave is not None and isinstance(ins, ReturnInstruction):
+                # (an initialiser block has no return)
+                self.line('break %s;' % self.leave, "BREAK")
+                continue
+            self.statement(ins)
+
+    def _unlock_after(self, instructions, position):
+        """The monitor-exit that ends the block the enter at position
+        opens, if both are in this run of statements."""
+        enter = instructions[position]
+        if self._own_lock(enter.var_map[enter.ref]):
+            return None
+        for ins in instructions[position + 1 :]:
+            if isinstance(ins, MonitorEnterExpression):
+                return None
+            if isinstance(ins, MonitorExitExpression):
+                if ins.matched or ins.ref != enter.ref:
+                    return None
+                return ins
+        return None
 
     def write_If(self, statement):
         self._open_compound('if')
@@ -309,8 +535,12 @@ class TreeWriter(Writer):
             self.buffer2.pop()
 
     def write_Sync(self, statement):
-        self._open_compound('try')
         enter = statement.enter
+        if self._own_lock(enter.var_map[enter.ref]):
+            # the block is the method: `synchronized` in its header
+            self.body(statement.body)
+            return
+        self._open_compound('try')
         self.write('%ssynchronized (' % self.space(), data="SYNCHRONIZED")
         enter.var_map[enter.ref].visit(self)
         self.write(') {\n', data="SYNCHRONIZED_END")

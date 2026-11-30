@@ -89,11 +89,41 @@ label_1: {
 ```
 
 A loop with two entries (Kotlin coroutines make them) is written with the code
-at one of the entries repeated in front of it. A very few methods cannot be
-rebuilt at all (a jump into the middle of a `try`, `try` blocks that truly
-overlap). They go through the older structuring, which may leave the markers
-below. `ASC_STRUCTURE=dad` forces the older structuring for
-everything.
+at one of the entries repeated in front of it.
+
+About one method in two thousand cannot be said with blocks at all (a jump into
+the middle of a `try`, `try` blocks that truly overlap). Such a method is
+written as a state machine, under a comment that says so:
+
+```java
+int asc_pc = 1;
+label_1:
+while (true) {
+    switch (asc_pc) {
+        case 1:
+            try {
+                v0_0 = p1.read();
+                asc_pc = 3;
+                continue label_1;
+            } catch (Throwable caught1) {
+                v0_1 = caught1;
+                asc_pc = 2;
+                continue label_1;
+            }
+        case 2:
+            p1.close();
+            throw asc_rethrow(v0_1);
+        ...
+```
+
+One case per basic block; it compiles and does what the bytecode does. A
+`synchronized` block inside such a method cannot be said this way and is shown
+as `// monitor-enter(x)` / `// monitor-exit(x)` comments. `asc_rethrow` is a
+helper appended to the class (marked as not in the DEX) wherever the code
+rethrows an exception it holds in a variable: javac allows `throw` of a checked
+type for a catch parameter only. `ASC_STRUCTURE=dispatch` writes every method
+this way, `ASC_STRUCTURE=dad` uses the structuring ASC had before, which may
+leave the markers below.
 
 `finally`, try-with-resources and `switch` on a string are written as such
 where the compiled code shows them completely: a handler that runs the block

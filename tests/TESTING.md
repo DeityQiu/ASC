@@ -121,6 +121,15 @@ round-trip test covers the first only: the fallback marks what it cannot
 express instead of producing code that compiles to the same thing. Run any command with `ASC_STRUCTURE=dad` to
 see the fallback output for everything.
 
+What the statement tree cannot say is written as a state machine
+(`structure.dispatch`). The round-trip test runs a second time with
+`ASC_STRUCTURE=dispatch`, which writes every method of the three corpus
+classes that way: they must still compile and print what the originals print.
+`decompile_stats.py` reports how many methods of an APK needed it
+(`state_machines=`), how many fell back to the old structuring
+(`old_structuring=`, expected 0) and the `// ASC: goto` / `// ASC: incomplete`
+markers left (expected 0).
+
 A loop with two entries is made into one by writing some of its code twice
 (`IrreducibleTests`). No Java source compiles to such a graph, so these tests
 build graphs by hand and run the statement tree next to the graph. Try ranges

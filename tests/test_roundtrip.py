@@ -59,6 +59,22 @@ class RoundTripTests(unittest.TestCase):
     def test_decompiled_control_flow_behaves_like_the_original(self):
         self._check()
 
+    def test_state_machines_behave_like_the_original(self):
+        # What the statement tree cannot say is written as a state machine
+        # (structure.dispatch). Here every method is, which makes the corpus
+        # a test of it: no Java source compiles to a graph that needs one.
+        from test_corpus import _sources
+
+        saved = dict(_sources)
+        _sources.clear()
+        os.environ['ASC_STRUCTURE'] = 'dispatch'
+        try:
+            self._check()
+        finally:
+            del os.environ['ASC_STRUCTURE']
+            _sources.clear()
+            _sources.update(saved)
+
     # The fallback structuring (ASC_STRUCTURE=dad) is not held to this: on
     # some of these methods it leaves `// ASC: goto` markers, which is its
     # way of saying the text does not compile to the same thing.

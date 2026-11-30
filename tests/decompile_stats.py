@@ -38,6 +38,30 @@ def _scan_entry(job):
     from droidasc.asc_client.asc_handler import AscHandler
 
     handler = AscHandler()
+    # methods the statement tree (structure.py) refused, by reason: they go
+    # through the older structuring, which may leave `// ASC: goto` markers
+    from dadguard.decompiler import decompile as dad
+
+    structured = {'methods': 0, 'refused': []}
+    if not getattr(dad.DvMethod, '_stats_wrapped', False):
+        original = dad.DvMethod.process
+
+        def process(method, doAST=False):
+            method.tree_refused = None
+            result = original(method, doAST=doAST)
+            if getattr(method, 'start_block', None) is not None:
+                counts = dad.DvMethod._stats_counts
+                counts['methods'] += 1
+                if method.tree_refused:
+                    counts['refused'].append(
+                        '%s%s (%s->%s)' % (
+                            '' if method.tree is not None else 'OLD STRUCTURING: ',
+                            method.tree_refused, method.cls_name, method.name))
+            return result
+
+        dad.DvMethod.process = process
+        dad.DvMethod._stats_wrapped = True
+    dad.DvMethod._stats_counts = structured
     with open(apk, 'rb') as fp:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
         data = _inflate_dex(mm, entry)
@@ -62,7 +86,13 @@ def _scan_entry(job):
                 line.split(FAILED_METHOD, 1)[1]
                 for line in source.split('\n') if FAILED_METHOD in line
             ]
+            refused, structured['refused'] = structured['refused'], []
+            methods, structured['methods'] = structured['methods'], 0
             rows.append({
+                'methods': methods,
+                'fallbacks': refused,
+                'markers': source.count('// ASC: goto') + source.count('// ASC: incomplete'),
+                'monitors': source.count('// monitor-'),
                 'dex': dex_name,
                 'class': name,
                 'error': error,
@@ -113,8 +143,16 @@ def main():
               sum(1 for row in rows if row['failed_methods']),
               sum(1 for row in rows if row['warnings']),
               sum(row['seconds'] for row in rows)))
+    fallbacks = [reason for row in rows for reason in row['fallbacks']]
+    print('methods=%d state_machines=%d old_structuring=%d goto_or_incomplete_markers=%d' % (
+        sum(row['methods'] for row in rows),
+        sum(1 for reason in fallbacks if not reason.startswith('OLD')),
+        sum(1 for reason in fallbacks if reason.startswith('OLD')),
+        sum(row['markers'] for row in rows)))
     for title, items in (('class errors', [row['error'] for row in crashed]),
-                         ('failed methods', failed)):
+                         ('failed methods', failed),
+                         ('written as a state machine, because',
+                          [reason.split(' (', 1)[0] for reason in fallbacks])):
         if not items:
             continue
         print('-- %s' % title)
