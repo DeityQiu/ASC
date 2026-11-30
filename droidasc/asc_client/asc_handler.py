@@ -119,6 +119,47 @@ class AscHandler:
         cls._signature_types_of = (key, frozenset(found))
         return cls._signature_types_of[1]
 
+    def _named_elsewhere(self, dex_buf, descriptor : str) -> bool:
+        """
+        Whether code outside the class a member class is written in refers
+        to it (creates it, casts to it). Such a class cannot be written
+        where it is created, as an anonymous class or a lambda: the other
+        class would name something that is not there.
+        """
+        cache = self.__dict__.setdefault("_elsewhere", {})
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
+        if cache.get("dex") != key:
+            cache.clear()
+            cache["dex"] = key
+        if descriptor in cache:
+            return cache[descriptor]
+        found = False
+        try:
+            _lazy_import()
+            if "parsed" not in cache:
+                cache["parsed"] = _DEX.parse(memoryview(dex_buf), "dex")
+            dex = cache["parsed"]
+            query = {"type": descriptor}
+            _FindRefManager(dex).find_ref(query, True)
+            start = descriptor.rfind("/") + 1
+            cut = descriptor.find("$", start)
+            # (the outermost class it is written in, and that one's members)
+            home = descriptor[: cut if cut > 0 else -1]
+            for methods in query.get("type") or ():
+                if methods is None:
+                    continue
+                for method in methods if isinstance(methods, list) else [methods]:
+                    owner = dex.methods[method].cls.fullname
+                    if owner[:-1] != home and not owner.startswith(home + "$"):
+                        found = True
+                        break
+                if found:
+                    break
+        except Exception:
+            found = False
+        cache[descriptor] = found
+        return found
+
     def member_owner(self, dex_buf : bytes, dalvik_class : str):
         """The class this one is written inside of, or None."""
         from dadguard.decompiler import util
@@ -225,11 +266,16 @@ class AscHandler:
         from dadguard.decompiler import inline
 
         def named_in_signatures(descriptor):
+            # whether an anonymous or lambda class has to keep a name: it
+            # is the type of a field or parameter, or code of another
+            # class names it (R8 has classes share them)
             try:
                 type_idx = _find_type_idx(dex_buf, descriptor.encode("utf-8"))
             except Exception:
                 return True
-            return type_idx in self._signature_types(dex_buf)
+            if type_idx in self._signature_types(dex_buf):
+                return True
+            return self._named_elsewhere(dex_buf, descriptor)
 
         from dadguard.decompiler import enums
 

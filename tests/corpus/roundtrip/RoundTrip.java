@@ -90,6 +90,7 @@ public class RoundTrip {
         o.append(f.longs(1L << 40)).append(f.longs(-1L)).append(f.longs(3L)).append(' ').append(f.fl(2f)).append(f.fl(-0.5f));
         o.append(f.instance(new int[4])).append(f.instance(Arrays.asList(1, 2))).append(f.instance("s"));
         o.append(' ').append(f.members(3, 5)).append(f.members(9, -2));
+        o.append(' ').append(f.elsewhere(4));
         o.append(' ').append(f.computed()).append(f.lateNew(true, 1)).append(f.lateNew(false, 2));
         StringBuilder log = new StringBuilder();
         for (int v : new int[]{1, 7, -1, -2}) o.append(' ').append(f.resources(log, v));

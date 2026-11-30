@@ -459,6 +459,22 @@ def split_variables(graph, lvars, DU, UD):
                 ins.replace_var(var, new_version)
                 UD[(new_version.value(), loc)] = UD.pop((var, loc))
 
+    # A value that is assigned and never read has no def-use chain, and so
+    # is none of the above: its variable would keep the type of whatever
+    # was written to the register last (`int v2 = Util.sMapper;`, a field
+    # read for the class it initialises).
+    known = {id(variable) for variable, _ in typed}
+    unread = {}
+    for node in graph.rpo:
+        for loc, ins in node.get_loc_with_ins():
+            try:
+                key = ins.get_lhs()
+            except Exception:
+                continue
+            variable = ins.var_map.get(key) if key is not None else None
+            if type(variable) is Variable and id(variable) not in known:
+                unread.setdefault(id(variable), (variable, []))[1].append(loc)
+    typed.extend(unread.values())
     retype_variables(graph, typed)
 
 
@@ -530,7 +546,9 @@ def retype_variables(graph, typed):
     lifted = [variable.type for variable, _ in typed]
     for variable, _ in typed:
         variable.type = None
-    for _ in range(6):
+    # (as many rounds as it takes: a type goes from one variable to the
+    # next through copies, and generated code has long chains of them)
+    for _ in range(max(6, min(len(typed) + 1, 200))):
         changed = False
         for variable, defs in typed:
             computed, constants = [], []

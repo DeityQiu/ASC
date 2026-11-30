@@ -311,5 +311,7 @@ public class Control {
         return seen.getClass().getSimpleName() + count;
     }
     String fetchQuiet(int n) { try { return fetch(n); } catch (IOException e) { return "io"; } }
+    // a member class that code of another class creates (Flow.elsewhere)
+    static class Tag { final int n; Tag(int n) { this.n = n; } }
     String fetch(int n) throws IOException { if (n > 3) throw new IOException("x"); return "ok"; }
 }

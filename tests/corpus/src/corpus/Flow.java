@@ -47,6 +47,7 @@ public class Flow {
     // declarations; with a branch in it the block needs a class to be in.
     interface Plain { int BIG = Integer.parseInt("42"); String TAG = "t" + BIG; }
     interface Branchy { String MODE = System.getProperty("corpus.none") == null ? "none" : "set"; int LEN = MODE.length() + Plain.BIG; }
+    public int elsewhere(int n) { return new Control.Tag(n + 1).n; }
     public String computed() { return Plain.BIG + Plain.TAG + Branchy.MODE + Branchy.LEN; }
     // the object is made in one block, constructed in another (a branch
     // among the arguments) and used after that

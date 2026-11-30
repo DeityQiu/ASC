@@ -2063,6 +2063,22 @@ class WrittenTwiceTests(unittest.TestCase):
             enums.load_class = saved
 
 
+class NamedElsewhereTests(unittest.TestCase):
+    def test_a_member_class_other_classes_name_keeps_its_name(self):
+        # An anonymous or lambda class is written where it is created,
+        # which takes its name away. R8 has classes share such classes:
+        # one that code of another class creates has to stay a class.
+        # (No Java source makes that, so the test is of the question
+        # itself, on a member class Flow creates.)
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+        handler = AscHandler()
+        self.assertTrue(handler._named_elsewhere(dex, 'Lcorpus/Control$Tag;'))
+        self.assertFalse(handler._named_elsewhere(dex, 'Lcorpus/Control$1;'))
+        self.assertFalse(handler._named_elsewhere(dex, 'Lcorpus/Control$Level;'))
+        # (asked again: from what was found the first time)
+        self.assertTrue(handler._named_elsewhere(dex, 'Lcorpus/Control$Tag;'))
+
+
 class SynchronizedShapeTests(unittest.TestCase):
     """The ways compilers write `monitor-exit; throw` (regions.py)."""
 
