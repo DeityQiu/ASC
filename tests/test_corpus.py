@@ -1556,6 +1556,102 @@ class EntryPieceTests(unittest.TestCase):
             _run_tree(tree, [False], ('f',))
 
 
+class TryCopyTests(unittest.TestCase):
+    """
+    A loop that is entered at a try block as well as at its head (a
+    coroutine resumed inside the try of a loop body). One way in gets a
+    copy of the whole block.
+
+        a ? t : w      w is the head of the loop, t its try (catch block k)
+        w -> t -> c    c ? w : x
+        k -> x
+    """
+
+    def _tree(self):
+        from dadguard.decompiler import structure
+        from dadguard.decompiler.basic_blocks import CondBlock, ReturnBlock, StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            InvokeInstruction, MoveExceptionExpression, Variable,
+        )
+
+        class Call(InvokeInstruction):
+            def __init__(self):
+                self.var_map = {}
+
+        graph = Graph()
+        nodes = {}
+        for name, kind in (
+            ('a', CondBlock), ('w', StatementBlock), ('t', StatementBlock),
+            ('c', CondBlock), ('x', ReturnBlock), ('k', StatementBlock),
+        ):
+            nodes[name] = kind(name, [object() if kind is CondBlock else Call()])
+            graph.add_node(nodes[name])
+        nodes['k'].in_catch = True
+        nodes['k'].catch_type = 'Ljava/lang/Throwable;'
+        nodes['k'].catch_types = ['Ljava/lang/Throwable;']
+        nodes['k'].ins.insert(
+            0, MoveExceptionExpression(Variable(1), 'Ljava/lang/Throwable;')
+        )
+        for source, target in ('at', 'aw', 'wt', 'tc', 'cw', 'cx', 'kx'):
+            graph.add_edge(nodes[source], nodes[target])
+        nodes['a'].true, nodes['a'].false = nodes['t'], nodes['w']
+        nodes['c'].true, nodes['c'].false = nodes['w'], nodes['x']
+        graph.add_catch_edge(nodes['t'], nodes['k'])
+        graph.entry = nodes['a']
+        graph.compute_rpo()
+        saved = os.environ.get('ASC_SUGAR')
+        os.environ['ASC_SUGAR'] = '0'
+        try:
+            tree, _caught = structure.build(graph)
+        finally:
+            if saved is None:
+                del os.environ['ASC_SUGAR']
+            else:
+                os.environ['ASC_SUGAR'] = saved
+        return graph, tree
+
+    def test_the_tree_does_what_the_graph_does(self):
+        from dadguard.decompiler import structure as st
+
+        graph, tree = self._tree()
+        self.assertFalse(graph.try_covers_more)
+        runs = {
+            # (decisions at a, then at c each time round), what throws
+            ((False, False), ()): 'awtcx',
+            ((True, False), ()): 'atcx',
+            ((True, True, False), ()): 'atcwtcx',
+            ((False, True, True, False), ()): 'awtcwtcwtcx',
+            ((True,), ('t',)): 'atkx',
+            ((False,), ('t',)): 'awtkx',
+            ((True, True), ('w',)): 'atcw',
+        }
+        for (decisions, throws), expected in runs.items():
+            with self.subTest(decisions=decisions, throws=throws):
+                if throws == ('w',):
+                    # (not protected: it leaves the method)
+                    with self.assertRaises(_Thrown):
+                        _run_tree(tree, list(decisions), throws)
+                    continue
+                self.assertEqual(
+                    ''.join(_run_tree(tree, list(decisions), throws)), expected
+                )
+
+        # the try is there twice, each with its catch clause
+        def tries(body):
+            found = 0
+            for statement in body:
+                if isinstance(statement, st.Try):
+                    found += 1
+                    for catch in statement.catches:
+                        found += tries(catch.body)
+                for inner in st._bodies(statement):
+                    found += tries(inner)
+            return found
+
+        self.assertGreaterEqual(tries(tree), 2)
+
+
 class KotlinTests(unittest.TestCase):
     """Parameter names from @kotlin.Metadata (dadguard/decompiler/kotlin.py)."""
 

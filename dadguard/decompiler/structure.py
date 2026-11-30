@@ -406,15 +406,47 @@ class _Level:
         everyone: give it its own copy of the node it lands on. The loop
         then starts one node further on for this way in; repeated, this
         goes once around it at most.
+
+        Where it lands on a try block the copy is of the whole block: a
+        second vertex for the same region, translated a second time. Its
+        catch blocks that take the exception are copied with it (their
+        first node; what follows is shared).
         """
-        if isinstance(target, _Super):
-            raise Unsupported('irreducible control flow: a loop entered at a try block')
         if target is self.entry:
             raise Unsupported('irreducible control flow: at the entry')
         if self.splits >= MAX_COPIES or not builder_allows(self.builder):
             raise Unsupported('irreducible control flow: too much to repeat')
-        node = target.original if isinstance(target, _Copy) else target
         self.splits += 1
+        if isinstance(target, _Super):
+            region = target.region
+            self.builder.copies += len(region.region)
+            if not builder_allows(self.builder):
+                raise Unsupported(
+                    'irreducible control flow: a try block too large to repeat'
+                )
+            copy = _Super(region)
+            self.inner[copy] = self.inner[target]
+            self.redirect[source, region.entry] = copy
+            for handler in region.handlers:
+                if hasattr(handler, 'sync_enter') or handler not in self.nodes:
+                    continue
+                if self.vertex(handler) is not handler:
+                    continue
+                if not _takes_exception(handler) or self.graph.preds(handler):
+                    continue  # plain code: one for all who come to it
+                self.redirect[copy, handler] = _Copy(handler)
+                if handler not in self.replaced:
+                    # (the block the copy is of keeps going to the handler
+                    # itself, unless it already has a copy of its own)
+                    users = [
+                        vertex
+                        for vertex in self.inner
+                        if vertex is not copy and vertex.region is region
+                    ]
+                    if all((vertex, handler) in self.redirect for vertex in users):
+                        self.replaced.add(handler)
+            return
+        node = target.original if isinstance(target, _Copy) else target
         self.builder.copies += 1
         self.redirect[source, node] = _Copy(node)
 

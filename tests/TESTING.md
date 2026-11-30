@@ -139,7 +139,7 @@ and the round trip is what shows whether it is still there. dx's way of
 writing the unlock is not something D8 produces, so `SynchronizedShapeTests`
 builds those graphs by hand.
 
-`SharedCatchBlockTests`, `EntryPieceTests` and `IrreducibleTests` translate graphs built by hand
+`SharedCatchBlockTests`, `EntryPieceTests`, `TryCopyTests` and `IrreducibleTests` translate graphs built by hand
 (shapes only R8 and Kotlin's coroutines make) and run the tree next to the
 graph; `_run_tree` can make chosen nodes throw, so try/catch is covered too.
 `decompile_stats.py` lists why methods became state machines, each reason
