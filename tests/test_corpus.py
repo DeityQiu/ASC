@@ -1216,6 +1216,13 @@ class _Thrown(Exception):
     pass
 
 
+class _Goto(Exception):
+    """Go on at another case of a state machine."""
+
+    def __init__(self, dispatch):
+        self.dispatch = dispatch
+
+
 def _run_tree(tree, decisions, throws=()):
     """The nodes the statement tree goes through for the same decisions.
     throws: the nodes that throw when they are reached."""
@@ -1223,6 +1230,7 @@ def _run_tree(tree, decisions, throws=()):
 
     decisions = iter(decisions)
     trace = []
+    state = {}  # Dispatch -> the case that comes next
 
     def test(cond):
         if cond[0] == 'ins':
@@ -1250,6 +1258,24 @@ def _run_tree(tree, decisions, throws=()):
                     run(statement.catches[0].body)
             elif isinstance(statement, st.If):
                 run(statement.then if test(statement.cond) else statement.orelse)
+            elif isinstance(statement, st.Enter):
+                state[statement.dispatch] = statement.target
+            elif isinstance(statement, st.Jump):
+                state[statement.dispatch] = statement.target
+                raise _Goto(statement.dispatch)
+            elif isinstance(statement, st.Leave):
+                run([statement.jump])
+            elif isinstance(statement, st.Dispatch):
+                cases = dict(statement.cases)
+                while True:
+                    try:
+                        run(cases[state[statement]])
+                    except _Goto as jump:
+                        if jump.dispatch is not statement:
+                            raise
+                        continue
+                    # (a case ends in a jump, a return or a throw)
+                    raise AssertionError('ran off the end of a case')
             elif isinstance(statement, st.Break):
                 raise _Leave('break', statement.label)
             elif isinstance(statement, st.Continue):
@@ -1345,15 +1371,42 @@ class IrreducibleTests(unittest.TestCase):
             for decisions in ([True, True, False], [False]):
                 self.assertEqual(_run_tree(tree, decisions), graph.walk(decisions))
 
-    def test_too_much_copying_is_refused(self):
+    def test_without_copying_the_loop_is_a_state_machine(self):
+        # (what happens when repeating code does not get there, here by
+        # allowing none: the vertices of the loop with two ways in are the
+        # cases of a state machine, the rest stays statements)
+        import itertools
+
         from dadguard.decompiler import structure as st
+
+        def machines(body):
+            found = 0
+            for statement in body:
+                found += isinstance(statement, st.Dispatch)
+                for inner in st._bodies(statement):
+                    found += machines(inner)
+            return found
 
         saved = st.MAX_COPIES
         st.MAX_COPIES = 0
         try:
+            for name, edges in self.GRAPHS.items():
+                graph = _FakeGraph(edges)
+                for stage, tree, builder in self._trees(graph):
+                    self.assertEqual(machines(tree), 1, name)
+                    self.assertEqual(builder.copies, 0, name)
+                    for decisions in itertools.product((True, False), repeat=9):
+                        decisions = list(decisions) + [False] * 40
+                        with self.subTest(graph=name, stage=stage, decisions=decisions[:9]):
+                            self.assertEqual(
+                                _run_tree(tree, decisions), graph.walk(decisions)
+                            )
+            # a method that may not have one is refused, as before
             graph = _FakeGraph(self.GRAPHS['two entries'])
+            builder = st._Builder(graph)
+            builder.machines = False
             with self.assertRaises(st.Unsupported):
-                st._Level(st._Builder(graph), set(graph.nodes), graph.entry, [], None)
+                st._Level(builder, set(graph.nodes), graph.entry, [], None)
         finally:
             st.MAX_COPIES = saved
 

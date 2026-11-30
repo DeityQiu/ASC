@@ -201,11 +201,11 @@ class TreeWriter(Writer):
         if statement.entry is not None:
             if self.method.name == '<clinit>':
                 self.leave = name
-            self.line('int asc_pc = %d;' % statement.entry, "DECLARATION")
+            self.line('int %s = %d;' % (statement.variable, statement.entry), "DECLARATION")
         self.line('%s:' % name, "LABEL")
         self.line('while (true) {', "WHILE_TRUE")
         self.inc_ind()
-        self.line('switch (asc_pc) {', "SWITCH")
+        self.line('switch (%s) {' % statement.variable, "SWITCH")
         self.inc_ind()
         for numbers, body in statement.cases:
             if isinstance(numbers, int):
@@ -254,7 +254,7 @@ class TreeWriter(Writer):
                 cast = '' if declared == THROWABLE else '(%s) ' % get_type(declared)
                 self.write(' = %s%s' % (cast, name), data="NAME_VARIABLE")
                 self.end_ins()
-            self.line('asc_pc = %d;' % target, "DISPATCH_NEXT")
+            self.line('%s = %d;' % (dispatch.variable, target), "DISPATCH_NEXT")
             self.line('continue %s;' % label, "CONTINUE")
             if every:
                 rethrow = False
@@ -268,8 +268,16 @@ class TreeWriter(Writer):
         self._close_compound()
 
     def write_Jump(self, statement):
-        self.line('asc_pc = %d;' % statement.target, "DISPATCH_NEXT")
+        self.write_Enter(statement)
         self.line('continue %s;' % self.label(statement.dispatch.label), "CONTINUE")
+
+    def write_Enter(self, statement):
+        self.line(
+            '%s = %d;' % (statement.dispatch.variable, statement.target), "DISPATCH_NEXT"
+        )
+
+    def write_Leave(self, statement):
+        self.body([statement.jump])
 
     def _write_body(self):
         tree = self.tree
@@ -296,6 +304,38 @@ class TreeWriter(Writer):
                 "COMMENT",
             )
             self._declare_everything()
+        else:
+            knots = []
+
+            def find(body):
+                for statement in body:
+                    if isinstance(statement, structure.Dispatch) and statement.knot:
+                        knots.append(statement)
+                    for inner in structure._bodies(statement):
+                        find(inner)
+
+            find(tree)
+            if knots:
+                # A loop with several ways in, as a state machine among the
+                # statements. What one case sets another reads: declared
+                # up here, as for a whole method written that way.
+                first = tree[:1]
+                if (
+                    self.method.name == '<init>'
+                    and isinstance(first[0], structure.Basic)
+                    and len(first[0].instructions) == 1
+                    and structure._constructor_call(first[0].instructions) == 0
+                ):
+                    self.body(first)
+                    tree = tree[1:]
+                self.line(
+                    '// ASC: a loop here is entered at several places, which no Java '
+                    'statement can say: written as a state machine',
+                    "COMMENT",
+                )
+                self._declare_everything()
+                for dispatch in knots:
+                    self.line('int %s = 0;' % dispatch.variable, "DECLARATION")
         if self.method.name == '<clinit>' and tree:
             # an initialiser block is not a method: no `return;` at its end
             last = tree[-1]

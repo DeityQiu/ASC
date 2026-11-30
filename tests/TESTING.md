@@ -145,6 +145,12 @@ graph; `_run_tree` can make chosen nodes throw, so try/catch is covered too.
 `decompile_stats.py` lists why methods became state machines, each reason
 with its particular case.
 
+A loop with several ways in becomes a state machine inside an otherwise
+ordinary method. `ASC_STRUCTURE=knot` does that to every loop, and the round
+trip runs a fourth time with it. `decompile_stats.py` counts the methods that
+have one (`loops_as_state_machines=`) apart from those that are one
+(`state_machines=`).
+
 What the statement tree cannot say is written as a state machine
 (`structure.dispatch`). The round-trip test runs a second time with
 `ASC_STRUCTURE=dispatch`, which writes every method and constructor of the

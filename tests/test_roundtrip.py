@@ -75,6 +75,23 @@ class RoundTripTests(unittest.TestCase):
             _sources.clear()
             _sources.update(saved)
 
+    def test_loops_as_state_machines_behave_like_the_original(self):
+        # A loop with several ways in is written as a state machine among
+        # the statements of its method (structure._Knot). Here every loop
+        # is: the code before and after stays as it is, the loop's blocks
+        # (try blocks and synchronized blocks among them) are cases.
+        from test_corpus import _sources
+
+        saved = dict(_sources)
+        _sources.clear()
+        os.environ['ASC_STRUCTURE'] = 'knot'
+        try:
+            self._check()
+        finally:
+            del os.environ['ASC_STRUCTURE']
+            _sources.clear()
+            _sources.update(saved)
+
     def test_obfuscated_names_come_back_from_the_mapping(self):
         # corpus_obfuscated.dex has every class, field and method renamed.
         # Decompiled with its mapping file it must compile against the

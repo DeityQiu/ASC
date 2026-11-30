@@ -187,12 +187,16 @@ class Dispatch:
     variable; the case it is in has the numbers of all its nodes.
     """
 
-    __slots__ = ('label', 'entry', 'cases')
+    __slots__ = ('label', 'entry', 'cases', 'variable', 'knot')
 
     def __init__(self, label, entry, cases):
         self.label = label
         self.entry = entry
         self.cases = cases
+        # what its variable is called; knot: it is a part of the method
+        # only (a loop with several ways in), among ordinary statements
+        self.variable = 'asc_pc'
+        self.knot = False
 
 
 class Guarded:
@@ -210,6 +214,31 @@ class Guarded:
     def __init__(self, body, routes):
         self.body = body
         self.routes = routes
+
+
+class Enter:
+    """Say at which case a Dispatch that is part of a method starts: the
+    statement before the jump that gets to it."""
+
+    __slots__ = ('dispatch', 'target')
+
+    def __init__(self, dispatch, target):
+        self.dispatch = dispatch
+        self.target = target
+
+
+class Leave:
+    """
+    A labelled break or continue out of a Dispatch that is part of a
+    method. Kept apart from Break and Continue: what simplification does
+    to those (drop one at the end of a block, make one plain) is wrong for
+    a jump that has the state machine's loop and switch around it.
+    """
+
+    __slots__ = ('jump',)
+
+    def __init__(self, jump):
+        self.jump = jump
 
 
 class Jump:
@@ -242,6 +271,62 @@ class _Super:
 
     def __init__(self, region):
         self.region = region
+
+
+class _Knot:
+    """
+    The vertices of a loop with several ways in, as one vertex of the
+    graph around: written as a state machine (a Dispatch), each of them a
+    case. Whoever comes to it says which case first (Enter).
+    """
+
+    __slots__ = ('members', 'number', 'dispatch')
+
+    def __init__(self, members, variable):
+        self.members = members
+        self.number = {member: position + 1 for position, member in enumerate(members)}
+        self.dispatch = Dispatch(Label(), None, [])
+        self.dispatch.variable = variable
+        self.dispatch.knot = True
+
+
+def _components(vertices, sucs):
+    """The strongly connected components among vertices (Tarjan, without
+    recursion), each a list."""
+    index, low, on_stack, stack, found = {}, {}, set(), [], []
+    for root in vertices:
+        if root in index:
+            continue
+        work = [(root, iter([s for s in sucs[root] if s in vertices]))]
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            vertex, pending = work[-1]
+            for suc in pending:
+                if suc not in index:
+                    index[suc] = low[suc] = len(index)
+                    stack.append(suc)
+                    on_stack.add(suc)
+                    work.append((suc, iter([s for s in sucs[suc] if s in vertices])))
+                    break
+                if suc in on_stack:
+                    low[vertex] = min(low[vertex], index[suc])
+            else:
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[vertex])
+                if low[vertex] == index[vertex]:
+                    component = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.discard(member)
+                        component.append(member)
+                        if member is vertex:
+                            break
+                    found.append(component)
+    return found
 
 
 class _Copy:
@@ -353,6 +438,15 @@ class _Level:
         # nodes that only exist as copies
         self.replaced = set()
         self._share_handlers()
+        # {vertex: the _Knot it is a case of}
+        self.knots = {}
+        clean = dict(self.redirect), set(self.replaced)
+        if builder.machines and os.environ.get('ASC_STRUCTURE') == 'knot':
+            # (for the tests: every loop as a state machine of its own)
+            try:
+                self._tie(every=True)
+            except Unsupported:
+                self.knots = {}
         while True:
             self._number()
             self._dominators()
@@ -360,7 +454,63 @@ class _Level:
                 self._classify()
                 break
             except _Irreducible as found:
-                self._split(found.source, found.target)
+                try:
+                    self._split(found.source, found.target)
+                except Unsupported:
+                    if self.knots or not builder.machines:
+                        raise
+                    # Repeating code does not get there: the loop with
+                    # several ways in is written as a state machine, and
+                    # the rest of the method as it is.
+                    self.redirect, self.replaced = dict(clean[0]), set(clean[1])
+                    self.splits = 0
+                    self._tie()
+
+    def _tie(self, every=False):
+        """
+        Find the loops that have more than one way in and make each a
+        _Knot. A loop is a strongly connected set of vertices; with one
+        way in it is an ordinary loop, and what is inside it is looked at
+        without its head. every: all loops, the ordinary ones as well.
+        """
+        self.knots = {}
+        self._number()
+        order, sucs = self.order, self.sucs
+        preds = {vertex: [] for vertex in order}
+        for vertex in order:
+            for suc in sucs[vertex]:
+                preds[suc].append(vertex)
+        found = []
+
+        def look(vertices):
+            for component in _components(vertices, sucs):
+                if len(component) == 1 and component[0] not in sucs[component[0]]:
+                    continue
+                members = set(component)
+                entries = [
+                    vertex
+                    for vertex in component
+                    if vertex is self.entry
+                    or any(pred not in members for pred in preds[vertex])
+                ]
+                if len(entries) > 1 or every:
+                    found.append(component)
+                else:
+                    head = (entries or component[:1])[0]
+                    look(dict.fromkeys(v for v in component if v is not head))
+
+        look(dict.fromkeys(order))
+        if not found:
+            raise Unsupported('irreducible control flow: no loop with two ways in')
+        for component in found:
+            members = sorted(component, key=lambda vertex: self.rpo[vertex])
+            self.builder.knots += 1
+            knot = _Knot(members, 'asc_pc_%d' % self.builder.knots)
+            for member in members:
+                self.knots[member] = knot
+        # (the vertex the code starts at, where that is a case of a knot)
+        self.first = self.entry
+        self.entry = self.knots.get(self.entry, self.entry)
 
     def _share_handlers(self):
         """
@@ -412,6 +562,8 @@ class _Level:
         catch blocks that take the exception are copied with it (their
         first node; what follows is shared).
         """
+        if isinstance(source, _Knot) or isinstance(target, _Knot):
+            raise Unsupported('irreducible control flow: around a state machine')
         if target is self.entry:
             raise Unsupported('irreducible control flow: at the entry')
         if self.splits >= MAX_COPIES or not builder_allows(self.builder):
@@ -504,6 +656,18 @@ class _Level:
         return list(dict.fromkeys(found))
 
     def _successors(self, vertex):
+        """In the graph the level is built from: a knot is one vertex."""
+        members = vertex.members if isinstance(vertex, _Knot) else [vertex]
+        found = []
+        for member in members:
+            for suc in self._plain_successors(member):
+                suc = self.knots.get(suc, suc)
+                if suc is not vertex or not isinstance(vertex, _Knot):
+                    if suc not in found:
+                        found.append(suc)
+        return found
+
+    def _plain_successors(self, vertex):
         found = []
         for target in self.targets(vertex):
             if target not in self.nodes:
@@ -539,7 +703,7 @@ class _Level:
         self.rpo = {vertex: number for number, vertex in enumerate(order)}
         expected = {self.vertex(node) for node in self.nodes}
         expected = {
-            vertex
+            self.knots.get(vertex, vertex)
             for vertex in expected
             if not hasattr(vertex, 'sync_enter') and vertex not in self.replaced
         }
@@ -614,16 +778,29 @@ class _Level:
                 # handler the region also jumps to.)
                 for target in self.exits(vertex):
                     if target in self.nodes:
-                        self.merges.add(self.vertex(target))
+                        after = self.vertex(target)
+                        self.merges.add(self.knots.get(after, after))
+            if isinstance(vertex, _Knot):
+                # nor is what comes after a state machine written in it
+                for suc in self.sucs[vertex]:
+                    if rpo[suc] > rpo[vertex]:
+                        self.merges.add(suc)
         self.merges.update(
             vertex for vertex, count in forward.items() if count > 1
         )
+        # a state machine is written once: whoever comes to it says where
+        # it starts and jumps
+        self.merges.update(set(self.knots.values()))
         self.merges.discard(self.entry)
 
     # -- Ramsey's doTree / nodeWithin / doBranch ---------------------------
 
     def translate(self):
-        return self.tree(self.entry, ())
+        code = self.tree(self.entry, ())
+        if isinstance(self.entry, _Knot):
+            knot = self.entry
+            code = [Enter(knot.dispatch, knot.number[self.first])] + code
+        return code
 
     def tree(self, vertex, context):
         # Each vertex is translated once. More means code is being
@@ -664,19 +841,47 @@ class _Level:
             raise Unsupported(
                 _middle(self.graph, source, target, vertex.region)
             )
+        inside, into = self.knots.get(source), self.knots.get(vertex)
+        if into is not None and into is inside:
+            # from one case of a state machine to another
+            return [Jump(into.dispatch, into.number[vertex])]
+        said = []
+        if into is not None:
+            said = [Enter(into.dispatch, into.number[vertex])]
+            vertex = into
+        if inside is not None:
+            source = inside
+        jump = None
         if self.rpo[vertex] <= self.rpo[source]:
             for kind, owner, label in context:
                 if kind == 'loop' and owner is vertex:
-                    return [Continue(label)]
-            raise Unsupported('jump back to a loop that is not open')
-        if vertex in self.merges:
+                    jump = Continue(label)
+                    break
+            else:
+                raise Unsupported('jump back to a loop that is not open')
+        elif vertex in self.merges:
             for kind, owner, label in context:
                 if kind == 'block' and owner is vertex:
-                    return [Break(label)]
-            raise Unsupported('jump to a block that is not open')
-        return self.tree(vertex, context)
+                    jump = Break(label)
+                    break
+            else:
+                raise Unsupported('jump to a block that is not open')
+        if inside is not None:
+            if jump is None:
+                raise Unsupported('code after a state machine written inside it')
+            return said + [Leave(jump)]
+        if jump is not None:
+            return said + [jump]
+        return said + self.tree(vertex, context)
 
     def code(self, vertex, context):
+        if isinstance(vertex, _Knot):
+            dispatch = vertex.dispatch
+            dispatch.cases = [
+                (vertex.number[member], self.code(member, context))
+                for member in vertex.members
+            ]
+            return [dispatch]
         if isinstance(vertex, _Super):
             return self.region_code(vertex, context)
         node = vertex.original if isinstance(vertex, _Copy) else vertex
@@ -780,8 +985,11 @@ class _Level:
             if instructions and isinstance(
                 instructions[0], MoveExceptionExpression
             ):
-                if where in self.merges or where in self.headers:
+                if where not in self.knots and (
+                    where in self.merges or where in self.headers
+                ):
                     # the parameter would have to be bound on one way in
+                    # (in a state machine it is a variable like the rest)
                     raise Unsupported('catch block shared with other code')
                 exception = instructions[0]
                 builder.caught.add(exception)
@@ -813,9 +1021,13 @@ class _Builder:
         self.caught = set()
         self.copies = 0
         self.budget = 2 * len(graph.nodes) + 16 + 2 * MAX_COPIES
+        # whether a loop with several ways in may be a state machine of its
+        # own, and how many are
+        self.machines = True
+        self.knots = 0
 
 
-def build(graph):
+def build(graph, machines=True):
     """
     The statement tree of graph, and the instructions that became catch
     parameters. Raises Unsupported.
@@ -829,10 +1041,10 @@ def build(graph):
     """
     graph.try_covers_more = False
     try:
-        return _build(graph, find_regions(graph))
+        return _build(graph, find_regions(graph), machines)
     except Unsupported as refused:
         try:
-            return _build(graph, find_regions(graph, by_entry=True))
+            return _build(graph, find_regions(graph, by_entry=True), machines)
         except Unsupported:
             pass
         # As whole blocks, then, though some cover code that the bytecode
@@ -843,14 +1055,14 @@ def build(graph):
         if not any(region.wide for region in regions):
             raise refused from None
         try:
-            built = _build(graph, regions)
+            built = _build(graph, regions, machines)
         except Unsupported:
             raise refused from None
         graph.try_covers_more = True
         return built
 
 
-def _build(graph, regions):
+def _build(graph, regions, machines=True):
     for region in regions:
         # the marker of an inner synchronized block is not code
         region.region = {
@@ -876,13 +1088,16 @@ def _build(graph, regions):
         )
     )
     builder = _Builder(graph)
+    builder.machines = machines
     nodes = {
         node for node in graph.rpo if not hasattr(node, 'sync_enter')
     }
     try:
         tree = _Level(builder, nodes, graph.entry, regions, None).translate()
         tree = simplify(tree)
-        if os.environ.get('ASC_SUGAR') != '0':
+        # (finally and the like are not looked for around a state machine:
+        # its cases are not statements one after another)
+        if os.environ.get('ASC_SUGAR') != '0' and not builder.knots:
             from dadguard.decompiler import sugar
 
             if sugar.restore(tree):
@@ -1153,7 +1368,7 @@ def dispatch(graph, constructor=False):
 
 
 def _is_jump(statement):
-    if isinstance(statement, (Break, Continue, Jump)):
+    if isinstance(statement, (Break, Continue, Jump, Leave)):
         return True
     if isinstance(statement, Basic):
         if statement.cut:
@@ -1211,6 +1426,8 @@ def _bodies(statement):
 
 def _uses(body, label):
     for statement in body:
+        if isinstance(statement, Leave):
+            statement = statement.jump
         if isinstance(statement, (Break, Continue)):
             if statement.label is label:
                 return True
@@ -1705,6 +1922,8 @@ def _repeat_small_tails(body):
 def _count_uses(body, label):
     count = 0
     for statement in body:
+        if isinstance(statement, Leave):
+            statement = statement.jump
         if isinstance(statement, (Break, Continue)):
             count += statement.label is label
         else:

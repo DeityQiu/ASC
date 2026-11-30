@@ -187,9 +187,10 @@ class DvMethod:
             if (
                 os.environ.get('ASC_STRUCTURE') == 'dispatch'
                 and self.name != '<clinit>'
-            ):
+            ):  # ('knot': every loop a state machine of its own, structure.py)
                 raise structure.Unsupported('ASC_STRUCTURE=dispatch')
-            self.tree = structure.build(graph)
+            # (not in a static initialiser: `return` has no place in one)
+            self.tree = structure.build(graph, machines=self.name != '<clinit>')
         except structure.Unsupported as error:
             self.tree_refused = str(error)
             self.tree = structure.dispatch(

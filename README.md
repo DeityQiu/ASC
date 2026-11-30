@@ -208,7 +208,11 @@ while (true) {
         ...
 ```
 
-One case per basic block; it compiles and does what the bytecode does. The
+One case per basic block; it compiles and does what the bytecode does. Where
+only a loop is the trouble (it is entered at several places: a coroutine
+resumed inside it, obfuscated code) just that loop is written this way, with
+ordinary statements before and after it, and a comment at the top of the
+method says so. The
 blocks of a `synchronized (x) { ... }` are a machine of their own inside it
 (one case of the machine around it, on the same variable): going on at a block
 outside leaves the statement and gives the lock back. A lock that is not taken

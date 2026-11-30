@@ -92,6 +92,7 @@ def _scan_entry(job):
                 'fallbacks': refused,
                 'monitors': source.count('// monitor-'),
                 'wide': source.count('// ASC: a try block here also covers'),
+                'knots': source.count('// ASC: a loop here is entered at several places'),
                 'dex': dex_name,
                 'class': name,
                 'error': error,
@@ -143,8 +144,9 @@ def main():
               sum(1 for row in rows if row['warnings']),
               sum(row['seconds'] for row in rows)))
     fallbacks = [reason for row in rows for reason in row['fallbacks']]
-    print('methods=%d state_machines=%d try_covers_more=%d' % (
+    print('methods=%d state_machines=%d loops_as_state_machines=%d try_covers_more=%d' % (
         sum(row['methods'] for row in rows), len(fallbacks),
+        sum(row['knots'] for row in rows),
         sum(row['wide'] for row in rows)))
     for title, items in (('class errors', [row['error'] for row in crashed]),
                          ('failed methods', failed),
