@@ -182,8 +182,25 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 
 ## P5 相对 jadx 的能力缺口
 
-1. `resources.arsc` 解析：资源 ID 反查，manifest 属性可读。
-2. 更多输入格式：裸 `.dex`、assets 里的 dex、xapk/apks；jar/aar/class 靠后。
+1. `resources.arsc` 解析 ✅（`droidasc/asc_client/resources.py`）。自己读表，不用 axml 包里的解析器
+   （那个在 tiktok 的多包表上查不到主包的 id）。只走一遍 chunk 头建立"包/类型 → 条目表位置"的索引，
+   名字在被问到时才解码：Clash 0.01s、微信 0.01s、tiktok（21MB）0.05s、币安 0.17s。
+   支持 UTF-8/UTF-16 字符串池、稀疏条目表、16 位偏移表、紧凑条目、多个包（功能模块）。
+   - `getres`：按 id / 类型 / 名字列出资源，简单值（字符串、数字、尺寸、颜色、引用）取默认配置。
+   - `getmanifest`：`@7F100036` 写成 `@string/application_name`，`?7F04...` 写成 `?attr/...`，
+     框架的 `@android:01030011` 用 axml 包自带的名字表写成 `@android:style/...`。
+   - 反编译输出：可能是资源 id 的整数常量后面跟注释，`2131296760 /* R.id.view_tree_lifecycle_owner */`
+     （switch 的 case 也是）。数字保留，输出仍然能编译。表在第一次遇到这种数字时才读。
+   - 资源名被混淆过的应用（MT、小红书、币安）名字就是占位符，注释没有信息量，但也不错。
+2. 更多输入格式 ✅（`droidasc/asc_client/inputs.py`、`apk/loader.py`）。
+   - 裸 `.dex`：原地读，当作只有一个条目的 APK。
+   - APK 子目录里的 dex（`assets/x.dex`）：`listclass` / `findrefs` / GUI 一并列出；`getclass` 在
+     `classes*.dex` 里找不到时才去看（找它们要走完整个中央目录，不放在启动路径上）。
+     名字叫 .dex 但内容不是的（加固壳的加密数据）跳过。
+   - APK 包（`.xapk` / `.apks` / `.apkm`）：把 base 和各个 split 的 dex、base 的 manifest 和资源表
+     合成一个不压缩的 APK 形状的文件，放在缓存目录里，输入不变就复用。
+   - `.jar` / `.aar` / `.class`：有 d8 就自动转换（`PATH`、`$D8`、`java -cp $R8_JAR`、
+     `$ANDROID_HOME/build-tools`），没有就报错并说明怎么提供。D8 只认它支持的 class 文件版本。
 3. 内部类、匿名类、lambda 合并回外层类。
    - 5.3a ✅ 成员类写进外层类：`getclass Outer` 输出里包含它的全部成员类（递归），按简单名声明，
      所有引用写成 `Outer.Inner`。判断依据是同一个 DEX 里是否存在外层类（`Outer$Inner$Deep`

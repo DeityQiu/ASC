@@ -39,6 +39,7 @@ from dadguard.decompiler.util import (
     java_name,
     java_char_literal,
     java_float_literal,
+    resource_comment,
 )
 
 
@@ -1121,6 +1122,9 @@ class Writer:
         self.write(
             '%r' % cst, data="CONSTANT_INTEGER"
         )  # INTEGER or also others?
+        note = resource_comment(cst)
+        if note:
+            self.write(note, data="COMMENT_RESOURCE")
 
     def visit_base_class(self, cls, data=None):
         self.write(cls)

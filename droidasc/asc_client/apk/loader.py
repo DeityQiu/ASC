@@ -36,7 +36,46 @@ def _zip64_central_directory(mm, eocd_idx : int, cd_off : int, cd_size : int):
     return _U64_FROM(mm, record + 48)[0], _U64_FROM(mm, record + 40)[0]
 
 
-def _parse_cd_dex_entries(mm : mmap.mmap):
+_DEX_MAGIC = b"dex\n"
+# local-header offset of the one entry a bare DEX file is
+_WHOLE_FILE = -1
+
+
+def is_dex(data) -> bool:
+    return len(data) >= 8 and data[:4] == _DEX_MAGIC
+
+
+def _parse_nested_dex_entries(mm : mmap.mmap):
+    """
+    The .dex files that are not at the top of the APK: `assets/x.dex` and
+    the like, loaded by the app itself at run time. Their names carry the
+    path. Costs a walk over the whole central directory, which the entries
+    at the top are found without; and what is called .dex there need not be
+    one (packers keep theirs encrypted), so readers check with is_dex.
+    """
+    if is_dex(mm):
+        return []
+    return [
+        entry
+        for name_bytes, entry in _iter_entries(mm)
+        if name_bytes.endswith(_DEX_SUFFIX) and _SLASH in name_bytes
+    ]
+
+
+def _parse_cd_dex_entries(mm : mmap.mmap, nested : bool = False):
+    """
+    The DEX entries of an APK; of a bare .dex file, the file itself.
+    nested: also those in subdirectories (_parse_nested_dex_entries).
+    """
+    if is_dex(mm):
+        return [("classes.dex", len(mm), len(mm), _WHOLE_FILE, 0)]
+    entries = _parse_top_dex_entries(mm)
+    if nested:
+        entries = entries + _parse_nested_dex_entries(mm)
+    return entries
+
+
+def _parse_top_dex_entries(mm : mmap.mmap):
     eocd_idx = _find_eocd(mm)
     if eocd_idx < 0:
         raise ValueError("EOCD not found")
@@ -116,6 +155,46 @@ def _parse_cd_dex_entries(mm : mmap.mmap):
     return entries
 
 
+def _central_directory(mm : mmap.mmap):
+    eocd_idx = _find_eocd(mm)
+    if eocd_idx < 0:
+        raise ValueError("EOCD not found")
+    cd_size = _U32_FROM(mm, eocd_idx + 12)[0]
+    cd_off = _U32_FROM(mm, eocd_idx + 16)[0]
+    if cd_off == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
+        cd_off, cd_size = _zip64_central_directory(mm, eocd_idx, cd_off, cd_size)
+    return cd_off, cd_off + cd_size
+
+
+def _iter_entries(mm : mmap.mmap):
+    """Every entry of the central directory: (name bytes, entry tuple)."""
+    ptr, cd_end = _central_directory(mm)
+    while ptr + 46 <= cd_end:
+        if mm[ptr:ptr + 4] != _CD_SIG:
+            break
+        name_len = _U16_FROM(mm, ptr + 28)[0]
+        extra_len = _U16_FROM(mm, ptr + 30)[0]
+        comment_len = _U16_FROM(mm, ptr + 32)[0]
+        name_end = ptr + 46 + name_len
+        name_bytes = mm[ptr + 46:name_end]
+        yield name_bytes, (
+            name_bytes.decode("utf-8", errors="ignore"),
+            _U32_FROM(mm, ptr + 24)[0],
+            _U32_FROM(mm, ptr + 20)[0],
+            _U32_FROM(mm, ptr + 42)[0],
+            _U16_FROM(mm, ptr + 10)[0],
+        )
+        ptr = name_end + extra_len + comment_len
+
+
+def _find_entry(mm : mmap.mmap, name : bytes):
+    """The entry tuple of the file called name, or None."""
+    for name_bytes, entry in _iter_entries(mm):
+        if name_bytes == name:
+            return entry
+    return None
+
+
 def _inflate_deflate_chunks(comp_view, stop_event):
     if stop_event is None:
         # A single call is about 4% faster when cancellation is unnecessary.
@@ -138,6 +217,8 @@ def _inflate_deflate_chunks(comp_view, stop_event):
 
 def _inflate_dex(mm : mmap.mmap, entry, stop_event = None):
     _name, uncomp_size, comp_size, local_header_off, comp_method = entry
+    if local_header_off == _WHOLE_FILE:
+        return bytes(mm[:])
     if mm[local_header_off:local_header_off + 4] != _LH_SIG:
         raise ValueError("bad local header signature")
 

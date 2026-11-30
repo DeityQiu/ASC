@@ -149,6 +149,10 @@ def _patch_code_item_debug_offsets(buf : bytearray, delta : int):
 
 
 def iter_logical_dex_buffers(name : str, data : bytes):
+    # What is called .dex in a subdirectory (assets/...) need not be one:
+    # packers keep theirs encrypted there. Such an entry has nothing to show.
+    if "/" in name and data[:4] != b"dex\n":
+        return
     offsets = dex041_logical_offsets(data)
     if len(offsets) <= 1:
         yield name, data

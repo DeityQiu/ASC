@@ -27,9 +27,20 @@ def _dummy_axml_logger():
     return dummy_logger
 
 
-def get_manifest_xml(apk_path : str, pretty : bool = True) -> str:
-    with zipfile.ZipFile(apk_path) as zf:
-        manifest_data = zf.read("AndroidManifest.xml")
+def get_manifest_xml(apk_path : str, pretty : bool = True, names : bool = True) -> str:
+    """
+    The manifest as text. names: write resource references by name
+    (`@string/app_name`) where resources.arsc has one, not by number.
+    """
+    from droidasc.asc_client import resources
+
+    try:
+        manifest_data = resources.read_apk_entry(apk_path, "AndroidManifest.xml")
+    except Exception:
+        manifest_data = None
+    if manifest_data is None:
+        with zipfile.ZipFile(apk_path) as zf:
+            manifest_data = zf.read("AndroidManifest.xml")
 
     _dummy_axml_logger()
     from axml.axml import AXMLPrinter
@@ -37,4 +48,7 @@ def get_manifest_xml(apk_path : str, pretty : bool = True) -> str:
     axml = AXMLPrinter(manifest_data)
     if not axml.is_valid():
         raise ValueError("AndroidManifest.xml is not a valid binary XML")
-    return axml.get_xml(pretty=pretty).decode("utf-8", errors="replace")
+    xml = axml.get_xml(pretty=pretty).decode("utf-8", errors="replace")
+    if names:
+        xml = resources.name_references(xml, resources.load(apk_path))
+    return xml

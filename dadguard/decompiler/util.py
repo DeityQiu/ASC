@@ -298,6 +298,36 @@ def indent_tokens(tokens, indent, state):
     return result
 
 
+_resource_names = None
+
+
+def set_resource_names(lookup) -> None:
+    """
+    Tell the writer how resource ids are called: `lookup(number)` gives
+    ('id', 'toolbar') or None. Without it (None) numbers stay bare.
+    """
+    global _resource_names
+    _resource_names = lookup
+
+
+def resource_comment(value) -> str:
+    """' /* R.id.toolbar */' for a number that is a resource id, else ''."""
+    if _resource_names is None or type(value) is not int:
+        return ''
+    # (package 0x7f is the app; feature modules count down from there, the
+    # framework is 0x01 and has no table here)
+    if not 0x02000000 <= value <= 0x7FFFFFFF or not value & 0x00FF0000:
+        return ''
+    try:
+        found = _resource_names(value)
+    except Exception:
+        found = None
+    if not found:
+        return ''
+    name = '%s.%s' % (found[0], found[1].replace('.', '_'))
+    return ' /* R.%s */' % name.replace('*/', '* /').replace('\n', ' ')
+
+
 def set_class_lookup(exists) -> None:
     """
     Tell type names which classes the program being decompiled defines.

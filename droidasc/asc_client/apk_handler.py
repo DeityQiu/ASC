@@ -11,6 +11,7 @@ from droidasc.asc_client.apk.dex_reader import (
 from droidasc.asc_client.apk.loader import (
     _inflate_dex as _load_dex,
     _parse_cd_dex_entries as _parse_entries,
+    _parse_nested_dex_entries as _parse_nested,
 )
 from droidasc.asc_client.dex_container import iter_logical_dex_buffers
 
@@ -168,6 +169,16 @@ class ApkHandler:
                     f"[APK] getclass total={(t_end - t_start) * 1000000:.2f} us"
                 )
             if hit_name is None:
+                # DEX files the app loads itself (assets/...): looked at
+                # only now, finding them walks the whole directory
+                for entry in _parse_nested(mm):
+                    ok, hit_name, hit_data = _inflate_and_hit(
+                        mm, entry, target_bytes, None, self._log
+                    )
+                    if ok:
+                        break
+                    hit_name = None
+            if hit_name is None:
                 return None
             return hit_name, hit_data
         finally:
@@ -188,7 +199,7 @@ class ApkHandler:
         t_start = time.perf_counter()
         fp, mm = self._open_apk()
         try:
-            entries = _parse_entries(mm)
+            entries = _parse_entries(mm, nested=True)
             if not entries:
                 return []
 
@@ -240,7 +251,7 @@ class ApkHandler:
         t_start = time.perf_counter()
         fp, mm = self._open_apk()
         try:
-            entries = _parse_entries(mm)
+            entries = _parse_entries(mm, nested=True)
             entries.sort(key=lambda x: x[2])
         finally:
             mm.close()

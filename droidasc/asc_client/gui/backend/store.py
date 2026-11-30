@@ -42,6 +42,15 @@ class GuiDexStore:
         self.findref_managers = {}
         self.source_cache = {}
         self._source_lock = threading.Lock()
+        self._names = None
+
+    def _resource_names(self):
+        """How resource ids are called (resources.arsc, read when asked)."""
+        if self._names is None:
+            from droidasc.asc_client import resources
+
+            self._names = resources.names_for(self.apk_path)
+        return self._names
 
     def _open_apk(self):
         import mmap
@@ -59,7 +68,7 @@ class GuiDexStore:
     def load(self, progress_callback = None):
         fp, mm = self._open_apk()
         try:
-            entries = _parse_cd_dex_entries(mm)
+            entries = _parse_cd_dex_entries(mm, nested=True)
             entries.sort(key=lambda item: item[2])
             self.entries = entries
             total = len(entries)
@@ -211,9 +220,11 @@ class GuiDexStore:
         with _GUI_MP_LOCK:
             snapshot = _snapshot_sys_modules()
             try:
-                source, references = AscHandler(
-                    self.debug
-                ).getclass_with_metadata(dex_buf, dalvik_class)
+                handler = AscHandler(self.debug)
+                handler.resource_names = self._resource_names()
+                source, references = handler.getclass_with_metadata(
+                    dex_buf, dalvik_class
+                )
             finally:
                 _restore_sys_modules(snapshot)
         ret = (dex_name, source, references)

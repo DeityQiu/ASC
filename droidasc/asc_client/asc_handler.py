@@ -196,6 +196,8 @@ class AscHandler:
 
         inline.named_in_signatures = named_in_signatures
         util.set_class_lookup(exists)
+        # (how resource ids are called, if whoever opened the APK said so)
+        util.set_resource_names(getattr(self, "resource_names", None))
         # (what the enums of this DEX say is the same for every class of it)
         caches = self.__dict__.setdefault("_enum_tables", {})
         fingerprint = (len(dex_buf), bytes(view[8:32]))
@@ -212,6 +214,7 @@ class AscHandler:
                 tree = tree[:position] + [note] + tree[position:]
         finally:
             util.set_class_lookup(None)
+            util.set_resource_names(None)
             inline.named_in_signatures = None
             enums.set_class_loader(None)
         return tree, warnings

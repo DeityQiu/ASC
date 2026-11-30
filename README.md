@@ -24,15 +24,16 @@ pip install .
 After installation, the `droidasc` CLI command is available globally:
 
 ```
-usage: droidasc [-h] {getclass,listclass,getmanifest,findrefs} ...
+usage: droidasc [-h] {getclass,listclass,getmanifest,getres,findrefs} ...
 
 ASC tooling entry.
 
 positional arguments:
-  {getclass,listclass,getmanifest,findrefs}
+  {getclass,listclass,getmanifest,getres,findrefs}
     getclass            Locate the target class in APK, extract one DEX in memory, then decompile.
     listclass           List classes defined across all DEX entries in APK.
     getmanifest         Decode AndroidManifest.xml from APK and print it as XML.
+    getres              List the resources of resources.arsc: id, type/name and simple values.
     findrefs            Find code references for string/type/method/field across all DEX entries in APK.
 
 options:
@@ -45,12 +46,41 @@ examples:
   droidasc listclass app.apk -o classes.txt
   droidasc listclass app.apk --prefix com.poc
   droidasc getmanifest app.apk -o AndroidManifest.xml
+  droidasc getres app.apk --id 0x7f0a0012
   droidasc findrefs app.apk string token -o string_refs.txt
   droidasc findrefs app.apk type com.poc.Main
   droidasc findrefs app.apk method onCreate --class com.poc.Main
   droidasc findrefs app.apk method notify --class MainActivity --fuzzy-class -o method_refs.txt
   droidasc findrefs app.apk field apiKey -o field_refs.txt
 ```
+
+Wherever a command takes `app.apk` it also takes:
+
+- a bare `.dex` file, read where it is;
+- a bundle of APKs (`.xapk`, `.apks`, `.apkm`): the code of the base and of
+  every split, the manifest and resources of the base;
+- a `.jar`, an `.aar` or a `.class` file, converted with `d8`. It is looked for
+  on `PATH`, in `$D8`, as `java -cp $R8_JAR`, and in `$ANDROID_HOME/build-tools`.
+
+Bundles and class files are made into an APK-shaped file once, in
+`$DROIDASC_CACHE` (default: `droidasc-cache` in the temporary directory), and
+reused while the input does not change. DEX files in subdirectories of an APK
+(`assets/x.dex`, which the app loads itself) are listed and searched with the
+others; `getclass` looks there when the class is not in a `classes*.dex`.
+
+`getres` lists what `resources.arsc` says: the id, `type/name`, and the value
+where it is a simple one in the default configuration.
+
+```
+$ droidasc getres app.apk --id 0x7f100050 2131296760
+0x7f100050 string/clash_meta_core_url = https://github.com/MetaCubeX/Clash.Meta
+0x7f0901f8 id/view_tree_lifecycle_owner
+```
+
+The same names are used elsewhere: `getmanifest` writes `@string/app_name`
+where the binary manifest has `@7F100036`, and a number in decompiled code that
+is a resource id is followed by its name, `setTag(2131296760 /* R.id.view_tree_lifecycle_owner */, this)`.
+The number stays: it is what the code has, and the text still compiles.
 
 `listclass` prints Dalvik class descriptors in APK/DEX definition order, one per
 line. With `-o`, output is written to the selected file instead of stdout.

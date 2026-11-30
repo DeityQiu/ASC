@@ -78,7 +78,12 @@ def _handle_getclass(args):
         t_hit_end = time.perf_counter()
 
     from droidasc.asc_client.asc_handler import AscHandler
-    source_code = AscHandler(args.debug).getclass(dex_buf, dalvik_class)
+    from droidasc.asc_client import resources
+
+    handler = AscHandler(args.debug)
+    # resources.arsc is read if the class has a number that could be an id
+    handler.resource_names = resources.names_for(args.apk_path)
+    source_code = handler.getclass(dex_buf, dalvik_class)
     t_end = time.perf_counter()
 
     if args.debug:
@@ -137,6 +142,51 @@ def _handle_getmanifest(args):
         print(f"[DEBUG] Total Execution Time: {(t_end - t_start) * 1000000:.2f} us")
 
 
+def _handle_getres(args):
+    from droidasc.asc_client import resources
+
+    table = resources.load(args.apk_path)
+    if table is None:
+        raise ValueError("resources.arsc not found or not readable.")
+
+    def line(number, kind, name):
+        # (an id is only a number, an attr a declaration: no value to show)
+        value = None if kind in ("id", "attr") else table.value(number)
+        text = "0x%08x %s/%s" % (number, kind, name)
+        if value is not None:
+            text += " = " + value.replace("\\", "\\\\").replace("\n", "\\n")
+        return text
+
+    lines = []
+    if args.id:
+        for text in args.id:
+            number = int(text, 0)
+            found = table.name(number)
+            if found is None:
+                lines.append("0x%08x (not in the table)" % number)
+            else:
+                lines.append(line(number, *found))
+    else:
+        wanted = args.name.lower() if args.name else None
+        for number, kind, name in table.entries():
+            if args.type and kind != args.type:
+                continue
+            if wanted is not None and wanted not in name.lower():
+                continue
+            lines.append(line(number, kind, name))
+
+    text = "\n".join(lines) + ("\n" if lines else "")
+    if args.output:
+        with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+            fp.write(text)
+    else:
+        sys.stdout.write(text)
+
+    if args.debug:
+        t_end = time.perf_counter()
+        print(f"[DEBUG] Total Execution Time: {(t_end - t_start) * 1000000:.2f} us")
+
+
 def _handle_findrefs(args):
     from droidasc.asc_client.apk_handler import ApkHandler
 
@@ -176,7 +226,7 @@ def _run_gui(argv):
   droidasc app.apk --gui --threads 16
 """,
     )
-    parser.add_argument("apk_path", help="Path to the input APK file.")
+    parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
     parser.add_argument("--gui", action="store_true", help="Launch GUI.")
     parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker count.")
     parser.add_argument("--debug", action="store_true", help="Enable debug mode.")
@@ -210,8 +260,10 @@ def _run_gui(argv):
         )
         return
 
+    from droidasc.asc_client import inputs
     from droidasc.asc_client.gui.app import launch_gui
-    launch_gui(args.apk_path, max_workers=args.threads, debug=args.debug)
+
+    launch_gui(inputs.prepare(args.apk_path), max_workers=args.threads, debug=args.debug)
 
 
 def main():
@@ -226,12 +278,18 @@ def main():
     args = parser.parse_args()
 
     try:
+        # (a bundle of APKs or a jar is made into something APK-shaped first)
+        from droidasc.asc_client import inputs
+
+        args.apk_path = inputs.prepare(args.apk_path)
         if args.command == "getclass":
             _handle_getclass(args)
         elif args.command == "listclass":
             _handle_listclass(args)
         elif args.command == "getmanifest":
             _handle_getmanifest(args)
+        elif args.command == "getres":
+            _handle_getres(args)
         elif args.command == "findrefs":
             _handle_findrefs(args)
     except Exception as e:
@@ -253,6 +311,7 @@ def _build_main_parser():
   droidasc listclass app.apk -o classes.txt
   droidasc listclass app.apk --prefix com.poc
   droidasc getmanifest app.apk -o AndroidManifest.xml
+  droidasc getres app.apk --id 0x7f0a0012
   droidasc findrefs app.apk string token -o string_refs.txt
   droidasc findrefs app.apk type com.poc.Main
   droidasc findrefs app.apk method onCreate --class com.poc.Main
@@ -275,7 +334,7 @@ def _build_main_parser():
     getclass_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
     getclass_parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker thread count.")
     getclass_parser.add_argument("-o", "--output", help="Also write decompiled output to this file.")
-    getclass_parser.add_argument("apk_path", help="Path to the input APK file.")
+    getclass_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
     getclass_parser.add_argument("dalvik_class", help="The Dalvik format class name to extract (e.g., Lcom/poc/Main;).")
 
     listclass_parser = subparsers.add_parser(
@@ -296,7 +355,7 @@ def _build_main_parser():
         help="Only list classes with this package/class prefix (e.g., com.poc or Lcom/poc).",
     )
     listclass_parser.add_argument("-o", "--output", help="Write class names to this file instead of stdout.")
-    listclass_parser.add_argument("apk_path", help="Path to the input APK file.")
+    listclass_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
 
     getmanifest_parser = subparsers.add_parser(
         "getmanifest",
@@ -309,7 +368,24 @@ def _build_main_parser():
     )
     getmanifest_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
     getmanifest_parser.add_argument("-o", "--output", help="Also write decoded manifest to this file.")
-    getmanifest_parser.add_argument("apk_path", help="Path to the input APK file.")
+    getmanifest_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
+
+    getres_parser = subparsers.add_parser(
+        "getres",
+        help="List the resources of resources.arsc: id, type/name and simple values.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc getres app.apk --id 0x7f0a0012 2131296760
+  droidasc getres app.apk --type string
+  droidasc getres app.apk --name toolbar -o ids.txt
+""",
+    )
+    getres_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
+    getres_parser.add_argument("--id", nargs="+", help="Look up these ids (hex with 0x, or decimal).")
+    getres_parser.add_argument("--type", help="Only this resource type (string, id, layout, ...).")
+    getres_parser.add_argument("--name", help="Only names containing this text.")
+    getres_parser.add_argument("-o", "--output", help="Write the list to this file instead of stdout.")
+    getres_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
 
     findrefs_parser = subparsers.add_parser(
         "findrefs",
@@ -333,7 +409,7 @@ def _build_main_parser():
         "--signatures", action="store_true",
         help="Print method and field descriptors so overloads can be told apart.",
     )
-    findrefs_parser.add_argument("apk_path", help="Path to the input APK file.")
+    findrefs_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
     find_subparsers = findrefs_parser.add_subparsers(dest="find_type", required=True)
 
     string_parser = find_subparsers.add_parser(

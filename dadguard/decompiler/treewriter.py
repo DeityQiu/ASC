@@ -12,7 +12,7 @@ from dadguard.decompiler.instruction import (
     ReturnInstruction,
     Variable,
 )
-from dadguard.decompiler.util import get_type
+from dadguard.decompiler.util import get_type, resource_comment
 from dadguard.decompiler.writer import Writer
 
 
@@ -449,7 +449,9 @@ class TreeWriter(Writer):
                     value.visit(self)
                     self.write(':\n', data="CASE_XX_END")
                 else:
-                    self.line('case %d:' % value, "CASE_XX")
+                    self.line(
+                        'case %d:%s' % (value, resource_comment(value)), "CASE_XX"
+                    )
             if is_default:
                 self.line('default:', "CASE_DEFAULT")
             self.block(body)
