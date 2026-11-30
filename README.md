@@ -122,6 +122,15 @@ $ droidasc comment app.apk "La/b/c;->a(Ljava/lang/String;)Z" "false for an expir
 $ droidasc getclass app.apk com.poc.LoginManager     # or a.b.c
 ```
 
+A simple name keeps a class where it is (`rename app.apk a.b.c Parser` gives
+`a.b.Parser`; a member class stays in its outer class), a full name is taken
+as written. Which class is written inside which goes by these names: a class
+the DEX calls `a.b` and a mapping file `Outer$1` is written inside `Outer`
+again. In the GUI, `n` on the name of a class, field or method renames it
+everywhere and `;` on the line of a declaration comments it, both kept in the
+same file (on a local variable or any other line they change the open tab
+only, as before).
+
 A member is named where it is declared: a method renamed in a class is shown
 under that name in the classes that override it and wherever it is called.
 With `--mapping mapping.txt` (`getclass`, `export`, `grep`) the names of a

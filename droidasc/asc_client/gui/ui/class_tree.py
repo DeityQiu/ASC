@@ -14,7 +14,8 @@ def _package_label(package_path : str):
 
 
 def _class_label(dalvik_class : str):
-    return dalvik_class.split("/")[-1].rstrip(";")
+    # (a class of the unnamed package has no slash: `LRoot;` is `Root`)
+    return dalvik_to_dot(dalvik_class).rsplit(".", 1)[-1]
 
 
 class ClassTree(ttk.Frame):
@@ -50,6 +51,36 @@ class ClassTree(ttk.Frame):
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.tree.config(yscrollcommand=scrollbar.set, selectmode="browse")
 
+    def _label(self, dalvik_class : str):
+        # (what the reader calls the class, where the store knows)
+        label = getattr(self.store, "class_label", None)
+        return label(dalvik_class) if label is not None else _class_label(dalvik_class)
+
+    def _full_label(self, dalvik_class : str):
+        shown = getattr(self.store, "shown_class", None)
+        shown = shown(dalvik_class) if shown is not None else dalvik_class
+        if shown == dalvik_class:
+            return dalvik_to_dot(dalvik_class)
+        return "%s  (%s)" % (dalvik_to_dot(shown), dalvik_to_dot(dalvik_class))
+
+    def relabel(self):
+        """The names of the classes shown, after one was called something else."""
+        if self.store is None:
+            return
+        filtered = bool(self.filter_var.get().strip())
+
+        def visit(parent):
+            for item in self.tree.get_children(parent):
+                if item.startswith("cls:"):
+                    name = item[4:]
+                    self.tree.item(
+                        item, text=self._full_label(name) if filtered else self._label(name)
+                    )
+                else:
+                    visit(item)
+
+        visit("")
+
     def set_store(self, store):
         self.store = store
         self.refresh()
@@ -73,7 +104,7 @@ class ClassTree(ttk.Frame):
                     "",
                     tk.END,
                     iid=f"cls:{dalvik_class}",
-                    text=dalvik_to_dot(dalvik_class),
+                    text=self._full_label(dalvik_class),
                 )
             if len(matches) >= _MAX_FILTER_CLASSES:
                 self.info_var.set(f"Classes ({_MAX_FILTER_CLASSES}+ filtered)")
@@ -88,7 +119,7 @@ class ClassTree(ttk.Frame):
                 "",
                 tk.END,
                 iid=f"cls:{dalvik_class}",
-                text=_class_label(dalvik_class),
+                text=self._label(dalvik_class),
                 values=("class",),
             )
         self.info_var.set(f"Packages / Classes ({len(self.store.class_names)})")
@@ -127,7 +158,7 @@ class ClassTree(ttk.Frame):
                 item_id,
                 tk.END,
                 iid=f"cls:{dalvik_class}",
-                text=_class_label(dalvik_class),
+                text=self._label(dalvik_class),
                 values=("class",),
             )
 

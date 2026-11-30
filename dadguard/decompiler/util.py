@@ -299,18 +299,22 @@ def indent_tokens(tokens, indent, state):
 
 
 _class_alias = None
+_class_original = None
 
 
-def set_class_names(alias) -> None:
+def set_class_names(alias, original=None) -> None:
     """
     Tell type names what classes are called instead: `alias(descriptor)`
     gives another descriptor (from a mapping file, or given by the reader)
-    or None. Everything written as a type goes through get_type, so this
-    is the one place; the decompiler itself keeps working on the names
+    or None; `original(descriptor)` is the way back, from such a name to
+    the class in the DEX. Everything written as a type goes through
+    get_type, and which class is written inside which goes by these names
+    too (nested_parent); the decompiler itself keeps working on the names
     the DEX has.
     """
-    global _class_alias
+    global _class_alias, _class_original
     _class_alias = alias
+    _class_original = original
     _types.clear()
     _parents.clear()
 
@@ -325,10 +329,13 @@ def class_alias(descriptor: str):
         return None
 
 
-def _alias_simple_name(alias: str) -> str:
-    """`Inner` of `Lcom/x/Outer$Inner;`"""
-    name = alias[alias.rfind('/') + 1 : -1]
-    return name[name.rfind('$') + 1 :] or name
+def _class_of_alias(descriptor: str):
+    if _class_original is None:
+        return None
+    try:
+        return _class_original(descriptor)
+    except Exception:
+        return None
 
 
 _method_alias = None
@@ -420,26 +427,95 @@ def set_class_lookup(exists) -> None:
 _parents = {}
 
 
+def _dex_parent(atype: str):
+    """nested_parent going by the name the DEX has."""
+    start = atype.rfind('/') + 1
+    cut = atype.rfind('$')
+    while cut > start:
+        parent = atype[:cut] + ';'
+        if atype[cut + 1 : -1] and _class_exists(parent):
+            return parent, atype[cut + 1 : -1]
+        cut = atype.rfind('$', start, cut)
+    return None
+
+
+def shown_descriptor(atype: str, depth: int = 0) -> str:
+    """
+    The descriptor a class goes by: the name it was given; else, for a
+    member class, its own name after what its outer class goes by (the
+    members of a class called something else stay its members); else the
+    name it has.
+    """
+    alias = class_alias(atype)
+    if alias is not None:
+        return alias
+    if _class_alias is None or _class_exists is None or depth > 16:
+        return atype
+    parent = _dex_parent(atype) if '$' in atype else None
+    if parent is None:
+        return atype
+    return '%s$%s;' % (shown_descriptor(parent[0], depth + 1)[:-1], parent[1])
+
+
+def _class_shown_as(shown: str, depth: int = 0):
+    """The class of the DEX that goes by a descriptor, or None."""
+    found = _class_of_alias(shown)
+    if found is not None and _class_exists(found):
+        return found
+    if class_alias(shown) is None and _class_exists(shown):
+        if shown_descriptor(shown) == shown:
+            return shown
+    if depth > 16:
+        return None
+    # a member, not called anything else, of a class that is
+    start = shown.rfind('/') + 1
+    cut = shown.rfind('$')
+    while cut > start:
+        outer = _class_shown_as(shown[:cut] + ';', depth + 1)
+        if outer is not None:
+            candidate = '%s$%s' % (outer[:-1], shown[cut + 1 :])
+            if (
+                candidate != shown
+                and class_alias(candidate) is None
+                and _class_exists(candidate)
+                and shown_descriptor(candidate) == shown
+            ):
+                return candidate
+        cut = shown.rfind('$', start, cut)
+    return None
+
+
 def nested_parent(atype: str):
     """
     (descriptor of the outer class, simple name) if atype is a member class
     of a class that exists, else None. `Outer$Inner$Deep` belongs to
     `Outer$Inner` if that exists, else to `Outer` under the name
     `Inner$Deep`.
+
+    Where classes are called something else (set_class_names) it is those
+    names that say so: a class the DEX calls `a.b` and a mapping file
+    `Outer$1` is a member of the class that goes by `Outer`, whatever the
+    DEX calls that. The descriptor returned is always the DEX's.
     """
     if _class_exists is None:
         return None
     if atype in _parents:
         return _parents[atype]
     found = None
-    start = atype.rfind('/') + 1
-    cut = atype.rfind('$')
-    while cut > start:
-        parent = atype[:cut] + ';'
-        if atype[cut + 1 : -1] and _class_exists(parent):
-            found = (parent, atype[cut + 1 : -1])
-            break
-        cut = atype.rfind('$', start, cut)
+    alias = class_alias(atype)
+    if alias is None:
+        if '$' in atype:
+            found = _dex_parent(atype)
+    else:
+        start = alias.rfind('/') + 1
+        cut = alias.rfind('$')
+        while cut > start:
+            if alias[cut + 1 : -1]:
+                parent = _class_shown_as(alias[:cut] + ';')
+                if parent is not None and parent != atype:
+                    found = (parent, alias[cut + 1 : -1])
+                    break
+            cut = alias.rfind('$', start, cut)
     _parents[atype] = found
     return found
 
@@ -455,7 +531,7 @@ def member_name(atype: str) -> str:
     if nested is None:
         shown = alias or atype
         return java_name(shown[shown.rfind('/') + 1 : -1])
-    name = java_name(_alias_simple_name(alias) if alias else nested[1])
+    name = java_name(nested[1])
     taken = set()
     outer = nested[0]
     while outer is not None:
@@ -493,14 +569,16 @@ def _get_type(atype: str, size: int = None) -> str:
                 # java.lang.annotation.Annotation became otation.Annotation.)
                 res = atype[11:-1]
             else:
-                nested = nested_parent(atype) if '$' in atype else None
                 alias = class_alias(atype)
+                nested = (
+                    nested_parent(atype) if alias or '$' in atype else None
+                )
                 if nested is not None:
                     # a member class by its source name: Outer.Inner
                     res = '%s.%s' % (get_type(nested[0]), member_name(atype))
                 elif alias is not None:
-                    # (called something else: the name it was given, as it
-                    # is; whether that one looks nested says nothing)
+                    # (called something else, and no class goes by the
+                    # name of an outer one: the name as it is)
                     res = _java_class_name(alias[1:-1].replace('/', '.'))
                 else:
                     res = _java_class_name(atype[1:-1].replace('/', '.'))

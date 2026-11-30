@@ -78,6 +78,8 @@ class Names:
         self.supers = None
         self._by_name = None
         self._lineage = {}
+        self._originals = None   # (the classes dict it was made of, alias -> DEX name)
+        self._aliases = None     # sorted aliases
 
     def __bool__(self):
         return bool(self.classes or self.fields or self.methods or self.comments)
@@ -87,12 +89,31 @@ class Names:
     def cls(self, descriptor):
         return self.classes.get(descriptor)
 
+    def _reverse(self):
+        if self._originals is None or self._originals[0] != len(self.classes):
+            table = {}
+            for old, new in self.classes.items():
+                table.setdefault(new, old)
+            self._originals = (len(self.classes), table)
+            self._aliases = sorted(table)
+        return self._originals[1]
+
     def original_class(self, descriptor):
         """The DEX name of a class given by its other name, or None."""
-        for old, new in self.classes.items():
-            if new == descriptor:
-                return old
-        return None
+        return self._reverse().get(descriptor)
+
+    def classes_called(self, prefix):
+        """The DEX names of the classes whose other name starts with prefix."""
+        import bisect
+
+        table = self._reverse()
+        aliases = self._aliases
+        position = bisect.bisect_left(aliases, prefix)
+        found = []
+        while position < len(aliases) and aliases[position].startswith(prefix):
+            found.append(table[aliases[position]])
+            position += 1
+        return found
 
     def _line(self, descriptor):
         """descriptor and everything it inherits from, nearest first."""
@@ -143,15 +164,73 @@ class Names:
 
     def _changed(self):
         self._by_name = None
+        self._originals = None
+
+    def shown(self, descriptor):
+        """
+        What a class goes by: its other name; else its own after the other
+        name of the class it is a member of, going by its name.
+        """
+        found = self.classes.get(descriptor)
+        if found is not None:
+            return found
+        start = descriptor.rfind("/") + 1
+        cut = descriptor.rfind("$")
+        while cut > start:
+            outer = self.classes.get(descriptor[:cut] + ";")
+            if outer is not None:
+                return outer[:-1] + descriptor[cut:]
+            cut = descriptor.rfind("$", start, cut)
+        return descriptor
+
+    def rename_class(self, descriptor, new_name):
+        """
+        Call a class something else. A full name (`com.a.Name`,
+        `com.a.Outer$Name`) is taken as it is; a simple one replaces the
+        last part of what the class goes by now, so the class stays in its
+        package and in its outer class. An empty name takes it back. The
+        classes called as members of this one follow it.
+        """
+        before = self.shown(descriptor)
+        if not new_name:
+            self.classes.pop(descriptor, None)
+        else:
+            new_name = new_name.strip()
+            if new_name.startswith("L") and new_name.endswith(";"):
+                target = new_name
+            elif "." in new_name or "/" in new_name:
+                target = class_descriptor(new_name)
+            else:
+                cut = max(before.rfind("/"), before.rfind("$"))
+                target = before[: cut + 1] + new_name + ";"
+            simple = target[max(target.rfind("/"), target.rfind("$")) + 1 : -1]
+            if not all(
+                re.fullmatch(r"[^\W\d][\w$-]*", part) for part in target[1:-1].split("/")
+            ) or not simple:
+                raise ValueError("not a class name: %r" % new_name)
+            taken = self.original_class(target)
+            if taken is not None and taken != descriptor:
+                raise ValueError(
+                    "%s is what %s is called" % (target[1:-1].replace("/", "."), taken)
+                )
+            if target == descriptor:
+                self.classes.pop(descriptor, None)
+            else:
+                self.classes[descriptor] = target
+        self._changed()
+        after = self.shown(descriptor)
+        if after != before:
+            prefix = before[:-1] + "$"
+            for old, called in list(self.classes.items()):
+                if old != descriptor and called.startswith(prefix):
+                    self.classes[old] = after[:-1] + called[len(prefix) - 1 :]
+            self._changed()
 
     def rename(self, target, new_name):
         """target as parse_target gives it; an empty name takes it back."""
         kind = target[0]
         if kind == "class":
-            if not new_name:
-                self.classes.pop(target[1], None)
-            else:
-                self.classes[target[1]] = class_descriptor(new_name)
+            self.rename_class(target[1], new_name)
         elif kind in ("field", "method"):
             if target[3] is None:
                 raise ValueError("the type or descriptor of the member is needed")

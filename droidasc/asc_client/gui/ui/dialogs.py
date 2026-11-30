@@ -234,10 +234,11 @@ class LineCommentDialog:
         comment : str,
         save_comment,
         apply_theme,
+        title = None,
     ):
         self.save_comment = save_comment
         self.win = tk.Toplevel(root)
-        self.win.title(f"Comment line {line_no}")
+        self.win.title(title or f"Comment line {line_no}")
         self.win.transient(root)
         self.win.resizable(True, False)
         apply_theme(self.win)
@@ -282,10 +283,10 @@ class LineCommentDialog:
 
 
 class RenameDialog:
-    def __init__(self, root, old_name : str, rename, apply_theme):
+    def __init__(self, root, old_name : str, rename, apply_theme, title = None):
         self.rename = rename
         self.win = tk.Toplevel(root)
-        self.win.title(f"Rename {old_name}")
+        self.win.title(title or f"Rename {old_name}")
         self.win.transient(root)
         self.win.resizable(True, False)
         apply_theme(self.win)

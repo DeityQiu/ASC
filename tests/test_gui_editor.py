@@ -412,3 +412,129 @@ class SearchDialogTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _NamingStore:
+    """What the controller asks of the store when the reader names things."""
+
+    def __init__(self):
+        self.class_to_dex = {"Lexample/First;": "classes.dex"}
+        self.renames = []
+        self.comments = {}
+        self.sources = 0
+
+    def class_label(self, dalvik_class):
+        return "Renamed" if self.renames else dalvik_class.split("/")[-1].rstrip(";")
+
+    def shown_member(self, _kind, _owner, name, _descriptor):
+        return name
+
+    def rename(self, kind, owner, name, descriptor, new_name):
+        if new_name == "bad name":
+            raise ValueError("not a Java identifier")
+        self.renames.append((kind, owner, name, descriptor, new_name))
+        return "renamed"
+
+    def comment_of(self, key):
+        return self.comments.get(key, "")
+
+    def set_comment(self, key, text):
+        self.comments[key] = text
+
+    def project_path(self):
+        return "app.apk.asc.json"
+
+    def get_source_with_metadata(self, dalvik_class):
+        self.sources += 1
+        return "classes.dex", "class Renamed {}", []
+
+
+class ProjectNamingTests(unittest.TestCase):
+    SOURCE = "class First {\n    int count;\n    void run()\n    {\n        this.count = 1;\n    }\n}\n"
+
+    def _controller(self):
+        import threading
+
+        self.view = _EditorView()
+        self.view.render_source = lambda tab: (tab.source, [])
+        self.statuses = []
+        self.events = []
+        self.done = threading.Event()
+        self.relabelled = []
+        self.store = _NamingStore()
+
+        def emit(event):
+            self.events.append(event)
+            self.done.set()
+
+        controller = EditorController(
+            root=None,
+            view=self.view,
+            get_store=lambda: self.store,
+            emit_event=emit,
+            set_status=self.statuses.append,
+            select_class=lambda _name: None,
+            start_reference_search=lambda *_args: None,
+            apply_theme_to_window=lambda _win: None,
+            names_changed=lambda: self.relabelled.append(True),
+        )
+        controller.set_tab_bar(_TabBar())
+        source = self.SOURCE
+        tab = EditorTab(
+            "Lexample/First;", "First", dex_name="classes.dex", source=source, loading=False,
+        )
+        count = source.index("count")
+        run = source.index("run")
+        tab.member_references = [
+            (6, 11, "class", "Lexample/First;", "", "", True),
+            (count, count + 5, "field", "Lexample/First;", "count", "I", True),
+            (run, run + 3, "method", "Lexample/First;", "run", "()V", True),
+        ]
+        tab.comments = {5: "by hand"}
+        other = EditorTab("manifest:AndroidManifest.xml", "AndroidManifest.xml", kind="text",
+                          source="<manifest/>", loading=False)
+        controller.tabs = [tab, other]
+        controller.active_tab_idx = 0
+        return controller, tab, other
+
+    def test_a_rename_reaches_the_store_and_every_class_tab_is_made_again(self):
+        controller, tab, other = self._controller()
+        self.assertTrue(
+            controller.rename_in_project("field", "Lexample/First;", "count", "I", "counter")
+        )
+        self.assertEqual(
+            self.store.renames, [("field", "Lexample/First;", "count", "I", "counter")]
+        )
+        self.assertTrue(tab.loading)
+        self.assertEqual((tab.source, tab.comments, tab.title), ("", {}, "Renamed"))
+        self.assertEqual(other.source, "<manifest/>")          # not a class: left alone
+        self.assertEqual(self.relabelled, [True])
+        self.assertIn("renamed", self.statuses[-1])
+        self.assertIn("1 tab(s) dropped", self.statuses[-1])
+        self.assertTrue(self.done.wait(5))
+        self.assertEqual(self.events[0][:2], ("source_done", "Lexample/First;"))
+        # the status line keeps what was done when the new source arrives
+        controller.finish_open_tab("Lexample/First;", "classes.dex", "class Renamed {}", [])
+        self.assertIn("renamed", self.statuses[-1])
+        self.assertFalse(tab.loading)
+
+    def test_a_name_that_is_refused_changes_nothing(self):
+        controller, tab, _other = self._controller()
+        self.assertFalse(
+            controller.rename_in_project("field", "Lexample/First;", "count", "I", "bad name")
+        )
+        self.assertEqual(tab.source, self.SOURCE)
+        self.assertIn("Rename failed: not a Java identifier", self.statuses[-1])
+        self.assertEqual(self.relabelled, [])
+
+    def test_the_declaration_on_a_line_and_its_comment_key(self):
+        controller, tab, _other = self._controller()
+        tab.comments = {}
+        keys = [
+            controller._comment_key(reference) if reference else None
+            for reference in (controller._declaration_on_line(tab, line) for line in range(1, 7))
+        ]
+        self.assertEqual(keys, [
+            "Lexample/First;", "Lexample/First;->count:I", "Lexample/First;->run()V",
+            None, None, None,
+        ])

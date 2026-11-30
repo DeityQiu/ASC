@@ -234,7 +234,7 @@ class Writer:
         ):
             inline.kept.add(info.descriptor)
             return False
-        names, lines = {}, []
+        names, lines, declared = {}, [], []
         for index, field, field_type in info.captures:
             name = java_name(field)
             number = 1
@@ -248,17 +248,26 @@ class Writer:
             try:
                 args[index].visit(self)
                 value = ''.join(str(part) for part in self.buffer)
+                value_tokens = self.buffer2
             finally:
                 self.buffer, self.buffer2 = saved
-            lines.append(
-                '%sfinal %s %s = %s;\n'
-                % (slot[4], self._shown_type(field_type), name, value)
+            head = '%sfinal %s %s = ' % (
+                slot[4], self._shown_type(field_type), name
             )
+            lines.append('%s%s;\n' % (head, value))
+            # (the value as the tokens it is: what it names is still to
+            # be told from them)
+            declared.append(('DECLARATION_TEXT', head))
+            declared.extend(value_tokens)
+            declared.append(('DECLARATION_TEXT', ';\n'))
         if lines:
             # (after the captures of anything created in the arguments)
             text = slot[0][slot[2]] + ''.join(lines)
             slot[0][slot[2]] = text
-            slot[1][slot[3]] = ('DECLARATION', text)
+            before = slot[1][slot[3]][1]
+            if not isinstance(before, list):
+                before = [('DECLARATION_TEXT', before)] if before else []
+            slot[1][slot[3]] = ('DECLARATION', before + declared)
         inline.used.add(info.descriptor)
         binary = info.descriptor[info.descriptor.rfind('/') + 1 : -1]
         if info.lambda_form is not None:

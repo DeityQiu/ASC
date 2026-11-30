@@ -121,17 +121,55 @@ class AscHandler:
 
     def member_owner(self, dex_buf : bytes, dalvik_class : str):
         """The class this one is written inside of, or None."""
-        start = dalvik_class.rfind("/") + 1
-        cut = dalvik_class.rfind("$")
-        if cut > start:
-            self._classes_with_prefix(dex_buf, "")
-        names = self._names_of[2]
-        while cut > start:
-            parent = dalvik_class[:cut] + ";"
-            if dalvik_class[cut + 1 : -1] and parent in names:
-                return parent
-            cut = dalvik_class.rfind("$", start, cut)
-        return None
+        from dadguard.decompiler import util
+
+        self._classes_with_prefix(dex_buf, "")
+        defined = self._names_of[2]
+        names = getattr(self, "names", None)
+        if not (names and names.classes):
+            if "$" not in dalvik_class:
+                return None
+            names = None
+        # (by the names the classes go by, as when they are written)
+        util.set_class_lookup(defined.__contains__)
+        if names:
+            util.set_class_names(names.cls, names.original_class)
+        try:
+            found = util.nested_parent(dalvik_class)
+        finally:
+            util.set_class_lookup(None)
+            util.set_class_names(None)
+        return found[0] if found else None
+
+    def class_outline(self, dex_buf : bytes, dalvik_class : str):
+        """
+        What a class declares, without decompiling it:
+        (superclass and interfaces, {(method name, descriptor): access
+        flags}, {(field name, type)}); None if the DEX has no such class.
+        """
+        _lazy_import()
+        from droidasc.asc_client.apk.dex_reader import _dex_defines_class
+        from droidasc.asc_core.utils import decompiler
+
+        try:
+            if not _dex_defines_class(dex_buf, dalvik_class.encode("utf-8")):
+                return None
+        except Exception:
+            return None
+        rebuilt = _DexManager(memoryview(dex_buf), debug=False).extract_and_rebuild(dalvik_class)
+        loaded = decompiler.DEX(bytes(rebuilt)).get_class(dalvik_class)
+        if loaded is None:
+            return None
+        supers = [loaded.get_superclassname()] + list(loaded.get_interfaces() or ())
+        methods = {
+            (method.get_name(), method.get_descriptor().replace(" ", "")): method.get_access_flags()
+            for method in loaded.get_methods()
+        }
+        fields = {
+            (field.get_name(), field.get_descriptor().replace(" ", ""))
+            for field in loaded.get_fields()
+        }
+        return [name for name in supers if name], methods, fields
 
     def _class_tree(self, dex_buf : bytes, dalvik_class : str):
         """
@@ -167,9 +205,17 @@ class AscHandler:
             return rebuilt
 
         def members_of(descriptor):
-            prefix = descriptor[:-1] + "$"
+            candidates = self._classes_with_prefix(dex_buf, descriptor[:-1] + "$")
+            if names and names.classes:
+                # (by what the classes go by: the members of `Outer` are
+                # the classes called `Outer$...`, whatever the DEX calls
+                # either)
+                called = names.classes_called(util.shown_descriptor(descriptor)[:-1] + "$")
+                candidates = candidates + [
+                    name for name in called if name not in candidates and exists(name)
+                ]
             found = []
-            for name in self._classes_with_prefix(dex_buf, prefix):
+            for name in candidates:
                 parent = util.nested_parent(name)
                 if parent is not None and parent[0] == descriptor:
                     found.append(name)
@@ -194,6 +240,7 @@ class AscHandler:
             rebuilt = _DexManager(view, debug=False).extract_and_rebuild(descriptor)
             return decompiler.DEX(bytes(rebuilt)).get_class(descriptor)
 
+        names = getattr(self, "names", None)
         inline.named_in_signatures = named_in_signatures
         util.set_class_lookup(exists)
         # (how resource ids are called, if whoever opened the APK said so)
@@ -205,7 +252,6 @@ class AscHandler:
             caches.clear()
         enums.set_class_loader(load_class, caches.setdefault(fingerprint, {}))
         # other names for classes and members, and comments (names.py)
-        names = getattr(self, "names", None)
         if names:
             def supers(descriptor):
                 loaded = load_class(descriptor)
@@ -215,7 +261,7 @@ class AscHandler:
                 return [name for name in found if name]
 
             names.supers = supers
-            util.set_class_names(names.cls)
+            util.set_class_names(names.cls, names.original_class)
             util.set_method_names(names.method)
             util.set_field_names(names.field)
         try:

@@ -44,11 +44,20 @@ def _snapshot_sys_modules():
     return dict(sys.modules)
 
 
+_OWN_PACKAGES = ("dadguard", "droidasc")
+
+
 def _restore_sys_modules(snapshot):
     # Dadguard/Androguard load optional modules dynamically. Restore both added
     # and replaced entries so a decompile cannot poison later process spawning.
+    #
+    # The decompiler's own modules stay: they are real modules, and one that
+    # is dropped here is imported a second time by the next decompile, as a
+    # second module. What the handler tells `dadguard.decompiler.util` (which
+    # classes exist, what they are called, resource names) then goes to the
+    # new one while the decompiler, loaded once, still reads the old one.
     for name in tuple(sys.modules.keys()):
-        if name not in snapshot:
+        if name not in snapshot and name.split(".", 1)[0] not in _OWN_PACKAGES:
             sys.modules.pop(name, None)
     sys.modules.update(snapshot)
 

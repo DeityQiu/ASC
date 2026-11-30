@@ -41,7 +41,7 @@ class RenameTests(unittest.TestCase):
         names.rename(nm.parse_target('corpus.Control'), 'app.flow.Controller')
         names.rename(nm.parse_target('Lcorpus/Control;->count:I'), 'counter')
         names.rename(nm.parse_target('Lcorpus/Control;->fetch(I)Ljava/lang/String;'), 'download')
-        names.rename(nm.parse_target('Lcorpus/Control$Level;'), 'corpus.Control$Priority')
+        names.rename(nm.parse_target('Lcorpus/Control$Level;'), 'Priority')
         names.rename(nm.parse_target('Lcorpus/Control$Level;->weight:I'), 'cost')
         names.rename(nm.parse_target('Lcorpus/Control$Level;->LOW:Lcorpus/Control$Level;'), 'MINOR')
         return names
@@ -55,6 +55,47 @@ class RenameTests(unittest.TestCase):
         self.assertIn('app.flow.Controller.Priority.valueOf(', source)
         self.assertNotIn('corpus.Control', source)
         self.assertNotIn('Level', source)
+
+    def test_the_members_of_a_renamed_class_stay_its_members(self):
+        names = nm.Names()
+        names.rename(nm.parse_target('corpus.Control'), 'app.flow.Controller')
+        source = _source(names)
+        self.assertIn('    public enum Level {', source)
+        self.assertIn('app.flow.Controller.Level.valueOf(', source)
+        self.assertNotIn('corpus.Control', source)
+
+    def test_a_simple_name_keeps_the_class_where_it_is(self):
+        names = nm.Names()
+        names.rename_class('Lcom/a/b;', 'Parser')
+        self.assertEqual(names.cls('Lcom/a/b;'), 'Lcom/a/Parser;')
+        names.rename_class('Lcom/a/b$c;', 'State')
+        self.assertEqual(names.cls('Lcom/a/b$c;'), 'Lcom/a/Parser$State;')
+        # the outer class again: what is called a member of it follows
+        names.rename_class('Lcom/a/b;', 'org.x.Reader')
+        self.assertEqual(names.cls('Lcom/a/b$c;'), 'Lorg/x/Reader$State;')
+        self.assertEqual(names.shown('Lcom/a/b$d;'), 'Lorg/x/Reader$d;')
+        names.rename_class('Lcom/a/b;', '')
+        self.assertIsNone(names.cls('Lcom/a/b;'))
+        self.assertEqual(names.cls('Lcom/a/b$c;'), 'Lcom/a/b$State;')
+        with self.assertRaises(ValueError):
+            names.rename_class('Lcom/a/z;', 'com.a.b$State')   # taken
+        with self.assertRaises(ValueError):
+            names.rename_class('Lcom/a/z;', 'not a name')
+
+    def test_a_class_named_as_a_member_is_written_as_one(self):
+        # what a mapping file does: `corpus.Basics` is called a member of
+        # Control, so that is where it is written, whatever the DEX says
+        names = nm.Names()
+        names.rename_class('Lcorpus/Basics;', 'corpus.Control$Helper')
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+        handler = AscHandler()
+        handler.names = names
+        self.assertEqual(handler.member_owner(dex, 'Lcorpus/Basics;'), 'Lcorpus/Control;')
+        self.assertEqual(handler.member_owner(dex, 'Lcorpus/Control$Level;'), 'Lcorpus/Control;')
+        self.assertIsNone(handler.member_owner(dex, 'Lcorpus/Control;'))
+        source = handler.getclass(dex, 'Lcorpus/Control;')
+        self.assertRegex(source, r'\n    public static class Helper')
+        self.assertIn('// member class of corpus.Control\n', handler.getclass(dex, 'Lcorpus/Basics;'))
 
     def test_members_everywhere_they_are_written(self):
         source = _source(self.names())
@@ -250,3 +291,58 @@ class CommandTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MappedNestingTests(unittest.TestCase):
+    """In corpus_obfuscated.dex the classes D8 made for lambdas and records
+    are called `corpus.a`, `corpus.k`: that they belong inside another
+    class is only in the names of the mapping file."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.names = nm.parse_mapping(str(CORPUS / 'corpus_obfuscated_mapping.txt'))
+        cls.dex = (CORPUS / 'corpus_obfuscated.dex').read_bytes()
+        cls.handler = AscHandler()
+        cls.handler.names = cls.names
+
+    def test_member_classes_are_found_by_their_names(self):
+        control = self.names.original_class('Lcorpus/Control;')
+        level = self.names.original_class('Lcorpus/Control$Level;')
+        self.assertEqual(self.handler.member_owner(self.dex, level), control)
+        self.assertIsNone(self.handler.member_owner(self.dex, control))
+        for inner, outer in (
+            ('Lcorpus/Flow$Rec$$ExternalSyntheticRecord0;', 'Lcorpus/Flow$Rec;'),
+            ('Lcorpus/Basics$$ExternalSyntheticLambda0;', 'Lcorpus/Basics;'),
+        ):
+            inner = self.names.original_class(inner)
+            self.assertNotIn('$', inner)
+            self.assertEqual(
+                self.handler.member_owner(self.dex, inner), self.names.original_class(outer)
+            )
+
+    def test_they_are_written_inside_and_anonymous_ones_where_created(self):
+        control = self.names.original_class('Lcorpus/Control;')
+        source = self.handler.getclass(self.dex, control)
+        plain = _source(None)
+        self.assertIn('    public enum Level {', source)
+        self.assertIn('corpus.Control.Level.', source)
+        self.assertNotIn('Control$', source.replace('Control$$', ''))
+        # (as many anonymous classes written in place as without obfuscation)
+        self.assertGreater(plain.count(') { // '), 0)
+        self.assertEqual(source.count(') { // '), plain.count(') { // '))
+
+    def test_what_a_lambda_captured_goes_by_its_name(self):
+        basics = self.names.original_class('Lcorpus/Basics;')
+        source = self.handler.getclass(self.dex, basics)
+        # a lambda held in a captured variable calls a method of the
+        # class: by the name the mapping gives, as its declaration is
+        for line in source.splitlines():
+            if 'final java.util.function.' in line and '->' in line:
+                self.assertRegex(line, r'corpus\.Basics\.\$r8\$lambda\$')
+
+    def test_a_record_is_one_again(self):
+        flow = self.names.original_class('Lcorpus/Flow;')
+        source = self.handler.getclass(self.dex, flow)
+        self.assertIn('record Rec(int a, String b) {', source)
+        self.assertNotIn('SyntheticRecord', source)
+        self.assertNotIn('$record$', source)

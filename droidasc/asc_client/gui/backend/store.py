@@ -20,6 +20,13 @@ from .search import (
 )
 
 
+_OBJECT_METHODS = {
+    ("toString", "()Ljava/lang/String;"), ("hashCode", "()I"),
+    ("equals", "(Ljava/lang/Object;)Z"), ("finalize", "()V"),
+    ("clone", "()Ljava/lang/Object;"), ("getClass", "()Ljava/lang/Class;"),
+}
+
+
 class GuiDexStore:
     def __init__(
         self,
@@ -55,13 +62,174 @@ class GuiDexStore:
     def _known_names(self):
         """Names and comments kept for this input (names.py), or None."""
         if not hasattr(self, "_loaded_names"):
-            from droidasc.asc_client import inputs, names
+            from droidasc.asc_client import names
 
+            self._names_error = None
             try:
-                self._loaded_names = names.load_for(inputs.original_of(self.apk_path))
-            except Exception:
+                self._loaded_names = names.load_for(self._project_input())
+            except Exception as error:
+                # (a project file that cannot be read is not written over)
                 self._loaded_names = None
+                self._names_error = "%s: %s" % (type(error).__name__, error)
         return self._loaded_names
+
+    # -- names and comments the reader gives (kept next to the input) -------
+
+    def _project_input(self):
+        from droidasc.asc_client import inputs
+
+        return inputs.original_of(self.apk_path)
+
+    def project_path(self):
+        from droidasc.asc_client import names
+
+        return names.project_path(self._project_input())
+
+    def _editable_names(self):
+        from droidasc.asc_client import names
+
+        known = self._known_names()
+        if getattr(self, "_names_error", None):
+            raise ValueError(
+                "the project file %s cannot be read (%s); nothing is changed"
+                % (self.project_path(), self._names_error)
+            )
+        if known is None:
+            known = self._loaded_names = names.Names()
+        return known
+
+    def _names_changed(self):
+        """Write the project file; every source is to be made again."""
+        self._loaded_names.save(self.project_path())
+        with self._source_lock:
+            # (a source being made right now has the old names: not kept)
+            self._names_generation = getattr(self, "_names_generation", 0) + 1
+            self.source_cache.clear()
+
+    def shown_class(self, dalvik_class : str) -> str:
+        """The descriptor a class goes by."""
+        known = self._known_names()
+        return known.shown(dalvik_class) if known else dalvik_class
+
+    def class_label(self, dalvik_class : str) -> str:
+        return dalvik_to_dot(self.shown_class(dalvik_class)).rsplit(".", 1)[-1]
+
+    def shown_member(self, kind : str, owner : str, name : str, descriptor : str) -> str:
+        known = self._known_names()
+        if not known:
+            return name
+        if kind == "method":
+            return known.method(owner, name, descriptor) or name
+        return known.field(owner, name, descriptor) or name
+
+    def _outline(self, dalvik_class : str):
+        dex_name = self.class_to_dex.get(dalvik_class)
+        if dex_name is None:
+            return None
+        cache = self.__dict__.setdefault("_outlines", {})
+        if dalvik_class not in cache:
+            from droidasc.asc_client.asc_handler import AscHandler
+
+            with _GUI_MP_LOCK:
+                snapshot = _snapshot_sys_modules()
+                try:
+                    cache[dalvik_class] = AscHandler(False).class_outline(
+                        self.dex_buffers[dex_name], dalvik_class
+                    )
+                finally:
+                    _restore_sys_modules(snapshot)
+        return cache[dalvik_class]
+
+    _NOT_INHERITED = 0x2 | 0x8 | 0x10000  # private, static, constructor
+
+    def declaring_classes(self, kind : str, owner : str, name : str, descriptor : str):
+        """
+        The classes of this APK a member used through owner is declared in.
+        A field: the nearest one. A method: the topmost ones, since every
+        override of a method has to be called what the method is (names
+        are looked up from a class upwards, so naming the top names all).
+        The second value says whether a class above them is not in the APK:
+        what is declared there cannot be seen.
+        """
+        descriptor = (descriptor or "").replace(" ", "")
+        key = (name, descriptor)
+        outside = [False]
+        seen = {}
+
+        def tops(current, depth=0):
+            if current in seen:
+                return seen[current]
+            seen[current] = []
+            outline = self._outline(current)
+            if outline is None:
+                if current != "Ljava/lang/Object;":
+                    outside[0] = True
+                return []
+            supers, methods, fields = outline
+            if kind == "field":
+                if key in fields:
+                    found = [current]
+                else:
+                    found = []
+                    for above in supers:
+                        found = found or (tops(above, depth + 1) if depth < 64 else [])
+            else:
+                flags = methods.get(key)
+                if flags is not None and flags & self._NOT_INHERITED:
+                    found = [current]
+                else:
+                    found = []
+                    for above in supers:
+                        for one in tops(above, depth + 1) if depth < 64 else []:
+                            if one not in found:
+                                found.append(one)
+                    if not found and flags is not None:
+                        found = [current]
+            seen[current] = found
+            return found
+
+        return tops(owner), outside[0]
+
+    def rename(self, kind : str, owner : str, name : str, descriptor : str, new_name : str):
+        """
+        Call a class ('class', descriptor), a field or a method something
+        else, everywhere, and keep that in the project file; an empty name
+        takes it back. Returns what to tell the reader. ValueError says
+        why not.
+        """
+        known = self._editable_names()
+        if kind == "class":
+            if owner not in self.class_to_dex:
+                raise ValueError("%s is not a class of this APK" % dalvik_to_dot(owner))
+            known.rename_class(owner, new_name)
+            self._names_changed()
+            return "%s is now %s" % (dalvik_to_dot(owner), dalvik_to_dot(known.shown(owner)))
+        if name in ("<init>", "<clinit>"):
+            raise ValueError("a constructor is called what its class is: rename the class")
+        descriptor = (descriptor or "").replace(" ", "")
+        if kind == "method" and (name, descriptor) in _OBJECT_METHODS:
+            raise ValueError("%s is a method of java.lang.Object" % name)
+        declared, outside = self.declaring_classes(kind, owner, name, descriptor)
+        if not declared:
+            raise ValueError(
+                "%s->%s is not declared in this APK" % (dalvik_to_dot(owner), name)
+            )
+        for declaring in declared:
+            known.rename((kind, declaring, name, descriptor), new_name)
+        self._names_changed()
+        where = ", ".join(dalvik_to_dot(declaring) for declaring in declared)
+        said = "%s %s of %s is now %s" % (kind, name, where, new_name or name)
+        if kind == "method" and outside and new_name:
+            said += " (if it overrides a method from outside the APK, it no longer does by name)"
+        return said
+
+    def comment_of(self, key : str) -> str:
+        known = self._known_names()
+        return known.comments.get(key, "") if known else ""
+
+    def set_comment(self, key : str, text : str):
+        self._editable_names().comment(key, text)
+        self._names_changed()
 
     def _open_apk(self):
         import mmap
@@ -186,10 +354,14 @@ class GuiDexStore:
         if not keyword:
             return []
 
+        known = self._known_names()
+        renamed = known.classes if known else {}
         ret = []
         for class_name in self.class_names:
             if keyword not in dalvik_to_dot(class_name).lower():
-                continue
+                # (or what the reader calls it)
+                if not renamed or keyword not in dalvik_to_dot(known.shown(class_name)).lower():
+                    continue
             ret.append(class_name)
             if len(ret) >= limit:
                 break
@@ -217,6 +389,7 @@ class GuiDexStore:
             raise ValueError(f"class not indexed: {dalvik_class}")
 
         dex_buf = self.dex_buffers[dex_name]
+        generation = getattr(self, "_names_generation", 0)
         _debug_log(
             self.debug,
             "runtime",
@@ -241,7 +414,8 @@ class GuiDexStore:
                 _restore_sys_modules(snapshot)
         ret = (dex_name, source, references)
         with self._source_lock:
-            self.source_cache[dalvik_class] = ret
+            if generation == getattr(self, "_names_generation", 0):
+                self.source_cache[dalvik_class] = ret
         _debug_log(
             self.debug,
             "runtime",

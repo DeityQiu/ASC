@@ -194,6 +194,7 @@ class AscGuiApp:
             apply_theme_to_window=self.apply_theme_to_window,
             debug=self.debug,
             debug_log=lambda scope, msg: _debug_log(self.debug, scope, msg),
+            names_changed=self.class_browser.relabel,
         )
         self.editor_tab_bar = EditorTabBar(
             source_frame,

@@ -1026,21 +1026,41 @@ class DvClass:
     def _record_generated(self, method) -> bool:
         """What a record declaration provides by itself."""
         encoded = method.method
-        name = encoded.get_name()
+        # (by the name it goes by: a mapping file gives `$record$...` back)
+        name = util.method_alias(
+            self.thisclass, encoded.get_name(), encoded.get_descriptor()
+        )
         if encoded.get_method_idx() == self._record()[1]:
             return True
         if name.startswith('$record$'):
             return True
         if name in ('equals', 'hashCode', 'toString'):
+            tokens = method.get_source_ext()
             parts = []
-            _flatten_tokens(method.get_source_ext(), parts)
+            _flatten_tokens(tokens, parts)
             text = ''.join(parts)
             # generated: the ObjectMethods call site, or what D8 makes of it
             return (
                 'ObjectMethods.bootstrap' in text
                 or '$record$' in text
                 or 'SyntheticRecord' in text
+                or self._calls_record_helper(tokens)
             )
+        return False
+
+    def _calls_record_helper(self, tokens) -> bool:
+        """Whether a method of this class that goes by `$record$...` is
+        called in tokens."""
+        for token in tokens:
+            if len(token) >= 2 and isinstance(token[1], list):
+                if self._calls_record_helper(token[1]):
+                    return True
+            elif token[0] == 'NAME_METHOD_INVOKE' and len(token) >= 7:
+                triple = getattr(token[6], 'triple', None)
+                if triple and util.method_alias(
+                    'L%s;' % triple[0], triple[1], triple[2].replace(' ', '')
+                ).startswith('$record$'):
+                    return True
         return False
 
     def _reassigned(self) -> set:

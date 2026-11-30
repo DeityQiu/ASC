@@ -298,3 +298,109 @@ class WorkerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectNamesTests(unittest.TestCase):
+    """What the reader names in the GUI: kept next to the APK, shown
+    everywhere."""
+
+    def _store(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        apk = Path(directory.name) / "corpus.apk"
+        corpus = Path(__file__).resolve().parent / "corpus" / "corpus.dex"
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("classes.dex", corpus.read_bytes())
+        store = GuiDexStore(str(apk), max_workers=1)
+        store.load()
+        return store
+
+    def test_a_method_is_named_where_it_is_first_declared(self):
+        store = self._store()
+        body = next(
+            name for name in store.class_names
+            if name.startswith("Lcorpus/Flow$Op$") and name[16:-1].isdigit()
+        )
+        declared, _outside = store.declaring_classes("method", body, "ap", "(II)I")
+        self.assertEqual(declared, ["Lcorpus/Flow$Op;"])
+        declared, _outside = store.declaring_classes(
+            "field", "Lcorpus/Control;", "count", "I"
+        )
+        self.assertEqual(declared, ["Lcorpus/Control;"])
+        self.assertEqual(
+            store.declaring_classes("method", "Lcorpus/Control;", "nothing", "()V")[0], []
+        )
+
+    def test_renames_are_kept_and_every_source_is_made_again(self):
+        store = self._store()
+        before = store.get_source("Lcorpus/Flow;")[1]
+        self.assertIn(" ap(", before)
+        body = next(
+            name for name in store.class_names
+            if name.startswith("Lcorpus/Flow$Op$") and name[16:-1].isdigit()
+        )
+        # through an override: the method of Op is what gets the name
+        said = store.rename("method", body, "ap", "(II)I", "apply")
+        self.assertIn("corpus.Flow$Op", said)
+        after = store.get_source("Lcorpus/Flow;")[1]
+        self.assertNotIn(" ap(", after)
+        self.assertIn("abstract int apply(int p1, int p2);", after)
+        self.assertEqual(store.shown_member("method", body, "ap", "(II)I"), "apply")
+
+        store.rename("class", "Lcorpus/Flow$Op;", "", "", "Operation")
+        self.assertEqual(store.class_label("Lcorpus/Flow$Op;"), "Flow$Operation")
+        self.assertIn("corpus.Flow.Operation.ADD.apply(", store.get_source("Lcorpus/Flow;")[1])
+        self.assertIn("Lcorpus/Flow$Op;", store.iter_filtered_classes("operation", 5))
+        self.assertIn("Lcorpus/Flow$Op;", store.iter_filtered_classes("Flow$Op", 5))
+
+        store.set_comment("Lcorpus/Flow$Op;->ap(II)I", "what the operator does")
+        self.assertIn("// what the operator does\n", store.get_source("Lcorpus/Flow;")[1])
+        self.assertEqual(store.comment_of("Lcorpus/Flow$Op;->ap(II)I"), "what the operator does")
+
+        # another session finds all of it again
+        again = GuiDexStore(store.apk_path, max_workers=1)
+        again.load()
+        self.assertEqual(again.get_source("Lcorpus/Flow;")[1], store.get_source("Lcorpus/Flow;")[1])
+
+        # an empty name takes a name back
+        store.rename("method", "Lcorpus/Flow$Op;", "ap", "(II)I", "")
+        self.assertIn(" ap(", store.get_source("Lcorpus/Flow;")[1])
+
+    def test_what_cannot_be_renamed_says_why(self):
+        store = self._store()
+        for arguments, reason in (
+            (("method", "Lcorpus/Control;", "<init>", "()V", "x"), "constructor"),
+            (("method", "Lcorpus/Control;", "toString", "()Ljava/lang/String;", "x"), "Object"),
+            (("method", "Lcorpus/Control;", "nothing", "()V", "x"), "not declared"),
+            (("class", "Ljava/lang/String;", "", "", "Text"), "not a class of this APK"),
+            (("field", "Lcorpus/Control;", "count", "I", "not valid"), "identifier"),
+        ):
+            with self.assertRaisesRegex(ValueError, reason):
+                store.rename(*arguments)
+        self.assertFalse(Path(store.project_path()).exists())
+
+    def test_a_project_file_that_cannot_be_read_is_left_alone(self):
+        store = self._store()
+        Path(store.project_path()).write_text("{ not json", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "cannot be read"):
+            store.rename("field", "Lcorpus/Control;", "count", "I", "counter")
+        self.assertEqual(Path(store.project_path()).read_text(encoding="utf-8"), "{ not json")
+
+
+class SecondClassTests(unittest.TestCase):
+    def test_every_class_opened_is_decompiled_alike(self):
+        # (the modules of the decompiler were dropped from sys.modules after
+        # each class and loaded again as others: from the second class on,
+        # member classes were no longer written inside their outer class)
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        apk = Path(directory.name) / "corpus.apk"
+        dex = (Path(__file__).resolve().parent / "corpus" / "corpus.dex").read_bytes()
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("classes.dex", dex)
+        store = GuiDexStore(str(apk), max_workers=1)
+        store.load()
+        for name in ("Lcorpus/Control;", "Lcorpus/Flow;", "Lcorpus/Basics;"):
+            self.assertEqual(store.get_source(name)[1], AscHandler().getclass(dex, name))

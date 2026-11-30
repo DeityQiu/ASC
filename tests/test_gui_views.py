@@ -229,6 +229,33 @@ class ClassTreeTests(TkTestCase):
             ("cls:Lcom/example/Second;",),
         )
 
+    def test_classes_are_listed_by_what_the_reader_calls_them(self):
+        class Store(_ClassStore):
+            called = {}
+
+            def shown_class(self, name):
+                return self.called.get(name, name)
+
+            def class_label(self, name):
+                return self.shown_class(name)[1:-1].split("/")[-1]
+
+        store = Store()
+        browser = ClassTree(self.root, open_class=lambda _name: None, open_manifest=lambda: None)
+        browser.pack(fill=tk.BOTH, expand=True)
+        browser.set_store(store)
+        self.assertEqual(browser.tree.item("cls:LRoot;", "text"), "Root")
+
+        store.called = {"LRoot;": "LStart;", "Lcom/example/Second;": "Lcom/example/Parser;"}
+        browser.relabel()          # in place: what is open stays open
+        self.assertEqual(browser.tree.item("cls:LRoot;", "text"), "Start")
+
+        browser.filter_var.set("second")
+        browser.refresh()
+        self.assertEqual(
+            browser.tree.item("cls:Lcom/example/Second;", "text"),
+            "com.example.Parser  (com.example.Second)",
+        )
+
 
 class DialogTests(TkTestCase):
     def test_search_dialog_streams_filters_and_opens_selected_result(self):
@@ -310,6 +337,24 @@ class DialogTests(TkTestCase):
 
         self.assertEqual(renamed, ["bad-name", "newName"])
         self.assertFalse(dialog.win.winfo_exists())
+
+    def test_dialogs_say_what_a_project_wide_change_is_about(self):
+        manager = ThemeManager(self.root)
+        rename = RenameDialog(
+            self.root, "count", lambda _value: True, manager.apply_toplevel,
+            title="Rename field a.B->count everywhere",
+        )
+        self.assertEqual(rename.win.title(), "Rename field a.B->count everywhere")
+        rename.win.destroy()
+        saved = []
+        comment = LineCommentDialog(
+            self.root, 3, "int count;", "old", saved.append, manager.apply_toplevel,
+            title="Comment on La/B;->count:I",
+        )
+        self.assertEqual(comment.win.title(), "Comment on La/B;->count:I")
+        self.assertEqual(comment.comment_var.get(), "old")
+        comment._save()
+        self.assertEqual(saved, ["old"])
 
     def test_line_comment_dialog_strips_saved_text_and_delete_returns_empty(self):
         manager = ThemeManager(self.root)

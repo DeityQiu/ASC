@@ -26,7 +26,8 @@ _SOURCE_NAV_KEYS = {
 
 
 def _class_label(dalvik_class : str):
-    return dalvik_class.split("/")[-1].rstrip(";")
+    # (a class of the unnamed package has no slash: `LRoot;` is `Root`)
+    return dalvik_to_dot(dalvik_class).rsplit(".", 1)[-1]
 
 
 class EditorController:
@@ -42,6 +43,7 @@ class EditorController:
         apply_theme_to_window,
         debug : bool = False,
         debug_log = None,
+        names_changed = None,
     ):
         self.root = root
         self.view = view
@@ -53,6 +55,9 @@ class EditorController:
         self.apply_theme_to_window = apply_theme_to_window
         self.debug = debug
         self.debug_log = debug_log or (lambda _scope, _message: None)
+        # (told when the reader names a class: other views show names too)
+        self.names_changed = names_changed or (lambda: None)
+        self._reloading = set()
         self.tabs = []
         self.active_tab_idx = -1
         # Declaration jumps store four fields; search-result jumps store the
@@ -84,6 +89,10 @@ class EditorController:
 
     def _store(self):
         return self.get_store()
+
+    def _tab_title(self, dalvik_class : str):
+        label = getattr(self._store(), "class_label", None)
+        return label(dalvik_class) if label is not None else _class_label(dalvik_class)
 
     def _available_classes(self):
         store = self._store()
@@ -215,7 +224,11 @@ class EditorController:
         if idx == self.active_tab_idx:
             self.view.show_tab(tab, self._available_classes())
         self._redraw_tabs(idx if idx == self.active_tab_idx else self.active_tab_idx)
-        self.set_status(f"Opened {dalvik_to_dot(dalvik_class)} from {dex_name}")
+        if dalvik_class in self._reloading:
+            # (made again after a rename: the status line says what was done)
+            self._reloading.discard(dalvik_class)
+        else:
+            self.set_status(f"Opened {dalvik_to_dot(dalvik_class)} from {dex_name}")
         if idx == self.active_tab_idx:
             self.complete_pending_navigation(dalvik_class)
 
@@ -242,7 +255,7 @@ class EditorController:
         created = idx is None
         if idx is None:
             self.view.remember(self.active_tab())
-            self.tabs.append(EditorTab(dalvik_class=dalvik_class, title=_class_label(dalvik_class)))
+            self.tabs.append(EditorTab(dalvik_class=dalvik_class, title=self._tab_title(dalvik_class)))
             idx = len(self.tabs) - 1
         self.activate_tab(idx)
         tab = self.tabs[idx]
@@ -258,6 +271,9 @@ class EditorController:
         self.set_status(f"Decompiling {dalvik_to_dot(dalvik_class)}...")
         self.debug_log("app", f"open class request class={dalvik_class}")
 
+        self._load_source(store, dalvik_class)
+
+    def _load_source(self, store, dalvik_class : str):
         def worker():
             try:
                 self.debug_log("app", f"open class worker start class={dalvik_class}")
@@ -446,6 +462,10 @@ class EditorController:
         source_line = self._original_line_text(tab, line_no)
         if source_line == "":
             return "break"
+        # (on the line of a declaration: a comment on what is declared,
+        # kept in the project file; elsewhere one on this line of this tab)
+        if self._project_comment_dialog(tab, line_no, source_line):
+            return "break"
 
         LineCommentDialog(
             self.root,
@@ -480,6 +500,15 @@ class EditorController:
             offset = index_to_offset(source, self.view.text.index("insert"))
         except tk.TclError:
             return "break"
+        # A class, field or method of this APK: its name everywhere, kept
+        # in the project file. Anything else (a local variable): the text
+        # of this method, for as long as the tab is open.
+        try:
+            reference = self.view.member_at_index(tab, self.view.text.index("insert"))
+        except tk.TclError:
+            reference = None
+        if self._project_rename_dialog(reference):
+            return "break"
         token = token_at_offset(source, offset)
         if token is None:
             self.set_status("No identifier at cursor")
@@ -504,6 +533,135 @@ class EditorController:
             self.apply_theme_to_window,
         )
         return "break"
+
+    # -- names and comments kept in the project file -------------------------
+
+    def _project_rename_dialog(self, reference) -> bool:
+        """Ask for the name of what reference names; False if it is nothing
+        the project file can name."""
+        store = self._store()
+        if reference is None or reference[2] not in ("class", "method", "field"):
+            return False
+        if not hasattr(store, "rename") or reference[3] not in store.class_to_dex:
+            return False
+        _start, _end, kind, class_name, member_name, descriptor, _declaration = reference
+        if kind == "class":
+            current = store.class_label(class_name).rsplit("$", 1)[-1]
+            title = "Rename class %s everywhere" % dalvik_to_dot(class_name)
+        else:
+            if member_name in ("<init>", "<clinit>"):
+                # a constructor is called what its class is
+                kind, member_name, descriptor = "class", "", ""
+                current = store.class_label(class_name).rsplit("$", 1)[-1]
+                title = "Rename class %s everywhere" % dalvik_to_dot(class_name)
+            else:
+                current = store.shown_member(kind, class_name, member_name, descriptor)
+                title = "Rename %s %s->%s everywhere" % (
+                    kind, dalvik_to_dot(class_name), member_name
+                )
+
+        def rename(new_name):
+            return self.rename_in_project(kind, class_name, member_name, descriptor, new_name)
+
+        RenameDialog(self.root, current, rename, self.apply_theme_to_window, title=title)
+        return True
+
+    def rename_in_project(self, kind, class_name, member_name, descriptor, new_name) -> bool:
+        """An empty name takes a name back. False (and the reason in the
+        status line) if it cannot be done."""
+        store = self._store()
+        try:
+            said = store.rename(kind, class_name, member_name, descriptor, new_name)
+        except (ValueError, OSError) as error:
+            self.set_status("Rename failed: %s" % error)
+            return False
+        self._reload_class_tabs(said)
+        return True
+
+    def _declaration_on_line(self, tab, line_no : int):
+        """The class, field or method declared on a line of the tab as it is
+        shown, or None."""
+        rendered = tab.edited_source or tab.source
+        references = tab.member_references
+        if tab.comments:
+            rendered, _spans = self.view.render_source(tab)
+            references = tab.rendered_member_references
+        start = 0
+        for _ in range(line_no - 1):
+            start = rendered.find("\n", start) + 1
+            if start == 0:
+                return None
+        end = rendered.find("\n", start)
+        end = len(rendered) if end < 0 else end
+        for item in references:
+            if start <= item[0] < end and item[6] and item[2] in ("class", "method", "field"):
+                return item
+        return None
+
+    @staticmethod
+    def _comment_key(reference):
+        _start, _end, kind, class_name, member_name, descriptor, _declaration = reference
+        descriptor = (descriptor or "").replace(" ", "")
+        if kind == "class":
+            return class_name
+        if kind == "method":
+            return "%s->%s%s" % (class_name, member_name, descriptor)
+        return "%s->%s:%s" % (class_name, member_name, descriptor)
+
+    def _project_comment_dialog(self, tab, line_no : int, source_line : str) -> bool:
+        store = self._store()
+        reference = self._declaration_on_line(tab, line_no)
+        if reference is None or not hasattr(store, "set_comment"):
+            return False
+        if reference[3] not in store.class_to_dex:
+            return False
+        key = self._comment_key(reference)
+
+        def save(comment):
+            try:
+                store.set_comment(key, comment)
+            except (ValueError, OSError) as error:
+                self.set_status("Comment failed: %s" % error)
+                return
+            self._reload_class_tabs("Comment on %s kept in %s" % (key, store.project_path()))
+
+        LineCommentDialog(
+            self.root, line_no, source_line, store.comment_of(key),
+            save_comment=save, apply_theme=self.apply_theme_to_window,
+            title="Comment on %s" % key,
+        )
+        return True
+
+    def _reload_class_tabs(self, said : str):
+        """Decompile the open classes again: any of them may show what was
+        named. What was changed in a tab by hand (local names, line
+        comments) belongs to the old text and goes."""
+        store = self._store()
+        lost = 0
+        for tab in self.tabs:
+            if tab.kind != "class":
+                continue
+            if tab.edited_source or tab.comments:
+                lost += 1
+            tab.title = self._tab_title(tab.dalvik_class)
+            tab.source = ""
+            tab.edited_source = ""
+            tab.comments = {}
+            tab.member_references = []
+            tab.rendered_member_references = []
+            tab.error = ""
+            tab.loading = True
+            self._reloading.add(tab.dalvik_class)
+            self._load_source(store, tab.dalvik_class)
+        active = self.active_tab()
+        if active is not None and active.kind == "class":
+            self.view.remember(active)
+            self.view.show_tab(active, self._available_classes())
+        self._redraw_tabs()
+        self.names_changed()
+        if lost:
+            said += " (local renames and line comments of %d tab(s) dropped)" % lost
+        self.set_status(said)
 
     def rename_identifier(self, tab, method_range, old_name : str, new_name : str):
         if old_name == new_name:
