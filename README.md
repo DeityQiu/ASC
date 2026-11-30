@@ -100,6 +100,12 @@ a hash switch whose cases lead to a second switch. Where the copies were
 optimised apart the code stays as compiled (`catch (Throwable e) { ...; throw e; }`
 and the block repeated), which means the same. `ASC_SUGAR=0` turns this off.
 
+A `switch` over an enum is compiled to numbers: the constant's ordinal, or its
+entry in a generated map (`Outer$1.$SwitchMap$...`, Kotlin's `WhenMappings`).
+The numbers are translated back from the initialisers of the enum and of the
+map class: `case RED:` in a switch, `n == Color.RED.ordinal()` where the
+compiler made a chain of ifs of it.
+
 `getclass` shows a class with its member classes inside it, as in source:
 `Outer$Inner` is declared `static class Inner` in the body of `Outer` and
 referred to as `Outer.Inner`. Member classes are always written `static`; the

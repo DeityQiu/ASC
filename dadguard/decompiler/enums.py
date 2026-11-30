@@ -408,3 +408,201 @@ def body_tokens(descriptor):
 
 def is_constant(value):
     return isinstance(value, Constant)
+
+
+# -- what other classes say about enums ---------------------------------------
+#
+# `switch (e)` is compiled to a switch over e.ordinal(), or over
+# Outer$1.$SwitchMap$...[e.ordinal()] (Kotlin: Outer$WhenMappings), an int
+# array filled in that class's initialiser. Which constant a case stands
+# for is written in the enum's own initialiser (`new E("NAME", ordinal)`)
+# and in the one that fills the array. Both are read from the bytecode as
+# it is: these are other classes than the one being decompiled.
+
+# descriptor -> the class as the DEX parser gives it, or None. Installed by
+# the client for the time one class is decompiled.
+load_class = None
+_tables = {}
+
+
+def set_class_loader(loader, tables=None):
+    """tables: what was learned from this DEX before, to go on from."""
+    global load_class, _tables
+    load_class = loader
+    _tables = {} if tables is None else tables
+
+
+def _initialiser(descriptor):
+    if load_class is None:
+        return None
+    try:
+        loaded = load_class(descriptor)
+    except Exception:
+        return None
+    if loaded is None:
+        return None
+    for method in loaded.get_methods():
+        if method.get_name() == '<clinit>':
+            return method
+    return None
+
+
+def _operands(ins):
+    """(registers, literals, the name the instruction refers to)"""
+    registers, literals, text = [], [], None
+    for operand in ins.get_operands():
+        kind = getattr(operand[0], 'name', None)
+        if kind == 'REGISTER':
+            registers.append(operand[1])
+        elif kind == 'LITERAL':
+            literals.append(operand[1])
+        elif len(operand) > 2 and isinstance(operand[2], str):
+            text = operand[2]
+    return registers, literals, text
+
+
+def _field(text):
+    """'Lcls;->name Ltype;' -> (class, name, type)"""
+    owner, _, rest = text.partition('->')
+    name, _, field_type = rest.partition(' ')
+    return owner, name, field_type
+
+
+def _cached(kind, descriptor, compute):
+    found = _tables.get((kind, descriptor), _tables)
+    if found is _tables:
+        try:
+            found = compute(descriptor)
+        except Exception:
+            found = None
+        _tables[kind, descriptor] = found
+    return found
+
+
+def ordinals_of(descriptor):
+    """{ordinal: constant name} of an enum class, None if not known."""
+    return _cached('ordinals', descriptor, _ordinals)
+
+
+def _ordinals(descriptor):
+    method = _initialiser(descriptor)
+    if method is None:
+        return None
+    numbers, created, table = {}, {}, {}
+    for ins in method.get_instructions():
+        opcode = ins.get_op_value()
+        registers, literals, text = _operands(ins)
+        if 0x12 <= opcode <= 0x15:  # const
+            numbers[registers[0]] = literals[0]
+            created.pop(registers[0], None)
+        elif opcode == 0x70 and text and '-><init>(Ljava/lang/String; I' in text:
+            # new E("NAME", ordinal, ...), also of a constant's own subclass
+            if len(registers) > 2 and registers[2] in numbers:
+                created[registers[0]] = numbers[registers[2]]
+        elif opcode == 0x69 and text:  # sput-object
+            owner, name, field_type = _field(text)
+            if owner == descriptor and field_type == descriptor:
+                if registers[0] not in created:
+                    return None
+                table[created[registers[0]]] = name
+        elif opcode == 0x22:  # new-instance
+            numbers.pop(registers[0], None)
+            created.pop(registers[0], None)
+        elif opcode in (0x0A, 0x0C, 0x07, 0x01) and registers:
+            numbers.pop(registers[0], None)
+            created.pop(registers[0], None)
+    if not table or sorted(table) != list(range(len(table))):
+        return None
+    return table
+
+
+def switch_maps_of(descriptor):
+    """{array field: {number: (enum class, constant name)}} of a class."""
+    return _cached('maps', descriptor, _switch_maps)
+
+
+def _switch_maps(descriptor):
+    method = _initialiser(descriptor)
+    if method is None:
+        return None
+    numbers, constants, positions, arrays = {}, {}, {}, {}
+    filled, names = {}, {}
+    pending = None
+    # R8 writes the ordinal as a number: the enum is then the one whose
+    # values().length sized the array
+    listed, lengths, sized, listing = {}, {}, {}, None
+
+    def clear(register):
+        for known in (numbers, constants, positions, arrays, listed, lengths):
+            known.pop(register, None)
+
+    for ins in method.get_instructions():
+        opcode = ins.get_op_value()
+        registers, literals, text = _operands(ins)
+        if 0x12 <= opcode <= 0x15:  # const
+            clear(registers[0])
+            numbers[registers[0]] = literals[0]
+        elif opcode == 0x62 and text:  # sget-object
+            owner, name, field_type = _field(text)
+            clear(registers[0])
+            if field_type == '[I':
+                if owner == descriptor:
+                    arrays[registers[0]] = ('field', name)
+                    names['field', name] = name
+            elif field_type == owner:
+                constants[registers[0]] = (owner, name)
+        elif opcode == 0x23:  # new-array
+            enum = lengths.get(registers[1])
+            clear(registers[0])
+            arrays[registers[0]] = ('made', id(ins))
+            sized[arrays[registers[0]]] = enum
+        elif opcode == 0x71 and text and '->values()[L' in text:
+            listing = text.partition('->')[0]
+        elif opcode == 0x0C:  # move-result-object
+            clear(registers[0])
+            if listing is not None:
+                listed[registers[0]] = listing
+            listing = None
+        elif opcode == 0x21:  # array-length
+            enum = listed.get(registers[1])
+            clear(registers[0])
+            if enum is not None:
+                lengths[registers[0]] = enum
+        elif opcode == 0x69 and text:  # sput-object
+            owner, name, field_type = _field(text)
+            if field_type == '[I' and owner == descriptor and registers[0] in arrays:
+                names[arrays[registers[0]]] = name
+        elif opcode == 0x07:  # move-object
+            target, source = registers[0], registers[1]
+            moved = [known.get(source) for known in (constants, arrays)]
+            clear(target)
+            if moved[0] is not None:
+                constants[target] = moved[0]
+            if moved[1] is not None:
+                arrays[target] = moved[1]
+        elif opcode == 0x6E and text and text.endswith('->ordinal()I'):
+            pending = constants.get(registers[0])
+        elif opcode == 0x0A:  # move-result
+            clear(registers[0])
+            if pending is not None:
+                positions[registers[0]] = pending
+            pending = None
+        elif opcode == 0x4B:  # aput
+            value, array, index = registers
+            if array in arrays and value in numbers:
+                constant = positions.get(index)
+                enum = sized.get(arrays[array])
+                if constant is None and index in numbers and enum:
+                    name = (ordinals_of(enum) or {}).get(numbers[index])
+                    constant = (enum, name) if name else None
+                if constant is not None:
+                    filled.setdefault(arrays[array], {})[numbers[value]] = constant
+        elif opcode in (0x01, 0x22, 0x0D) and registers:
+            clear(registers[0])
+    found = {}
+    for key, table in filled.items():
+        if key in names:
+            # (the array may be filled through a register and through
+            # the field it was stored in)
+            found.setdefault(names[key], {}).update(table)
+    return found or None

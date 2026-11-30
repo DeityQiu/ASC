@@ -121,9 +121,11 @@ round-trip test covers the first only: the fallback marks what it cannot
 express instead of producing code that compiles to the same thing. Run any command with `ASC_STRUCTURE=dad` to
 see the fallback output for everything.
 
-`dadguard/decompiler/sugar.py` then puts `finally`, try-with-resources and
-`switch` on a string back (`SugarTests`; `Flow.resources`, `finLoop`,
-`finReturn` and `strsw2` run in the round trip). `ASC_SUGAR=0` switches it
+`dadguard/decompiler/sugar.py` then puts `finally`, try-with-resources,
+`switch` on a string and the names of enum constants back (`SugarTests`;
+`Flow.resources`, `finLoop`, `finReturn`, `strsw2`, `dirs` and `useLike` run
+in the round trip). Kotlin's `use { }` and javac's `$SwitchMap` classes are
+written by hand in `Flow.java` (`useLike`, `Maps`): the corpus is Java only. `ASC_SUGAR=0` switches it
 off, which shows the code as the compiler left it.
 
 Two scripts measure output quality on real APKs. Neither is part of CI:

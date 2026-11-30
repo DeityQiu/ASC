@@ -185,8 +185,23 @@ class AscHandler:
                 return True
             return type_idx in self._signature_types(dex_buf)
 
+        from dadguard.decompiler import enums
+
+        def load_class(descriptor):
+            # another class of this DEX, parsed but not decompiled
+            if not exists(descriptor):
+                return None
+            rebuilt = _DexManager(view, debug=False).extract_and_rebuild(descriptor)
+            return decompiler.DEX(bytes(rebuilt)).get_class(descriptor)
+
         inline.named_in_signatures = named_in_signatures
         util.set_class_lookup(exists)
+        # (what the enums of this DEX say is the same for every class of it)
+        caches = self.__dict__.setdefault("_enum_tables", {})
+        fingerprint = (len(dex_buf), bytes(view[8:32]))
+        if fingerprint not in caches and len(caches) >= 8:
+            caches.clear()
+        enums.set_class_loader(load_class, caches.setdefault(fingerprint, {}))
         try:
             tree = decompiler.decompile_class_tree(rebuild, dalvik_class, members_of)
             outer = util.nested_parent(dalvik_class)
@@ -198,6 +213,7 @@ class AscHandler:
         finally:
             util.set_class_lookup(None)
             inline.named_in_signatures = None
+            enums.set_class_loader(None)
         return tree, warnings
 
     def getclass(self, dex_buf : bytes, dalvik_class : str) -> str:

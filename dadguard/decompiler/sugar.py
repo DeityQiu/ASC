@@ -23,20 +23,27 @@ what stays is the code the bytecode has, which is correct as it is.
 from collections import Counter
 
 from dadguard.decompiler.instruction import (
+    ArrayLoadExpression,
     AssignExpression,
+    CheckCastExpression,
+    ConditionalExpression,
     ConditionalZExpression,
     Constant,
     InvokeInstruction,
+    InvokeStaticInstruction,
     IRForm,
     MoveExceptionExpression,
     MoveExpression,
     Param,
     ReturnInstruction,
+    StaticExpression,
     SwitchExpression,
     ThrowExpression,
     Variable,
 )
+from dadguard.decompiler import enums
 from dadguard.decompiler.regions import may_throw, never_throws
+from dadguard.decompiler.util import java_name
 from dadguard.decompiler.structure import (
     Basic,
     Block,
@@ -133,11 +140,34 @@ def _value_shape(value, var_map, local):
     return ('object', id(value))
 
 
+class _Pattern(list):
+    """
+    The flat items of a block to find copies of. seed: variables of it that
+    stand for a fixed value in the copies ({key: shape}).
+    """
+
+    seed = {}
+
+
+def _pattern(statements, seed=None):
+    pattern = _Pattern(_flat(statements))
+    pattern.seed = seed or {}
+    return pattern
+
+
+ZERO = ('zero',)
+
+
 def _shape(form, local):
     if isinstance(form, Constant):
+        if (form.cst == 'null' and form.type != 'Ljava/lang/String;') or (
+            type(form.cst2) is int and form.cst2 == 0 and not isinstance(form.cst, str)
+        ):
+            return ZERO  # 0, false and null are one constant in bytecode
         return ('constant', repr(form.cst), form.type)
     if isinstance(form, Variable):
-        return ('variable', local.get(form.v, form.v))
+        found = local.get(form.v, form.v)
+        return found if found is ZERO else ('variable', found)
     var_map = getattr(form, 'var_map', None) or {}
     parts = [type(form).__name__]
     for name, value in sorted(vars(form).items()):
@@ -229,13 +259,14 @@ def _flat(body):
 
 def _signature(items):
     """What items do, their own variables and labels numbered in order."""
-    local = {}
+    local = dict(getattr(items, 'seed', {}))
+    seeded = len(local)
     for statement, form in items:
         forms = [form] if form is not None else _forms([statement])
         for each in forms:
             key = _defined(each)
             if key is not None and key not in local:
-                local[key] = ('local', len(local))
+                local[key] = ('local', len(local) - seeded)
     labels = {}
     return tuple(
         _shape(form, local)
@@ -377,13 +408,110 @@ def _close_of(statement, thrown):
     return resource, statement.body[0]
 
 
+def _plain(form):
+    """The variable form is, through casts."""
+    while isinstance(form, CheckCastExpression):
+        form = form.var_map.get(form.arg)
+    return form if isinstance(form, Variable) else None
+
+
+def _copies(items, known):
+    """
+    Skip the leading ``x = e;`` of items (flat) for the variables e of
+    known, adding x to known. Returns the rest.
+    """
+    position = 0
+    while position < len(items):
+        form = items[position][1]
+        if not isinstance(form, (AssignExpression, MoveExpression)):
+            break
+        source = form.get_rhs()
+        if not (
+            _defined(form) is not None
+            and isinstance(source, Variable)
+            and source.v in known
+        ):
+            break
+        known.add(_defined(form))
+        position += 1
+    return items[position:]
+
+
+def _kotlin_use(catch):
+    """
+    What Kotlin's inlined ``r.use { }`` leaves as its handler:
+
+        catch (Throwable e) { try { throw e; } finally { closeFinally(r, e); } }
+
+    (the inner finally often still a second handler that rethrows), with
+    ``closeFinally(r, null);`` on the ways out. The helper closes r and
+    adds what that raises to e as suppressed: try-with-resources. It is
+    known by this shape, its name does not survive renaming.
+
+    Returns (the closing statement, r, the variable that is null in the
+    copies).
+    """
+    thrown = {catch.exception.ref}
+    items = _copies(
+        [item for item in _flat(catch.body) if item[1] is not catch.exception],
+        thrown,
+    )
+    if len(items) != 1 or items[0][1] is not None:
+        return None
+    inner = items[0][0]
+    if not (isinstance(inner, Try) and not inner.resources):
+        return None
+    raised = list(_flat(inner.body))
+    if not (
+        len(raised) == 1
+        and isinstance(raised[0][1], ThrowExpression)
+        and getattr(_variable(raised[0][1], raised[0][1].ref), 'v', None) in thrown
+    ):
+        return None
+    if inner.final is not None and not inner.catches:
+        closing = list(_flat(inner.final))
+    elif inner.final is None and len(inner.catches) == 1:
+        second = inner.catches[0]
+        if second.types != [THROWABLE] or second.exception is None:
+            return None
+        again = {second.exception.ref}
+        closing = _copies(
+            [item for item in _flat(second.body) if item[1] is not second.exception],
+            again,
+        )
+        if not (
+            len(closing) == 2
+            and isinstance(closing[1][1], ThrowExpression)
+            and getattr(_variable(closing[1][1], closing[1][1].ref), 'v', None)
+            in again
+        ):
+            return None
+        closing = closing[:1]
+    else:
+        return None
+    if len(closing) != 1 or closing[0][1] is None:
+        return None
+    statement, form = closing[0]
+    call = form.rhs if isinstance(form, AssignExpression) and form.lhs is None else form
+    if not (isinstance(call, InvokeStaticInstruction) and len(call.args) == 2):
+        return None
+    resource = _plain(call.var_map.get(call.args[0]))
+    cause = call.var_map.get(call.args[1])
+    if resource is None or not isinstance(cause, Variable) or cause.v not in thrown:
+        return None
+    return Basic(statement.node, [form], cut=True), resource, cause.v
+
+
 def _handler(catch):
     """
-    (F, resource) for a handler ``{ F; throw e; }``: the statements of a
-    finally block, or those closing a resource. None for any other.
+    (F, resource, seed) for a handler ``{ F; throw e; }``: the statements of
+    a finally block, or those closing a resource. None for any other.
     """
     if catch.types != [THROWABLE] or catch.exception is None:
         return None
+    used = _kotlin_use(catch)
+    if used is not None:
+        return [used[0]], used[1], {used[2]: ZERO}
     thrown = catch.exception.ref
     body = catch.body
     if not body or not isinstance(body[-1], Basic):
@@ -423,9 +551,9 @@ def _handler(catch):
         if found is not None:
             resource, close = found
             if inner is guarded:
-                return [close], resource
+                return [close], resource, None
             if list(_cond_uses(guarded.cond)) == [resource.v]:
-                return [If(guarded.cond, [close], [])], resource
+                return [If(guarded.cond, [close], [])], resource, None
             return None
     uses, _ = _counts(_forms(final))
     if uses[thrown]:
@@ -435,7 +563,7 @@ def _handler(catch):
         return None
     if not _completes(final):
         return None
-    return final, None
+    return final, None, None
 
 
 def _cond_uses(cond):
@@ -580,7 +708,7 @@ class _Finally:
         found = _handler(node.catches[-1])
         if found is None:
             return False
-        pattern = list(_flat(found[0]))
+        pattern = _pattern(found[0], found[2])
         for step in (self.absorb_guard, self.wrap_guard, self.invert_guard):
             moved = step(node, body, path, pattern)
             if moved is None:
@@ -601,7 +729,7 @@ class _Finally:
             if place is None:
                 return
             body, path = place
-            pattern = list(_flat(node.final))
+            pattern = _pattern(node.final)
             moved = self.absorb_guard(node, body, path, pattern)
             if moved is None:
                 moved = self.wrap_guard(node, body, path, pattern)
@@ -809,8 +937,8 @@ class _Finally:
         found = _handler(node.catches[-1])
         if found is None:
             return False
-        final, resource = found
-        pattern = list(_flat(final))
+        final, resource, seed = found
+        pattern = _pattern(final, seed)
         # A block that raises nothing is the same block wherever it stands.
         free = all(
             form is not None and not may_throw(form) for _, form in pattern
@@ -1444,7 +1572,282 @@ def _string_switches(root):
     return changed
 
 
+# -- switch on an enum --------------------------------------------------------
+
+
+class EnumLabel:
+    """A case label: the bare name of an enum constant."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def visit(self, visitor):
+        visitor.write(java_name(self.name), data="CASE_ENUM")
+
+
+class EnumOrdinal(IRForm):
+    """``Type.NAME.ordinal()`` where the bytecode has the number."""
+
+    def __init__(self, descriptor, name):
+        super().__init__()
+        self.field = StaticExpression(descriptor, descriptor, name)
+        self.v = 'ordinal of %s.%s' % (descriptor, name)
+        self.type = 'I'
+
+    def get_used_vars(self):
+        return []
+
+    def replace(self, old, new):
+        pass
+
+    def visit(self, visitor):
+        self.field.visit(visitor)
+        visitor.write('.ordinal()', data="ENUM_ORDINAL")
+
+
+def _selector(form):
+    """
+    (e, {number: (enum class, constant)}, the ordinal call) if form is
+    ``e.ordinal()`` or ``SwitchMap[e.ordinal()]`` of an enum that is known.
+    """
+    table, call, array = None, form, None
+    if isinstance(form, ArrayLoadExpression):
+        array = form.var_map.get(form.array)
+        call = form.var_map.get(form.idx)
+        if not isinstance(array, StaticExpression):
+            return None
+    if not (
+        isinstance(call, InvokeInstruction)
+        and not isinstance(call, InvokeStaticInstruction)
+        and call.name == 'ordinal'
+        and not call.args
+        and call.rtype == 'I'
+    ):
+        return None
+    if array is not None:
+        maps = enums.switch_maps_of(array.clsdesc)
+        table = maps.get(array.name) if maps else None
+        if not table:
+            return None
+    if table is None:
+        descriptor = 'L%s;' % call.triple[0]
+        if descriptor == 'Ljava/lang/Enum;':
+            # called as Enum.ordinal(): the class is the receiver's type
+            receiver = call.var_map.get(call.base)
+            descriptor = receiver.get_type() if receiver is not None else None
+            if not (isinstance(descriptor, str) and descriptor.startswith('L')):
+                return None
+        names = enums.ordinals_of(descriptor)
+        if not names:
+            return None
+        table = {number: (descriptor, name) for number, name in names.items()}
+    return call.var_map.get(call.base), table, call
+
+
+def _enum_switch(root, body, position):
+    """
+    switch (e.ordinal()) { case 0: ... }       ->  switch (e) { case RED: ... }
+    switch (Map[e.ordinal()]) { case 1: ... }  ->  the same
+    """
+    statement = body[position]
+    test = statement.node.get_ins()[-1]
+    if statement.subject is not None or not isinstance(test, SwitchExpression):
+        return False
+    tested = test.var_map.get(test.src)
+    found = _selector(tested)
+    setter = None
+    if found is None and type(tested) is Variable and position:
+        # int n = e.ordinal(); switch (n)
+        before = body[position - 1]
+        if not (isinstance(before, Basic) and before.instructions):
+            return False
+        setter = before.instructions[-1]
+        if not (
+            isinstance(setter, AssignExpression)
+            and _defined(setter) == tested.v
+        ):
+            return False
+        found = _selector(setter.rhs)
+        if found is None:
+            return False
+        uses, defs = _counts(_forms(root))
+        if uses[tested.v] != 1 or defs[tested.v] != 1:
+            return False
+    if found is None:
+        return False
+    subject, table, _ = found
+    groups = []
+    for values, is_default, group in statement.groups:
+        labels = [EnumLabel(table[value][1]) for value in values if value in table]
+        if labels or is_default:
+            groups.append((labels, is_default, group))
+    if not any(labels for labels, _, _ in groups):
+        return False
+    statement.groups = groups
+    statement.subject = subject
+    if setter is not None:
+        before.instructions.pop()
+        _drop_if_empty(body, before)
+        _undeclare(root, tested)
+    return True
+
+
+def _enum_comparisons(root):
+    """
+    int n = e.ordinal();  if (n == 2)   ->   if (n == Color.BLUE.ordinal())
+
+    for a number that is only ever compared: what is left of a switch the
+    compiler turned into ifs. (Not `e == Color.BLUE`: e.ordinal() fails on
+    null where the comparison would not.) A number read from a switch map
+    becomes the ordinal itself, the map is there to translate one into
+    the other.
+    """
+    changed = False
+    candidates = {}
+    for statement, form in _assignments(root):
+        if not isinstance(form, AssignExpression) or form.lhs is None:
+            continue
+        if not isinstance(form.rhs, (InvokeInstruction, ArrayLoadExpression)):
+            continue
+        key = _defined(form)
+        if key is not None and not isinstance(form.var_map.get(key), Param):
+            found = _selector(form.rhs)
+            if found is not None:
+                candidates[key] = (form, found)
+    if not candidates:
+        return False
+    uses, defs = _counts(_forms(root))
+    candidates = {key: value for key, value in candidates.items() if defs[key] == 1}
+    if not candidates:
+        return False
+    # every reading of the number: [(node, test, side of the constant)]
+    readings = {key: [] for key in candidates}
+    spoiled = set()
+    tests = {}
+    for node in _all_cond_nodes(root):
+        if getattr(node, 'ins', None):
+            tests[id(node.ins[-1])] = node
+    for form in _forms(root):
+        used = [key for key in form.get_used_vars() if key in candidates]
+        if not used:
+            continue
+        node = tests.get(id(form))
+        key = used[0]
+        value = None
+        if node is not None and len(used) == 1 and getattr(form, 'op', None) in ('==', '!='):
+            if isinstance(form, ConditionalZExpression):
+                if type(form.var_map.get(form.arg)) is Variable:
+                    value = 0
+            elif isinstance(form, ConditionalExpression):
+                first, second = form.var_map.get(form.arg1), form.var_map.get(form.arg2)
+                if type(first) is Variable and isinstance(second, Constant):
+                    value = second.get_int_value()
+                elif type(second) is Variable and isinstance(first, Constant):
+                    value = first.get_int_value()
+        if type(value) is not int or value not in candidates[key][1][1]:
+            spoiled.update(used)
+            continue
+        readings[key].append((node, form, value))
+    for key, (setter, (subject, table, call)) in candidates.items():
+        if key in spoiled or len(readings[key]) != uses[key] or not readings[key]:
+            continue
+        variable = setter.var_map[key]
+        for node, form, value in readings[key]:
+            label = EnumOrdinal(*table[value])
+            if isinstance(form, ConditionalZExpression):
+                node.ins[-1] = ConditionalExpression(form.op, variable, label)
+            elif type(form.var_map.get(form.arg1)) is Variable:
+                form.var_map.pop(form.arg2, None)
+                form.arg2 = label.v
+                form.var_map[label.v] = label
+            else:
+                form.var_map.pop(form.arg1, None)
+                form.arg1 = label.v
+                form.var_map[label.v] = label
+        if setter.rhs is not call:
+            setter.rhs = call
+        changed = True
+    return changed
+
+
+def _comparison(op, left, right):
+    """``left op right`` of two expressions."""
+    made = ConditionalExpression.__new__(ConditionalExpression)
+    IRForm.__init__(made)
+    made.op = op
+    made.arg1, made.arg2 = 'left', right.v
+    made.var_map = {'left': left, right.v: right}
+    return made
+
+
+def _direct_enum_comparisons(root):
+    """
+    if (Map[e.ordinal()] == 1)  ->  if (e.ordinal() == Color.RED.ordinal())
+    if (e.ordinal() == 0)       ->  the same
+    """
+    changed = False
+    for node in _all_cond_nodes(root):
+        if not getattr(node, 'ins', None):
+            continue
+        form = node.ins[-1]
+        if getattr(form, 'op', None) not in ('==', '!='):
+            continue
+        if isinstance(form, ConditionalZExpression):
+            tested, value = form.var_map.get(form.arg), 0
+        elif isinstance(form, ConditionalExpression):
+            tested = form.var_map.get(form.arg1)
+            other = form.var_map.get(form.arg2)
+            if isinstance(tested, Constant):
+                tested, other = other, tested
+            if not isinstance(other, Constant):
+                continue
+            value = other.get_int_value()
+        else:
+            continue
+        if isinstance(tested, (Variable, Constant)) or tested is None:
+            continue
+        found = _selector(tested)
+        if found is None or type(value) is not int or value not in found[1]:
+            continue
+        node.ins[-1] = _comparison(form.op, found[2], EnumOrdinal(*found[1][value]))
+        changed = True
+    return changed
+
+
+def _all_cond_nodes(body):
+    for statement in body:
+        if isinstance(statement, (If, Loop)):
+            yield from _cond_nodes(statement.cond)
+        for inner in _bodies(statement):
+            yield from _all_cond_nodes(inner)
+
+
+def _enum_switches(root):
+    changed = False
+
+    def walk(body):
+        nonlocal changed
+        for statement in body:
+            for inner in _bodies(statement):
+                walk(inner)
+        position = 0
+        while position < len(body):
+            if isinstance(body[position], Switch):
+                before = len(body)
+                if _enum_switch(root, body, position):
+                    changed = True
+                    position -= before - len(body)
+            position += 1
+
+    walk(root)
+    changed = _direct_enum_comparisons(root) or changed
+    return _enum_comparisons(root) or changed
+
+
 def restore(tree):
     """Rewrite tree in place; whether anything changed."""
     changed = _Finally(tree).run()
-    return _string_switches(tree) or changed
+    changed = _string_switches(tree) or changed
+    if enums.load_class is not None:
+        changed = _enum_switches(tree) or changed
+    return changed

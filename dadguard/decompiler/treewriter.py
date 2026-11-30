@@ -36,6 +36,51 @@ class TreeWriter(Writer):
         super().__init__(graph, method)
         self.tree = tree
         self.caught = caught
+        self.escaping = self._escaping_catch_variables()
+        self.caught_names = 0
+
+    def _escaping_catch_variables(self):
+        """
+        {variable key: type} for the catch parameters that are read outside
+        their catch block, or bound by several blocks: code two handlers
+        run into. A parameter is in scope in its own block only, so these
+        become ordinary variables that each block assigns its parameter to.
+        """
+        from dadguard.decompiler.sugar import _counts, _forms
+
+        catches = []
+
+        def collect(body):
+            for statement in body:
+                if isinstance(statement, structure.Try):
+                    catches.extend(
+                        catch
+                        for catch in statement.catches
+                        if catch.exception is not None
+                    )
+                for inner in structure._bodies(statement):
+                    collect(inner)
+
+        collect(self.tree)
+        if not catches:
+            return {}
+        uses, _ = _counts(_forms(self.tree))
+        types, inside = {}, {}
+        for catch in catches:
+            key = catch.exception.ref
+            types.setdefault(key, []).append(catch.types)
+            own, _ = _counts(_forms(catch.body))
+            inside[key] = inside.get(key, 0) + own[key]
+        escaping = {}
+        for key, found in types.items():
+            if len(found) == 1 and uses[key] == inside[key]:
+                continue
+            first = found[0]
+            if len(first) == 1 and first[0] and all(each == first for each in found):
+                escaping[key] = first[0]
+            else:
+                escaping[key] = 'Ljava/lang/Throwable;'
+        return escaping
 
     def _write_body(self):
         tree = self.tree
@@ -201,7 +246,23 @@ class TreeWriter(Writer):
         self.write('%s}' % self.space(), data="TRY_START_END")
         for catch in statement.catches:
             self.write(' catch (', data="CATCH")
-            if catch.exception is not None:
+            escaped = None
+            if (
+                catch.exception is not None
+                and catch.exception.ref in self.escaping
+            ):
+                escaped = catch.exception.var_map[catch.exception.ref]
+                self.caught_names += 1
+                name = 'caught%d' % self.caught_names
+                self.write(
+                    ' | '.join(
+                        get_type(_type or 'Ljava/lang/Throwable;')
+                        for _type in catch.types
+                    ),
+                    data="EXCEPTION_TYPE",
+                )
+                self.write(' %s' % name, data="NAME_VARIABLE")
+            elif catch.exception is not None:
                 self.catch_types = catch.types
                 self.visit_ins(catch.exception)
                 self.catch_types = None
@@ -215,6 +276,15 @@ class TreeWriter(Writer):
                     ' unused%d' % self.unused_catch_vars, data="NAME_VARIABLE"
                 )
             self.write(') {\n', data="CATCH_START")
+            if escaped is not None:
+                # v = caught; declared where all its uses can see it
+                self.inc_ind()
+                escaped.set_type(self.escaping[catch.exception.ref])
+                self.write_ind()
+                escaped.visit(self)
+                self.write(' = %s' % name, data="NAME_VARIABLE")
+                self.end_ins()
+                self.dec_ind()
             self.block(catch.body)
             self.write('%s}' % self.space(), data="CATCH_END")
         if statement.final is not None:

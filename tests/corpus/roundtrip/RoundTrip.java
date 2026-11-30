@@ -53,6 +53,10 @@ public class RoundTrip {
         o.append(' ').append(c.lateConstructor(" x ", 3)).append(c.lateConstructor("", 0));
         o.append(' ').append(c.anonymous(1, Arrays.asList("ccc", "a", "bb"))).append(c.anonymous(-2, Arrays.asList("x")));
         o.append(c.lambdas("p", 3)).append(c.lambdas("q", 5));
+        for (int v : new int[]{-2, 0, 1, 2, 7}) {
+            try { o.append(' ').append(c.sharedHandler(v, new int[]{6, 8, 9})); }
+            catch (ArithmeticException e) { o.append(" div"); }
+        }
         System.out.println(o);
         System.out.println(basics());
         System.out.println(flow());
@@ -90,6 +94,12 @@ public class RoundTrip {
         }
         o.append(' ').append(log);
         for (String s : new String[]{"Aa", "BB", "one", "two", "stop", "x", "C#"}) o.append(' ').append(f.strsw2(s, 2));
+        o.append(' ').append(f.dirs());
+        for (int v : new int[]{4, -3}) {
+            try { o.append(' ').append(f.useLike(log, v)); }
+            catch (RuntimeException e) { o.append(e.getMessage()); }
+        }
+        o.append(log);
         return o.toString();
     }
 

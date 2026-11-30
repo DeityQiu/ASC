@@ -268,6 +268,16 @@ public class Control {
         for (int i = 0; i < n; i++) { final int k = i; Runnable r = () -> sb.append(k).append(prefix); r.run(); }
         return s.get() + sb;
     }
+    public String sharedHandler(int v, int[] a) {
+        // two handlers that run into the same code, which reads the exception
+        RuntimeException seen;
+        try {
+            if (v < 0) throw new IllegalStateException("s" + v);
+            return "ok" + a[v] / (v - 1);
+        } catch (IllegalStateException e) { seen = e; count++; }
+        catch (ArrayIndexOutOfBoundsException e) { seen = e; }
+        return seen.getClass().getSimpleName() + count;
+    }
     String fetchQuiet(int n) { try { return fetch(n); } catch (IOException e) { return "io"; } }
     String fetch(int n) throws IOException { if (n > 3) throw new IOException("x"); return "ok"; }
 }

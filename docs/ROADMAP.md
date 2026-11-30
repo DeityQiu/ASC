@@ -221,8 +221,8 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      （继承 `java.lang.Record`）都认。分量的顺序取自那个"每个参数存进一个字段、别的什么都不做"的
      构造函数；字段、这个构造函数、编译器生成的 `equals` / `hashCode` / `toString` 和 D8 的辅助类
      不再输出。构造函数里还有别的逻辑的保持为普通类。
-   - finally、try-with-resources、字符串 switch ✅（6B.4）。Kotlin 的 `use {}`（`closeFinally`）、
-     枚举 switch 的 `$SwitchMap`、Kotlin metadata：未开始。
+   - finally、try-with-resources、字符串 switch ✅（6B.4）；Kotlin 的 `use {}`、枚举 switch ✅（6B.6）。
+     Kotlin metadata：未开始。
 7. 代码全文搜索（与"零预处理"设计冲突，需单独决策）。
 
 ## P6 重写 IR 层
@@ -351,3 +351,30 @@ Clash（2,529 个能通过语法分析的类）的结果改变了原来的判断
    - 已知不足：副本被常量传播改写过就对不上（`Flow.fin`：`a = -1` 之后的 `a += 100` 被折叠成 99）；
      第二段是 if 链而不是 switch 的字符串 switch 没处理。
 5. 6B.5 ✅ 回环测试扩大到 `Basics` 和 `Flow`。
+6. 6B.6 ✅ catch 变量的作用域、Kotlin `use {}`、枚举 switch。
+   - **catch 变量在块外被用到**（两个处理器汇合到同一段读异常的代码，或者块后面还在读）：
+     catch 头里换成新名字 `caughtN`，块的第一句 `v = caughtN;`，v 走普通变量的声明流程
+     （用到的最外层作用域之前声明）。几个 catch 类型不同时 v 声明成 `Throwable`。
+     这是 6B.4 暴露出来的旧 bug（javac 报"找不到符号"）。
+   - **Kotlin `r.use { }`**：内联之后的处理器是
+     `catch (Throwable e) { try { throw e; } finally { closeFinally(r, e); } }`，各出口上是
+     `closeFinally(r, null)`。这个辅助函数做的就是 try-with-resources 的收尾，所以按形状（两个参数的
+     静态调用，第二个参数在处理器里是异常、在出口上是 null）认，不靠名字（混淆后名字就没了），
+     然后走 6B.4 的同一套出口检查，写成 `try (R r = ...) { ... }`。Clash：try-with-resources 9 → 17 处。
+   - **枚举 switch**：`switch (e)` 编译后是对 `e.ordinal()` 的 switch，或者对
+     `Outer$1.$SwitchMap$...[e.ordinal()]`（Kotlin 是 `Outer$WhenMappings.$EnumSwitchMapping$0`）的
+     switch。序号对应哪个常量写在别的类里：枚举自己的 `<clinit>`（`new E("NAME", ordinal)`）和
+     填表的那个类的 `<clinit>`。这两处直接从字节码读（`enums.ordinals_of` / `enums.switch_maps_of`，
+     不反编译那个类），按 DEX 缓存。R8 把 `E.X.ordinal()` 折成数字的填表写法也认
+     （枚举类取自给数组定长的 `E.values().length`）。
+     - 还是 switch 的：改成 `switch (e) { case NAME: ... }`。
+     - 被编译器拆成 if 链的（发布包里占绝大多数）：`int n = e.ordinal(); if (n == 2)` 改成
+       `if (n == Color.BLUE.ordinal())`；经过映射表的把 `Map[e.ordinal()]` 换成 `e.ordinal()`，
+       数字换成对应常量的 `ordinal()`。没有改成 `e == Color.BLUE`：`e.ordinal()` 在 e 为 null 时抛
+       异常，直接比较不会，保持原来的行为。
+     - 只在这个数只被比较（`==` / `!=` 常量）时才改；序号还有别的用途、有第二处赋值（Kotlin 对可空
+       枚举的 `if (e == null) n = -1`）的不动。Clash 里剩 2 处这样的。
+   - 回环测试新增 `Control.sharedHandler`、`Flow.dirs`（序号 if 链 + 映射表）、`Flow.useLike`。
+   - 回归：6 个 APK 共 72,789 个类 0 类错误、0 失败方法；Clash 语法错误类仍为 3；javac 语义检查
+     无错文件 1,435 → 1,436，语义错误 321 → 307（少掉的都是 catch 变量那一类），没有新增。
+     规则开/关的耗时在 MT（28,523 个类）上没有可测的差别。

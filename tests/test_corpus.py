@@ -934,6 +934,80 @@ class SugarTests(unittest.TestCase):
         self.assertNotIn('hashCode', body)
         self.assertNotIn('int v3', body)
 
+    def test_kotlin_use_is_try_with_resources(self):
+        # catch (Throwable e) { try { throw e; } finally { closeFinally(r, e); } }
+        # and closeFinally(r, null) on the way out
+        body = squeeze(flow('useLike'))
+        self.assertIn(
+            'try (corpus.Flow.Res v1_1 = new corpus.Flow.Res(p2, "k")) '
+            '{ v2_1 = v1_1.use(p3); } return v2_1;',
+            body,
+        )
+        self.assertNotIn('closeFinally', body)
+
+    def test_enum_ordinals_are_named(self):
+        # the switch became ifs over the ordinal: the constants get their names
+        body = squeeze(flow('dir'))
+        self.assertIn('int v0_0 = p1.ordinal(); if (v0_0 == corpus.Flow.Dir.N.ordinal()) { return "n"; }', body)
+        self.assertIn('if (v0_0 == corpus.Flow.Dir.UP.ordinal()) { return "u"; } return "?";', body)
+        self.assertIn('v0_0 == corpus.Basics.Color.BLUE.ordinal()', basics('enumsw'))
+
+    def test_switch_map_numbers_are_translated(self):
+        # Maps.MAP[d.ordinal()] == 1 is d == Dir.S: the map is read from
+        # the initialiser of the class that fills it
+        body = squeeze(flow('mapped'))
+        self.assertIn('int v0_4 = p1.ordinal(); if (v0_4 == corpus.Flow.Dir.S.ordinal()) { return 10; }', body)
+        self.assertIn('if (v0_4 == corpus.Flow.Dir.N.ordinal()) { return 30; } return 0;', body)
+        self.assertNotIn('Maps.MAP', body)
+
+    def test_enum_tables_come_from_the_bytecode(self):
+        from dadguard.decompiler import enums
+        from droidasc.asc_core.core.dex.dex_manager import DexManager
+        from droidasc.asc_core.utils import decompiler
+
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+
+        def load(descriptor):
+            rebuilt = DexManager(memoryview(dex)).extract_and_rebuild(descriptor)
+            return decompiler.DEX(bytes(rebuilt)).get_class(descriptor)
+
+        enums.set_class_loader(load)
+        try:
+            self.assertEqual(
+                enums.ordinals_of('Lcorpus/Flow$Dir;'),
+                {0: 'N', 1: 'E', 2: 'S', 3: 'W', 4: 'UP', 5: 'DOWN'},
+            )
+            # constants with bodies are instances of their own subclasses
+            self.assertEqual(enums.ordinals_of('Lcorpus/Flow$Op;'), {0: 'ADD', 1: 'SUB'})
+            self.assertIsNone(enums.ordinals_of('Lcorpus/Flow;'))
+            self.assertEqual(
+                enums.switch_maps_of('Lcorpus/Flow$Maps;'),
+                {'MAP': {1: ('Lcorpus/Flow$Dir;', 'S'), 2: ('Lcorpus/Flow$Dir;', 'UP'),
+                         3: ('Lcorpus/Flow$Dir;', 'N')}},
+            )
+        finally:
+            enums.set_class_loader(None)
+
+
+class CatchVariableTests(unittest.TestCase):
+    def test_a_parameter_read_after_its_catch_block_is_a_variable(self):
+        body = squeeze(control('sharedHandler'))
+        # declared in front of the try (as what both types are), assigned
+        # in each catch block
+        self.assertIn('Throwable v3_5; try {', body)
+        self.assertIn(
+            'catch (IllegalStateException caught1) { v3_5 = caught1; this.count = (this.count + 1); } '
+            'catch (ArrayIndexOutOfBoundsException caught2) { v3_5 = caught2; } '
+            'return new StringBuilder().append(v3_5.getClass().getSimpleName())',
+            body,
+        )
+
+    def test_other_parameters_stay_in_the_catch_header(self):
+        self.assertIn('catch (NumberFormatException unused1)', control('syncTry'))
+        self.assertNotIn('caught', decompile('corpus.dex', 'Basics'))
+
+
+class SugarSwitchTests(unittest.TestCase):
     def test_the_rules_can_be_switched_off(self):
         os.environ['ASC_SUGAR'] = '0'
         try:

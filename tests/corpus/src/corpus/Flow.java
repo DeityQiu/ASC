@@ -114,4 +114,37 @@ public class Flow {
         }
         return r;
     }
+    enum Dir { N, E, S, W, UP, DOWN }
+    static class Maps {
+        // what javac and Kotlin generate for a switch over an enum of another module
+        static final int[] MAP = new int[Dir.values().length];
+        static {
+            try { MAP[Dir.S.ordinal()] = 1; } catch (NoSuchFieldError e) { }
+            try { MAP[Dir.UP.ordinal()] = 2; } catch (NoSuchFieldError e) { }
+            try { MAP[Dir.N.ordinal()] = 3; } catch (NoSuchFieldError e) { }
+        }
+    }
+    String dir(Dir d) {
+        switch (d) { case N: return "n"; case E: return "e"; case S: return "s"; case W: return "w"; case UP: return "u"; default: return "?"; }
+    }
+    int mapped(Dir d) {
+        switch (Maps.MAP[d.ordinal()]) { case 1: return 10; case 2: return 20; case 3: return 30; default: return 0; }
+    }
+    public String dirs() {
+        StringBuilder b = new StringBuilder();
+        for (Dir d : Dir.values()) b.append(dir(d)).append(mapped(d)).append(d == Dir.W ? "!" : "");
+        return b.toString();
+    }
+    static void closeFinally(AutoCloseable c, Throwable cause) throws Exception {
+        if (cause == null) c.close(); else try { c.close(); } catch (Throwable t) { cause.addSuppressed(t); }
+    }
+    public int useLike(StringBuilder log, int v) throws Exception {
+        // the shape of Kotlin's inlined `r.use { }`
+        Res r = new Res(log, "k");
+        int out;
+        try { out = r.use(v); }
+        catch (Throwable e) { try { throw e; } finally { closeFinally(r, e); } }
+        closeFinally(r, null);
+        return out;
+    }
 }
