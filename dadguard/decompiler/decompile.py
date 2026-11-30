@@ -917,8 +917,10 @@ class DvClass:
             ):
                 continue
             # and it is the twin that it calls: only then does javac make
-            # the same method again from the twin's declaration
-            if self._calls(encoded, twin):
+            # the same method again from the twin's declaration. (One
+            # without a body, in an interface or an abstract class, has
+            # nothing else it could be.)
+            if flags & 0x400 or self._calls(encoded, twin):
                 return True
         return False
 

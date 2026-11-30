@@ -13,6 +13,7 @@ public class RoundTrip {
         o.append(c.syncNested(new Object(), new Object())).append(' ');
         o.append(c.syncLoop(Arrays.asList("ab", "", "cde"))).append(' ');
         o.append(c.syncTry("12")).append(c.syncTry("x")).append(' ');
+        o.append(c.syncCaught(new Object(), 1)).append(c.syncCaught(new Object(), 7)).append(' ');
         for (int i : new int[]{0, 1, 2, 5}) o.append(c.twoStatements(new int[]{4, 2, 1, 0}, i)).append(',');
         for (String s : new String[]{"8", "x", ""}) o.append(c.separateCatches(s)).append(',');
         o.append(c.tryFinally(new ByteArrayInputStream(new byte[]{7}))).append(' ');

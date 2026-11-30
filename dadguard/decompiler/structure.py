@@ -638,12 +638,19 @@ class _Level:
             builder, region.region, region.entry, self.inner[vertex], leave
         ).translate()
         catches, enter, inner = [], None, False
+        # the catch clauses that come after the lock is given back: around
+        # the block, where the others are inside it
+        around, after = [], set()
+        for handler in region.handlers:
+            if hasattr(handler, 'sync_enter'):
+                after = getattr(handler, 'sync_after', after)
         for handler in region.handlers:
             marker = getattr(handler, 'sync_enter', None)
             if marker is not None:
                 enter = marker
                 inner = getattr(handler, 'sync_inner', False)
                 continue
+            clauses = around if handler in after else catches
             instructions = handler.get_ins() or ()
             if handler not in self.nodes:
                 # The catch block is further out than the code around this
@@ -662,7 +669,7 @@ class _Level:
                 for target in self.graph.sucs(handler)[:1]:
                     code.extend(self.branch(vertex, target, context))
                 types = list(handler.catch_types) or [handler.catch_type]
-                catches.append(Catch(types, instructions[0], code))
+                clauses.append(Catch(types, instructions[0], code))
                 continue
             where = self.redirect.get((vertex, handler)) or self.vertex(handler)
             exception = None
@@ -677,15 +684,17 @@ class _Level:
             # (a handler that ignores the exception can be any code: the
             # catch block is then just the jump to it)
             types = list(handler.catch_types) or [handler.catch_type]
-            catches.append(
+            clauses.append(
                 Catch(types, exception, self.branch(vertex, handler, context))
             )
         if enter is not None and inner and catches:
             # (the handler unlocks first and does the rest after)
-            return [Try([Sync(enter, body)], catches)]
+            return [Try([Sync(enter, body)], catches + around)]
         code = [Try(body, catches)] if catches else body
         if enter is not None:
             code = [Sync(enter, code)]
+        if around:
+            code = [Try(code, around)]
         return code
 
 

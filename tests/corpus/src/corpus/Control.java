@@ -28,6 +28,19 @@ public class Control {
         }
         return n;
     }
+    // what is thrown inside the block is caught outside it: the lock is
+    // given back on the way, by a handler that throws the exception on
+    public int syncCaught(Object o, int n) {
+        try {
+            synchronized (o) {
+                if (n > 2) throw new IllegalStateException("n");
+                count += n;
+            }
+            return count;
+        } catch (IllegalStateException e) {
+            return -n;
+        }
+    }
     public int syncTry(String s) {
         synchronized (this) {
             try { return Integer.parseInt(s); } catch (NumberFormatException e) { count = -1; }

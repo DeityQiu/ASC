@@ -133,6 +133,12 @@ input formats (the jar and aar tests need a d8: `R8_JAR`, `D8` or an SDK);
 kotlinc would (`KotlinTests` has the encoder): parameter names from Kotlin
 metadata are tested on it, and it is in all three round trips.
 
+`Control.syncCaught` throws inside a synchronized block that is inside a
+try: the catch clause is reached only through the unlock handler's `throw`,
+and the round trip is what shows whether it is still there. dx's way of
+writing the unlock is not something D8 produces, so `SynchronizedShapeTests`
+builds those graphs by hand.
+
 What the statement tree cannot say is written as a state machine
 (`structure.dispatch`). The round-trip test runs a second time with
 `ASC_STRUCTURE=dispatch`, which writes every method and constructor of the

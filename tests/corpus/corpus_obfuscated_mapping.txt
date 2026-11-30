@@ -142,36 +142,41 @@ corpus.Control -> corpus.h:
     0:2:void <init>():8:8 -> <init>
     3:10:void <init>():10:10 -> <init>
     0:11:boolean sharedTail(boolean,java.lang.String):0:0 -> A
-    3:13:int stateful(java.lang.String,java.lang.String,boolean):187:187 -> B
-    14:28:int stateful(java.lang.String,java.lang.String,boolean):188:188 -> B
-    0:2:void store(java.io.DataOutput,boolean,int):227:227 -> C
-    3:5:void store(java.io.DataOutput,boolean,int):228:228 -> C
-    6:14:void store(java.io.DataOutput,boolean,int):229:229 -> C
-    15:15:void store(java.io.DataOutput,boolean,int):230:230 -> C
-    3:5:int switchInIf(java.lang.String[],int):129:129 -> D
-    6:53:int switchInIf(java.lang.String[],int):130:130 -> D
-    0:2:int syncLoop(java.util.List):26:26 -> E
-    3:34:int syncLoop(java.util.List):27:27 -> E
-    35:38:int syncLoop(java.util.List):28:28 -> E
-    0:1:int syncNested(java.lang.Object,java.lang.Object):17:18 -> F
-    2:6:int syncNested(java.lang.Object,java.lang.Object):18:18 -> F
-    7:12:int syncNested(java.lang.Object,java.lang.Object):19:19 -> F
-    13:14:int syncNested(java.lang.Object,java.lang.Object):20:20 -> F
-    15:19:int syncNested(java.lang.Object,java.lang.Object):21:21 -> F
-    20:21:int syncNested(java.lang.Object,java.lang.Object):19:19 -> F
-    22:23:int syncNested(java.lang.Object,java.lang.Object):21:21 -> F
-    0:3:void syncPlain(java.lang.Object):13:13 -> G
-    4:7:void syncPlain(java.lang.Object):14:14 -> G
-    8:9:void syncPlain(java.lang.Object):13:13 -> G
-    0:1:int syncTry(java.lang.String):32:33 -> H
-    2:11:int syncTry(java.lang.String):33:33 -> H
-    12:16:int syncTry(java.lang.String):34:34 -> H
-    0:19:int tryAroundLoop(java.lang.String[]):67:67 -> I
-    0:12:int tryFinally(java.io.InputStream):53:53 -> J
-    2:14:int tryIf(java.lang.String,int):75:75 -> K
-    0:6:int tryInLoop(java.lang.String[]):58:58 -> L
-    7:17:int tryInLoop(java.lang.String[]):59:59 -> L
-    0:10:int twoStatements(int[],int):39:39 -> M
+    3:13:int stateful(java.lang.String,java.lang.String,boolean):200:200 -> B
+    14:28:int stateful(java.lang.String,java.lang.String,boolean):201:201 -> B
+    0:2:void store(java.io.DataOutput,boolean,int):240:240 -> C
+    3:5:void store(java.io.DataOutput,boolean,int):241:241 -> C
+    6:14:void store(java.io.DataOutput,boolean,int):242:242 -> C
+    15:15:void store(java.io.DataOutput,boolean,int):243:243 -> C
+    3:5:int switchInIf(java.lang.String[],int):142:142 -> D
+    6:53:int switchInIf(java.lang.String[],int):143:143 -> D
+    0:3:int syncCaught(java.lang.Object,int):35:35 -> E
+    4:8:int syncCaught(java.lang.Object,int):37:37 -> E
+    9:12:int syncCaught(java.lang.Object,int):38:38 -> E
+    13:20:int syncCaught(java.lang.Object,int):36:36 -> E
+    21:24:int syncCaught(java.lang.Object,int):38:38 -> E
+    0:2:int syncLoop(java.util.List):26:26 -> F
+    3:34:int syncLoop(java.util.List):27:27 -> F
+    35:38:int syncLoop(java.util.List):28:28 -> F
+    0:1:int syncNested(java.lang.Object,java.lang.Object):17:18 -> G
+    2:6:int syncNested(java.lang.Object,java.lang.Object):18:18 -> G
+    7:12:int syncNested(java.lang.Object,java.lang.Object):19:19 -> G
+    13:14:int syncNested(java.lang.Object,java.lang.Object):20:20 -> G
+    15:19:int syncNested(java.lang.Object,java.lang.Object):21:21 -> G
+    20:21:int syncNested(java.lang.Object,java.lang.Object):19:19 -> G
+    22:23:int syncNested(java.lang.Object,java.lang.Object):21:21 -> G
+    0:3:void syncPlain(java.lang.Object):13:13 -> H
+    4:7:void syncPlain(java.lang.Object):14:14 -> H
+    8:9:void syncPlain(java.lang.Object):13:13 -> H
+    0:1:int syncTry(java.lang.String):45:46 -> I
+    2:11:int syncTry(java.lang.String):46:46 -> I
+    12:16:int syncTry(java.lang.String):47:47 -> I
+    0:19:int tryAroundLoop(java.lang.String[]):80:80 -> J
+    0:12:int tryFinally(java.io.InputStream):66:66 -> K
+    2:14:int tryIf(java.lang.String,int):88:88 -> L
+    0:6:int tryInLoop(java.lang.String[]):71:71 -> M
+    7:17:int tryInLoop(java.lang.String[]):72:72 -> M
+    0:10:int twoStatements(int[],int):52:52 -> N
     0:4:java.lang.String $r8$lambda$bYwZAc2zTWyKBnNPlgeBzRS889Q(corpus.Control,java.util.function.Function,int):0:0 -> a
       # {"id":"com.android.tools.r8.synthesized"}
       # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;Ljava/util/function/Function;I)Ljava/lang/String;"}
@@ -180,69 +185,69 @@ corpus.Control -> corpus.h:
     0:4:java.lang.String $r8$lambda$v7g4yGFyN1-b8l-Y9qBoFUXEkvo(corpus.Control,java.lang.String,int,java.lang.Integer):0:0 -> c
       # {"id":"com.android.tools.r8.synthesized"}
       # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;Ljava/lang/String;ILjava/lang/Integer;)Ljava/lang/String;"}
-    0:4:java.lang.String anonymous(int,java.util.List):253:253 -> d
-    5:9:java.lang.String anonymous(int,java.util.List):258:258 -> d
-    10:12:java.lang.String anonymous(int,java.util.List):259:259 -> d
-    13:17:java.lang.String anonymous(int,java.util.List):260:260 -> d
-    18:20:java.lang.String anonymous(int,java.util.List):261:261 -> d
-    21:52:java.lang.String anonymous(int,java.util.List):262:262 -> d
-    0:48:int breakInSwitch(int[]):144:144 -> e
-    2:4:int cached(int[],int):176:176 -> f
-    5:13:int cached(int[],int):177:177 -> f
-    14:19:int cached(int[],int):181:181 -> f
-    20:23:int cached(int[],int):183:183 -> f
-    3:5:int continues(int[]):82:82 -> g
-    6:25:int continues(int[]):83:83 -> g
-    2:12:java.lang.String eitherKind(boolean,int):218:218 -> h
-    13:27:java.lang.String eitherKind(boolean,int):219:219 -> h
-    28:38:java.lang.String eitherKind(boolean,int):221:221 -> h
-    39:51:java.lang.String eitherKind(boolean,int):222:222 -> h
-    52:56:java.lang.String eitherKind(boolean,int):224:224 -> h
-    3:13:java.lang.String fetch(int):282:282 -> i
-    0:7:java.lang.String fetchQuiet(int):281:281 -> j
-    0:25:java.lang.String firstLong(java.util.List,int):169:169 -> k
-    26:27:java.lang.String firstLong(java.util.List,int):170:170 -> k
-    28:49:java.lang.String firstLong(java.util.List,int):171:171 -> k
-    0:4:int guarded(java.lang.String):194:194 -> l
-    5:9:int guarded(java.lang.String):195:195 -> l
-    10:24:int guarded(java.lang.String):196:196 -> l
-    25:26:int guarded(java.lang.String):197:198 -> l
-    27:35:int guarded(java.lang.String):198:198 -> l
-    36:37:int guarded(java.lang.String):197:197 -> l
-    0:6:int[][] jagged(int):123:123 -> m
-    7:13:int[][] jagged(int):124:124 -> m
-    3:6:int labelledBreak(int[][]):105:105 -> n
-    7:11:int labelledBreak(int[][]):106:106 -> n
-    12:28:int labelledBreak(int[][]):107:107 -> n
-    3:6:int labelledContinue(int[][]):93:93 -> o
-    7:11:int labelledContinue(int[][]):94:94 -> o
-    12:26:int labelledContinue(int[][]):95:95 -> o
-    0:27:java.lang.String lambda$lambdas$0(java.lang.String,int,java.lang.Integer):265:265 -> p
-    0:31:java.lang.String lambda$lambdas$1(java.util.function.Function,int):266:266 -> q
-    0:7:void lambda$lambdas$2(java.lang.StringBuilder,int,java.lang.String):268:268 -> r
-    0:4:java.lang.String lambdas(java.lang.String,int):265:265 -> s
-    5:9:java.lang.String lambdas(java.lang.String,int):266:266 -> s
-    10:17:java.lang.String lambdas(java.lang.String,int):267:267 -> s
-    18:28:java.lang.String lambdas(java.lang.String,int):268:268 -> s
-    29:56:java.lang.String lambdas(java.lang.String,int):269:269 -> s
-    0:29:java.lang.String lateConstructor(java.lang.String,int):248:248 -> t
-    30:49:java.lang.String lateConstructor(java.lang.String,int):249:249 -> t
-    50:70:java.lang.String lateConstructor(java.lang.String,int):250:250 -> t
-    0:3:java.lang.String levels(java.lang.String):242:242 -> u
-    4:12:java.lang.String levels(java.lang.String):243:243 -> u
-    13:30:java.lang.String levels(java.lang.String):244:244 -> u
-    31:57:java.lang.String levels(java.lang.String):245:245 -> u
-    0:10:java.lang.String retry(int):119:119 -> v
-    4:15:boolean sameItems(int[],java.lang.Object):161:161 -> w
-    16:30:boolean sameItems(int[],java.lang.Object):162:162 -> w
-    3:6:int searchGrid(int[][],int):205:205 -> x
-    7:13:int searchGrid(int[][],int):206:206 -> x
-    14:40:int searchGrid(int[][],int):208:208 -> x
-    0:13:int separateCatches(java.lang.String):44:44 -> y
-    2:30:java.lang.String sharedHandler(int,int[]):276:276 -> z
-    31:55:java.lang.String sharedHandler(int,int[]):275:275 -> z
-    56:61:java.lang.String sharedHandler(int,int[]):277:277 -> z
-    62:89:java.lang.String sharedHandler(int,int[]):279:279 -> z
+    0:4:java.lang.String anonymous(int,java.util.List):266:266 -> d
+    5:9:java.lang.String anonymous(int,java.util.List):271:271 -> d
+    10:12:java.lang.String anonymous(int,java.util.List):272:272 -> d
+    13:17:java.lang.String anonymous(int,java.util.List):273:273 -> d
+    18:20:java.lang.String anonymous(int,java.util.List):274:274 -> d
+    21:52:java.lang.String anonymous(int,java.util.List):275:275 -> d
+    0:48:int breakInSwitch(int[]):157:157 -> e
+    2:4:int cached(int[],int):189:189 -> f
+    5:13:int cached(int[],int):190:190 -> f
+    14:19:int cached(int[],int):194:194 -> f
+    20:23:int cached(int[],int):196:196 -> f
+    3:5:int continues(int[]):95:95 -> g
+    6:25:int continues(int[]):96:96 -> g
+    2:12:java.lang.String eitherKind(boolean,int):231:231 -> h
+    13:27:java.lang.String eitherKind(boolean,int):232:232 -> h
+    28:38:java.lang.String eitherKind(boolean,int):234:234 -> h
+    39:51:java.lang.String eitherKind(boolean,int):235:235 -> h
+    52:56:java.lang.String eitherKind(boolean,int):237:237 -> h
+    3:13:java.lang.String fetch(int):295:295 -> i
+    0:7:java.lang.String fetchQuiet(int):294:294 -> j
+    0:25:java.lang.String firstLong(java.util.List,int):182:182 -> k
+    26:27:java.lang.String firstLong(java.util.List,int):183:183 -> k
+    28:49:java.lang.String firstLong(java.util.List,int):184:184 -> k
+    0:4:int guarded(java.lang.String):207:207 -> l
+    5:9:int guarded(java.lang.String):208:208 -> l
+    10:24:int guarded(java.lang.String):209:209 -> l
+    25:26:int guarded(java.lang.String):210:211 -> l
+    27:35:int guarded(java.lang.String):211:211 -> l
+    36:37:int guarded(java.lang.String):210:210 -> l
+    0:6:int[][] jagged(int):136:136 -> m
+    7:13:int[][] jagged(int):137:137 -> m
+    3:6:int labelledBreak(int[][]):118:118 -> n
+    7:11:int labelledBreak(int[][]):119:119 -> n
+    12:28:int labelledBreak(int[][]):120:120 -> n
+    3:6:int labelledContinue(int[][]):106:106 -> o
+    7:11:int labelledContinue(int[][]):107:107 -> o
+    12:26:int labelledContinue(int[][]):108:108 -> o
+    0:27:java.lang.String lambda$lambdas$0(java.lang.String,int,java.lang.Integer):278:278 -> p
+    0:31:java.lang.String lambda$lambdas$1(java.util.function.Function,int):279:279 -> q
+    0:7:void lambda$lambdas$2(java.lang.StringBuilder,int,java.lang.String):281:281 -> r
+    0:4:java.lang.String lambdas(java.lang.String,int):278:278 -> s
+    5:9:java.lang.String lambdas(java.lang.String,int):279:279 -> s
+    10:17:java.lang.String lambdas(java.lang.String,int):280:280 -> s
+    18:28:java.lang.String lambdas(java.lang.String,int):281:281 -> s
+    29:56:java.lang.String lambdas(java.lang.String,int):282:282 -> s
+    0:29:java.lang.String lateConstructor(java.lang.String,int):261:261 -> t
+    30:49:java.lang.String lateConstructor(java.lang.String,int):262:262 -> t
+    50:70:java.lang.String lateConstructor(java.lang.String,int):263:263 -> t
+    0:3:java.lang.String levels(java.lang.String):255:255 -> u
+    4:12:java.lang.String levels(java.lang.String):256:256 -> u
+    13:30:java.lang.String levels(java.lang.String):257:257 -> u
+    31:57:java.lang.String levels(java.lang.String):258:258 -> u
+    0:10:java.lang.String retry(int):132:132 -> v
+    4:15:boolean sameItems(int[],java.lang.Object):174:174 -> w
+    16:30:boolean sameItems(int[],java.lang.Object):175:175 -> w
+    3:6:int searchGrid(int[][],int):218:218 -> x
+    7:13:int searchGrid(int[][],int):219:219 -> x
+    14:40:int searchGrid(int[][],int):221:221 -> x
+    0:13:int separateCatches(java.lang.String):57:57 -> y
+    2:30:java.lang.String sharedHandler(int,int[]):289:289 -> z
+    31:55:java.lang.String sharedHandler(int,int[]):288:288 -> z
+    56:61:java.lang.String sharedHandler(int,int[]):290:290 -> z
+    62:89:java.lang.String sharedHandler(int,int[]):292:292 -> z
 corpus.Control$$ExternalSyntheticLambda0 -> corpus.e:
     corpus.Control corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$0.f$0 -> a
       # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h;"}
@@ -285,18 +290,18 @@ corpus.Control$1 -> corpus.h$a:
     int val$base -> b
     corpus.Control this$0 -> c
       # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h;"}
-    0:7:void <init>(corpus.Control,int):253:253 -> <init>
+    0:7:void <init>(corpus.Control,int):266:266 -> <init>
       # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;I)V"}
-    0:8:int compare(java.lang.Object,java.lang.Object):253:253 -> a
-    0:23:int compare(java.lang.String,java.lang.String):255:255 -> b
-    0:37:java.lang.String toString():256:256 -> c
+    0:8:int compare(java.lang.Object,java.lang.Object):266:266 -> a
+    0:23:int compare(java.lang.String,java.lang.String):268:268 -> b
+    0:37:java.lang.String toString():269:269 -> c
 corpus.Control$2 -> corpus.h$b:
     int val$base -> a
     corpus.Control this$0 -> b
       # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h;"}
-    0:7:void <init>(corpus.Control,int):260:260 -> <init>
+    0:7:void <init>(corpus.Control,int):273:273 -> <init>
       # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;I)V"}
-    0:9:void run():260:260 -> a
+    0:9:void run():273:273 -> a
 corpus.Control$Level -> corpus.h$c:
     int weight -> a
     java.lang.String tag -> b
@@ -309,17 +314,17 @@ corpus.Control$Level -> corpus.h$c:
     int TOTAL -> f
     corpus.Control$Level[] $VALUES -> g
       # {"id":"com.android.tools.r8.residualsignature","signature":"[Lcorpus/h$c;"}
-    0:38:void <clinit>():233:233 -> <clinit>
-    39:44:void <clinit>():232:232 -> <clinit>
-    45:63:void <clinit>():237:237 -> <clinit>
-    0:7:void <init>(java.lang.String,int,int,java.lang.String):238:238 -> <init>
-    0:10:corpus.Control$Level[] $values():232:232 -> a
+    0:38:void <clinit>():246:246 -> <clinit>
+    39:44:void <clinit>():245:245 -> <clinit>
+    45:63:void <clinit>():250:250 -> <clinit>
+    0:7:void <init>(java.lang.String,int,int,java.lang.String):251:251 -> <init>
+    0:10:corpus.Control$Level[] $values():245:245 -> a
       # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/h$c;"}
-    0:19:corpus.Control$Level next():239:239 -> b
+    0:19:corpus.Control$Level next():252:252 -> b
       # {"id":"com.android.tools.r8.residualsignature","signature":"()Lcorpus/h$c;"}
-    0:8:corpus.Control$Level valueOf(java.lang.String):232:232 -> valueOf
+    0:8:corpus.Control$Level valueOf(java.lang.String):245:245 -> valueOf
       # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;)Lcorpus/h$c;"}
-    0:8:corpus.Control$Level[] values():232:232 -> values
+    0:8:corpus.Control$Level[] values():245:245 -> values
       # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/h$c;"}
 corpus.Flow -> corpus.j:
     0:3:void <init>():5:5 -> <init>

@@ -184,25 +184,71 @@ def _node_may_throw(node):
 # -- synchronized ------------------------------------------------------------
 
 
+def _stub(graph, node, target):
+    """Whether node is a handler that only takes the exception (and moves
+    registers about) before going on at target."""
+    instructions = node.get_ins()
+    return (
+        node.in_catch
+        and bool(graph.reverse_catch_edges.get(node))
+        and graph.sucs(node) == [target]
+        and bool(instructions)
+        and isinstance(instructions[0], MoveExceptionExpression)
+        and all(isinstance(ins, MoveExpression) for ins in instructions[1:])
+    )
+
+
+def _reached_from(graph, nodes):
+    """Everything that can run once one of nodes does."""
+    seen, todo = set(), list(nodes)
+    while todo:
+        node = todo.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        todo.extend(graph.sucs(node))
+        todo.extend(graph.catch_edges.get(node, ()))
+    return seen
+
+
 def _handler_chain(graph, handler):
     """
-    The nodes and instructions of a straight-line handler, or (None, None).
-    Try boundaries cut ``move-exception; monitor-exit; throw`` into pieces.
+    (nodes, instructions, other ways in) of a straight-line handler, or
+    (None, None, None). Try boundaries cut ``move-exception; monitor-exit;
+    throw`` into pieces.
+
+    dx writes the unlock so that it is tried again if it throws:
+
+        H:  move-exception v0          <- from the block
+        U:  monitor-exit v2            (protected by R)
+            throw v0
+        R:  move-exception v0; goto U  <- from U (and from R itself)
+
+    and where the block is in two try ranges, each has an H of its own
+    leading to the one U. Those other ways into the chain are the third
+    value: handlers that do nothing but take the exception.
     """
-    nodes, instructions = [], []
+    nodes, instructions, others = [], [], []
     node = handler
     while True:
         if node in nodes:
-            return None, None
+            return None, None, None
         nodes.append(node)
         instructions.extend(node.get_ins())
         if len(instructions) > 12:
-            return None, None
+            return None, None, None
         sucs = graph.sucs(node)
         if not sucs:
-            return nodes, instructions
-        if len(sucs) != 1 or len(graph.reverse_edges.get(sucs[0], [])) != 1:
-            return None, None
+            return nodes, instructions, others
+        if len(sucs) != 1:
+            return None, None, None
+        for pred in graph.reverse_edges.get(sucs[0], []):
+            if pred is node:
+                continue
+            if pred in nodes or not _stub(graph, pred, sucs[0]):
+                return None, None, None
+            if pred not in others:
+                others.append(pred)
         node = sucs[0]
 
 
@@ -213,10 +259,15 @@ def _monitor_handler(graph, handler):
     statements before the unlock (a logging call an instrumenting tool put
     there): the body of a catch block inside the synchronized block;
     'unlocked' for statements after it: a catch block around the block.
+
+    With other ways into the chain (see _handler_chain) the chain nodes
+    are followed by the handlers that only try the unlock again, and the
+    fourth value has the handlers that come from elsewhere in the block:
+    what they protect is locked as well.
     """
-    nodes, instructions = _handler_chain(graph, handler)
+    nodes, instructions, others = _handler_chain(graph, handler)
     if not nodes or len(instructions) < 3:
-        return None, None, None
+        return None, None, None, ()
     caught, rethrow = instructions[0], instructions[-1]
     unlocks = [
         position
@@ -224,20 +275,80 @@ def _monitor_handler(graph, handler):
         if isinstance(ins, (MonitorEnterExpression, MonitorExitExpression))
     ]
     if len(unlocks) != 1:
-        return None, None, None
+        return None, None, None, ()
     unlock = instructions[unlocks[0]]
-    before, after = instructions[1 : unlocks[0]], instructions[unlocks[0] + 1 : -1]
-    if (
+    if not (
         isinstance(caught, MoveExceptionExpression)
         and isinstance(unlock, MonitorExitExpression)
         and isinstance(rethrow, ThrowExpression)
-        and rethrow.ref == caught.ref
+    ):
+        return None, None, None, ()
+    # the registers the exception is in: dx takes it in one and throws it
+    # from another
+    held = {caught.ref}
+    moved = []  # the other registers written on the way
+    for ins in instructions[1:-1]:
+        if isinstance(ins, MoveExpression):
+            if ins.rhs in held:
+                held.add(ins.lhs)
+            else:
+                held.discard(ins.lhs)
+                moved.append(ins)
+    copies = [
+        ins
+        for ins in instructions[1:-1]
+        if isinstance(ins, MoveExpression) and ins not in moved
+    ]
+    before = [
+        ins for ins in instructions[1 : unlocks[0]] if ins not in copies
+    ]
+    after = [
+        ins for ins in instructions[unlocks[0] + 1 : -1] if ins not in copies
+    ]
+    if others:
+        # Registers moved about on the way to a throw are nothing, unless
+        # a handler further out, which the throw goes to, reads them.
+        inside = set(nodes) | set(others)
+        outer = _reached_from(
+            graph,
+            [
+                catcher
+                for node in nodes + others
+                for catcher in graph.catch_edges.get(node, ())
+                if catcher not in inside
+            ],
+        )
+        read = set()
+        for node in outer:
+            for ins in node.get_ins():
+                try:
+                    read.update(ins.get_used_vars())
+                except Exception:
+                    return None, None, None, ()
+        if any(ins.lhs in read for ins in moved):
+            return None, None, None, ()
+        before = [ins for ins in before if ins not in moved]
+        after = [ins for ins in after if ins not in moved]
+        if before or after:
+            return None, None, None, ()
+    if not (
+        rethrow.ref in held
+        and unlock.ref not in held
         and unlock.ref != caught.ref
         and not (before and after)
     ):
-        extra = 'locked' if before else 'unlocked' if after else None
-        return unlock.ref, nodes, extra
-    return None, None, None
+        return None, None, None, ()
+    again, beside = [], []
+    inside = set(nodes) | set(others)
+    for other in others:
+        if other.get_ins()[0].ref != rethrow.ref:
+            return None, None, None, ()
+        if set(graph.reverse_catch_edges.get(other, ())) <= inside:
+            again.append(other)   # only tries the unlock again
+        else:
+            beside.append(other)  # from another try range of the block
+    extra = 'locked' if before else 'unlocked' if after else None
+    return unlock.ref, nodes + again, extra, beside
 
 
 def _has_monitor(node, kind, register):
@@ -261,12 +372,24 @@ def mark_synchronized(graph):
     for handler in handlers:
         if handler not in graph.reverse_catch_edges:
             continue  # part of a chain that is already gone
-        register, chain, between = _monitor_handler(graph, handler)
+        register, chain, between, beside = _monitor_handler(graph, handler)
         if register is None:
             continue
+        # (the handlers of other try ranges of the same block: they end in
+        # the same unlock, and go with it)
+        chain = chain + list(beside)
+        # What is thrown on from the chain may be caught further out. With
+        # the chain gone that is said by the locked nodes themselves: an
+        # exception in the block leaves it and goes to that handler.
+        further = []
+        for node in chain:
+            for catcher in graph.catch_edges.get(node, ()):
+                if catcher not in chain and catcher not in further:
+                    further.append(catcher)
         kept, outside = [], False
         if between:
             # the handler stays, as a catch block
+            further = []
             for node in chain:
                 # (the range of a catch-all covers its own handler, up to
                 # the unlock: javac writes it so)
@@ -282,6 +405,10 @@ def mark_synchronized(graph):
             for node in graph.reverse_catch_edges[handler]
             if node not in chain
         ]
+        for other in beside:
+            for node in graph.reverse_catch_edges.get(other, ()):
+                if node not in chain and node not in protected:
+                    protected.append(node)
         protected_set = set(protected) | set(kept)
         # every monitor-enter on the register that leads into the region
         sites = []
@@ -362,9 +489,15 @@ def mark_synchronized(graph):
             marker.sync_site = site
             # the catch blocks of the same try are around the block
             marker.sync_inner = outside
+            # the handlers the exception goes on to once the lock is
+            # given back: their clauses are around the block
+            marker.sync_after = set(further)
             graph.add_node(marker)
             for node in sorted(region, key=graph.nodes.index):
                 graph.add_catch_edge(node, marker)
+                for catcher in further:
+                    if catcher not in graph.catch_edges.get(node, ()):
+                        graph.add_catch_edge(node, catcher)
         for node in graph.nodes:
             if node in chain:
                 continue

@@ -863,6 +863,9 @@ class InlineClassTests(unittest.TestCase):
         other = Method('clone', '()Ljava/lang/Object;', 0x1 | BRIDGE,
                        ['v0, La/C;->make()La/B;'])
         self.assertFalse(left_out([typed, other], 1))
+        # declared again in an interface, with nothing in it
+        declared = Method('clone', '()Ljava/lang/Object;', 0x401 | BRIDGE)
+        self.assertTrue(left_out([Method('clone', '()La/B;', 0x401), declared], 1))
         # the outline methods of D8
         first = Method('m', '()Ljava/lang/Class;', 0x1 | STATIC)
         second = Method('m', '()La/T;', 0x1 | STATIC | BRIDGE,
@@ -1559,6 +1562,98 @@ class StateMachineTests(unittest.TestCase):
             self.assertEqual(regions({'a': ['b'], 'b': ['c'], 'c': []}), [['b', 'c']])
         finally:
             structure.find_regions = original
+
+
+class SynchronizedShapeTests(unittest.TestCase):
+    """The ways compilers write `monitor-exit; throw` (regions.py)."""
+
+    def test_what_is_thrown_in_the_block_is_caught_around_it(self):
+        # The try table sends the block's exceptions to the unlock only (a
+        # catch-all: what comes after it is never looked at); the unlock
+        # throws on, and that is what the catch clause is for. Taking the
+        # unlock away must not take the clause with it.
+        body = squeeze(control('syncCaught'))
+        self.assertIn(
+            'try { synchronized (p2) { if (p3 > 2) { throw new IllegalStateException("n"); }',
+            body,
+        )
+        self.assertIn('} } catch (IllegalStateException unused1) { return (- p3); }', body)
+
+    def _dx(self, taken=0, thrown=0, extra=()):
+        """
+        A block B and the unlock dx writes for it:
+
+            H: move-exception; [moves] -> U     (from B)
+            U: monitor-exit v2  -> T            (protected by R)
+            T: throw
+            R: move-exception -> U              (from U and R: try again)
+        """
+        from dadguard.decompiler import regions
+        from dadguard.decompiler.basic_blocks import StatementBlock, ThrowBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            MonitorExitExpression, MoveExceptionExpression, MoveExpression,
+            ThrowExpression, Variable,
+        )
+
+        def register(number):
+            return Variable(number)
+
+        moves = [MoveExpression(register(a), register(b)) for a, b in extra]
+        if taken != thrown:
+            moves.append(MoveExpression(register(thrown), register(taken)))
+        graph = Graph()
+        block = StatementBlock('B', [])
+        first = StatementBlock(
+            'H', [MoveExceptionExpression(register(taken), 'Ljava/lang/Throwable;')] + moves
+        )
+        unlock = StatementBlock('U', [MonitorExitExpression(register(2))])
+        throw = ThrowBlock('T', [ThrowExpression(register(thrown))])
+        again = StatementBlock(
+            'R', [MoveExceptionExpression(register(thrown), 'Ljava/lang/Throwable;')]
+        )
+        for node in (block, first, unlock, throw, again):
+            graph.add_node(node)
+        first.in_catch = again.in_catch = True
+        graph.add_edge(first, unlock)
+        graph.add_edge(unlock, throw)
+        graph.add_edge(again, unlock)
+        graph.add_catch_edge(block, first)
+        graph.add_catch_edge(unlock, again)
+        graph.add_catch_edge(again, again)
+        return graph, regions, (block, first, unlock, throw, again)
+
+    def test_the_unlock_dx_tries_again(self):
+        graph, regions, (block, first, unlock, throw, again) = self._dx()
+        lock, chain, between, beside = regions._monitor_handler(graph, first)
+        self.assertEqual((lock, between, list(beside)), (2, None, []))
+        self.assertEqual(chain, [first, unlock, throw, again])
+        # seen from the handler that tries again, the first one is the way
+        # in from the block: what it protects is what is locked
+        lock, chain, between, beside = regions._monitor_handler(graph, again)
+        self.assertEqual((lock, between, beside), (2, None, [first]))
+
+    def test_the_exception_is_thrown_from_another_register(self):
+        graph, regions, nodes = self._dx(taken=6, thrown=0, extra=[(5, 9)])
+        lock, chain, _between, _beside = regions._monitor_handler(graph, nodes[1])
+        self.assertEqual(lock, 2)
+        self.assertEqual(len(chain), 4)
+
+    def test_a_register_a_handler_further_out_reads_is_not_dropped(self):
+        from dadguard.decompiler.basic_blocks import ReturnBlock
+        from dadguard.decompiler.instruction import ReturnInstruction, Variable
+
+        graph, regions, nodes = self._dx(extra=[(5, 9)])
+        outer = ReturnBlock('O', [ReturnInstruction(Variable(5))])
+        outer.in_catch = True
+        graph.add_node(outer)
+        graph.add_catch_edge(nodes[3], outer)
+        # (the move of v9 into v5 is for that handler: the chain stays)
+        self.assertIsNone(regions._monitor_handler(graph, nodes[1])[0])
+        graph, regions, nodes = self._dx(extra=[(7, 9)])
+        graph.add_node(outer)
+        graph.add_catch_edge(nodes[3], outer)
+        self.assertEqual(regions._monitor_handler(graph, nodes[1])[0], 2)
 
 
 class RegionSplitTests(unittest.TestCase):
