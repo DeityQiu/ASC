@@ -818,6 +818,57 @@ class InlineClassTests(unittest.TestCase):
         self.assertIn('public int compare(String p2, String p3)', body)
         self.assertNotIn('compare(Object ', body)
 
+    def test_only_a_real_bridge_is_left_out(self):
+        # The flag alone does not say so: D8 sets it on the static methods
+        # of its outline classes too (`m()` several times over, each
+        # returning something else). Leaving those out left calls of
+        # methods that were nowhere.
+        from dadguard.decompiler import decompile as dad
+
+        class Method:
+            def __init__(self, name, descriptor, flags, calls=()):
+                self.name, self.descriptor, self.flags = name, descriptor, flags
+                self.calls = calls
+
+            def get_name(self):
+                return self.name
+
+            def get_descriptor(self):
+                return self.descriptor
+
+            def get_access_flags(self):
+                return self.flags
+
+            def get_instructions(self):
+                return [
+                    type('Ins', (), {
+                        'get_name': lambda self: 'invoke-virtual',
+                        'get_output': lambda self, text=text: text,
+                    })()
+                    for text in self.calls
+                ]
+
+        BRIDGE, STATIC = 0x40, 0x8
+
+        def left_out(methods, which):
+            cls = dad.DvClass.__new__(dad.DvClass)
+            cls.thisclass, cls.methods, cls.class_signature = 'La/B;', methods, None
+            return cls._bridge_forwarder(methods[which])
+
+        typed = Method('clone', '()La/B;', 0x1)
+        forwarding = Method('clone', '()Ljava/lang/Object;', 0x1 | BRIDGE,
+                            ['v0, La/B;->clone()La/B;'])
+        self.assertTrue(left_out([typed, forwarding], 1))
+        # the same name and parameters, but it does something else
+        other = Method('clone', '()Ljava/lang/Object;', 0x1 | BRIDGE,
+                       ['v0, La/C;->make()La/B;'])
+        self.assertFalse(left_out([typed, other], 1))
+        # the outline methods of D8
+        first = Method('m', '()Ljava/lang/Class;', 0x1 | STATIC)
+        second = Method('m', '()La/T;', 0x1 | STATIC | BRIDGE,
+                        ['v0, La/B;->m()Ljava/lang/Class;'])
+        self.assertFalse(left_out([first, second], 1))
+
     def test_anonymous_class_of_one_expression_is_a_lambda_too(self):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn(

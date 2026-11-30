@@ -890,7 +890,11 @@ class DvClass:
         interface in source, and the bridge is what does: it stays.
         """
         encoded = method.method if isinstance(method, DvMethod) else method
-        if not encoded.get_access_flags() & 0x40:
+        flags = encoded.get_access_flags()
+        # (a bridge is an instance method. D8 also sets the flag on the
+        # static methods of its outline classes, several `m()` that differ
+        # in what they return: those are all there is of them)
+        if not flags & 0x40 or flags & 0x8:
             return False
         owner = self.thisclass
         descriptor = encoded.get_descriptor()
@@ -899,18 +903,41 @@ class DvClass:
         count = len(util.get_params_type(descriptor))
         for other in self.methods:
             twin = other.method if isinstance(other, DvMethod) else other
-            if twin is encoded or twin.get_access_flags() & 0x40:
+            if twin is encoded or twin.get_access_flags() & 0x48:
                 continue
             twin_descriptor = twin.get_descriptor()
             if util.method_alias(owner, twin.get_name(), twin_descriptor) != name:
                 continue
-            if twin_descriptor[: twin_descriptor.index(')') + 1] == parameters:
-                return True
-            if (
-                getattr(self, 'class_signature', None)
-                and len(util.get_params_type(twin_descriptor)) == count
+            if not (
+                twin_descriptor[: twin_descriptor.index(')') + 1] == parameters
+                or (
+                    getattr(self, 'class_signature', None)
+                    and len(util.get_params_type(twin_descriptor)) == count
+                )
             ):
+                continue
+            # and it is the twin that it calls: only then does javac make
+            # the same method again from the twin's declaration
+            if self._calls(encoded, twin):
                 return True
+        return False
+
+    def _calls(self, encoded, target) -> bool:
+        """Whether the code of encoded has a call of target, a method of
+        this class."""
+        wanted = '%s->%s%s' % (
+            self.thisclass,
+            target.get_name(),
+            target.get_descriptor().replace(' ', ''),
+        )
+        try:
+            for ins in encoded.get_instructions():
+                if ins.get_name().startswith('invoke') and wanted in (
+                    ins.get_output().replace(' ', '')
+                ):
+                    return True
+        except Exception:
+            pass
         return False
 
     def _record_generated(self, method) -> bool:
