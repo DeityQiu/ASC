@@ -359,9 +359,16 @@ class TreeWriter(Writer):
         return label.name
 
     def block(self, body):
+        # A body is a scope of its own: what is declared in one branch of
+        # an `if` is not there in the other, though both are parts of one
+        # statement. The marker says so to _check_scope; a declaration
+        # that has to be seen by both moves in front of that statement.
+        self.compound_ids += 1
+        self.compounds.append([self.compound_ids, None, None, None, [], 'branch'])
         self.inc_ind()
         self.body(body)
         self.dec_ind()
+        self.compounds.pop()
 
     def condition(self, cond, top=True):
         if top:

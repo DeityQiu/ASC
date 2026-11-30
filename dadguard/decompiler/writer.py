@@ -502,6 +502,12 @@ class Writer:
             depth += 1
         if depth == len(scope):
             return
+        if scope[depth][5] == 'branch':
+            # (declared in one body of a statement, wanted in another: in
+            # front of the statement, which is the compound before)
+            if depth == 0:
+                return
+            depth -= 1
         # take back what was written for the declaration
         old_slot = getattr(var, 'decl_slot', None)
         if old_slot is not None:
@@ -898,6 +904,11 @@ class Writer:
         self.write('((', data="COND_OPEN")
         value.visit(self)
         self.write(') ? 1 : 0)', data="COND_CLOSE")
+
+    def visit_int_as_boolean(self, value):
+        self.write('(', data="COND_OPEN")
+        value.visit(self)
+        self.write(' != 0)', data="COND_CLOSE")
 
     def visit_return(self, arg):
         self.write_ind()

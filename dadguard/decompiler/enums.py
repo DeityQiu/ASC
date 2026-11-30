@@ -304,6 +304,9 @@ class Plan:
         self.calls = {}  # constant name -> the constructor call
         self.arguments = {}  # constant name -> its arguments, see resolve
         self.bodies = {}  # constant name -> member class that is its body
+        # the constants in the order they are made, those without a field
+        # among them (see plan)
+        self.order = []
 
 
 def plan(graph, class_descriptor, names, constructors, methods):
@@ -350,8 +353,44 @@ def plan(graph, class_descriptor, names, constructors, methods):
         result.arguments[ins.name] = created[0]
         if created[1] is not None:
             result.bodies[ins.name] = created[1]
-    if set(result.calls) != wanted or not wanted:
+    if set(result.calls) != wanted:
         return None
+    # A constant nothing refers to by name has no field left (R8 removes
+    # it): it is made, and put into the $VALUES array, and that is all.
+    # What it is called is the first argument of its constructor.
+    for ins in instructions:
+        if not (isinstance(ins, ArrayStoreInstruction) and ins.array in arrays):
+            continue
+        if ins.rhs in holders or type(ins.var_map.get(ins.rhs)) is not Variable:
+            continue
+        defined = definitions.get(ins.rhs, [])
+        if len(defined) != 1:
+            return None
+        creator = defined[0]
+        value = creator.rhs
+        created = _creation(value, class_descriptor, methods)
+        if created is None:
+            return None
+        named = value.var_map.get(value.args[0]) if value.args else None
+        name = named.cst if isinstance(named, Constant) else None
+        if not isinstance(name, str) or not name or name in result.calls:
+            return None
+        if name.startswith(("'", '"')):
+            name = name[1:-1]
+        if not name.isidentifier():
+            return None
+        holders.add(ins.rhs)
+        result.skip.add(creator)
+        result.creations[creator] = name
+        result.calls[name] = value
+        result.arguments[name] = created[0]
+        if created[1] is not None:
+            result.bodies[name] = created[1]
+    if not result.calls:
+        return None
+    made = {name: position for position, creator in enumerate(instructions)
+            for name in [result.creations.get(creator)] if name is not None}
+    result.order = sorted(result.calls, key=lambda name: made.get(name, len(made)))
     # the variables may only be used to build the $VALUES array
     for ins in instructions:
         if ins in result.skip:

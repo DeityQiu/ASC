@@ -556,6 +556,7 @@ class DvClass:
                 if getattr(processed, 'enum_plan', None):
                     self.enum_values = getattr(processed, 'enum_values', {})
                     self.enum_bodies = processed.enum_plan.bodies
+                    self.enum_order = processed.enum_plan.order
 
     def _method_name(self, index):
         method = self.methods[index]
@@ -747,6 +748,9 @@ class DvClass:
         rebuilt = getattr(self, 'enum_values', None)
         is_rebuilt = keyword == 'enum' and rebuilt is not None
         rebuilt = rebuilt or {}
+        if is_rebuilt and getattr(self, 'enum_order', None):
+            # (with the constants that have no field: enums.plan)
+            enum_constants = list(self.enum_order)
         if keyword == 'enum':
             # An enum body starts with its constants. They are the static
             # fields flagged ACC_ENUM; <clinit> below shows how each is built.
@@ -853,8 +857,72 @@ class DvClass:
                 source.append(("METHOD", method.get_source_ext()))
         if 'interface' in self.access:
             source = self._interface_initialiser(source)
+        else:
+            source.extend(self._missing_constructors(is_rebuilt))
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source
+
+    def _missing_constructors(self, is_enum):
+        """
+        A class the optimiser left without any constructor: R8 does that
+        where the constructor only called the superclass's, and has
+        objects of the class made by `new C; Super.<init>(...)`. Written
+        down, `new C(...)` needs a constructor C does not have (and a
+        subclass of C one to call). For each constructor of the nearest
+        superclass that has any, one that passes its arguments on: not in
+        the DEX, and said so. Only where that superclass is in the DEX
+        too; of a platform class nothing is known here.
+        """
+        if is_enum or 'enum' in self.access or 'annotation' in self.access:
+            return []
+        if any(
+            (m.method if isinstance(m, DvMethod) else m).get_name() == '<init>'
+            for m in self.methods
+        ):
+            return []
+        if enums.load_class is None:
+            return []
+        found, above, seen = None, self.superclass, 0
+        while above and above != 'Ljava/lang/Object;' and seen < 32:
+            seen += 1
+            try:
+                loaded = enums.load_class(above)
+            except Exception:
+                loaded = None
+            if loaded is None:
+                return []
+            found = [
+                method for method in loaded.get_methods()
+                if method.get_name() == '<init>'
+            ]
+            if found:
+                break
+            above = loaded.get_superclassname()
+        if not found:
+            return []
+        name = util.member_name(self.thisclass)
+        sections = []
+        for method in found:
+            flags = method.get_access_flags()
+            if flags & 0x2:
+                continue  # private: not for a subclass
+            types = util.get_params_type(method.get_descriptor())
+            access = 'public ' if flags & 0x1 else 'protected ' if flags & 0x4 else ''
+            parameters = ', '.join(
+                '%s p%d' % (util.get_type(_type), number)
+                for number, _type in enumerate(types, 1)
+            )
+            arguments = ', '.join('p%d' % number for number in range(1, len(types) + 1))
+            if not types and len(found) == 1:
+                continue  # what Java gives a class by itself
+            text = (
+                '\n    /* not in the DEX: the class has no constructor of its own, '
+                'objects of it are made by that of %s */\n'
+                '    %s%s(%s)\n    {\n        super(%s);\n    }\n'
+                % (util.get_type(above), access, name, parameters, arguments)
+            )
+            sections.append(('METHOD', [('ASC_CONSTRUCTOR', text)]))
+        return sections
 
     HOLDER = 'AscStatic'
 

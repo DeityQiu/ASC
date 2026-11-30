@@ -68,9 +68,14 @@ class Coerced(IRForm):
     def has_side_effect(self):
         return self.value.has_side_effect()
 
+    def get_type(self):
+        return self.type
+
     def visit(self, visitor):
         if self.type == 'I':
             return visitor.visit_boolean_as_int(self.value)
+        if self.type == 'Z':
+            return visitor.visit_int_as_boolean(self.value)
         return visitor.visit_check_cast(self.value, util.get_type(self.type))
 
 _SHIFTS = ('<<', '>>', '>>>')
@@ -136,6 +141,9 @@ class _Typer:
             return
         if expected in _INTS and actual == 'Z':
             node.var_map[key] = Coerced(child, 'I')
+        elif expected == 'Z' and actual in ('I', 'B', 'S'):
+            # (a number where Java wants a boolean: 0 is false to Dalvik)
+            node.var_map[key] = Coerced(child, 'Z')
         elif (
             expected[0] in 'L['
             and expected != 'Ljava/lang/Object;'
@@ -184,6 +192,7 @@ class _Typer:
             if node.arg is not None:
                 self._child(node, node.arg, self.return_type)
         elif isinstance(node, InvokeInstruction):
+            self._apart(node)
             for key, ptype in zip(node.args, node.ptype):
                 self._child(node, key, ptype)
             owner = None
@@ -241,6 +250,28 @@ class _Typer:
             self._generic(node)
         else:
             self._generic(node)
+
+    @staticmethod
+    def _apart(node):
+        """
+        One register passed for two parameters is one operand of the call:
+        typed for the first (`0` as `false`), it was that for the second
+        as well, whatever that one is. Each parameter gets an operand of
+        its own.
+        """
+        import copy
+
+        seen = set()
+        for position, key in enumerate(node.args):
+            if key not in seen:
+                seen.add(key)
+                continue
+            child = node.var_map.get(key)
+            if child is None:
+                continue
+            own = ('again', position, key)
+            node.var_map[own] = copy.copy(child) if isinstance(child, Constant) else child
+            node.args[position] = own
 
     @staticmethod
     def _comparable(other_type):

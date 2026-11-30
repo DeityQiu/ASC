@@ -1981,6 +1981,88 @@ class InterfaceInitialiserTests(unittest.TestCase):
         self.assertEqual(''.join(parts), '    int B = 2;\n    int A = 1;\n')
 
 
+class WrittenTwiceTests(unittest.TestCase):
+    """Code that is written twice (a shared end of two branches, a copied
+    node) declares its variable where it comes first."""
+
+    def test_the_other_branch_of_an_if_is_another_scope(self):
+        from dadguard.decompiler.instruction import Variable
+        from dadguard.decompiler.treewriter import TreeWriter
+
+        writer = TreeWriter.__new__(TreeWriter)
+        writer.buffer = writer.main_buffer = []
+        writer.buffer2 = writer.main_buffer2 = []
+        writer.compounds, writer.compound_ids = [], 0
+        writer.ind, writer.skip = 4, False
+        statement = writer._open_compound('if')
+        variable = Variable(7)
+        variable.set_type('I')
+
+        def branch():
+            writer.compound_ids += 1
+            marker = [writer.compound_ids, None, None, None, [], 'branch']
+            writer.compounds.append(marker)
+            return marker
+
+        branch()
+        # `int v7 = ...` in the first branch
+        writer.buffer.append('int v7')
+        writer.buffer2.append(('VARIABLE_TYPE', 'int v7'))
+        variable.declared = True
+        writer._declared_here(variable, 1, 1)
+        writer.compounds.pop()
+        branch()
+        # `v7 = ...` in the second: the declaration goes in front of the if
+        writer._check_scope(variable)
+        self.assertIn(variable, statement[4])
+        self.assertEqual(writer.main_buffer[statement[1]], '    int v7;\n')
+        self.assertEqual(writer.main_buffer[1], '')
+
+    def test_a_class_without_constructors_passes_its_superclasss_on(self):
+        from dadguard.decompiler import decompile as dad, enums
+
+        class Method:
+            def __init__(self, descriptor, flags):
+                self.descriptor, self.flags = descriptor, flags
+
+            def get_name(self):
+                return '<init>'
+
+            def get_descriptor(self):
+                return self.descriptor
+
+            def get_access_flags(self):
+                return self.flags
+
+        class Loaded:
+            def get_methods(self):
+                return [Method('(I Ljava/lang/String;)V', 0x1), Method('()V', 0x2)]
+
+            def get_superclassname(self):
+                return 'Ljava/lang/Object;'
+
+        cls = dad.DvClass.__new__(dad.DvClass)
+        cls.thisclass, cls.superclass = 'La/Sub;', 'La/Base;'
+        cls.access, cls.methods = ['public'], []
+        saved = enums.load_class
+        enums.load_class = lambda descriptor: Loaded() if descriptor == 'La/Base;' else None
+        try:
+            sections = cls._missing_constructors(False)
+            text = ''.join(token[1] for section in sections for token in section[1])
+            self.assertEqual(len(sections), 1)           # (not the private one)
+            self.assertIn('not in the DEX', text)
+            self.assertIn('public Sub(int p1, String p2)', text)
+            self.assertIn('super(p1, p2);', text)
+            # a class that has one is left alone, and so is one whose
+            # superclass is not in the DEX
+            cls.methods = [Method('()V', 0x1)]
+            self.assertEqual(cls._missing_constructors(False), [])
+            cls.methods, cls.superclass = [], 'Landroid/app/Activity;'
+            self.assertEqual(cls._missing_constructors(False), [])
+        finally:
+            enums.load_class = saved
+
+
 class SynchronizedShapeTests(unittest.TestCase):
     """The ways compilers write `monitor-exit; throw` (regions.py)."""
 
