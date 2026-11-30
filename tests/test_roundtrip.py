@@ -79,6 +79,38 @@ class RoundTripTests(unittest.TestCase):
     # some of these methods it leaves `// ASC: goto` markers, which is its
     # way of saying the text does not compile to the same thing.
 
+    def test_obfuscated_names_come_back_from_the_mapping(self):
+        # corpus_obfuscated.dex has every class, field and method renamed.
+        # Decompiled with its mapping file it must compile against the
+        # driver, which uses the original names, and behave the same:
+        # any name that is not put back, or put back wrongly, shows.
+        from droidasc.asc_client import names as names_module
+        from droidasc.asc_client.apk.dex_reader import list_dex_classes
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        dex = (CORPUS / 'corpus_obfuscated.dex').read_bytes()
+        names = names_module.parse_mapping(str(CORPUS / 'corpus_obfuscated_mapping.txt'))
+        handler = AscHandler()
+        handler.names = names
+        with tempfile.TemporaryDirectory() as tmp:
+            decompiled = []
+            for descriptor in list_dex_classes(dex):
+                shown = names.cls(descriptor) or descriptor
+                if handler.member_owner(dex, descriptor) is not None:
+                    continue
+                if shown.startswith('Ljava/'):
+                    continue  # (a stub R8 put in for java.lang.Record)
+                path = Path(tmp) / 'src' / (shown[1:-1].replace('-', '_') + '.java')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(handler.getclass(dex, descriptor), encoding='utf-8')
+                decompiled.append(path)
+            original = [
+                CORPUS / 'src' / 'corpus' / (name + '.java')
+                for name in ('Control', 'Basics', 'Flow')
+            ]
+            expected = self._run(tmp, 'original', original)
+            self.assertEqual(self._run(tmp, 'decompiled', decompiled), expected)
+
     def _check(self):
         with tempfile.TemporaryDirectory() as tmp:
             # (member classes are written inside their outer class)

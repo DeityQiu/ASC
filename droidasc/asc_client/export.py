@@ -1,0 +1,317 @@
+"""
+Every class at once: export to a directory, and search in the sources.
+
+Nothing is indexed and nothing is kept: both walk the DEX files in worker
+processes, decompile class after class and write, or match, each one as it
+comes. A member class is part of the text of its outer class and is not
+visited on its own.
+
+A DEX file is shared out between the workers by class (worker i of n takes
+every n-th class): an app with one big DEX is done in parallel as well.
+"""
+
+import hashlib
+import os
+import re
+
+from droidasc.asc_client.apk.loader import _inflate_dex, is_dex
+from droidasc.asc_client.apk.worker import _get_worker_apk_mm
+from droidasc.asc_client.dex_container import iter_logical_dex_buffers
+
+FAILED = "// ASC: class failed: "
+
+
+def _top_level_classes(handler, dex_buf, prefix, share, shares):
+    from droidasc.asc_client.apk.dex_reader import list_dex_classes
+
+    names = list(list_dex_classes(dex_buf, prefix=prefix))
+    for position, name in enumerate(names):
+        if position % shares != share:
+            continue
+        if handler.member_owner(dex_buf, name) is None:
+            yield name
+
+
+_WORKER_NAMES = {}
+
+
+def _names(spec):
+    """The Names of spec = (input path, mapping file, project file), read
+    once in each worker."""
+    if spec is None:
+        return None
+    if spec not in _WORKER_NAMES:
+        from droidasc.asc_client import names
+
+        _WORKER_NAMES.clear()
+        _WORKER_NAMES[spec] = names.load_for(*spec)
+    return _WORKER_NAMES[spec]
+
+
+def _sources(apk_path, entry, prefix, share, shares, names=None):
+    """(dex name, class, source or None, error or None) for one share of
+    the top-level classes of one DEX entry."""
+    from droidasc.asc_client import resources
+    from droidasc.asc_client.asc_handler import AscHandler
+
+    mm = _get_worker_apk_mm(apk_path)
+    data = _inflate_dex(mm, entry)
+    handler = AscHandler(False)
+    handler.resource_names = resources.names_for(apk_path)
+    handler.names = _names(names)
+    for dex_name, dex_buf in iter_logical_dex_buffers(entry[0], data):
+        if not is_dex(dex_buf):
+            continue
+        dex_buf = bytes(dex_buf)
+        for name in _top_level_classes(handler, dex_buf, prefix, share, shares):
+            try:
+                yield dex_name, name, handler.getclass(dex_buf, name), None
+            except Exception as error:  # one class must not stop the rest
+                yield dex_name, name, None, "%s: %s" % (type(error).__name__, error)
+
+
+# -- export -------------------------------------------------------------------
+
+_UNSAFE = re.compile(r'[\x00-\x1f<>:"|?*\\]')
+_RESERVED = {"con", "prn", "aux", "nul"} | {"com%d" % n for n in range(1, 10)} | {
+    "lpt%d" % n for n in range(1, 10)
+}
+
+
+def _safe(part : str) -> str:
+    """A path component any file system takes."""
+    part = _UNSAFE.sub("_", part).rstrip(". ") or "_"
+    if part.lower() in _RESERVED:
+        part += "_"
+    if len(part.encode("utf-8")) > 200:
+        digest = hashlib.sha1(part.encode("utf-8")).hexdigest()[:10]
+        part = part.encode("utf-8")[:180].decode("utf-8", "ignore") + "~" + digest
+    return part
+
+
+def source_path(root : str, descriptor : str) -> str:
+    """Where the class goes: sources/com/example/Main.java"""
+    parts = [_safe(part) for part in descriptor[1:-1].split("/")]
+    return os.path.join(root, "sources", *parts[:-1], parts[-1] + ".java")
+
+
+def _write_new(path : str, data, name : str) -> bool:
+    """
+    Write a file that is not there yet (text or bytes). A second one of
+    the same name (the same class in another DEX file) is left out: False.
+    Two whose names differ only in case cannot both have their name on a
+    file system that ignores case: the later one gets a suffix made of
+    its full name.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if isinstance(data, str):
+        if not data.endswith("\n"):
+            data += "\n"
+        data = data.encode("utf-8", "replace")
+    for attempt in range(2):
+        try:
+            with open(path, "xb") as fp:
+                fp.write(data)
+            return True
+        except FileExistsError:
+            if attempt or os.path.basename(path) in os.listdir(os.path.dirname(path)):
+                return False
+            digest = hashlib.sha1(name.encode("utf-8", "replace")).hexdigest()[:6]
+            stem, extension = os.path.splitext(path)
+            path = stem + "~" + digest + extension
+    return False
+
+
+def _export_worker(apk_path, entry, out_dir, prefix, share, shares, names=None):
+    written, failed = 0, []
+    known = _names(names)
+    for _dex_name, name, source, error in _sources(
+        apk_path, entry, prefix, share, shares, names
+    ):
+        if source is None:
+            failed.append((name, error))
+            source = "%s%s\n// %s\n" % (FAILED, name, error)
+        # (the file is called what the class is called in it)
+        shown = (known.cls(name) if known else None) or name
+        if _write_new(source_path(out_dir, shown), source, name):
+            written += 1
+    return written, failed
+
+
+def _resource_worker(apk_path, entries, out_dir):
+    """Write the files of res/: binary XML decoded, the rest as it is."""
+    from droidasc.asc_client import resources
+    from droidasc.asc_client.manifest_handler import decode_xml
+
+    mm = _get_worker_apk_mm(apk_path)
+    table = resources.load(apk_path)
+    written, failed = 0, []
+    for entry in entries:
+        name = entry[0]
+        try:
+            data = _inflate_dex(mm, entry)
+            if name.endswith(".xml") and data[:2] == b"\x03\x00":
+                data = decode_xml(data, table).encode("utf-8")
+            target = os.path.join(out_dir, *[_safe(part) for part in name.split("/")])
+            if _write_new(target, data, name):
+                written += 1
+        except Exception as error:
+            failed.append((name, "%s: %s" % (type(error).__name__, error)))
+    return written, failed
+
+
+def _tasks(apk_path, threads):
+    import mmap
+
+    from droidasc.asc_client.apk.loader import _iter_entries, _parse_cd_dex_entries
+
+    with open(apk_path, "rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            dex = _parse_cd_dex_entries(mm, nested=True)
+            other = [] if is_dex(mm) else [entry for _, entry in _iter_entries(mm)]
+        finally:
+            mm.close()
+    # big DEX files first; each in as many shares as there are workers left
+    dex.sort(key=lambda entry: -entry[1])
+    shares = max(1, min(threads, 16) // max(1, min(len(dex), threads)))
+    return dex, shares, other
+
+
+def _pool(threads):
+    from concurrent.futures import ProcessPoolExecutor
+
+    from droidasc.asc_client.apk import worker
+
+    return ProcessPoolExecutor(
+        max_workers=threads, mp_context=worker._process_pool_context()
+    )
+
+
+def export(
+    apk_path, out_dir, prefix=None, threads=8, sources=True, res=True, progress=None,
+    names=None,
+):
+    """
+    Write the decompiled classes, the manifest and the resources of an APK
+    under out_dir. Returns {'classes': n, 'resources': n, 'failed': [...]}.
+    """
+    import sys
+    from concurrent.futures import as_completed
+
+    os.makedirs(out_dir, exist_ok=True)
+    dex, shares, other = _tasks(apk_path, threads)
+    result = {"classes": 0, "resources": 0, "failed": []}
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with _pool(threads) as pool:
+        futures = {}
+        if sources:
+            for entry in dex:
+                for share in range(shares):
+                    future = pool.submit(
+                        _export_worker, apk_path, entry, out_dir, prefix, share, shares, names
+                    )
+                    futures[future] = "classes"
+        if res:
+            files = [entry for entry in other if entry[0].startswith("res/")]
+            size = max(1, len(files) // (threads * 4) + 1)
+            for start in range(0, len(files), size):
+                future = pool.submit(
+                    _resource_worker, apk_path, files[start:start + size], out_dir
+                )
+                futures[future] = "resources"
+        done = 0
+        for future in as_completed(futures):
+            written, failed = future.result()
+            result[futures[future]] += written
+            result["failed"].extend(failed)
+            done += 1
+            if progress is not None:
+                progress(done, len(futures), result)
+    if res:
+        _write_tables(apk_path, out_dir, result)
+    if result["failed"]:
+        with open(os.path.join(out_dir, "export-errors.txt"), "w", encoding="utf-8", errors="replace") as fp:
+            for name, error in sorted(result["failed"]):
+                fp.write("%s\t%s\n" % (name, error))
+    return result
+
+
+def _write_tables(apk_path, out_dir, result):
+    """AndroidManifest.xml and the list of resources.arsc."""
+    from droidasc.asc_client import resources
+    from droidasc.asc_client.manifest_handler import get_manifest_xml
+
+    try:
+        xml = get_manifest_xml(apk_path, pretty=True)
+        with open(os.path.join(out_dir, "AndroidManifest.xml"), "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+            fp.write(xml if xml.endswith("\n") else xml + "\n")
+    except Exception as error:
+        if resources.read_apk_entry_or_none(apk_path, "AndroidManifest.xml") is not None:
+            result["failed"].append(("AndroidManifest.xml", str(error)))
+    table = resources.load(apk_path)
+    if table is not None:
+        with open(os.path.join(out_dir, "resources.txt"), "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+            for number, kind, name in table.entries():
+                fp.write(resources.describe(table, number, kind, name) + "\n")
+
+
+# -- search -------------------------------------------------------------------
+
+
+def _grep_worker(apk_path, entry, prefix, share, shares, pattern, flags, context, names=None):
+    matcher = re.compile(pattern, flags)
+    found, failed = [], []
+    for _dex_name, name, source, error in _sources(
+        apk_path, entry, prefix, share, shares, names
+    ):
+        if source is None:
+            failed.append((name, error))
+            continue
+        if not matcher.search(source):
+            continue
+        lines = source.split("\n")
+        hits = [number for number, line in enumerate(lines) if matcher.search(line)]
+        shown = set()
+        for number in hits:
+            shown.update(range(max(0, number - context), min(len(lines), number + context + 1)))
+        found.append((name, [(number + 1, lines[number], number in hits) for number in sorted(shown)]))
+    return found, failed
+
+
+def grep(
+    apk_path, pattern, regex=False, ignore_case=False, prefix=None, threads=8, context=0,
+    names=None,
+):
+    """
+    Yield (class, [(line number, text, is a match)]) for the classes whose
+    decompiled source has pattern, as the workers finish; then
+    (None, failures).
+    """
+    import sys
+    from concurrent.futures import as_completed
+
+    if not regex:
+        pattern = re.escape(pattern)
+    flags = re.IGNORECASE if ignore_case else 0
+    re.compile(pattern, flags)  # say so now if it is not a pattern
+    dex, shares, _ = _tasks(apk_path, threads)
+    failures = []
+    sys.stdout.flush()
+    sys.stderr.flush()
+    with _pool(threads) as pool:
+        futures = [
+            pool.submit(
+                _grep_worker, apk_path, entry, prefix, share, shares, pattern, flags,
+                context, names,
+            )
+            for entry in dex
+            for share in range(shares)
+        ]
+        for future in as_completed(futures):
+            found, failed = future.result()
+            failures.extend(failed)
+            for item in sorted(found):
+                yield item
+    yield None, failures

@@ -121,6 +121,15 @@ round-trip test covers the first only: the fallback marks what it cannot
 express instead of producing code that compiles to the same thing. Run any command with `ASC_STRUCTURE=dad` to
 see the fallback output for everything.
 
+`corpus_obfuscated.dex` is the corpus with every name changed by R8 (and
+nothing else), `corpus_obfuscated_mapping.txt` what each was called. The round
+trip runs a third time on it: decompiled with the mapping, all classes must
+compile against the driver, which uses the original names, and print the same.
+`test_names.py` covers the project file, the commands and the mapping parser;
+`test_export.py` export and grep on a small APK; `test_inputs.py` the other
+input formats (the jar and aar tests need a d8: `R8_JAR`, `D8` or an SDK);
+`test_resources.py` the resource table, on tables built by hand.
+
 What the statement tree cannot say is written as a state machine
 (`structure.dispatch`). The round-trip test runs a second time with
 `ASC_STRUCTURE=dispatch`, which writes every method of the three corpus

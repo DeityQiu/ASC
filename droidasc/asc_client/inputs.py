@@ -172,8 +172,25 @@ def _from_classes(path : str, class_input : str) -> str:
     return _write_apk(target, dex_files, {})
 
 
+# {the file that is opened: the input it was made from}
+_origins = {}
+
+
+def original_of(path : str) -> str:
+    """The input a prepared file stands for (itself, if it is the input):
+    what a project file is kept next to."""
+    return _origins.get(path, path)
+
+
 def prepare(path : str) -> str:
     """The file to open for path (see the module text)."""
+    prepared = _prepare(path)
+    if prepared != path:
+        _origins[prepared] = path
+    return prepared
+
+
+def _prepare(path : str) -> str:
     with open(path, "rb") as fp:
         head = fp.read(8)
     if is_dex(head):

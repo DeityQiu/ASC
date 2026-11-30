@@ -1,0 +1,496 @@
+corpus.Basics -> corpus.d:
+    java.util.List generic -> a
+    int flags -> b
+    int CI -> c
+    long CL -> d
+    java.lang.String CS -> e
+    double CD -> f
+    float CF -> g
+    boolean CB -> h
+    char CC -> i
+    byte CBY -> j
+    int CNEG -> k
+    short CSH -> l
+    long CLNEG -> m
+    float CFNAN -> n
+    double CDBIG -> o
+    double CDINF -> p
+    int[] ARR -> q
+    java.lang.String[] SARR -> r
+    6:11:void <clinit>():21:21 -> <clinit>
+    12:25:void <clinit>():22:22 -> <clinit>
+    0:3:void <init>():6:6 -> <init>
+    2:29:void thrower(int):139:139 -> A
+    0:11:java.lang.String tryit(java.lang.String):71:71 -> B
+    12:15:java.lang.String tryit(java.lang.String):72:72 -> B
+    16:18:java.lang.String tryit(java.lang.String):73:73 -> B
+    19:29:java.lang.String tryit(java.lang.String):76:76 -> B
+    30:38:java.lang.String tryit(java.lang.String):71:71 -> B
+    39:62:java.lang.String tryit(java.lang.String):74:74 -> B
+    63:67:java.lang.String tryit(java.lang.String):76:76 -> B
+    68:68:java.lang.String tryit(java.lang.String):77:77 -> B
+    0:30:void varargs(java.lang.String,java.lang.Object[]):137:137 -> C
+    0:7:int wide(long,double,long):0:0 -> D
+    0:3:void $r8$lambda$U-rJE33ZiGABvvlP8vWuEyKvUZ0(java.util.function.Function,int,java.util.function.Supplier):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:5:java.util.ArrayList $r8$lambda$aw4WkQINtNlXlsGxYEbzatsgkDc():0:0 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:4:java.lang.String $r8$lambda$ylKM2fS8Cop2rhWq28YAWgWKQN8(java.lang.String,int,java.lang.Integer):0:0 -> c
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:0:void annotated() -> d
+    0:5:java.lang.Object anon():109:109 -> e
+    1:22:java.lang.Object[] arrays(int):122:122 -> f
+    23:27:java.lang.Object[] arrays(int):123:123 -> f
+    28:41:java.lang.Object[] arrays(int):124:124 -> f
+    42:46:java.lang.Object[] arrays(int):125:125 -> f
+    47:51:java.lang.Object[] arrays(int):126:126 -> f
+    52:58:java.lang.Object[] arrays(int):127:127 -> f
+    59:93:java.lang.Object[] arrays(int):128:128 -> f
+    0:26:boolean cmp(long,long,float,double):0:0 -> g
+    0:39:java.lang.String concat(int,java.lang.String,long):135:135 -> h
+    13:36:boolean cond(int,int,java.lang.Object):113:113 -> i
+    0:13:int enumsw(corpus.Basics$Color):63:63 -> j
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/d$d;)I"}
+    0:17:java.lang.Object gen(java.util.List,java.lang.Object):136:136 -> k
+    0:4:java.lang.Runnable lam(int,java.lang.String):104:104 -> l
+    5:9:java.lang.Runnable lam(int,java.lang.String):105:105 -> l
+    10:15:java.lang.Runnable lam(int,java.lang.String):106:106 -> l
+    0:21:java.lang.String lambda$lam$0(java.lang.String,int,java.lang.Integer):104:104 -> m
+    0:40:void lambda$lam$1(java.util.function.Function,int,java.util.function.Supplier):106:106 -> n
+    6:38:long loops(int):90:90 -> o
+    39:59:long loops(int):98:98 -> o
+    10:23:double math(int,long,float,double,byte,char,short):118:118 -> p
+    24:48:double math(int,long,float,double,byte,char,short):119:119 -> p
+    int nat(int) -> q
+    0:5:int nestedTry(int[],int):82:82 -> r
+    6:9:int nestedTry(int[],int):83:83 -> r
+    0:0:void run() -> s
+    0:20:int shifts(int,int,long):0:0 -> t
+    0:20:int sparse(int):0:0 -> u
+    0:27:java.lang.String strsw(java.lang.String):60:60 -> v
+    0:23:int sw(int):0:0 -> w
+    0:21:int syncb(java.lang.Object):67:67 -> x
+    1:11:void syncm():65:65 -> y
+    0:17:int ternNest(int):0:0 -> z
+corpus.Basics$$ExternalSyntheticLambda0 -> corpus.a:
+    java.lang.String corpus.Basics$$InternalSyntheticLambda$1$31573ac0fb451f1310a2556b8a854a0e691d086cb5a000f05bef244df2b42b9e$0.f$0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+    int corpus.Basics$$InternalSyntheticLambda$1$31573ac0fb451f1310a2556b8a854a0e691d086cb5a000f05bef244df2b42b9e$0.f$1 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:7:void <init>(java.lang.String,int):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:10:java.lang.Object apply(java.lang.Object):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Basics$$ExternalSyntheticLambda1 -> corpus.b:
+    0:3:void <init>():0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:6:java.lang.Object get():0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Basics$$ExternalSyntheticLambda2 -> corpus.c:
+    java.util.function.Function corpus.Basics$$InternalSyntheticLambda$1$31573ac0fb451f1310a2556b8a854a0e691d086cb5a000f05bef244df2b42b9e$2.f$0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+    int corpus.Basics$$InternalSyntheticLambda$1$31573ac0fb451f1310a2556b8a854a0e691d086cb5a000f05bef244df2b42b9e$2.f$1 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    java.util.function.Supplier corpus.Basics$$InternalSyntheticLambda$1$31573ac0fb451f1310a2556b8a854a0e691d086cb5a000f05bef244df2b42b9e$2.f$2 -> c
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:9:void <init>(java.util.function.Function,int,java.util.function.Supplier):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:9:void run():0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Basics$1 -> corpus.d$a:
+    corpus.Basics this$0 -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/d;"}
+    0:5:void <init>(corpus.Basics):109:109 -> <init>
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/d;)V"}
+    0:8:int compare(java.lang.Object,java.lang.Object):109:109 -> a
+    0:14:int compare(java.lang.String,java.lang.String):109:109 -> b
+corpus.Basics$Ann -> corpus.d$b:
+corpus.Basics$Cb -> corpus.d$c:
+    void call(int) -> a
+corpus.Basics$Color -> corpus.d$d:
+    corpus.Basics$Color RED -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/d$d;"}
+    corpus.Basics$Color GREEN -> b
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/d$d;"}
+    corpus.Basics$Color BLUE -> c
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/d$d;"}
+    corpus.Basics$Color[] $VALUES -> d
+      # {"id":"com.android.tools.r8.residualsignature","signature":"[Lcorpus/d$d;"}
+    0:36:void <clinit>():25:25 -> <clinit>
+    0:3:void <init>(java.lang.String,int):25:25 -> <init>
+    0:10:corpus.Basics$Color[] $values():25:25 -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/d$d;"}
+    0:6:int rgb():25:25 -> b
+    0:8:corpus.Basics$Color valueOf(java.lang.String):25:25 -> valueOf
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;)Lcorpus/d$d;"}
+    0:8:corpus.Basics$Color[] values():25:25 -> values
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/d$d;"}
+corpus.Basics$Inner -> corpus.d$e:
+    int v -> a
+    corpus.Basics this$0 -> b
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/d;"}
+    0:5:void <init>(corpus.Basics):29:29 -> <init>
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/d;)V"}
+    0:7:int outerFlags():29:29 -> a
+corpus.Basics$Nested -> corpus.d$f:
+    java.lang.String s -> a
+    0:7:void <init>():30:30 -> <init>
+corpus.Basics$Rt -> corpus.d$g:
+corpus.Control -> corpus.h:
+    int count -> a
+    java.lang.Object lock -> b
+    0:2:void <init>():8:8 -> <init>
+    3:10:void <init>():10:10 -> <init>
+    0:11:boolean sharedTail(boolean,java.lang.String):0:0 -> A
+    3:13:int stateful(java.lang.String,java.lang.String,boolean):187:187 -> B
+    14:28:int stateful(java.lang.String,java.lang.String,boolean):188:188 -> B
+    0:2:void store(java.io.DataOutput,boolean,int):227:227 -> C
+    3:5:void store(java.io.DataOutput,boolean,int):228:228 -> C
+    6:14:void store(java.io.DataOutput,boolean,int):229:229 -> C
+    15:15:void store(java.io.DataOutput,boolean,int):230:230 -> C
+    3:5:int switchInIf(java.lang.String[],int):129:129 -> D
+    6:53:int switchInIf(java.lang.String[],int):130:130 -> D
+    0:2:int syncLoop(java.util.List):26:26 -> E
+    3:34:int syncLoop(java.util.List):27:27 -> E
+    35:38:int syncLoop(java.util.List):28:28 -> E
+    0:1:int syncNested(java.lang.Object,java.lang.Object):17:18 -> F
+    2:6:int syncNested(java.lang.Object,java.lang.Object):18:18 -> F
+    7:12:int syncNested(java.lang.Object,java.lang.Object):19:19 -> F
+    13:14:int syncNested(java.lang.Object,java.lang.Object):20:20 -> F
+    15:19:int syncNested(java.lang.Object,java.lang.Object):21:21 -> F
+    20:21:int syncNested(java.lang.Object,java.lang.Object):19:19 -> F
+    22:23:int syncNested(java.lang.Object,java.lang.Object):21:21 -> F
+    0:3:void syncPlain(java.lang.Object):13:13 -> G
+    4:7:void syncPlain(java.lang.Object):14:14 -> G
+    8:9:void syncPlain(java.lang.Object):13:13 -> G
+    0:1:int syncTry(java.lang.String):32:33 -> H
+    2:11:int syncTry(java.lang.String):33:33 -> H
+    12:16:int syncTry(java.lang.String):34:34 -> H
+    0:19:int tryAroundLoop(java.lang.String[]):67:67 -> I
+    0:12:int tryFinally(java.io.InputStream):53:53 -> J
+    2:14:int tryIf(java.lang.String,int):75:75 -> K
+    0:6:int tryInLoop(java.lang.String[]):58:58 -> L
+    7:17:int tryInLoop(java.lang.String[]):59:59 -> L
+    0:10:int twoStatements(int[],int):39:39 -> M
+    0:4:java.lang.String $r8$lambda$bYwZAc2zTWyKBnNPlgeBzRS889Q(corpus.Control,java.util.function.Function,int):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;Ljava/util/function/Function;I)Ljava/lang/String;"}
+    0:3:void $r8$lambda$pVQUjDSAWsOyxR_kdawMz1w5LiY(java.lang.StringBuilder,int,java.lang.String):0:0 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:4:java.lang.String $r8$lambda$v7g4yGFyN1-b8l-Y9qBoFUXEkvo(corpus.Control,java.lang.String,int,java.lang.Integer):0:0 -> c
+      # {"id":"com.android.tools.r8.synthesized"}
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;Ljava/lang/String;ILjava/lang/Integer;)Ljava/lang/String;"}
+    0:4:java.lang.String anonymous(int,java.util.List):253:253 -> d
+    5:9:java.lang.String anonymous(int,java.util.List):258:258 -> d
+    10:12:java.lang.String anonymous(int,java.util.List):259:259 -> d
+    13:17:java.lang.String anonymous(int,java.util.List):260:260 -> d
+    18:20:java.lang.String anonymous(int,java.util.List):261:261 -> d
+    21:52:java.lang.String anonymous(int,java.util.List):262:262 -> d
+    0:48:int breakInSwitch(int[]):144:144 -> e
+    2:4:int cached(int[],int):176:176 -> f
+    5:13:int cached(int[],int):177:177 -> f
+    14:19:int cached(int[],int):181:181 -> f
+    20:23:int cached(int[],int):183:183 -> f
+    3:5:int continues(int[]):82:82 -> g
+    6:25:int continues(int[]):83:83 -> g
+    2:12:java.lang.String eitherKind(boolean,int):218:218 -> h
+    13:27:java.lang.String eitherKind(boolean,int):219:219 -> h
+    28:38:java.lang.String eitherKind(boolean,int):221:221 -> h
+    39:51:java.lang.String eitherKind(boolean,int):222:222 -> h
+    52:56:java.lang.String eitherKind(boolean,int):224:224 -> h
+    3:13:java.lang.String fetch(int):282:282 -> i
+    0:7:java.lang.String fetchQuiet(int):281:281 -> j
+    0:25:java.lang.String firstLong(java.util.List,int):169:169 -> k
+    26:27:java.lang.String firstLong(java.util.List,int):170:170 -> k
+    28:49:java.lang.String firstLong(java.util.List,int):171:171 -> k
+    0:4:int guarded(java.lang.String):194:194 -> l
+    5:9:int guarded(java.lang.String):195:195 -> l
+    10:24:int guarded(java.lang.String):196:196 -> l
+    25:26:int guarded(java.lang.String):197:198 -> l
+    27:35:int guarded(java.lang.String):198:198 -> l
+    36:37:int guarded(java.lang.String):197:197 -> l
+    0:6:int[][] jagged(int):123:123 -> m
+    7:13:int[][] jagged(int):124:124 -> m
+    3:6:int labelledBreak(int[][]):105:105 -> n
+    7:11:int labelledBreak(int[][]):106:106 -> n
+    12:28:int labelledBreak(int[][]):107:107 -> n
+    3:6:int labelledContinue(int[][]):93:93 -> o
+    7:11:int labelledContinue(int[][]):94:94 -> o
+    12:26:int labelledContinue(int[][]):95:95 -> o
+    0:27:java.lang.String lambda$lambdas$0(java.lang.String,int,java.lang.Integer):265:265 -> p
+    0:31:java.lang.String lambda$lambdas$1(java.util.function.Function,int):266:266 -> q
+    0:7:void lambda$lambdas$2(java.lang.StringBuilder,int,java.lang.String):268:268 -> r
+    0:4:java.lang.String lambdas(java.lang.String,int):265:265 -> s
+    5:9:java.lang.String lambdas(java.lang.String,int):266:266 -> s
+    10:17:java.lang.String lambdas(java.lang.String,int):267:267 -> s
+    18:28:java.lang.String lambdas(java.lang.String,int):268:268 -> s
+    29:56:java.lang.String lambdas(java.lang.String,int):269:269 -> s
+    0:29:java.lang.String lateConstructor(java.lang.String,int):248:248 -> t
+    30:49:java.lang.String lateConstructor(java.lang.String,int):249:249 -> t
+    50:70:java.lang.String lateConstructor(java.lang.String,int):250:250 -> t
+    0:3:java.lang.String levels(java.lang.String):242:242 -> u
+    4:12:java.lang.String levels(java.lang.String):243:243 -> u
+    13:30:java.lang.String levels(java.lang.String):244:244 -> u
+    31:57:java.lang.String levels(java.lang.String):245:245 -> u
+    0:10:java.lang.String retry(int):119:119 -> v
+    4:15:boolean sameItems(int[],java.lang.Object):161:161 -> w
+    16:30:boolean sameItems(int[],java.lang.Object):162:162 -> w
+    3:6:int searchGrid(int[][],int):205:205 -> x
+    7:13:int searchGrid(int[][],int):206:206 -> x
+    14:40:int searchGrid(int[][],int):208:208 -> x
+    0:13:int separateCatches(java.lang.String):44:44 -> y
+    2:30:java.lang.String sharedHandler(int,int[]):276:276 -> z
+    31:55:java.lang.String sharedHandler(int,int[]):275:275 -> z
+    56:61:java.lang.String sharedHandler(int,int[]):277:277 -> z
+    62:89:java.lang.String sharedHandler(int,int[]):279:279 -> z
+corpus.Control$$ExternalSyntheticLambda0 -> corpus.e:
+    corpus.Control corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$0.f$0 -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h;"}
+      # {"id":"com.android.tools.r8.synthesized"}
+    java.lang.String corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$0.f$1 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    int corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$0.f$2 -> c
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:9:void <init>(corpus.Control,java.lang.String,int):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;Ljava/lang/String;I)V"}
+    0:12:java.lang.Object apply(java.lang.Object):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Control$$ExternalSyntheticLambda1 -> corpus.f:
+    corpus.Control corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$1.f$0 -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h;"}
+      # {"id":"com.android.tools.r8.synthesized"}
+    java.util.function.Function corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$1.f$1 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    int corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$1.f$2 -> c
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:9:void <init>(corpus.Control,java.util.function.Function,int):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;Ljava/util/function/Function;I)V"}
+    0:10:java.lang.Object get():0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Control$$ExternalSyntheticLambda2 -> corpus.g:
+    java.lang.StringBuilder corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$2.f$0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+    int corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$2.f$1 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    java.lang.String corpus.Control$$InternalSyntheticLambda$1$02f87e1388bcdaed56a45965773fcd20f6593edafa6f13eb423651765f5e35a5$2.f$2 -> c
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:9:void <init>(java.lang.StringBuilder,int,java.lang.String):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:9:void run():0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Control$1 -> corpus.h$a:
+    int calls -> a
+    int val$base -> b
+    corpus.Control this$0 -> c
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h;"}
+    0:7:void <init>(corpus.Control,int):253:253 -> <init>
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;I)V"}
+    0:8:int compare(java.lang.Object,java.lang.Object):253:253 -> a
+    0:23:int compare(java.lang.String,java.lang.String):255:255 -> b
+    0:37:java.lang.String toString():256:256 -> c
+corpus.Control$2 -> corpus.h$b:
+    int val$base -> a
+    corpus.Control this$0 -> b
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h;"}
+    0:7:void <init>(corpus.Control,int):260:260 -> <init>
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/h;I)V"}
+    0:9:void run():260:260 -> a
+corpus.Control$Level -> corpus.h$c:
+    int weight -> a
+    java.lang.String tag -> b
+    corpus.Control$Level LOW -> c
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h$c;"}
+    corpus.Control$Level MID -> d
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h$c;"}
+    corpus.Control$Level HIGH -> e
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/h$c;"}
+    int TOTAL -> f
+    corpus.Control$Level[] $VALUES -> g
+      # {"id":"com.android.tools.r8.residualsignature","signature":"[Lcorpus/h$c;"}
+    0:38:void <clinit>():233:233 -> <clinit>
+    39:44:void <clinit>():232:232 -> <clinit>
+    45:63:void <clinit>():237:237 -> <clinit>
+    0:7:void <init>(java.lang.String,int,int,java.lang.String):238:238 -> <init>
+    0:10:corpus.Control$Level[] $values():232:232 -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/h$c;"}
+    0:19:corpus.Control$Level next():239:239 -> b
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()Lcorpus/h$c;"}
+    0:8:corpus.Control$Level valueOf(java.lang.String):232:232 -> valueOf
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;)Lcorpus/h$c;"}
+    0:8:corpus.Control$Level[] values():232:232 -> values
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/h$c;"}
+corpus.Flow -> corpus.j:
+    0:3:void <init>():5:5 -> <init>
+    0:4:int $r8$lambda$Nc7k-YKyhepF4ICsf8OFBkvtAYY(int):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:6:boolean bools(boolean,boolean):0:0 -> b
+    1:16:char chars(java.lang.String):66:66 -> c
+    2:14:void closeFinally(java.lang.AutoCloseable,java.lang.Throwable):139:139 -> d
+    0:6:int cmpValue(long,long):64:64 -> e
+    0:35:java.lang.String dir(corpus.Flow$Dir):128:128 -> f
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/j$b;)Ljava/lang/String;"}
+    0:4:java.lang.String dirs():134:134 -> g
+    5:45:java.lang.String dirs():135:135 -> g
+    46:50:java.lang.String dirs():136:136 -> g
+    5:10:int fin(int):33:33 -> h
+    11:35:int fin(int):31:31 -> h
+    36:59:int fin(int):33:33 -> h
+    7:21:int finLoop(java.lang.StringBuilder,int):93:93 -> i
+    22:28:int finLoop(java.lang.StringBuilder,int):91:91 -> i
+    29:37:int finLoop(java.lang.StringBuilder,int):92:92 -> i
+    38:42:int finLoop(java.lang.StringBuilder,int):93:93 -> i
+    4:8:int finReturn(java.lang.StringBuilder,int[],int):101:101 -> j
+    9:13:int finReturn(java.lang.StringBuilder,int[],int):100:100 -> j
+    14:16:int finReturn(java.lang.StringBuilder,int[],int):101:101 -> j
+    17:19:int finReturn(java.lang.StringBuilder,int[],int):102:102 -> j
+    20:23:int finReturn(java.lang.StringBuilder,int[],int):101:101 -> j
+    0:11:float fl(float):0:0 -> k
+    0:20:int instance(java.lang.Object):69:69 -> l
+    0:3:int lambda$members$0(int):0:0 -> m
+    0:28:long longs(long):0:0 -> n
+    0:16:java.lang.Object manyArgs(java.util.List,int):51:51 -> o
+    17:19:java.lang.Object manyArgs(java.util.List,int):52:52 -> o
+    20:23:java.lang.Object manyArgs(java.util.List,int):53:53 -> o
+    0:27:int mapped(corpus.Flow$Dir):131:131 -> p
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/j$b;)I"}
+    0:23:java.lang.String members(int,int):57:57 -> q
+    24:45:java.lang.String members(int,int):58:58 -> q
+    46:50:java.lang.String members(int,int):59:59 -> q
+    51:79:java.lang.String members(int,int):60:60 -> q
+    80:116:java.lang.String members(int,int):61:61 -> q
+    117:208:java.lang.String members(int,int):62:62 -> q
+    0:33:int packed(int):0:0 -> r
+    1:5:java.lang.Object poly(java.lang.invoke.MethodHandle,java.lang.String):27:27 -> s
+    6:13:java.lang.Object poly(java.lang.invoke.MethodHandle,java.lang.String):28:28 -> s
+    2:18:int resources(java.lang.StringBuilder,int):77:77 -> t
+    19:24:int resources(java.lang.StringBuilder,int):80:80 -> t
+    25:35:int resources(java.lang.StringBuilder,int):83:83 -> t
+    36:46:int resources(java.lang.StringBuilder,int):79:79 -> t
+    47:52:int resources(java.lang.StringBuilder,int):80:80 -> t
+    53:57:int resources(java.lang.StringBuilder,int):83:83 -> t
+    58:77:int resources(java.lang.StringBuilder,int):77:77 -> t
+    78:88:int resources(java.lang.StringBuilder,int):81:81 -> t
+    89:97:int resources(java.lang.StringBuilder,int):83:83 -> t
+    25:33:java.lang.String sparse(int):17:17 -> u
+    34:45:java.lang.String sparse(int):16:16 -> u
+    0:68:java.lang.String strsw(java.lang.String):21:21 -> v
+    69:71:java.lang.String strsw(java.lang.String):23:23 -> v
+    72:74:java.lang.String strsw(java.lang.String):22:22 -> v
+    75:77:java.lang.String strsw(java.lang.String):23:23 -> v
+    78:83:java.lang.String strsw(java.lang.String):22:22 -> v
+    84:87:java.lang.String strsw(java.lang.String):23:23 -> v
+    1:6:java.lang.String strsw2(java.lang.String,int):106:106 -> w
+    7:74:java.lang.String strsw2(java.lang.String,int):107:107 -> w
+    75:94:java.lang.String strsw2(java.lang.String,int):112:112 -> w
+    95:114:java.lang.String strsw2(java.lang.String,int):111:111 -> w
+    115:133:java.lang.String strsw2(java.lang.String,int):109:109 -> w
+    134:153:java.lang.String strsw2(java.lang.String,int):110:110 -> w
+    154:177:java.lang.String strsw2(java.lang.String,int):108:108 -> w
+    0:6:int useLike(java.lang.StringBuilder,int):143:143 -> x
+    7:11:int useLike(java.lang.StringBuilder,int):145:145 -> x
+    12:16:int useLike(java.lang.StringBuilder,int):147:147 -> x
+    17:22:int useLike(java.lang.StringBuilder,int):146:146 -> x
+    1:6:int whileTry(java.util.Iterator):38:38 -> y
+    7:26:int whileTry(java.util.Iterator):39:39 -> y
+corpus.Flow$$ExternalSyntheticLambda0 -> corpus.i:
+    0:3:void <init>():0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:4:int abs(int):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Flow$Def -> corpus.j$a:
+    int abs(int) -> a
+    0:1:int one():0:0 -> b
+    0:2:int twice(int):0:0 -> c
+corpus.Flow$Dir -> corpus.j$b:
+    corpus.Flow$Dir N -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$b;"}
+    corpus.Flow$Dir E -> b
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$b;"}
+    corpus.Flow$Dir S -> c
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$b;"}
+    corpus.Flow$Dir W -> d
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$b;"}
+    corpus.Flow$Dir UP -> e
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$b;"}
+    corpus.Flow$Dir DOWN -> f
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$b;"}
+    corpus.Flow$Dir[] $VALUES -> g
+      # {"id":"com.android.tools.r8.residualsignature","signature":"[Lcorpus/j$b;"}
+    0:66:void <clinit>():117:117 -> <clinit>
+    0:3:void <init>(java.lang.String,int):117:117 -> <init>
+    0:16:corpus.Flow$Dir[] $values():117:117 -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/j$b;"}
+    0:8:corpus.Flow$Dir valueOf(java.lang.String):117:117 -> valueOf
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;)Lcorpus/j$b;"}
+    0:8:corpus.Flow$Dir[] values():117:117 -> values
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/j$b;"}
+corpus.Flow$Maps -> corpus.j$c:
+    int[] MAP -> a
+    0:8:void <clinit>():120:120 -> <clinit>
+    9:17:void <clinit>():122:122 -> <clinit>
+    18:28:void <clinit>():123:123 -> <clinit>
+    29:40:void <clinit>():124:124 -> <clinit>
+    0:3:void <init>():118:118 -> <init>
+corpus.Flow$Op -> corpus.j$d:
+    java.lang.String sym -> a
+    corpus.Flow$Op ADD -> b
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$d;"}
+    corpus.Flow$Op SUB -> c
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j$d;"}
+    corpus.Flow$Op[] $VALUES -> d
+      # {"id":"com.android.tools.r8.residualsignature","signature":"[Lcorpus/j$d;"}
+    0:31:void <clinit>():46:46 -> <clinit>
+    1:1:void <init>(java.lang.String,int,java.lang.String,corpus.Flow-IA):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;ILjava/lang/String;Lcorpus/m;)V"}
+    2:2:void <init>(java.lang.String,int,java.lang.String):47:47 -> <init>
+    0:8:corpus.Flow$Op[] $values():46:46 -> a
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/j$d;"}
+    int ap(int,int) -> b
+    0:8:corpus.Flow$Op valueOf(java.lang.String):46:46 -> valueOf
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;)Lcorpus/j$d;"}
+    0:8:corpus.Flow$Op[] values():46:46 -> values
+      # {"id":"com.android.tools.r8.residualsignature","signature":"()[Lcorpus/j$d;"}
+corpus.Flow$Op$1 -> corpus.j$d$a:
+    1:1:void <init>(java.lang.String,int,java.lang.String,corpus.Flow-IA):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;ILjava/lang/String;Lcorpus/m;)V"}
+    2:2:void <init>(java.lang.String,int,java.lang.String):46:46 -> <init>
+    0:1:int ap(int,int):0:0 -> b
+corpus.Flow$Op$2 -> corpus.j$d$b:
+    1:1:void <init>(java.lang.String,int,java.lang.String,corpus.Flow-IA):0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Ljava/lang/String;ILjava/lang/String;Lcorpus/m;)V"}
+    2:2:void <init>(java.lang.String,int,java.lang.String):46:46 -> <init>
+    0:1:int ap(int,int):0:0 -> b
+corpus.Flow$Rec -> corpus.j$e:
+    0:7:void <init>(int,java.lang.String):45:45 -> <init>
+    0:27:boolean $record$equals(java.lang.Object):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:17:java.lang.Object[] $record$getFieldsAsObjects():0:0 -> b
+      # {"id":"com.android.tools.r8.synthesized"}
+    0:2:int a():45:45 -> c
+    0:2:java.lang.String b():45:45 -> d
+    0:4:boolean equals(java.lang.Object):45:45 -> e
+    0:10:int hashCode():45:45 -> f
+    0:12:java.lang.String toString():45:45 -> g
+corpus.Flow$Rec$$ExternalSyntheticRecord0 -> corpus.k:
+    0:76:java.lang.String m(java.lang.Object[],java.lang.Class,java.lang.String):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Flow$Rec$$ExternalSyntheticRecord1 -> corpus.l:
+    0:11:int m(java.lang.Class,java.lang.Object[]):0:0 -> a
+      # {"id":"com.android.tools.r8.synthesized"}
+corpus.Flow$Res -> corpus.j$f:
+    java.lang.StringBuilder log -> a
+    java.lang.String name -> b
+    0:16:void <init>(java.lang.StringBuilder,java.lang.String):72:72 -> <init>
+    0:13:void close():74:74 -> a
+    2:17:int use(int):73:73 -> b
+corpus.Flow$Wide -> corpus.j$g:
+    0:3:void <init>(int,int,int,int,int,int):48:48 -> <init>
+corpus.Flow-IA -> corpus.m:
+java.lang.Record -> com.android.tools.r8.RecordTag:
+    0:3:void <init>():0:0 -> <init>
+      # {"id":"com.android.tools.r8.synthesized"}

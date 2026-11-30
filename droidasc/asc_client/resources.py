@@ -398,6 +398,23 @@ def _xml_text(text):
     )
 
 
+def read_apk_entry_or_none(apk_path, name):
+    try:
+        return read_apk_entry(apk_path, name)
+    except Exception:
+        return None
+
+
+def describe(table, number, kind, name):
+    """One line of a listing: `0x7f100036 string/app_name = My App`."""
+    # (an id is only a number, an attr a declaration: no value to show)
+    value = None if kind in ("id", "attr") else table.value(number)
+    text = "0x%08x %s/%s" % (number, kind, name)
+    if value is not None:
+        text += " = " + value.replace("\\", "\\\\").replace("\n", "\\n")
+    return text
+
+
 def load(apk_path):
     """The ResourceTable of an APK, None if it has none that can be read."""
     try:

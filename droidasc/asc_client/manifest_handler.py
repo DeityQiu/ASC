@@ -27,6 +27,21 @@ def _dummy_axml_logger():
     return dummy_logger
 
 
+def decode_xml(data : bytes, table = None, pretty : bool = True) -> str:
+    """Binary XML (the manifest, a layout) as text, resource references by
+    name where table (resources.ResourceTable) has one."""
+    from droidasc.asc_client import resources
+
+    _dummy_axml_logger()
+    from axml.axml import AXMLPrinter
+
+    axml = AXMLPrinter(data)
+    if not axml.is_valid():
+        raise ValueError("not a valid binary XML")
+    xml = axml.get_xml(pretty=pretty).decode("utf-8", errors="replace")
+    return resources.name_references(xml, table)
+
+
 def get_manifest_xml(apk_path : str, pretty : bool = True, names : bool = True) -> str:
     """
     The manifest as text. names: write resource references by name

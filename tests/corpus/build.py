@@ -2,7 +2,8 @@
 
 corpus.dex is a normal D8 release build. corpus_nodesugar.dex is built with
 --no-desugaring so lambdas, string concatenation and records stay as
-invoke-custom call sites.
+invoke-custom call sites. corpus_obfuscated.dex is an R8 build that only
+renames, with corpus_obfuscated_mapping.txt saying what everything was called.
 
 Both are committed so the test suite needs no Java toolchain. Rerun this
 only when the sources change:
@@ -56,6 +57,32 @@ def main():
             )
             shutil.copyfile(out / 'classes.dex', HERE / name)
             print(f'wrote {HERE / name}')
+        # The same classes with every name obfuscated, and the mapping file
+        # that says what each was called: what `--mapping` is tested on.
+        # (Nothing is optimised or removed; R8 has no core library here and
+        # is told not to mind, the names are all this build is for.)
+        rules = Path(tmp) / 'rules.pro'
+        rules.write_text(
+            '-dontoptimize\n-dontshrink\n-dontwarn **\n-ignorewarnings\n'
+            '-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,Exceptions\n'
+            '-keep,allowobfuscation class corpus.** { *; }\n'
+            '-keepclassmembers enum * { public static **[] values(); '
+            'public static ** valueOf(java.lang.String); }\n'
+        )
+        out = Path(tmp) / 'obfuscated'
+        out.mkdir()
+        mapping = Path(tmp) / 'mapping.txt'
+        subprocess.run(
+            [tool('java'), '-cp', r8, 'com.android.tools.r8.R8', '--release',
+             '--min-api', MIN_API, '--pg-conf', str(rules),
+             '--pg-map-output', str(mapping), '--output', str(out), *class_files],
+            check=True,
+        )
+        shutil.copyfile(out / 'classes.dex', HERE / 'corpus_obfuscated.dex')
+        # (without the header: it has the build's date and R8's hash in it)
+        lines = [line for line in mapping.read_text().splitlines() if not line.startswith('#')]
+        (HERE / 'corpus_obfuscated_mapping.txt').write_text('\n'.join(lines) + '\n')
+        print(f'wrote {HERE / "corpus_obfuscated.dex"} and its mapping')
 
 
 if __name__ == '__main__':

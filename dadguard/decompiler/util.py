@@ -298,6 +298,79 @@ def indent_tokens(tokens, indent, state):
     return result
 
 
+_class_alias = None
+
+
+def set_class_names(alias) -> None:
+    """
+    Tell type names what classes are called instead: `alias(descriptor)`
+    gives another descriptor (from a mapping file, or given by the reader)
+    or None. Everything written as a type goes through get_type, so this
+    is the one place; the decompiler itself keeps working on the names
+    the DEX has.
+    """
+    global _class_alias
+    _class_alias = alias
+    _types.clear()
+    _parents.clear()
+
+
+def class_alias(descriptor: str):
+    """The descriptor a class is shown under, None if its own."""
+    if _class_alias is None:
+        return None
+    try:
+        return _class_alias(descriptor)
+    except Exception:
+        return None
+
+
+def _alias_simple_name(alias: str) -> str:
+    """`Inner` of `Lcom/x/Outer$Inner;`"""
+    name = alias[alias.rfind('/') + 1 : -1]
+    return name[name.rfind('$') + 1 :] or name
+
+
+_method_alias = None
+
+
+def set_method_names(alias) -> None:
+    """`alias(class descriptor, name, descriptor)`: what a method is shown
+    as, or None. Only asked where two methods must be told apart by the
+    names they will have (decompile.DvClass._bridge_forwarder)."""
+    global _method_alias
+    _method_alias = alias
+
+
+def method_alias(owner: str, name: str, descriptor: str) -> str:
+    if _method_alias is not None:
+        try:
+            return _method_alias(owner, name, descriptor) or name
+        except Exception:
+            pass
+    return name
+
+
+_field_alias = None
+
+
+def set_field_names(alias) -> None:
+    """`alias(class descriptor, name, type descriptor)`: what a field is
+    shown as, or None. For the few places a field is written that are not
+    part of a method body (an enum constant as an annotation value)."""
+    global _field_alias
+    _field_alias = alias
+
+
+def field_alias(owner: str, name: str, kind: str) -> str:
+    if _field_alias is not None:
+        try:
+            return _field_alias(owner, name, kind) or name
+        except Exception:
+            pass
+    return name
+
+
 _resource_names = None
 
 
@@ -378,9 +451,11 @@ def member_name(atype: str) -> str:
     `_1`), so such a name gets underscores appended until it is free.
     """
     nested = nested_parent(atype)
+    alias = class_alias(atype)
     if nested is None:
-        return java_name(atype[atype.rfind('/') + 1 : -1])
-    name = java_name(nested[1])
+        shown = alias or atype
+        return java_name(shown[shown.rfind('/') + 1 : -1])
+    name = java_name(_alias_simple_name(alias) if alias else nested[1])
     taken = set()
     outer = nested[0]
     while outer is not None:
@@ -419,9 +494,14 @@ def _get_type(atype: str, size: int = None) -> str:
                 res = atype[11:-1]
             else:
                 nested = nested_parent(atype) if '$' in atype else None
+                alias = class_alias(atype)
                 if nested is not None:
                     # a member class by its source name: Outer.Inner
                     res = '%s.%s' % (get_type(nested[0]), member_name(atype))
+                elif alias is not None:
+                    # (called something else: the name it was given, as it
+                    # is; whether that one looks nested says nothing)
+                    res = _java_class_name(alias[1:-1].replace('/', '.'))
                 else:
                     res = _java_class_name(atype[1:-1].replace('/', '.'))
             if '$' in res and atype.startswith(_PLATFORM):

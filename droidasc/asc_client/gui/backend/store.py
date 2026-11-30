@@ -52,6 +52,17 @@ class GuiDexStore:
             self._names = resources.names_for(self.apk_path)
         return self._names
 
+    def _known_names(self):
+        """Names and comments kept for this input (names.py), or None."""
+        if not hasattr(self, "_loaded_names"):
+            from droidasc.asc_client import inputs, names
+
+            try:
+                self._loaded_names = names.load_for(inputs.original_of(self.apk_path))
+            except Exception:
+                self._loaded_names = None
+        return self._loaded_names
+
     def _open_apk(self):
         import mmap
 
@@ -222,6 +233,7 @@ class GuiDexStore:
             try:
                 handler = AscHandler(self.debug)
                 handler.resource_names = self._resource_names()
+                handler.names = self._known_names()
                 source, references = handler.getclass_with_metadata(
                     dex_buf, dalvik_class
                 )

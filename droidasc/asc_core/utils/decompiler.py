@@ -39,7 +39,8 @@ def _fast_parse_class_info(raw_name):
         return package, name[:-1]
     return '', raw_name
 
-@functools.lru_cache(maxsize=4096)
+# (not cached here: get_type keeps its own names, and drops them when what
+# classes are called changes)
 def _format_annotation_type(raw_name):
     # The qualified name, as for every other type: there are no imports, so
     # `RetentionPolicy.CLASS` or `@Keep` alone would not resolve.
@@ -54,7 +55,14 @@ def _format_annotation_value(value):
         return dadguard_writer.string(str(raw_value))
     if value_type == dadguard_dex.VALUE_ENUM:
         # raw_value is the field reference [class, type, name]
-        return "%s.%s" % (_format_annotation_type(str(raw_value[0])), raw_value[2])
+        return "%s.%s" % (
+            _format_annotation_type(str(raw_value[0])),
+            dadguard_util.java_name(
+                dadguard_util.field_alias(
+                    str(raw_value[0]), str(raw_value[2]), str(raw_value[1])
+                )
+            ),
+        )
     if value_type == dadguard_dex.VALUE_CHAR:
         return dadguard_util.java_char_literal(raw_value)
     if value_type == dadguard_dex.VALUE_LONG:
@@ -194,7 +202,10 @@ def patched_dvclass_init(self, dvclass, vma):
     self.inner = False
 
     raw_name = dvclass.get_name()
-    self.package, self.name = _fast_parse_class_info(raw_name)
+    # (declared under its other name, if it has been given one)
+    self.package, self.name = _fast_parse_class_info(
+        decompile.util.class_alias(raw_name) or raw_name
+    )
 
     access = dvclass.get_access_flags()
     proto_fmt = '%s %s' if (0x200 & access) else '%s class %s'

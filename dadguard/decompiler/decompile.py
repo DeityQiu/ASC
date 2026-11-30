@@ -458,7 +458,9 @@ class DvClass:
     def __init__(
         self, dvclass: dex.ClassDefItem, vma: analysis.Analysis
     ) -> None:
-        name = dvclass.get_name()
+        # (the package and name it is declared under: its other name, if
+        # it has been given one)
+        name = util.class_alias(dvclass.get_name()) or dvclass.get_name()
         if name.find('/') > 0:
             pckg, name = name.rsplit('/', 1)
         else:
@@ -828,17 +830,22 @@ class DvClass:
             # An enum body starts with its constants. They are the static
             # fields flagged ACC_ENUM; <clinit> below shows how each is built.
             bodies = getattr(self, 'enum_bodies', None) if is_rebuilt else None
-            declared = [
-                util.java_name(name)
-                + ('(%s)' % rebuilt[name] if rebuilt.get(name) else '')
-                for name in enum_constants
-            ]
-            if not bodies:
-                tokens = [
-                    ('FIELD_INDENT', '    '),
-                    ('ENUM_CONSTANTS', ', '.join(declared)),
-                    ('FIELD_END', ';\n'),
+            def constant(name):
+                # (the token says which field it is: names.py)
+                found = [
+                    ('ENUM_CONSTANT', util.java_name(name), self.thisclass, name)
                 ]
+                if rebuilt.get(name):
+                    found.append(('ENUM_ARGUMENTS', '(%s)' % rebuilt[name]))
+                return found
+
+            if not bodies:
+                tokens = [('FIELD_INDENT', '    ')]
+                for position, name in enumerate(enum_constants):
+                    if position:
+                        tokens.append(('ENUM_SEPARATOR', ', '))
+                    tokens.extend(constant(name))
+                tokens.append(('FIELD_END', ';\n'))
             else:
                 # a constant with a body: the member class extending the
                 # enum, without its constructors, in braces after it
@@ -846,7 +853,7 @@ class DvClass:
                 for position, name in enumerate(enum_constants):
                     last = position == len(enum_constants) - 1
                     tokens.append(('FIELD_INDENT', '    '))
-                    tokens.append(('ENUM_CONSTANTS', declared[position]))
+                    tokens.extend(constant(name))
                     body = bodies.get(name)
                     if body is not None:
                         inline.used.add(body)
@@ -918,6 +925,8 @@ class DvClass:
             elif isinstance(method, DvMethod):
                 if is_rebuilt and self._enum_generated(method):
                     continue
+                if self._bridge_forwarder(method):
+                    continue
                 if record is not None and self._record_generated(method):
                     continue
                 source.append(("METHOD", method.get_source_ext()))
@@ -974,6 +983,40 @@ class DvClass:
             self._record_info = (components, encoded.get_method_idx())
             break
         return self._record_info
+
+    def _bridge_forwarder(self, method) -> bool:
+        """
+        Whether method is a bridge javac will write again by itself: the
+        compiler's `compare(Object, Object)` that casts and calls the
+        `compare(String, String)` of a `Comparator<String>`, or
+        `Object clone()` next to `Foo clone()`. Written out as well, the
+        two clash (same erasure, neither overrides the other). Without the
+        class's generic signature the typed method does not implement the
+        interface in source, and the bridge is what does: it stays.
+        """
+        encoded = method.method if isinstance(method, DvMethod) else method
+        if not encoded.get_access_flags() & 0x40:
+            return False
+        owner = self.thisclass
+        descriptor = encoded.get_descriptor()
+        name = util.method_alias(owner, encoded.get_name(), descriptor)
+        parameters = descriptor[: descriptor.index(')') + 1]
+        count = len(util.get_params_type(descriptor))
+        for other in self.methods:
+            twin = other.method if isinstance(other, DvMethod) else other
+            if twin is encoded or twin.get_access_flags() & 0x40:
+                continue
+            twin_descriptor = twin.get_descriptor()
+            if util.method_alias(owner, twin.get_name(), twin_descriptor) != name:
+                continue
+            if twin_descriptor[: twin_descriptor.index(')') + 1] == parameters:
+                return True
+            if (
+                getattr(self, 'class_signature', None)
+                and len(util.get_params_type(twin_descriptor)) == count
+            ):
+                return True
+        return False
 
     def _record_generated(self, method) -> bool:
         """What a record declaration provides by itself."""

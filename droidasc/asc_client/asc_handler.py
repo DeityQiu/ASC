@@ -204,8 +204,26 @@ class AscHandler:
         if fingerprint not in caches and len(caches) >= 8:
             caches.clear()
         enums.set_class_loader(load_class, caches.setdefault(fingerprint, {}))
+        # other names for classes and members, and comments (names.py)
+        names = getattr(self, "names", None)
+        if names:
+            def supers(descriptor):
+                loaded = load_class(descriptor)
+                if loaded is None:
+                    return ()
+                found = [loaded.get_superclassname()] + list(loaded.get_interfaces() or ())
+                return [name for name in found if name]
+
+            names.supers = supers
+            util.set_class_names(names.cls)
+            util.set_method_names(names.method)
+            util.set_field_names(names.field)
         try:
             tree = decompiler.decompile_class_tree(rebuild, dalvik_class, members_of)
+            if tree is not None and names:
+                from droidasc.asc_client import names as names_module
+
+                tree = names_module.apply(tree, names, dalvik_class, util.java_name)
             outer = util.nested_parent(dalvik_class)
             if tree is not None and outer is not None:
                 # shown on its own, out of the class it is declared in
@@ -215,6 +233,11 @@ class AscHandler:
         finally:
             util.set_class_lookup(None)
             util.set_resource_names(None)
+            util.set_class_names(None)
+            util.set_method_names(None)
+            util.set_field_names(None)
+            if names:
+                names.supers = None
             inline.named_in_signatures = None
             enums.set_class_loader(None)
         return tree, warnings

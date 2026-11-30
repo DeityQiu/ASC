@@ -69,7 +69,14 @@ def _handle_getclass(args):
 
     dalvik_class = _format_class_name(args.dalvik_class)
     apk_handler = ApkHandler(args.apk_path, debug=args.debug, max_workers=args.threads)
+    names = _load_names(args)
     hit = apk_handler.get_class_dex(dalvik_class)
+    if hit is None and names:
+        # asked for by the name it has been given
+        original = names.original_class(dalvik_class)
+        if original is not None:
+            dalvik_class = original
+            hit = apk_handler.get_class_dex(dalvik_class)
     if hit is None:
         raise ValueError(f"Class {dalvik_class} not found in APK.")
 
@@ -83,6 +90,7 @@ def _handle_getclass(args):
     handler = AscHandler(args.debug)
     # resources.arsc is read if the class has a number that could be an id
     handler.resource_names = resources.names_for(args.apk_path)
+    handler.names = names
     source_code = handler.getclass(dex_buf, dalvik_class)
     t_end = time.perf_counter()
 
@@ -98,6 +106,99 @@ def _handle_getclass(args):
             if not source_code.endswith("\n"):
                 fp.write("\n")
     print(source_code)
+
+
+def _names_spec(args):
+    """(input, mapping file, project file) if there are names to apply."""
+    from droidasc.asc_client import names
+
+    mapping = getattr(args, "mapping", None)
+    project = getattr(args, "project", None)
+    if mapping or project or os.path.exists(names.project_path(args.input_path)):
+        return (args.input_path, mapping, project)
+    return None
+
+
+def _load_names(args):
+    spec = _names_spec(args)
+    if spec is None:
+        return None
+    from droidasc.asc_client import names
+
+    return names.load_for(*spec)
+
+
+def _project_file(args):
+    from droidasc.asc_client import names
+
+    return getattr(args, "project", None) or names.project_path(args.input_path)
+
+
+def _open_project(args):
+    from droidasc.asc_client import names
+
+    path = _project_file(args)
+    return path, (names.Names.load(path) if os.path.exists(path) else names.Names())
+
+
+def _handle_rename(args):
+    from droidasc.asc_client import names
+
+    path, known = _open_project(args)
+    if args.import_mapping:
+        mapped = names.parse_mapping(args.import_mapping)
+        known.merge(mapped)
+        known.save(path)
+        print(
+            "%d classes, %d fields, %d methods in %s"
+            % (len(known.classes), len(known.fields), len(known.methods), path)
+        )
+        return
+    if not args.target:
+        raise ValueError("what to rename: a class, Lcls;->field:type or Lcls;->method(...)type")
+    target = names.parse_target(args.target)
+    known.rename(target, args.new_name or "")
+    known.save(path)
+    print("%s: %s -> %s" % (path, args.target, args.new_name or "(its own name)"))
+
+
+def _handle_comment(args):
+    from droidasc.asc_client import names
+
+    path, known = _open_project(args)
+    target = names.parse_target(args.target)
+    if target[0] == "class":
+        key = target[1]
+    elif target[0] == "field":
+        key = "%s->%s:%s" % target[1:]
+    elif target[0] == "method":
+        key = "%s->%s%s" % target[1:]
+    else:
+        raise ValueError("say which member: name:type for a field, name(...)type for a method")
+    known.comment(key, args.text or "")
+    known.save(path)
+    print("%s: %s" % (path, "comment set" if args.text else "comment removed"))
+
+
+def _handle_names(args):
+    path, known = _open_project(args)
+    if getattr(args, "mapping", None):
+        from droidasc.asc_client import names
+
+        known.merge(names.parse_mapping(args.mapping))
+    data = known.to_json()
+    lines = []
+    for kind in ("classes", "fields", "methods"):
+        for key, value in data[kind].items():
+            lines.append("%s\t%s\t%s" % (kind[:-2] if kind == "classes" else kind[:-1], key, value))
+    for key, value in data["comments"].items():
+        lines.append("comment\t%s\t%s" % (key, value.replace("\n", "\\n")))
+    text = "\n".join(lines) + ("\n" if lines else "")
+    if args.output:
+        with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+            fp.write(text)
+    else:
+        sys.stdout.write(text)
 
 
 def _handle_listclass(args):
@@ -150,12 +251,7 @@ def _handle_getres(args):
         raise ValueError("resources.arsc not found or not readable.")
 
     def line(number, kind, name):
-        # (an id is only a number, an attr a declaration: no value to show)
-        value = None if kind in ("id", "attr") else table.value(number)
-        text = "0x%08x %s/%s" % (number, kind, name)
-        if value is not None:
-            text += " = " + value.replace("\\", "\\\\").replace("\n", "\\n")
-        return text
+        return resources.describe(table, number, kind, name)
 
     lines = []
     if args.id:
@@ -184,6 +280,102 @@ def _handle_getres(args):
 
     if args.debug:
         t_end = time.perf_counter()
+        print(f"[DEBUG] Total Execution Time: {(t_end - t_start) * 1000000:.2f} us")
+
+
+def _class_prefix(prefix):
+    if prefix is None:
+        return None
+    prefix = prefix.strip()
+    if not prefix:
+        raise ValueError("Class prefix cannot be empty")
+    if not prefix.startswith("L"):
+        prefix = "L" + prefix.replace(".", "/")
+    return prefix
+
+
+def _handle_export(args):
+    from droidasc.asc_client import export
+
+    shown = [0.0]
+
+    def progress(done, total, result):
+        now = time.perf_counter()
+        if sys.stderr.isatty() and (now - shown[0] > 0.2 or done == total):
+            shown[0] = now
+            sys.stderr.write(
+                "\r%d/%d tasks, %d classes, %d resource files"
+                % (done, total, result["classes"], result["resources"])
+            )
+            sys.stderr.flush()
+
+    result = export.export(
+        args.apk_path,
+        args.output,
+        prefix=_class_prefix(args.prefix),
+        threads=max(1, args.threads),
+        sources=not args.no_src,
+        res=not args.no_res,
+        progress=progress,
+        names=_names_spec(args),
+    )
+    if sys.stderr.isatty():
+        sys.stderr.write("\n")
+    print(
+        "%d classes, %d resource files written to %s"
+        % (result["classes"], result["resources"], args.output)
+    )
+    if result["failed"]:
+        print(
+            "%d could not be written, see %s"
+            % (len(result["failed"]), os.path.join(args.output, "export-errors.txt"))
+        )
+    if args.debug:
+        t_end = time.perf_counter()
+        print(f"[DEBUG] Total Execution Time: {(t_end - t_start) * 1000000:.2f} us")
+
+
+def _handle_grep(args):
+    from droidasc.asc_client import export
+
+    output_fp = (
+        open(args.output, "w", encoding="utf-8", errors="replace", newline="\n")
+        if args.output
+        else None
+    )
+    count = 0
+    try:
+        for name, lines in export.grep(
+            args.apk_path,
+            args.pattern,
+            regex=args.regex,
+            ignore_case=args.ignore_case,
+            prefix=_class_prefix(args.prefix),
+            threads=max(1, args.threads),
+            context=max(0, args.context),
+            names=_names_spec(args),
+        ):
+            if name is None:
+                for failed, error in lines:
+                    print("Error: %s: %s" % (failed, error), file=sys.stderr)
+                continue
+            count += 1
+            if args.names:
+                text = name + "\n"
+            else:
+                text = "".join(
+                    "%s%s%d%s%s\n" % (name, ":" if hit else "-", number, ":" if hit else "-", line)
+                    for number, line, hit in lines
+                )
+            sys.stdout.write(text)
+            if output_fp is not None:
+                output_fp.write(text)
+    finally:
+        if output_fp is not None:
+            output_fp.close()
+    if args.debug:
+        t_end = time.perf_counter()
+        print(f"[DEBUG] {count} classes matched")
         print(f"[DEBUG] Total Execution Time: {(t_end - t_start) * 1000000:.2f} us")
 
 
@@ -281,6 +473,8 @@ def main():
         # (a bundle of APKs or a jar is made into something APK-shaped first)
         from droidasc.asc_client import inputs
 
+        # (names and comments are kept next to what the user named)
+        args.input_path = args.apk_path
         args.apk_path = inputs.prepare(args.apk_path)
         if args.command == "getclass":
             _handle_getclass(args)
@@ -290,6 +484,16 @@ def main():
             _handle_getmanifest(args)
         elif args.command == "getres":
             _handle_getres(args)
+        elif args.command == "export":
+            _handle_export(args)
+        elif args.command == "grep":
+            _handle_grep(args)
+        elif args.command == "rename":
+            _handle_rename(args)
+        elif args.command == "comment":
+            _handle_comment(args)
+        elif args.command == "names":
+            _handle_names(args)
         elif args.command == "findrefs":
             _handle_findrefs(args)
     except Exception as e:
@@ -312,6 +516,11 @@ def _build_main_parser():
   droidasc listclass app.apk --prefix com.poc
   droidasc getmanifest app.apk -o AndroidManifest.xml
   droidasc getres app.apk --id 0x7f0a0012
+  droidasc export app.apk -o out/
+  droidasc grep app.apk "getSharedPreferences" --prefix com.poc
+  droidasc getclass app.apk a.b.c --mapping mapping.txt
+  droidasc rename app.apk "La/b/c;->a:I" retryCount
+  droidasc comment app.apk a.b.c "the login flow starts here"
   droidasc findrefs app.apk string token -o string_refs.txt
   droidasc findrefs app.apk type com.poc.Main
   droidasc findrefs app.apk method onCreate --class com.poc.Main
@@ -386,6 +595,105 @@ def _build_main_parser():
     getres_parser.add_argument("--name", help="Only names containing this text.")
     getres_parser.add_argument("-o", "--output", help="Write the list to this file instead of stdout.")
     getres_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
+
+    export_parser = subparsers.add_parser(
+        "export",
+        help="Decompile every class and write sources, manifest and resources to a directory.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc export app.apk -o out/
+  droidasc export app.apk -o out/ --prefix com.poc --no-res
+  droidasc export app.apk -o out/ --threads 16
+""",
+    )
+    export_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
+    export_parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker process count.")
+    export_parser.add_argument("--prefix", help="Only classes under this package or class prefix.")
+    export_parser.add_argument("--no-res", action="store_true", help="Do not write the manifest and the resources.")
+    export_parser.add_argument("--no-src", action="store_true", help="Do not write the sources.")
+    export_parser.add_argument("-o", "--output", required=True, help="Directory to write to.")
+    export_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
+
+    grep_parser = subparsers.add_parser(
+        "grep",
+        help="Search the decompiled source of every class (decompiles them all: slow, nothing is indexed).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc grep app.apk "getSharedPreferences"
+  droidasc grep app.apk "AES/[A-Z]+/" --regex --prefix com.poc
+  droidasc grep app.apk token -i -C 2 -o hits.txt
+  droidasc grep app.apk "synchronized (" --names
+""",
+    )
+    grep_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
+    grep_parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker process count.")
+    grep_parser.add_argument("--prefix", help="Only classes under this package or class prefix.")
+    grep_parser.add_argument("--regex", action="store_true", help="The pattern is a regular expression.")
+    grep_parser.add_argument("-i", "--ignore-case", action="store_true", help="Ignore case.")
+    grep_parser.add_argument("-C", "--context", type=int, default=0, help="Lines of context around a match.")
+    grep_parser.add_argument("--names", action="store_true", help="Print only the names of the classes that match.")
+    grep_parser.add_argument("-o", "--output", help="Also write the matches to this file.")
+    grep_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
+    grep_parser.add_argument("pattern", help="Text to look for (a regular expression with --regex).")
+
+    for with_names in (getclass_parser, export_parser, grep_parser):
+        with_names.add_argument(
+            "--mapping", help="A ProGuard/R8 mapping.txt: show the original names."
+        )
+        with_names.add_argument(
+            "--project",
+            help="The file with names and comments (default: <input>.asc.json, if it exists).",
+        )
+
+    rename_parser = subparsers.add_parser(
+        "rename",
+        help="Give a class, field or method another name; kept in <input>.asc.json.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc rename app.apk a.b.c com.poc.LoginManager
+  droidasc rename app.apk "La/b/c;->a:I" retryCount
+  droidasc rename app.apk "La/b/c;->a(Ljava/lang/String;)Z" checkToken
+  droidasc rename app.apk "La/b/c;->a:I" ""          (takes the name back)
+  droidasc rename app.apk --import-mapping mapping.txt
+""",
+    )
+    rename_parser.add_argument("--debug", action="store_true", help="Enable debug output.")
+    rename_parser.add_argument("--project", help="The file to keep names in (default: <input>.asc.json).")
+    rename_parser.add_argument("--import-mapping", help="Copy the names of a mapping.txt into the project file.")
+    rename_parser.add_argument("apk_path", help="Path to the input APK file.")
+    rename_parser.add_argument("target", nargs="?", help="A class (com.a.B or La/B;), Lcls;->field:type or Lcls;->method(args)type.")
+    rename_parser.add_argument("new_name", nargs="?", help="The new name; empty to take it back.")
+
+    comment_parser = subparsers.add_parser(
+        "comment",
+        help="Put a comment on a class, field or method; kept in <input>.asc.json.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc comment app.apk a.b.c "the login flow starts here"
+  droidasc comment app.apk "La/b/c;->a(Ljava/lang/String;)Z" "returns false for an expired token"
+  droidasc comment app.apk a.b.c ""                  (removes it)
+""",
+    )
+    comment_parser.add_argument("--debug", action="store_true", help="Enable debug output.")
+    comment_parser.add_argument("--project", help="The file to keep comments in (default: <input>.asc.json).")
+    comment_parser.add_argument("apk_path", help="Path to the input APK file.")
+    comment_parser.add_argument("target", help="A class, Lcls;->field:type or Lcls;->method(args)type.")
+    comment_parser.add_argument("text", help="The comment; empty to remove it.")
+
+    names_parser = subparsers.add_parser(
+        "names",
+        help="List the names and comments kept for an input.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc names app.apk
+  droidasc names app.apk --mapping mapping.txt -o names.tsv
+""",
+    )
+    names_parser.add_argument("--debug", action="store_true", help="Enable debug output.")
+    names_parser.add_argument("--project", help="The project file (default: <input>.asc.json).")
+    names_parser.add_argument("--mapping", help="Also list what a mapping.txt says.")
+    names_parser.add_argument("-o", "--output", help="Write the list to this file instead of stdout.")
+    names_parser.add_argument("apk_path", help="Path to the input APK file.")
 
     findrefs_parser = subparsers.add_parser(
         "findrefs",

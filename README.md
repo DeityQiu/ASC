@@ -24,16 +24,21 @@ pip install .
 After installation, the `droidasc` CLI command is available globally:
 
 ```
-usage: droidasc [-h] {getclass,listclass,getmanifest,getres,findrefs} ...
+usage: droidasc [-h] {getclass,listclass,getmanifest,getres,export,grep,rename,comment,names,findrefs} ...
 
 ASC tooling entry.
 
 positional arguments:
-  {getclass,listclass,getmanifest,getres,findrefs}
+  {getclass,listclass,getmanifest,getres,export,grep,rename,comment,names,findrefs}
     getclass            Locate the target class in APK, extract one DEX in memory, then decompile.
     listclass           List classes defined across all DEX entries in APK.
     getmanifest         Decode AndroidManifest.xml from APK and print it as XML.
     getres              List the resources of resources.arsc: id, type/name and simple values.
+    export              Decompile every class and write sources, manifest and resources to a directory.
+    grep                Search the decompiled source of every class (decompiles them all: slow, nothing is indexed).
+    rename              Give a class, field or method another name; kept in <input>.asc.json.
+    comment             Put a comment on a class, field or method; kept in <input>.asc.json.
+    names               List the names and comments kept for an input.
     findrefs            Find code references for string/type/method/field across all DEX entries in APK.
 
 options:
@@ -47,6 +52,11 @@ examples:
   droidasc listclass app.apk --prefix com.poc
   droidasc getmanifest app.apk -o AndroidManifest.xml
   droidasc getres app.apk --id 0x7f0a0012
+  droidasc export app.apk -o out/
+  droidasc grep app.apk "getSharedPreferences" --prefix com.poc
+  droidasc getclass app.apk a.b.c --mapping mapping.txt
+  droidasc rename app.apk "La/b/c;->a:I" retryCount
+  droidasc comment app.apk a.b.c "the login flow starts here"
   droidasc findrefs app.apk string token -o string_refs.txt
   droidasc findrefs app.apk type com.poc.Main
   droidasc findrefs app.apk method onCreate --class com.poc.Main
@@ -81,6 +91,43 @@ The same names are used elsewhere: `getmanifest` writes `@string/app_name`
 where the binary manifest has `@7F100036`, and a number in decompiled code that
 is a resource id is followed by its name, `setTag(2131296760 /* R.id.view_tree_lifecycle_owner */, this)`.
 The number stays: it is what the code has, and the text still compiles.
+
+`export` writes everything at once, in worker processes:
+
+```
+out/sources/com/example/Main.java     every top-level class (member classes are inside it)
+out/AndroidManifest.xml               decoded, references by name
+out/res/...                           the files of res/: binary XML decoded, the rest as they are
+out/resources.txt                     what getres lists
+out/export-errors.txt                 only if something could not be written
+```
+
+Clash (2,613 classes) takes five seconds on eight cores. Two names that differ
+only in case (`res/aM.xml` and `res/Am.xml`, which R8 produces) both get a
+file whatever the file system: the second one a suffix made from its full name.
+
+`grep` searches the decompiled text of every class. There is no index: it
+decompiles everything, in parallel, each time (Clash: 3.5 s). `findrefs` is the
+fast way to find where a string, type, method or field is used; `grep` is for
+what only shows in the source.
+
+Names and comments. `rename` and `comment` keep what you learn about an
+obfuscated app in `app.apk.asc.json`, next to the input, and every later
+`getclass`, `export`, `grep` and the GUI show it:
+
+```
+$ droidasc rename app.apk a.b.c com.poc.LoginManager
+$ droidasc rename app.apk "La/b/c;->a(Ljava/lang/String;)Z" checkToken
+$ droidasc comment app.apk "La/b/c;->a(Ljava/lang/String;)Z" "false for an expired token"
+$ droidasc getclass app.apk com.poc.LoginManager     # or a.b.c
+```
+
+A member is named where it is declared: a method renamed in a class is shown
+under that name in the classes that override it and wherever it is called.
+With `--mapping mapping.txt` (`getclass`, `export`, `grep`) the names of a
+ProGuard/R8 mapping file are used, `rename --import-mapping` copies them into
+the project file; names given by hand win over the mapping. The DEX is not
+changed, and `listclass` and `findrefs` keep speaking in the names it has.
 
 `listclass` prints Dalvik class descriptors in APK/DEX definition order, one per
 line. With `-o`, output is written to the selected file instead of stdout.

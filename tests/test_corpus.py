@@ -497,11 +497,13 @@ class JavaSyntaxTests(unittest.TestCase):
     def test_p3_12_plain_source_is_the_token_stream(self):
         # the GUI renders the tokens; both views must show the same code
         handler = AscHandler()
+        from droidasc.asc_client.apk.dex_reader import list_dex_classes
+
         for dex_path in sorted(CORPUS.glob('*.dex')):
             dex = dex_path.read_bytes()
-            for class_name in FailureVisibilityTests.CLASSES:
-                with self.subTest(dex=dex_path.name, cls=class_name):
-                    descriptor = f'Lcorpus/{class_name};'
+            # (every class of each file: the obfuscated one has other names)
+            for descriptor in list_dex_classes(dex):
+                with self.subTest(dex=dex_path.name, cls=descriptor):
                     source, references = handler.getclass_with_metadata(dex, descriptor)
                     self.assertEqual(source, handler.getclass(dex, descriptor))
                     for start, end, kind, *_rest in references:

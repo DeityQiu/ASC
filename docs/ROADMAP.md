@@ -228,8 +228,28 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      内联处的注释（`{ // Outer$1`）给出了它在 DEX 里的名字。Clash 里有 14 处。
    - 已知限制：外层类和成员类不在同一个 DEX 时不会合并，这时引用它的地方仍写 `Outer$Inner`；
      成员类的访问修饰符取自类定义，`private` / `protected` 的内部类会显示成包可见。
-4. 批量导出：`droidasc export app.apk -o out/`。
-5. 重命名和注释持久化，mapping.txt 导入。
+4. 批量导出 ✅：`droidasc export app.apk -o out/`（`droidasc/asc_client/export.py`）。
+   顶层类写到 `sources/包路径/类名.java`（成员类在外层类里），加上解码后的 manifest、`res/`
+   （二进制 XML 解码、引用换成名字，其余原样）、`resources.txt`；失败的类写一个带原因的占位文件，
+   并汇总到 `export-errors.txt`。多进程，一个大 dex 也按类分片并行：Clash 2,613 个类 5 秒。
+   只差大小写的两个名字（R8 缩短资源路径后很常见）在不区分大小写的文件系统上都会落盘。
+5. 重命名、注释、mapping.txt ✅（`droidasc/asc_client/names.py`）。
+   - `rename` / `comment` / `names` 三个命令，内容存在输入文件旁边的 `<输入>.asc.json`；
+     `getclass` / `export` / `grep` / GUI 自动读取。`--mapping mapping.txt` 应用 ProGuard/R8 的映射，
+     `rename --import-mapping` 把它并进项目文件；手工起的名字优先于 mapping。
+   - DEX 不改，反编译器照旧在 DEX 的名字上工作，名字在出文本的地方换：类名在"描述符 → Java 类型"
+     这一个函数里（`util.get_type`），成员名和注释在成品 token 流上（token 自带它代表哪个字段/方法）。
+     成员在声明它的类上起名，通过子类访问、在子类里重写的都沿继承链找到同一个名字。
+   - 验证：语料用 R8 只做混淆（不优化不裁剪）生成 `corpus_obfuscated.dex` 和对应的 mapping，
+     回环测试用"混淆 dex + mapping"反编译全部类，编译后与原始程序的输出一致——任何没换回来或
+     换错的名字都会编译失败或行为不同。
+   - 过程中修掉的：枚举头里的常量、注解里的枚举值原来不带字段身份，换不了名；编译器会自己重新生成
+     的桥方法（`compare(Object,Object)` 转调 `compare(String,String)`）不再输出，否则和带泛型签名的
+     类一起编译会"name clash"；注解类型名的一个 lru_cache 会在换了名字表之后给出旧名字。
+   - 已知不足：嵌套/匿名类/lambda 的识别仍然看 DEX 里的名字。混淆把 `Outer$1` 改成 `a.b` 之后，
+     即使 mapping 把名字换回来，它也是按顶层类输出（名字叫 `Outer$1`，引用一致，能编译），
+     不会回到外层类里面。要做到这一点得让反编译器整体工作在"换名之后"的名字空间里。
+     GUI 里只是显示改过的名字，还没有改名的操作入口。
 6. 高层语法还原：
    - enum ✅（3.21）；常量带方法体的 ✅：`ADD("+") { int ap(...) { ... } }`。每个这样的常量是枚举的一个
      成员子类的实例，子类去掉构造函数后就是方法体；常量的参数沿着"子类构造函数 → 枚举的合成构造函数 →
@@ -240,7 +260,8 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      不再输出。构造函数里还有别的逻辑的保持为普通类。
    - finally、try-with-resources、字符串 switch ✅（6B.4）；Kotlin 的 `use {}`、枚举 switch ✅（6B.6）。
      Kotlin metadata：未开始。
-7. 代码全文搜索（与"零预处理"设计冲突，需单独决策）。
+7. 代码全文搜索 ✅：`droidasc grep`。没有索引，每次把所有类并行反编译一遍边出边匹配
+   （Clash 3.5 秒），所以不违反"零预处理"；要快速定位字符串/类型/方法/字段的引用仍然用 `findrefs`。
 
 ## P6 重写 IR 层
 
