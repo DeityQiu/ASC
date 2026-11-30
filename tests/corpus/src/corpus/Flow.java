@@ -42,6 +42,19 @@ public class Flow {
         return n;
     }
     interface Def { default int twice(int x) { return x * 2; } static int one() { return 1; } int abs(int v); }
+    // An interface whose fields are computed: the bytecode has a static
+    // initialiser, Java source cannot. One value after another goes to the
+    // declarations; with a branch in it the block needs a class to be in.
+    interface Plain { int BIG = Integer.parseInt("42"); String TAG = "t" + BIG; }
+    interface Branchy { String MODE = System.getProperty("corpus.none") == null ? "none" : "set"; int LEN = MODE.length() + Plain.BIG; }
+    public String computed() { return Plain.BIG + Plain.TAG + Branchy.MODE + Branchy.LEN; }
+    // the object is made in one block, constructed in another (a branch
+    // among the arguments) and used after that
+    public String lateNew(boolean flag, int n) {
+        StringBuilder sb = new StringBuilder(flag ? "yes" : "no");
+        sb.append(n);
+        return sb.toString();
+    }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }

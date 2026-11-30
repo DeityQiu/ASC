@@ -179,6 +179,34 @@ _NOT_IDENTIFIER = re.compile(r'[^\w$]')
 _names = {}
 
 
+def _identifier(name: str) -> str:
+    """
+    name with every character Java does not allow in an identifier
+    replaced by an underscore, and one in front if it could not start
+    with what it starts with.
+
+    Java goes by Unicode: letters, digits and combining marks are parts of
+    an identifier, of which the letters can start one. Obfuscators use
+    names made of nothing but combining marks; keeping those characters
+    (behind an underscore) keeps such names apart, where an underscore for
+    each made them all the same.
+    """
+    if name.isascii():
+        fixed = _NOT_IDENTIFIER.sub('_', name)
+        return '_' + fixed if fixed[:1].isdigit() else fixed
+    import unicodedata
+
+    def start(char):
+        category = unicodedata.category(char)
+        return char in '_$' or category[0] == 'L' or category in ('Nl', 'Sc', 'Pc')
+
+    def part(char):
+        return start(char) or unicodedata.category(char) in ('Nd', 'Mn', 'Mc')
+
+    fixed = ''.join(char if part(char) else '_' for char in name)
+    return fixed if start(fixed[0]) else '_' + fixed
+
+
 def java_name(name: str) -> str:
     """
     name as an identifier Java accepts.
@@ -195,6 +223,10 @@ def java_name(name: str) -> str:
     if fixed is None:
         if name in JAVA_KEYWORDS:
             fixed = name + '_'
+        elif name == '_':
+            # a keyword since Java 9 (obfuscators like it as a name); not
+            # `__`, which the same obfuscators use as the next one
+            fixed = '_$'
         elif name.startswith('lambda$'):
             # javac calls the methods it makes for lambdas lambda$name$0.
             # The decompiled code has both such a method and a lambda that
@@ -204,9 +236,9 @@ def java_name(name: str) -> str:
         elif not name or name[0] == '<':
             fixed = name  # <init>, <clinit>
         else:
-            fixed = _NOT_IDENTIFIER.sub('_', name)
-            if fixed[0].isdigit():
-                fixed = '_' + fixed
+            fixed = _identifier(name)
+            if fixed == '_':
+                fixed = '_$'
         _names[name] = fixed
     return fixed
 

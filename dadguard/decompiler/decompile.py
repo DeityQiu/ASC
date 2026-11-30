@@ -278,24 +278,49 @@ def _join_late_constructors(graph, def_uses) -> None:
             created.rhs, NewInstance
         ):
             continue
-        calls = []
+        calls, others = [], 0
         for use in uses:
             ins = graph.get_ins_from_loc(use)
             call = getattr(ins, 'rhs', None)
             if (
-                not isinstance(ins, AssignExpression)
-                or not isinstance(call, InvokeInstruction)
-                or call.name != '<init>'
-                or call.base != var
-                or var in call.args
+                isinstance(ins, AssignExpression)
+                and isinstance(call, InvokeInstruction)
+                and call.name == '<init>'
+                and call.base == var
             ):
-                calls = None
-                break
-            calls.append(call)
-        if calls:
-            created.silent = True
-            for call in calls:
-                call.late_new = created.rhs
+                if var in call.args:
+                    calls = None
+                    break
+                calls.append((ins, call))
+            else:
+                others += 1
+        if not calls:
+            continue
+        if others and (
+            any(ins.lhs is not None for ins, _ in calls)
+            or (len(calls) > 1 and not _apart(graph, [ins for ins, _ in calls]))
+        ):
+            # (the call already gives its value to another variable)
+            continue
+        created.silent = True
+        for ins, call in calls:
+            call.late_new = created.rhs
+            if others:
+                # The object is used after it is constructed (and only
+                # then: the verifier sees to that): the call is what gives
+                # the variable its value, `v = new T(...)`.
+                ins.lhs = var
+                ins.var_map[var] = call.var_map[var]
+
+
+def _apart(graph, instructions) -> bool:
+    """Whether the instructions are in different nodes (the constructor
+    calls of the branches of one `if`, not one after another)."""
+    nodes = []
+    for node in graph.nodes:
+        if any(ins in node.get_ins() for ins in instructions):
+            nodes.append(node)
+    return len(nodes) == len(instructions)
 
 
 FAILED_METHOD_MARKER = '// ASC: decompile failed'
@@ -826,8 +851,183 @@ class DvClass:
                 if record is not None and self._record_generated(method):
                     continue
                 source.append(("METHOD", method.get_source_ext()))
+        if 'interface' in self.access:
+            source = self._interface_initialiser(source)
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source
+
+    HOLDER = 'AscStatic'
+
+    def _interface_initialiser(self, source):
+        """
+        An interface cannot have `static { ... }`: its fields are given
+        their values where they are declared. The bytecode has an
+        initialiser all the same (a Kotlin companion, a constant that is
+        computed). Where that is one `FIELD = expression;` after another
+        the expressions go to the declarations. Else the block is moved
+        into a member class (not in the DEX, and said so) which has the
+        fields as its own, and the interface takes them from there.
+        """
+        block = None
+        for position, section in enumerate(source):
+            tokens = section[1]
+            if (
+                section[0] == 'METHOD'
+                and len(tokens) > 3
+                and tokens[1][:2] == ('PROTOTYPE_ACCESS', 'static')
+                and tokens[2][0] == 'METHOD_START'
+                and tokens[-1][0] == 'METHOD_END'
+            ):
+                block = position
+        if block is None:
+            return source
+        body = source[block][1][3:-1]
+        mine = util.get_type(self.thisclass)
+
+        def own(token):
+            target = token[2] if len(token) > 2 else None
+            return getattr(target, 'clsdesc', None) == self.thisclass or (
+                getattr(target, 'cls', None) == mine
+            )
+
+        # -- one assignment after another: [(field name, expression tokens)]
+        statements, current, plain = [], [], True
+        for token in body:
+            if token[0] == 'INDENTATION':
+                continue
+            if isinstance(token[1], list):
+                plain = False
+                break
+            if token[0] == 'END_INSTRUCTION':
+                statements.append(current)
+                current = []
+            else:
+                current.append(token)
+        if current:
+            plain = False
+        values = {}
+        for statement in statements if plain else ():
+            if (
+                len(statement) < 3
+                or statement[0][0] != 'PUT_STATIC'
+                or not own(statement[0])
+                or statement[1][0] != 'FIELD_ASSIGN'
+                or statement[0][1] in values
+                or any(
+                    token[0] in ('NAME_VARIABLE', 'DECLARATION', 'ANONYMOUS_BODY')
+                    or '\n' in str(token[1])
+                    for token in statement[2:]
+                )
+            ):
+                plain = False
+                break
+            values[statement[0][1]] = statement[2:]
+
+        def name_of(section):
+            if section[0] != 'FIELD':
+                return None
+            return next(
+                (token[1] for token in section[1] if token[0] == 'NAME_FIELD'), None
+            )
+
+        def with_value(section, value):
+            tokens = list(section[1])
+            end = len(tokens) - 1
+            if tokens[end][0] != 'FIELD_END' or any(
+                token[0] == 'FIELD_VALUE' for token in tokens
+            ):
+                return None
+            return (
+                'FIELD',
+                tokens[:end] + [('FIELD_VALUE', ' = ')] + value + [tokens[end]],
+            )
+
+        if plain and values:
+            fields = {name_of(section): section for section in source}
+            changed = {}
+            for name, value in values.items():
+                section = fields.get(name)
+                changed[name] = with_value(section, value) if section else None
+            if all(changed.values()):
+                # (in the order they are given their values)
+                result = [
+                    section
+                    for position, section in enumerate(source)
+                    if position != block and name_of(section) not in changed
+                ]
+                first = min(
+                    position
+                    for position, section in enumerate(source)
+                    if name_of(section) in changed
+                )
+                first = sum(
+                    1
+                    for position, section in enumerate(source[:first])
+                    if position != block and name_of(section) not in changed
+                )
+                return result[:first] + list(changed.values()) + result[first:]
+
+        # -- anything else: the block in a class of its own
+        moved = []
+        for token in body:
+            if token[0] == 'PUT_STATIC' and own(token) and token[1] not in moved:
+                moved.append(token[1])
+        if not moved:
+            return source
+        result, declared = [], []
+        for position, section in enumerate(source):
+            if position == block:
+                continue
+            name = name_of(section)
+            if name in moved:
+                kind = next(
+                    token for token in section[1] if token[0] == 'FIELD_TYPE'
+                )
+                # (the name as the token it is in the declaration: whoever
+                # calls the field something else does so here as well)
+                named = next(
+                    token for token in section[1] if token[0] == 'NAME_FIELD'
+                )
+                value = [('HOLDER_VALUE', '%s.' % self.HOLDER), named]
+                replaced = with_value(section, value)
+                if replaced is None:
+                    return source
+                declared += [
+                    ('FIELD_INDENT', '        '),
+                    ('FIELD_ACCESS', 'static '),
+                    kind,
+                    ('SPACE', ' '),
+                    named,
+                    ('FIELD_END', ';\n'),
+                ]
+                section = replaced
+            result.append(section)
+        if len(declared) != 6 * len(moved):
+            return source
+        inner = []
+        for token in body:
+            if token[0] == 'GET_STATIC' and own(token):
+                short = getattr(token[2], 'name', None)
+                if short in moved:
+                    # (its own field, not the interface's, which is not
+                    # set yet)
+                    token = ('GET_STATIC', util.java_name(short)) + tuple(token[2:])
+            inner.append(token)
+        holder = [
+            ('NEWLINE', '\n'),
+            (
+                'COMMENT',
+                '    /* not in the DEX: an interface has no static initialiser; '
+                'this class has what it computes */\n',
+            ),
+            ('HOLDER_START', '    final class %s {\n' % self.HOLDER),
+        ]
+        holder += declared
+        holder += [('HOLDER_BLOCK', '\n        static\n        {\n')]
+        holder += util.indent_tokens(inner, '    ', [True])
+        holder += [('HOLDER_BLOCK_END', '        }\n'), ('HOLDER_END', '    }\n')]
+        result.append(('ASC_HELPER', holder))
+        return result
 
     _RECORD_SUPERS = ('Ljava/lang/Record;', 'Lcom/android/tools/r8/RecordTag;')
 

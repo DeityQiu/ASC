@@ -661,6 +661,18 @@ class IdentifierTests(unittest.TestCase):
         self.assertEqual(java_name('default'), 'default_')
         self.assertEqual(java_name('trySend-JP2dKIU'), 'trySend_JP2dKIU')
         self.assertEqual(java_name('1st'), '_1st')
+        # a lone underscore is a keyword
+        self.assertEqual(java_name('_'), '_$')
+        self.assertEqual(java_name('-'), '_$')
+        # Names of combining marks only (an obfuscator's): parts of an
+        # identifier, though none can start one. They stay, and so stay
+        # different from one another.
+        first, second = '\u073f', '\u06e2'
+        self.assertEqual(java_name(first), '_' + first)
+        self.assertNotEqual(java_name(first), java_name(second))
+        self.assertEqual(java_name(first + second), '_' + first + second)
+        self.assertEqual(java_name('\u540d\u5b57'), '\u540d\u5b57')    # letters: as they are
+        self.assertEqual(java_name('a\u2028b'), 'a_b')              # a line separator
         for name in ('value', 'this$0', '$VALUES', '_x', '<init>', '<clinit>', 'Ünï'):
             self.assertEqual(java_name(name), name)
         # every part of a qualified class name
@@ -1922,6 +1934,51 @@ class StateMachineTests(unittest.TestCase):
             self.assertEqual(regions({'a': ['b'], 'b': ['c'], 'c': []}), [['b', 'c']])
         finally:
             structure.find_regions = original
+
+
+class InterfaceInitialiserTests(unittest.TestCase):
+    """An interface whose fields are computed has a static initialiser in
+    the bytecode, which Java source cannot have."""
+
+    def test_the_block_is_in_a_class_of_its_own(self):
+        source = decompile('corpus.dex', 'Flow')
+        start = source.index('interface Branchy {')
+        body = squeeze(source[start:source.index('\n    }\n', start)])
+        self.assertIn('public static final String MODE = AscStatic.MODE;', body)
+        self.assertIn('final class AscStatic { static int LEN; static String MODE; static {', body)
+        # what it sets are its own fields, by their names alone
+        self.assertRegex(body, r'\} MODE = v\w+; LEN = ')
+        self.assertNotIn('Branchy.MODE =', body)
+        # nothing of the kind where a field has its value in the DEX
+        self.assertNotIn('AscStatic', decompile('corpus.dex', 'Basics'))
+
+    def test_one_value_after_another_goes_to_the_declarations(self):
+        from dadguard.decompiler import decompile as dad
+
+        cls = dad.DvClass.__new__(dad.DvClass)
+        cls.thisclass = 'La/I;'
+        target = type('Put', (), {'clsdesc': 'La/I;'})()
+
+        def field(name):
+            return ('FIELD', [
+                ('FIELD_INDENT', '    '), ('FIELD_TYPE', 'int', 'I'), ('SPACE', ' '),
+                ('NAME_FIELD', name, 'int', None), ('FIELD_END', ';\n'),
+            ])
+
+        def put(name, value):
+            return [
+                ('INDENTATION', '        '), ('PUT_STATIC', name, target),
+                ('FIELD_ASSIGN', ' = '), ('CONSTANT_INTEGER', value), ('END_INSTRUCTION', ';\n'),
+            ]
+
+        block = ('METHOD', [
+            ('NEWLINE', '\n    '), ('PROTOTYPE_ACCESS', 'static'), ('METHOD_START', '\n    {\n'),
+        ] + put('B', '2') + put('A', '1') + [('METHOD_END', '    }\n')])
+        source = cls._interface_initialiser([field('A'), field('B'), block])
+        parts = []
+        dad._flatten_tokens(source, parts)
+        # (in the order the values are given, which the block had)
+        self.assertEqual(''.join(parts), '    int B = 2;\n    int A = 1;\n')
 
 
 class SynchronizedShapeTests(unittest.TestCase):

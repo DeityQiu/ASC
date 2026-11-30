@@ -601,6 +601,19 @@ class Writer:
         self.write('super', data="SUPER")
 
     def visit_assign(self, lhs, rhs):
+        if (
+            lhs is not None
+            and self.constructor
+            and getattr(rhs, 'name', None) == '<init>'
+            and hasattr(rhs, 'base')
+            and isinstance(rhs.var_map.get(rhs.base), ThisParam)
+        ):
+            # `v = this.<init>(...)`: dx keeps the object the other
+            # constructor hands back in a register of its own. The call
+            # is a statement (or nothing, for an implicit `super()`), and
+            # what it hands back is `this`.
+            self.visit_assign(None, rhs)
+            return self.write_ind_visit_end(lhs, ' = ', rhs.var_map[rhs.base])
         if lhs is not None:
             return self.write_inplace_if_possible(lhs, rhs)
         self.write_ind()
