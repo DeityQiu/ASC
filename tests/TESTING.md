@@ -121,6 +121,13 @@ round-trip test covers the first only: the fallback marks what it cannot
 express instead of producing code that compiles to the same thing. Run any command with `ASC_STRUCTURE=dad` to
 see the fallback output for everything.
 
+A loop with two entries is made into one by writing some of its code twice
+(`IrreducibleTests`). No Java source compiles to such a graph, so these tests
+build graphs by hand and run the statement tree next to the graph. Try ranges
+that overlap come from R8 only and are not in the corpus at all: for them the
+measure is `decompile_stats.py` and the two `java_*_stats.py` scripts on real
+APKs.
+
 `dadguard/decompiler/sugar.py` then puts `finally`, try-with-resources,
 `switch` on a string and the names of enum constants back (`SugarTests`;
 `Flow.resources`, `finLoop`, `finReturn`, `strsw2`, `dirs` and `useLike` run

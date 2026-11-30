@@ -88,9 +88,11 @@ label_1: {
 }
 ```
 
-A few methods cannot be rebuilt this way (a loop with two entries, `try` blocks
-that overlap without nesting). They go through the older structuring, which may
-leave the markers below. `ASC_STRUCTURE=dad` forces the older structuring for
+A loop with two entries (Kotlin coroutines make them) is written with the code
+at one of the entries repeated in front of it. A very few methods cannot be
+rebuilt at all (a jump into the middle of a `try`, `try` blocks that truly
+overlap). They go through the older structuring, which may leave the markers
+below. `ASC_STRUCTURE=dad` forces the older structuring for
 everything.
 
 `finally`, try-with-resources and `switch` on a string are written as such

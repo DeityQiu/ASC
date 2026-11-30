@@ -1097,6 +1097,215 @@ class RecordTests(unittest.TestCase):
         self.assertNotIn('SyntheticRecord', decompile('corpus.dex', 'Flow'))
 
 
+class _FakeType:
+    def __init__(self, kind):
+        self.is_cond = kind == 'cond'
+        self.is_return = kind == 'return'
+        self.is_throw = False
+        self.is_switch = False
+
+
+class _FakeNode:
+    """A graph node as structure.py reads it."""
+
+    def __init__(self, name, kind, num):
+        self.name, self.num = name, num
+        self.type = _FakeType(kind)
+        self.ins = [object()]
+        self.true = self.false = None
+        self.var_to_declare = {}
+
+    def get_ins(self):
+        return self.ins
+
+
+class _FakeGraph:
+    """edges: {name: [successors]}; two successors make a test (true, false)."""
+
+    def __init__(self, edges):
+        self.by_name = {}
+        for num, (name, targets) in enumerate(edges.items()):
+            kind = 'cond' if len(targets) == 2 else 'plain' if targets else 'return'
+            self.by_name[name] = _FakeNode(name, kind, num)
+        self.edges = {
+            self.by_name[name]: [self.by_name[target] for target in targets]
+            for name, targets in edges.items()
+        }
+        for node, targets in self.edges.items():
+            if len(targets) == 2:
+                node.true, node.false = targets
+        self.nodes = list(self.edges)
+        self.entry = self.nodes[0]
+
+    def sucs(self, node):
+        return list(dict.fromkeys(self.edges[node]))
+
+    def walk(self, decisions):
+        """The nodes one run goes through."""
+        decisions = iter(decisions)
+        node, trace = self.entry, []
+        while True:
+            trace.append(node.name)
+            targets = self.edges[node]
+            if not targets:
+                return trace
+            node = targets[0 if len(targets) == 1 or next(decisions) else 1]
+
+
+class _Leave(Exception):
+    def __init__(self, kind, label=None):
+        self.kind, self.label = kind, label
+
+
+def _run_tree(tree, decisions):
+    """The nodes the statement tree goes through for the same decisions."""
+    from dadguard.decompiler import structure as st
+
+    decisions = iter(decisions)
+    trace = []
+
+    def test(cond):
+        if cond[0] == 'ins':
+            trace.append(cond[1].name)
+            return next(decisions)
+        if cond[0] == 'not':
+            return not test(cond[1])
+        if cond[0] == 'and':
+            return test(cond[1]) and test(cond[2])
+        return test(cond[1]) or test(cond[2])
+
+    def run(body):
+        for statement in body:
+            if isinstance(statement, st.Basic):
+                trace.append(statement.node.name)
+                if statement.node.type.is_return:
+                    raise _Leave('return')
+            elif isinstance(statement, st.If):
+                run(statement.then if test(statement.cond) else statement.orelse)
+            elif isinstance(statement, st.Break):
+                raise _Leave('break', statement.label)
+            elif isinstance(statement, st.Continue):
+                raise _Leave('continue', statement.label)
+            elif isinstance(statement, st.Block):
+                try:
+                    run(statement.body)
+                except _Leave as leave:
+                    if leave.kind != 'break' or leave.label is not statement.label:
+                        raise
+            elif isinstance(statement, st.Loop):
+                first = True
+                while True:
+                    if statement.cond is not None and not (first and statement.posttest):
+                        if not test(statement.cond):
+                            break
+                    first = False
+                    try:
+                        run(statement.body)
+                    except _Leave as leave:
+                        mine = leave.label in (None, statement.label)
+                        if leave.kind == 'break' and mine:
+                            break
+                        if not (leave.kind == 'continue' and mine):
+                            raise
+            else:
+                raise AssertionError(statement)
+
+    try:
+        run(tree)
+    except _Leave as leave:
+        assert leave.kind == 'return', leave.kind
+    return trace
+
+
+class IrreducibleTests(unittest.TestCase):
+    """
+    6B.2: a loop with two entries. No Java compiles to one (Kotlin's
+    coroutines and R8 make them), so the graphs are built by hand and the
+    tree is run next to the graph: for every series of decisions both must
+    go through the same nodes.
+    """
+
+    GRAPHS = {
+        # a -> b and a -> c, b <-> c
+        'two entries': {'a': ['b', 'c'], 'b': ['c'], 'c': ['b', 'd'], 'd': []},
+        # a state machine resuming in the middle of a loop
+        'resume': {
+            'a': ['h', 's'], 's': ['m', 'x'], 'h': ['p', 'x'], 'p': ['m'],
+            'm': ['t'], 't': ['h', 'x'], 'x': [],
+        },
+        # three ways into one cycle
+        'three entries': {
+            'a': ['b', 'a2'], 'a2': ['c', 'd'], 'b': ['c'], 'c': ['d'],
+            'd': ['b', 'e'], 'e': [],
+        },
+        # nested: an outer loop around the cycle with two entries
+        'nested': {
+            'o': ['a', 'z'], 'a': ['b', 'c'], 'b': ['c'], 'c': ['b', 'd'],
+            'd': ['o', 'z'], 'z': [],
+        },
+    }
+
+    def _trees(self, graph):
+        from dadguard.decompiler import structure as st
+
+        builder = st._Builder(graph)
+        level = st._Level(builder, set(graph.nodes), graph.entry, [], None)
+        yield 'translated', level.translate(), builder
+        builder = st._Builder(graph)
+        level = st._Level(builder, set(graph.nodes), graph.entry, [], None)
+        yield 'simplified', st.simplify(level.translate()), builder
+
+    def test_the_tree_does_what_the_graph_does(self):
+        import itertools
+
+        for name, edges in self.GRAPHS.items():
+            graph = _FakeGraph(edges)
+            for stage, tree, builder in self._trees(graph):
+                self.assertGreater(builder.copies, 0, name)
+                for decisions in itertools.product((True, False), repeat=9):
+                    # (ending the run after nine decisions: always the way out)
+                    decisions = list(decisions) + [False] * 40
+                    with self.subTest(graph=name, stage=stage, decisions=decisions[:9]):
+                        self.assertEqual(
+                            _run_tree(tree, decisions), graph.walk(decisions)
+                        )
+
+    def test_a_reducible_graph_is_not_copied(self):
+        graph = _FakeGraph({'a': ['b'], 'b': ['c', 'd'], 'c': ['b'], 'd': []})
+        for stage, tree, builder in self._trees(graph):
+            self.assertEqual(builder.copies, 0)
+            for decisions in ([True, True, False], [False]):
+                self.assertEqual(_run_tree(tree, decisions), graph.walk(decisions))
+
+    def test_too_much_copying_is_refused(self):
+        from dadguard.decompiler import structure as st
+
+        saved = st.MAX_COPIES
+        st.MAX_COPIES = 0
+        try:
+            graph = _FakeGraph(self.GRAPHS['two entries'])
+            with self.assertRaises(st.Unsupported):
+                st._Level(st._Builder(graph), set(graph.nodes), graph.entry, [], None)
+        finally:
+            st.MAX_COPIES = saved
+
+
+class RegionSplitTests(unittest.TestCase):
+    def test_protected_nodes_fall_into_runs(self):
+        from dadguard.decompiler import regions
+
+        class Graph(_FakeGraph):
+            def preds(self, node):
+                return [n for n, targets in self.edges.items() if node in targets]
+
+        graph = Graph({'a': ['b'], 'b': ['c'], 'c': ['d'], 'd': ['e'], 'e': []})
+        nodes = graph.by_name
+        pieces = regions._pieces(graph, [nodes['a'], nodes['b'], nodes['d']])
+        self.assertEqual(
+            [[node.name for node in piece] for piece in pieces], [['a', 'b'], ['d']]
+        )
+
+
 class TreeStructureTests(unittest.TestCase):
     """P6: the statement tree of dadguard/decompiler/structure.py."""
 

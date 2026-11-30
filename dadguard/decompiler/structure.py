@@ -191,6 +191,30 @@ class _Super:
         self.region = region
 
 
+class _Copy:
+    """
+    A second instance of a node, for one of the jumps to it. A loop with
+    two entries (which Java cannot say) becomes a loop with one when the
+    code at one of the entries is written twice.
+    """
+
+    __slots__ = ('original',)
+
+    def __init__(self, original):
+        self.original = original
+
+
+class _Irreducible(Unsupported):
+    def __init__(self, source, target):
+        super().__init__('irreducible control flow')
+        self.source = source
+        self.target = target
+
+
+# how many nodes one piece of code may have written twice
+MAX_COPIES = 24
+
+
 class _Level:
     """One single-entry set of nodes with its inner regions contracted."""
 
@@ -215,9 +239,73 @@ class _Level:
         self.entry = self.vertex(entry)
         if isinstance(self.entry, _Super) and self.entry.region.entry is not entry:
             raise Unsupported('region entered in the middle')
-        self._number()
-        self._dominators()
-        self._classify()
+        # {(vertex, node it jumps to): the copy that jump goes to instead}
+        self.redirect = {}
+        self.splits = 0
+        # nodes that only exist as copies
+        self.replaced = set()
+        self._share_handlers()
+        while True:
+            self._number()
+            self._dominators()
+            try:
+                self._classify()
+                break
+            except _Irreducible as found:
+                self._split(found.source, found.target)
+
+    def _share_handlers(self):
+        """
+        A catch block that several try blocks lead to (regions.py splits a
+        range the optimiser thinned out into one block per run) is written
+        once for each: its first node, which binds the exception, is
+        copied; what follows is shared like any other code.
+        """
+        users = {}
+        for vertex in self.inner:
+            for handler in vertex.region.handlers:
+                if hasattr(handler, 'sync_enter') or handler not in self.nodes:
+                    continue
+                if self.vertex(handler) is handler:
+                    users.setdefault(handler, []).append(vertex)
+        for handler, supers in users.items():
+            instructions = handler.get_ins() or ()
+            if len(supers) < 2 or self.graph.preds(handler):
+                continue
+            if not (
+                instructions
+                and isinstance(instructions[0], MoveExceptionExpression)
+            ):
+                continue
+            for vertex in supers:
+                self.redirect[vertex, handler] = _Copy(handler)
+            self.replaced.add(handler)
+        for vertex in self.inner:
+            for handler in self.outside_handlers(vertex):
+                # written inside vertex, by the try it belongs to
+                if (
+                    handler in self.nodes
+                    and handler not in users
+                    and self.vertex(handler) is handler
+                    and not self.graph.preds(handler)
+                ):
+                    self.replaced.add(handler)
+
+    def _split(self, source, target):
+        """
+        The jump from source enters a loop that is not entered there by
+        everyone: give it its own copy of the node it lands on. The loop
+        then starts one node further on for this way in; repeated, this
+        goes once around it at most.
+        """
+        if isinstance(target, _Super) or target is self.entry:
+            raise Unsupported('irreducible control flow')
+        if self.splits >= MAX_COPIES or not builder_allows(self.builder):
+            raise Unsupported('irreducible control flow')
+        node = target.original if isinstance(target, _Copy) else target
+        self.splits += 1
+        self.builder.copies += 1
+        self.redirect[source, node] = _Copy(node)
 
     def vertex(self, node):
         return self.rep.get(node, node)
@@ -232,12 +320,37 @@ class _Level:
                 for suc in self.graph.sucs(node)
                 if suc not in region.region
             )
+        # (a catch block of a try further in that lies outside this region
+        # is written in there, see region_code: where it goes on is a way
+        # out of this region too)
+        for handler in self.outside_handlers(vertex):
+            found.extend(
+                suc
+                for suc in self.graph.sucs(handler)
+                if suc not in region.region
+            )
         return list(dict.fromkeys(found))
+
+    def outside_handlers(self, vertex):
+        """The catch blocks of the regions inside vertex that are not in it."""
+        region = vertex.region
+        found = []
+        for other in self.inner.get(vertex, ()):
+            if other is region or not other.region <= region.region:
+                continue
+            for handler in other.handlers:
+                if hasattr(handler, 'sync_enter') or handler in found:
+                    continue
+                if handler not in region.region and handler not in region.handlers:
+                    found.append(handler)
+        return found
 
     def targets(self, vertex):
         """The graph nodes a vertex jumps to, in order, without repeats."""
         if isinstance(vertex, _Super):
             found = self.exits(vertex) + vertex.region.handlers
+        elif isinstance(vertex, _Copy):
+            found = self.graph.sucs(vertex.original)
         else:
             found = self.graph.sucs(vertex)
         return list(dict.fromkeys(found))
@@ -249,7 +362,7 @@ class _Level:
                 continue
             if isinstance(vertex, _Super) and hasattr(target, 'sync_enter'):
                 continue  # the marker of a synchronized block
-            suc = self.vertex(target)
+            suc = self.redirect.get((vertex, target)) or self.vertex(target)
             if isinstance(suc, _Super) and suc.region.entry is not target:
                 raise Unsupported('region entered in the middle')
             if suc not in found:
@@ -276,7 +389,9 @@ class _Level:
         self.rpo = {vertex: number for number, vertex in enumerate(order)}
         expected = {self.vertex(node) for node in self.nodes}
         expected = {
-            vertex for vertex in expected if not hasattr(vertex, 'sync_enter')
+            vertex
+            for vertex in expected
+            if not hasattr(vertex, 'sync_enter') and vertex not in self.replaced
         }
         if len(expected - seen):
             raise Unsupported('code not reachable from the region entry')
@@ -339,7 +454,7 @@ class _Level:
             for suc in self.sucs[vertex]:
                 if rpo[suc] <= rpo[vertex]:
                     if not self._dominates(suc, vertex):
-                        raise Unsupported('irreducible control flow')
+                        raise _Irreducible(vertex, suc)
                     self.headers.add(suc)
                 else:
                     forward[suc] += 1
@@ -394,7 +509,7 @@ class _Level:
             if self.external is None:
                 raise Unsupported('jump out of the method')
             return self.external(target)
-        vertex = self.vertex(target)
+        vertex = self.redirect.get((source, target)) or self.vertex(target)
         if isinstance(vertex, _Super) and vertex.region.entry is not target:
             raise Unsupported('region entered in the middle')
         if self.rpo[vertex] <= self.rpo[source]:
@@ -412,7 +527,7 @@ class _Level:
     def code(self, vertex, context):
         if isinstance(vertex, _Super):
             return self.region_code(vertex, context)
-        node = vertex
+        node = vertex.original if isinstance(vertex, _Copy) else vertex
         instructions = list(node.get_ins() or ())
         graph = self.graph
         if node.type.is_return or node.type.is_throw:
@@ -431,7 +546,7 @@ class _Level:
             return code
         if node.type.is_switch:
             code = [Basic(node, instructions[:-1])] if instructions[1:] else []
-            code.append(self.switch_code(node, context))
+            code.append(self.switch_code(vertex, node, context))
             return code
         code = [Basic(node, instructions)] if instructions else []
         sucs = graph.sucs(node)
@@ -441,7 +556,7 @@ class _Level:
             code.extend(self.branch(vertex, sucs[0], context))
         return code
 
-    def switch_code(self, node, context):
+    def switch_code(self, vertex, node, context):
         values = list(node.switch.get_values())
         targets = list(node.cases)
         default = None
@@ -455,7 +570,7 @@ class _Level:
         groups = []
         for target, cases in by_target.items():
             groups.append(
-                (cases, target is default, self.branch(node, target, context))
+                (cases, target is default, self.branch(vertex, target, context))
             )
         return Switch(node, groups)
 
@@ -475,10 +590,27 @@ class _Level:
             if marker is not None:
                 enter = marker
                 continue
-            if handler not in self.nodes:
-                raise Unsupported('catch block outside the code around its try')
-            where = self.vertex(handler)
             instructions = handler.get_ins() or ()
+            if handler not in self.nodes:
+                # The catch block is further out than the code around this
+                # try (one handler for several tries at different depths).
+                # Its first node is written here, what follows is reached
+                # by a jump out.
+                if (
+                    not instructions
+                    or not isinstance(instructions[0], MoveExceptionExpression)
+                    or handler.type.is_cond
+                    or handler.type.is_switch
+                ):
+                    raise Unsupported('catch block outside the code around its try')
+                builder.caught.add(instructions[0])
+                code = [Basic(handler, list(instructions))]
+                for target in self.graph.sucs(handler)[:1]:
+                    code.extend(self.branch(vertex, target, context))
+                types = list(handler.catch_types) or [handler.catch_type]
+                catches.append(Catch(types, instructions[0], code))
+                continue
+            where = self.redirect.get((vertex, handler)) or self.vertex(handler)
             exception = None
             if instructions and isinstance(
                 instructions[0], MoveExceptionExpression
@@ -500,12 +632,17 @@ class _Level:
         return code
 
 
+def builder_allows(builder):
+    return builder.copies < 2 * MAX_COPIES
+
+
 class _Builder:
     def __init__(self, graph):
         self.graph = graph
         # the move-exception instructions written as catch parameters
         self.caught = set()
-        self.budget = 2 * len(graph.nodes) + 16
+        self.copies = 0
+        self.budget = 2 * len(graph.nodes) + 16 + 2 * MAX_COPIES
 
 
 def build(graph):
@@ -513,7 +650,7 @@ def build(graph):
     The statement tree of graph, and the instructions that became catch
     parameters. Raises Unsupported.
     """
-    regions = find_regions(graph)
+    regions = find_regions(graph, split=True)
     for region in regions:
         # the marker of an inner synchronized block is not code
         region.region = {

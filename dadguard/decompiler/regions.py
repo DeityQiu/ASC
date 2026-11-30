@@ -443,7 +443,8 @@ def _loop_exits(graph, loop):
     return exits
 
 
-def _close_region(graph, idoms, group, loops):
+def _close_region(graph, idoms, group, loops, blocked=frozenset()):
+    """blocked: nodes the region may not grow into (see _separate)."""
     handlers = set(group.handlers)
     entry = None
     for node in group.protected:
@@ -460,6 +461,7 @@ def _close_region(graph, idoms, group, loops):
     # what the handlers really cover, as opposed to what is merely written
     # inside the braces
     covered = set(region)
+    group.core = set(region)
     grown = True
     while grown:
         # code reached only from inside the region that cannot throw: the
@@ -469,9 +471,16 @@ def _close_region(graph, idoms, group, loops):
             for suc in graph.all_sucs(node):
                 if suc in region or suc in handlers or suc is graph.entry:
                     continue
+                if suc in blocked:
+                    continue
                 # (the handler of an inner try has no other way in and is
                 # part of the block whatever it does)
                 if graph.reverse_edges.get(suc) and _node_may_throw(suc):
+                    continue
+                # (code another try protects and this one does not is the
+                # start of that try, after this block: taking it in would
+                # make the two overlap)
+                if set(graph.catch_edges.get(suc, ())) - handlers:
                     continue
                 if all(pred in region for pred in graph.all_preds(suc)):
                     region.add(suc)
@@ -547,7 +556,7 @@ def _find_exits(graph, group):
             group.inline.add(node)
 
 
-def find_regions(graph, loops=()):
+def find_regions(graph, loops=(), split=False):
     """
     The protected regions of graph, as _Group objects: the handlers sharing
     one set of protected nodes, that set closed into a region, its entry and
@@ -584,8 +593,106 @@ def find_regions(graph, loops=()):
         )
     for group in groups:
         _close_region(graph, idoms, group, loops)
+    _separate(graph, idoms, groups, loops)
+    if split:
+        groups = _split_overlapping(graph, idoms, groups, loops)
+    for group in groups:
         _find_exits(graph, group)
     return groups
+
+
+def _overlap(first, second):
+    shared = first.region & second.region
+    return bool(shared) and not (
+        first.region <= second.region or second.region <= first.region
+    )
+
+
+def _pieces(graph, protected):
+    """The protected nodes in runs that follow each other directly."""
+    wanted = set(protected)
+    seen, pieces = set(), []
+    for start in protected:
+        if start in seen:
+            continue
+        piece, todo = [], [start]
+        while todo:
+            node = todo.pop()
+            if node in seen or node not in wanted:
+                continue
+            seen.add(node)
+            piece.append(node)
+            todo.extend(graph.sucs(node))
+            todo.extend(graph.preds(node))
+        pieces.append(sorted(piece, key=lambda node: node.num))
+    return pieces
+
+
+def _split_overlapping(graph, idoms, groups, loops):
+    """
+    A handler whose range the optimiser cut down to the few instructions
+    that can raise what it catches protects nodes far apart. Closed into
+    one block they span everything in between and overlap whatever else is
+    there. Such a handler really belongs to several small blocks, one for
+    each run of nodes it protects (it is then written for each of them).
+    """
+    groups = list(groups)
+    for _ in range(16):
+        found = None
+        for first in groups:
+            for second in groups:
+                if first is second or not _overlap(first, second):
+                    continue
+                for group in (first, second):
+                    if any(hasattr(h, 'sync_enter') for h in group.handlers):
+                        continue
+                    pieces = _pieces(graph, group.protected)
+                    if len(pieces) > 1 and (
+                        found is None or len(pieces) > len(found[1])
+                    ):
+                        found = (group, pieces)
+                if found:
+                    break
+            if found:
+                break
+        if found is None:
+            break
+        group, pieces = found
+        groups.remove(group)
+        for piece in pieces:
+            part = _Group(piece, list(group.handlers))
+            _close_region(graph, idoms, part, loops)
+            groups.append(part)
+        _separate(graph, idoms, groups, loops)
+    return groups
+
+
+def _separate(graph, idoms, groups, loops):
+    """
+    Two try blocks in a row with code between them that cannot throw: that
+    code is taken into the first one (the source may well have had it
+    there) and is where the second one starts, so the two overlap, which
+    blocks cannot. The first then ends where the second begins.
+    """
+    blocked = {id(group): set() for group in groups}
+    for _ in range(4):
+        changed = False
+        for first in groups:
+            for second in groups:
+                if first is second:
+                    continue
+                shared = first.region & second.region
+                if not shared or first.region <= second.region:
+                    continue
+                if second.region <= first.region:
+                    continue
+                if shared & first.core:
+                    continue  # (the other may give way; else they do overlap)
+                blocked[id(first)] |= second.region - first.core
+                _close_region(graph, idoms, first, loops, blocked[id(first)])
+                changed = True
+        if not changed:
+            break
 
 
 def catch_struct(graph, idoms):
