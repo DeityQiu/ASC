@@ -38,24 +38,23 @@ def _scan_entry(job):
     from droidasc.asc_client.asc_handler import AscHandler
 
     handler = AscHandler()
-    # methods the statement tree (structure.py) refused, by reason: they go
-    # through the older structuring, which may leave `// ASC: goto` markers
+    # methods the statement tree (structure.py) refused, by reason: they
+    # are written as state machines
     from dadguard.decompiler import decompile as dad
 
     structured = {'methods': 0, 'refused': []}
     if not getattr(dad.DvMethod, '_stats_wrapped', False):
         original = dad.DvMethod.process
 
-        def process(method, doAST=False):
+        def process(method):
             method.tree_refused = None
-            result = original(method, doAST=doAST)
+            result = original(method)
             if getattr(method, 'start_block', None) is not None:
                 counts = dad.DvMethod._stats_counts
                 counts['methods'] += 1
                 if method.tree_refused:
                     counts['refused'].append(
-                        '%s%s (%s->%s)' % (
-                            '' if method.tree is not None else 'OLD STRUCTURING: ',
+                        '%s (%s->%s)' % (
                             method.tree_refused, method.cls_name, method.name))
             return result
 
@@ -91,7 +90,6 @@ def _scan_entry(job):
             rows.append({
                 'methods': methods,
                 'fallbacks': refused,
-                'markers': source.count('// ASC: goto') + source.count('// ASC: incomplete'),
                 'monitors': source.count('// monitor-'),
                 'dex': dex_name,
                 'class': name,
@@ -144,11 +142,8 @@ def main():
               sum(1 for row in rows if row['warnings']),
               sum(row['seconds'] for row in rows)))
     fallbacks = [reason for row in rows for reason in row['fallbacks']]
-    print('methods=%d state_machines=%d old_structuring=%d goto_or_incomplete_markers=%d' % (
-        sum(row['methods'] for row in rows),
-        sum(1 for reason in fallbacks if not reason.startswith('OLD')),
-        sum(1 for reason in fallbacks if reason.startswith('OLD')),
-        sum(row['markers'] for row in rows)))
+    print('methods=%d state_machines=%d' % (
+        sum(row['methods'] for row in rows), len(fallbacks)))
     for title, items in (('class errors', [row['error'] for row in crashed]),
                          ('failed methods', failed),
                          ('written as a state machine, because',

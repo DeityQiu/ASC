@@ -185,22 +185,6 @@ class Graph:
             cnt += 1
             yield n
 
-    def draw(self, name, dname, draw_branches=True):
-        """
-        Writes the current graph as a PNG file
-
-        :param str name: filename (without .png)
-        :param str dname: directory of the output png
-        :param draw_branches:
-        :return:
-        """
-        # [slim] pydot removed. PNG rendering of the CFG is a debug-only feature
-        # never used by the decompile pipeline; keeping `from pydot import ...`
-        # here would force nuitka to bundle pydot. 20260801
-        raise RuntimeError(
-            "Graph.draw: PNG export via pydot was removed in this slim build."
-        )
-
     def immediate_dominators(self):
         return dom_lt(self)
 

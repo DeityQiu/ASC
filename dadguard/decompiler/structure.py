@@ -701,7 +701,7 @@ def build(graph):
     The statement tree of graph, and the instructions that became catch
     parameters. Raises Unsupported.
     """
-    regions = find_regions(graph, split=True)
+    regions = find_regions(graph)
     for region in regions:
         # the marker of an inner synchronized block is not code
         region.region = {

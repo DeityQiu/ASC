@@ -276,8 +276,8 @@ def patched_dvclass_init(self, dvclass, vma):
 decompile.DvClass.__init__ = patched_dvclass_init
 
 _orig_dvclass_process_method = decompile.DvClass.process_method
-def patched_dvclass_process_method(self, num: int, doAST: bool = False) -> None:
-    _orig_dvclass_process_method(self, num, doAST=doAST)
+def patched_dvclass_process_method(self, num: int) -> None:
+    _orig_dvclass_process_method(self, num)
     method = self.methods[num]
     if isinstance(method, decompile.DvMethod):
         method_idx = method.method.get_method_idx()

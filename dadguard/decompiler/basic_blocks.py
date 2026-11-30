@@ -15,16 +15,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections import defaultdict
 
 
-from dadguard.decompiler.instruction import (
-    MoveExceptionExpression,
-    MoveExpression,
-)
+from dadguard.decompiler.instruction import MoveExpression
 from dadguard.decompiler.node import Node
 from dadguard.decompiler.opcode_ins import INSTRUCTION_SET
-from dadguard.decompiler.util import get_type
 
 
 class BasicBlock(Node):
@@ -74,9 +69,6 @@ class StatementBlock(BasicBlock):
         super().__init__(name, block_ins)
         self.type.is_stmt = True
 
-    def visit(self, visitor):
-        return visitor.visit_statement_node(self)
-
     def __str__(self):
         return '%d-Statement(%s)' % (self.num, self.name)
 
@@ -85,9 +77,6 @@ class ReturnBlock(BasicBlock):
     def __init__(self, name, block_ins):
         super().__init__(name, block_ins)
         self.type.is_return = True
-
-    def visit(self, visitor):
-        return visitor.visit_return_node(self)
 
     def __str__(self):
         return '%d-Return(%s)' % (self.num, self.name)
@@ -98,9 +87,6 @@ class ThrowBlock(BasicBlock):
         super().__init__(name, block_ins)
         self.type.is_throw = True
 
-    def visit(self, visitor):
-        return visitor.visit_throw_node(self)
-
     def __str__(self):
         return '%d-Throw(%s)' % (self.num, self.name)
 
@@ -110,15 +96,10 @@ class SwitchBlock(BasicBlock):
         super().__init__(name, block_ins)
         self.switch = switch
         self.cases = []
-        self.default = None
-        self.node_to_case = defaultdict(list)
         self.type.is_switch = True
 
     def add_case(self, case):
         self.cases.append(case)
-
-    def visit(self, visitor):
-        return visitor.visit_switch_node(self)
 
     def copy_from(self, node):
         super().copy_from(node)
@@ -128,16 +109,6 @@ class SwitchBlock(BasicBlock):
     def update_attribute_with(self, n_map):
         super().update_attribute_with(n_map)
         self.cases = [n_map.get(n, n) for n in self.cases]
-        for node1, node2 in n_map.items():
-            if node1 in self.node_to_case:
-                self.node_to_case[node2] = self.node_to_case.pop(node1)
-
-    def order_cases(self):
-        values = self.switch.get_values()
-        if len(values) < len(self.cases):
-            self.default = self.cases.pop(0)
-        for case, node in zip(values, self.cases):
-            self.node_to_case[node].append(case)
 
     def __str__(self):
         return '%d-Switch(%s)' % (self.num, self.name)
@@ -155,168 +126,8 @@ class CondBlock(BasicBlock):
         self.true = n_map.get(self.true, self.true)
         self.false = n_map.get(self.false, self.false)
 
-    def neg(self):
-        if len(self.ins) != 1:
-            raise RuntimeWarning('Condition should have only 1 instruction !')
-        self.ins[-1].neg()
-
-    def visit(self, visitor):
-        return visitor.visit_cond_node(self)
-
-    def visit_cond(self, visitor):
-        if len(self.ins) != 1:
-            raise RuntimeWarning('Condition should have only 1 instruction !')
-        return visitor.visit_ins(self.ins[-1])
-
     def __str__(self):
         return '%d-If(%s)' % (self.num, self.name)
-
-
-class Condition:
-    def __init__(self, cond1, cond2, isand, isnot):
-        self.cond1 = cond1
-        self.cond2 = cond2
-        self.isand = isand
-        self.isnot = isnot
-
-    def neg(self):
-        self.isand = not self.isand
-        self.cond1.neg()
-        self.cond2.neg()
-
-    def get_ins(self):
-        lins = []
-        lins.extend(self.cond1.get_ins())
-        lins.extend(self.cond2.get_ins())
-        return lins
-
-    def get_loc_with_ins(self):
-        loc_ins = []
-        loc_ins.extend(self.cond1.get_loc_with_ins())
-        loc_ins.extend(self.cond2.get_loc_with_ins())
-        return loc_ins
-
-    def visit(self, visitor):
-        return visitor.visit_short_circuit_condition(
-            self.isnot, self.isand, self.cond1, self.cond2
-        )
-
-    def __str__(self):
-        if self.isnot:
-            ret = '!%s %s %s'
-        else:
-            ret = '%s %s %s'
-        return ret % (self.cond1, ['||', '&&'][self.isand], self.cond2)
-
-
-class ShortCircuitBlock(CondBlock):
-    def __init__(self, name, cond):
-        super().__init__(name, None)
-        self.cond = cond
-
-    def get_ins(self):
-        return self.cond.get_ins()
-
-    def get_loc_with_ins(self):
-        return self.cond.get_loc_with_ins()
-
-    def neg(self):
-        self.cond.neg()
-
-    def visit_cond(self, visitor):
-        return self.cond.visit(visitor)
-
-    def __str__(self):
-        return '%d-SC(%s)' % (self.num, self.cond)
-
-
-class LoopBlock(CondBlock):
-    def __init__(self, name, cond):
-        super().__init__(name, None)
-        self.cond = cond
-
-    def get_ins(self):
-        return self.cond.get_ins()
-
-    def neg(self):
-        self.cond.neg()
-
-    def get_loc_with_ins(self):
-        return self.cond.get_loc_with_ins()
-
-    def visit(self, visitor):
-        return visitor.visit_loop_node(self)
-
-    def visit_cond(self, visitor):
-        return self.cond.visit_cond(visitor)
-
-    def update_attribute_with(self, n_map):
-        super().update_attribute_with(n_map)
-        self.cond.update_attribute_with(n_map)
-
-    def __str__(self):
-        if self.looptype.is_pretest:
-            if self.false in self.loop_nodes:
-                return '%d-While(!%s)[%s]' % (self.num, self.name, self.cond)
-            return '%d-While(%s)[%s]' % (self.num, self.name, self.cond)
-        elif self.looptype.is_posttest:
-            return '%d-DoWhile(%s)[%s]' % (self.num, self.name, self.cond)
-        elif self.looptype.is_endless:
-            return '%d-WhileTrue(%s)[%s]' % (self.num, self.name, self.cond)
-        return '%d-WhileNoType(%s)' % (self.num, self.name)
-
-
-class TryBlock(BasicBlock):
-    def __init__(self, node):
-        super().__init__('Try-%s' % node.name, None)
-        self.try_start = node
-        self.catch = []
-
-    # FIXME:
-    @property
-    def num(self):
-        return self.try_start.num
-
-    @num.setter
-    def num(self, value):
-        pass
-
-    def add_catch_node(self, node):
-        self.catch.append(node)
-
-    def visit(self, visitor):
-        visitor.visit_try_node(self)
-
-    def __str__(self):
-        return 'Try({})[{}]'.format(self.name, self.catch)
-
-
-class CatchBlock(BasicBlock):
-    def __init__(self, node):
-        first_ins = node.ins[0] if node.ins else None
-        self.exception_ins = None
-        if isinstance(first_ins, MoveExceptionExpression):
-            self.exception_ins = first_ins
-            node.ins.pop(0)
-        super().__init__('Catch-%s' % node.name, node.ins)
-        self.catch_start = node
-        self.catch_type = node.catch_type
-        self.catch_types = node.catch_types or [node.catch_type]
-
-    def visit(self, visitor):
-        visitor.visit_catch_node(self)
-
-    def visit_exception(self, visitor):
-        if self.exception_ins:
-            visitor.visit_ins(self.exception_ins)
-        else:
-            visitor.write(
-                ' | '.join(get_type(_type) for _type in self.catch_types),
-                data="EXCEPTION_TYPE",
-            )
-
-    def __str__(self):
-        return 'Catch(%s)' % self.name
 
 
 def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):

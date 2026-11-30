@@ -301,7 +301,7 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 | 6B 可读性 | 减少 6A 留下的带标签代码块；不可约流图、不嵌套的 try 区域 | 6B.1 完成，其余未开始 |
 | 6C SSA | 新的提升（按抛异常指令切块）、SSA、在 SSA 上做传播和死代码消除，替换 `dataflow.py` | 暂缓，见下 |
 | 6D 类型 | 按实测的类型错误逐类修正；整套约束求解暂缓，见下 | 6D.1 完成 |
-| 6E 清理 | 删除 DAD 的 `control_flow.py`、旧 writer 的结构遍历、`regions.py` 里只服务旧路径的部分 | 未开始 |
+| 6E 清理 | 删除 DAD 的 `control_flow.py`、旧 writer 的结构遍历、`regions.py` 里只服务旧路径的部分 | ✅ 完成，见下 |
 
 顺序的理由：2C 之后剩下的错误全部是结构性的（2.9% 的方法带标记），类型和数据流没有已知的
 系统性错误，所以先换结构化，再换它下面的层。
@@ -322,7 +322,7 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
   `&&` / `||` 条件、循环之后的代码移出循环。规则没覆盖到的地方保留带标签的 break——
   读起来不如 if/else，但执行结果与字节码一致。
 
-拒绝的情形（自动回退到 DAD 的结构化，`ASC_STRUCTURE=dad` 可强制全部回退）：不可约流图、
+拒绝的情形（写成状态机；6E 之前是回退到 DAD 的结构化）：不可约流图、
 try 区域相互重叠而不嵌套、从中间进入区域。
 
 验收数据见"现状基线"。
@@ -369,6 +369,28 @@ Clash（2,529 个能通过语法分析的类）的结果改变了原来的判断
 | boolean / int 互转 | 约 35 | 同一个 0/1 常量既当 boolean 又当 int 用；需要按使用点而不是按变量定型 |
 | `this` 出现在 `super(...)` 之前 | 10 | R8 把语句移到了父类构造调用之前，Java 不允许 |
 | 其他 | 约 60 | 引用类型不匹配、重载歧义等 |
+
+### 6E 清理 ✅
+
+语句树加状态机已经覆盖全部方法（6 个 APK 约 40 万个方法里没有一个再走旧路径），旧的结构化删掉了：
+
+- `control_flow.py`（区间分析、循环/if/switch/短路识别）整个删除。
+- 旧 writer 里按图遍历输出的部分（`visit_node`、`visit_loop_node`、`visit_cond_node`、
+  `visit_switch_node`、`visit_try_node`……以及配套的 follow 栈、标签槽、`// ASC: goto` 和
+  `// ASC: incomplete` 标记）删除，约 550 行。`Writer` 现在只剩方法头、表达式和声明位置；
+  方法体由 `TreeWriter` 写。
+- `regions.py` 里的 `catch_struct`（把区域包成 `TryBlock` 节点）和只为它服务的循环参数、出口选择删除。
+- `basic_blocks.py` 的 `LoopBlock` / `ShortCircuitBlock` / `Condition` / `TryBlock` / `CatchBlock`，
+  `node.py` 的 `Interval`、`LoopType` 以及节点上的 follow / latch / loop_nodes 等字段删除。
+- `ASC_STRUCTURE=dad` 开关删除。树和状态机都表达不了的方法现在按"方法失败"处理（P1 的可见标记），
+  不再有第三条路。
+- 一并删掉的：DAD 的 JSON AST 输出（`dast.py`、`process(doAST=True)`、`get_ast`）。它建立在旧
+  结构化的结果上，Droid ASC 从未调用；`Graph.draw` / `create_png` / `merge_inner` 这几个早已
+  不可达的遗留函数。
+
+`dadguard/decompiler` 从 16,870 行减到约 14,400 行。验证：全量测试通过；Clash（1,518 个文件）、MT（25,035）、
+rednote（174,599）全部类导出，清理前后逐文件一致，没有导出错误。原来只在旧路径上跑的 `ControlFlowTests` 改为在语句树上跑并保留
+（24 个里 18 个原样通过，4 个按新的等价输出改了断言，2 个测的是已不存在的 goto / incomplete 标记，删除）。
 
 ### 6B 可读性
 

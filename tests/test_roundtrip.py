@@ -75,10 +75,6 @@ class RoundTripTests(unittest.TestCase):
             _sources.clear()
             _sources.update(saved)
 
-    # The fallback structuring (ASC_STRUCTURE=dad) is not held to this: on
-    # some of these methods it leaves `// ASC: goto` markers, which is its
-    # way of saying the text does not compile to the same thing.
-
     def test_obfuscated_names_come_back_from_the_mapping(self):
         # corpus_obfuscated.dex has every class, field and method renamed.
         # Decompiled with its mapping file it must compile against the

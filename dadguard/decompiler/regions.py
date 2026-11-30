@@ -5,7 +5,8 @@ A DEX try item protects a range of instructions; in the CFG that becomes an
 exception edge from every node of the range to each handler. The region of a
 handler is therefore a *set* of nodes, not a single one, and several handlers
 may share a region (the catch clauses of one try) or contain one another
-(nested tries). This module turns those sets into TryBlock nodes:
+(nested tries). This module finds those sets; structure.py makes each a
+vertex of the graph it builds the statement tree from:
 
 * ``mark_synchronized`` runs on the raw graph. The compiler implements
   ``synchronized (x) { ... }`` as monitor-enter, a catch-all handler doing
@@ -13,17 +14,12 @@ may share a region (the catch clauses of one try) or contain one another
   is replaced by a marker node, which keeps the region alive through the
   later passes and lets it be written back as a synchronized block.
 
-* ``catch_struct`` runs once loops and conditionals are known. It groups the
-  handlers by region, closes each region over the nodes that lie between its
-  protected nodes, and wraps the region entry in a TryBlock, innermost first.
+* ``find_regions`` groups the handlers by region and closes each region
+  over the nodes that lie between its protected nodes; regions that overlap
+  without nesting are told apart or split.
 """
 
-from dadguard.decompiler.basic_blocks import (
-    CatchBlock,
-    LoopBlock,
-    StatementBlock,
-    TryBlock,
-)
+from dadguard.decompiler.basic_blocks import StatementBlock
 from dadguard.decompiler.instruction import (
     ArrayLengthExpression,
     ArrayLoadExpression,
@@ -255,7 +251,7 @@ def mark_synchronized(graph):
     Replace the unlock-and-rethrow handlers by synchronized markers.
 
     A marker is an empty-bodied handler node holding the monitor-enter
-    instruction; ``catch_struct`` recognises it by its ``sync_enter``.
+    instruction; it is recognised by its ``sync_enter``.
     """
     handlers = [
         node
@@ -385,12 +381,6 @@ def mark_synchronized(graph):
 # -- try regions -------------------------------------------------------------
 
 
-def _base(node):
-    while isinstance(node, TryBlock):
-        node = node.try_start
-    return node
-
-
 def _dominates(idoms, dom, node):
     seen = 0
     while node is not None and seen < 100000:
@@ -475,25 +465,9 @@ class _Group:
         self.handlers = handlers
         self.entry = None
         self.region = None
-        self.inline = set()
-        self.exits = []
 
 
-def _loop_exits(graph, loop):
-    """The nodes a loop can be left to."""
-    exits = getattr(loop, 'exit_nodes', None)
-    if exits is None:
-        body = set(loop.loop_nodes)
-        exits = loop.exit_nodes = {
-            suc
-            for node in loop.loop_nodes
-            for suc in graph.sucs(node)
-            if suc not in body
-        }
-    return exits
-
-
-def _close_region(graph, idoms, group, loops, blocked=frozenset()):
+def _close_region(graph, idoms, group, blocked=frozenset()):
     """blocked: nodes the region may not grow into (see _separate)."""
     handlers = set(group.handlers)
     entry = None
@@ -510,7 +484,6 @@ def _close_region(graph, idoms, group, loops, blocked=frozenset()):
         todo.extend(graph.all_preds(node))
     # what the handlers really cover, as opposed to what is merely written
     # inside the braces
-    covered = set(region)
     group.core = set(region)
     grown = True
     while grown:
@@ -535,82 +508,15 @@ def _close_region(graph, idoms, group, loops, blocked=frozenset()):
                 if all(pred in region for pred in graph.all_preds(suc)):
                     region.add(suc)
                     grown = True
-        # Blocks nest: one that starts inside a loop cannot end after it.
-        # Where the region covers every way out of a loop it is really
-        # around the loop, and only seems to start inside because the code
-        # before its first protected node cannot throw.
-        for loop in loops:
-            body = loop.loop_nodes
-            if entry is loop or entry not in body:
-                continue
-            exits = _loop_exits(graph, loop)
-            around = (
-                exits
-                and all(node in region for node in exits)
-                and any(node not in body for node in covered)
-            )
-            if around or (loop.looptype.is_posttest and entry is loop.latch):
-                entry = loop
-                region.add(loop)
-                region.update(body)
-                covered.add(loop)
-                covered.update(body)
-                grown = True
-    for loop in loops:
-        if loop in region:
-            # what is written for a loop is the header node it replaced
-            region.add(_base(loop.cond))
     group.entry = entry
     group.region = region
 
 
-def _find_exits(graph, group):
-    """
-    Decide which of the nodes the region jumps out to are written inside it.
-
-    One way out is the code after the block. A plain ``return`` shared with
-    code outside the region (compilers merge them) is not a second way out:
-    it is simply repeated where it is needed.
-    """
-    region = group.region
-    exits = []
-    for node in sorted(region, key=lambda node: node.num):
-        for suc in graph.sucs(node):
-            if suc not in region and suc not in exits:
-                exits.append(suc)
-    returns = [
-        node
-        for node in exits
-        if node.type.is_return and not _node_may_throw(node)
-    ]
-    group.exits = exits
-    group.inline = set()
-    if len(exits) > 1 and returns:
-        group.inline = set(returns)
-        if len(returns) == len(exits):
-            group.inline.discard(max(returns, key=lambda node: node.num))
-    # Likewise a few harmless statements on the way to another exit
-    # (`v = null;` shared by a branch of the try and its catch block): the
-    # other exit is where the block continues, these are written in place.
-    for node in exits:
-        sucs = graph.sucs(node)
-        if (
-            node.type.is_stmt
-            and not isinstance(node, (TryBlock, LoopBlock))
-            and len(sucs) == 1
-            and sucs[0] in exits
-            and sucs[0] is not node
-            and len(node.get_ins()) <= 6
-            and not _node_may_throw(node)
-        ):
-            group.inline.add(node)
-
-
-def find_regions(graph, loops=(), split=False):
+def find_regions(graph):
     """
     The protected regions of graph, as _Group objects: the handlers sharing
-    one set of protected nodes, that set closed into a region, its entry and
-    its exits. Empty if nothing is protected.
+    one set of protected nodes, that set closed into a region, and its
+    entry. Empty if nothing is protected.
     """
     order = {node: pos for pos, node in enumerate(graph.rpo)}
 
@@ -642,13 +548,9 @@ def find_regions(graph, loops=(), split=False):
             else len(clause_order)
         )
     for group in groups:
-        _close_region(graph, idoms, group, loops)
-    _separate(graph, idoms, groups, loops)
-    if split:
-        groups = _split_overlapping(graph, idoms, groups, loops)
-    for group in groups:
-        _find_exits(graph, group)
-    return groups
+        _close_region(graph, idoms, group)
+    _separate(graph, idoms, groups)
+    return _split_overlapping(graph, idoms, groups)
 
 
 def _overlap(first, second):
@@ -678,7 +580,7 @@ def _pieces(graph, protected):
     return pieces
 
 
-def _split_overlapping(graph, idoms, groups, loops):
+def _split_overlapping(graph, idoms, groups):
     """
     A handler whose range the optimiser cut down to the few instructions
     that can raise what it catches protects nodes far apart. Closed into
@@ -711,13 +613,13 @@ def _split_overlapping(graph, idoms, groups, loops):
         groups.remove(group)
         for piece in pieces:
             part = _Group(piece, list(group.handlers))
-            _close_region(graph, idoms, part, loops)
+            _close_region(graph, idoms, part)
             groups.append(part)
-        _separate(graph, idoms, groups, loops)
+        _separate(graph, idoms, groups)
     return groups
 
 
-def _separate(graph, idoms, groups, loops):
+def _separate(graph, idoms, groups):
     """
     Two try blocks in a row with code between them that cannot throw: that
     code is taken into the first one (the source may well have had it
@@ -739,94 +641,7 @@ def _separate(graph, idoms, groups, loops):
                 if shared & first.core:
                     continue  # (the other may give way; else they do overlap)
                 blocked[id(first)] |= second.region - first.core
-                _close_region(graph, idoms, first, loops, blocked[id(first)])
+                _close_region(graph, idoms, first, blocked[id(first)])
                 changed = True
         if not changed:
             break
-
-
-def catch_struct(graph, idoms):
-    order = {node: pos for pos, node in enumerate(graph.rpo)}
-    loops = [node for node in graph.rpo if isinstance(node, LoopBlock)]
-    loops.sort(key=lambda loop: len(loop.loop_nodes))
-    groups = find_regions(graph, loops)
-    if not groups:
-        return
-
-    # innermost first; a synchronized block opens after the try around it
-    groups.sort(
-        key=lambda group: (
-            len(group.region),
-            len(group.protected),
-            order.get(group.entry, 0),
-        )
-    )
-    node_map = {}
-    wrapped = {}  # entry -> the outermost TryBlock built on it so far
-    created = []
-    for group in groups:
-        entry = group.entry
-        # A region starting at a loop header is either around the loop or
-        # the first thing in its body. A handler that carries on with the
-        # loop settles it: the block is inside. Otherwise the whole loop can
-        # go in the block.
-        inside_loop = entry in loops and any(
-            handler in entry.loop_nodes for handler in group.handlers
-        )
-        if inside_loop:
-            # the block is the first thing in the loop body, test included
-            if entry.looptype.is_pretest:
-                entry.looptype.is_pretest = False
-                entry.looptype.is_endless = True
-            target = wrapped.get(('body', entry), entry.cond)
-            try_node = TryBlock(target)
-            entry.cond = try_node
-            wrapped['body', entry] = try_node
-            group.region.add(_base(target))
-        else:
-            target = wrapped.get(entry, entry)
-            try_node = TryBlock(target)
-            wrapped[entry] = try_node
-            node_map[target] = try_node
-            for pred in graph.all_preds(target):
-                pred.update_attribute_with(node_map)
-                if target in graph.sucs(pred):
-                    graph.edges[pred].remove(target)
-                    graph.reverse_edges[target].remove(pred)
-                    graph.add_edge(pred, try_node)
-        created.append(try_node)
-        try_node.region = group.region
-        try_node.inline = group.inline
-        try_node.ast_follow = group.exits[0] if group.exits else None
-        for handler in group.handlers:
-            enter = getattr(handler, 'sync_enter', None)
-            if enter is not None:
-                try_node.sync_enter = enter
-            else:
-                try_node.add_catch_node(CatchBlock(handler))
-    # a node wrapped more than once is known by its outermost block
-    final_map = {}
-    for node in node_map:
-        if isinstance(node, TryBlock):
-            continue
-        outer = node
-        while outer in node_map:
-            outer = node_map[outer]
-        final_map[node] = outer
-    for node in graph.nodes:
-        node.update_attribute_with(final_map)
-        if isinstance(node, LoopBlock):
-            # the loop header proper is no longer in the graph, but it is
-            # what gets written and its edges are what the writer follows
-            header = _base(node.cond)
-            header.update_attribute_with(final_map)
-            if header in graph.edges:
-                graph.edges[header] = [
-                    final_map.get(suc, suc) for suc in graph.edges[header]
-                ]
-    for try_node in created:
-        for catch_node in try_node.catch:
-            start = catch_node.catch_start
-            catch_node.catch_start = final_map.get(start, start)
-    if graph.entry in final_map:
-        graph.entry = final_map[graph.entry]

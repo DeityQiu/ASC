@@ -59,17 +59,6 @@ class MakeProperties(type):
         return obj
 
 
-class LoopType(metaclass=MakeProperties):
-    _set_is_pretest = _set_is_posttest = _set_is_endless = None
-    _get_is_pretest = _get_is_posttest = _get_is_endless = None
-
-    def copy(self):
-        res = LoopType()
-        for key, value in self.__dict__.items():
-            setattr(res, key, value)
-        return res
-
-
 class NodeType(metaclass=MakeProperties):
     _set_is_cond = _set_is_switch = _set_is_stmt = None
     _get_is_cond = _get_is_switch = _get_is_stmt = None
@@ -103,14 +92,8 @@ class Node:
         self._uid = next(_node_ids)
         self.name = name
         self.num = 0
-        self.follow = {'if': None, 'loop': None, 'switch': None}
-        self.looptype = LoopType()
         self.type = NodeType()
         self.in_catch = False
-        self.interval = None
-        self.startloop = False
-        self.latch = None
-        self.loop_nodes = []
 
     def __hash__(self):
         try:
@@ -122,80 +105,12 @@ class Node:
 
     def copy_from(self, node):
         self.num = node.num
-        self.looptype = node.looptype.copy()
-        self.interval = node.interval
-        self.startloop = node.startloop
         self.type = node.type.copy()
-        self.follow = node.follow.copy()
-        self.latch = node.latch
-        self.loop_nodes = node.loop_nodes
         self.in_catch = node.in_catch
 
     def update_attribute_with(self, n_map):
-        self.latch = n_map.get(self.latch, self.latch)
-        for follow_type, value in self.follow.items():
-            self.follow[follow_type] = n_map.get(value, value)
-        # de-duplicate but keep the existing order
-        self.loop_nodes = list(
-            dict.fromkeys(n_map.get(n, n) for n in self.loop_nodes)
-        )
-
-    def get_head(self):
-        return self
-
-    def get_end(self):
-        return self
+        """Nodes were replaced (n_map: old -> new): a node that refers to
+        others (the branches of a condition, the cases of a switch) follows."""
 
     def __repr__(self):
         return '%s' % self
-
-
-class Interval:
-    def __init__(self, head):
-        # numbered like a Node: intervals nest inside other intervals' content
-        # sets, and compute_end depends on that set's iteration order
-        self._uid = next(_node_ids)
-        self.name = 'Interval-%s' % head.name
-        self.content = {head}
-        self.end = None
-        self.head = head
-        self.in_catch = head.in_catch
-        head.interval = self
-
-    def __hash__(self):
-        return self._uid
-
-    def __contains__(self, item):
-        # If the interval contains nodes, check if the item is one of them
-        if item in self.content:
-            return True
-        # If the interval contains intervals, we need to check them
-        return any(
-            item in node for node in self.content if isinstance(node, Interval)
-        )
-
-    def add_node(self, node):
-        if node in self.content:
-            return False
-        self.content.add(node)
-        node.interval = self
-        return True
-
-    def compute_end(self, graph):
-        for node in self.content:
-            for suc in graph.sucs(node):
-                if suc not in self.content:
-                    self.end = node
-        self.end = self.end or self.head
-
-    def get_end(self):
-        return self.end.get_end()
-
-    def get_head(self):
-        return self.head.get_head()
-
-    def __len__(self):
-        return len(self.content)
-
-    def __repr__(self):
-        return '{}({})'.format(self.name, self.content)

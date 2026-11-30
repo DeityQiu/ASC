@@ -114,12 +114,11 @@ running the code shows it. The test needs a JDK (`JAVA_HOME` or `PATH`) and is
 skipped without one. A method added to one of them should get a call in
 `RoundTrip.java`, with arguments for which the original terminates.
 
-Method bodies are structured by `dadguard/decompiler/structure.py`; a method it
-refuses falls back to DAD's structuring. `TreeStructureTests` checks the first,
-`ControlFlowTests` runs with `ASC_STRUCTURE=dad` and checks the second. The
-round-trip test covers the first only: the fallback marks what it cannot
-express instead of producing code that compiles to the same thing. Run any command with `ASC_STRUCTURE=dad` to
-see the fallback output for everything.
+Method bodies are structured by `dadguard/decompiler/structure.py`, the only
+structuring there is (DAD's `control_flow.py` and the writer that walked its
+result are gone). `TreeStructureTests` and `ControlFlowTests` both check it:
+the second was written for the old structuring and kept, since what it asks
+of the code holds either way.
 
 `corpus_obfuscated.dex` is the corpus with every name changed by R8 (and
 nothing else), `corpus_obfuscated_mapping.txt` what each was called. The round
@@ -139,9 +138,8 @@ What the statement tree cannot say is written as a state machine
 `ASC_STRUCTURE=dispatch`, which writes every method of the three corpus
 classes that way: they must still compile and print what the originals print.
 `decompile_stats.py` reports how many methods of an APK needed it
-(`state_machines=`), how many fell back to the old structuring
-(`old_structuring=`, expected 0) and the `// ASC: goto` / `// ASC: incomplete`
-markers left (expected 0).
+(`state_machines=`). A method neither the tree nor the state machine can
+say counts as a failed method.
 
 A loop with two entries is made into one by writing some of its code twice
 (`IrreducibleTests`). No Java source compiles to such a graph, so these tests

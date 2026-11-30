@@ -181,13 +181,12 @@ class DeterminismTests(unittest.TestCase):
     the mechanism itself.
     """
 
-    def test_nodes_and_intervals_hash_by_creation_order(self):
+    def test_nodes_hash_by_creation_order(self):
         from dadguard.decompiler import node
 
         node.reset_node_ids()
         first, second = node.Node('a'), node.Node('b')
-        interval = node.Interval(first)
-        self.assertEqual([hash(first), hash(second), hash(interval)], [0, 1, 2])
+        self.assertEqual([hash(first), hash(second)], [0, 1])
         node.reset_node_ids()
         self.assertEqual(hash(node.Node('c')), 0)
 
@@ -1476,8 +1475,8 @@ class TreeStructureTests(unittest.TestCase):
         refused = []
         original = dad.DvMethod.process
 
-        def process(method, doAST=False):
-            original(method, doAST=doAST)
+        def process(method):
+            original(method)
             if getattr(method, 'tree_refused', None):
                 refused.append((method.name, method.tree_refused))
 
@@ -1499,8 +1498,7 @@ class TreeStructureTests(unittest.TestCase):
             for class_name in ('Basics', 'Flow', 'Control'):
                 with self.subTest(dex=dex_name, cls=class_name):
                     source = decompile(dex_name, class_name)
-                    for marker in ('ASC: decompile failed', 'ASC: goto',
-                                   'ASC: incomplete', '// monitor-'):
+                    for marker in ('ASC: decompile failed', '// monitor-'):
                         self.assertNotIn(marker, source)
 
     def test_loops_get_their_condition_back(self):
@@ -1608,24 +1606,10 @@ class TreeStructureTests(unittest.TestCase):
 
 class ControlFlowTests(unittest.TestCase):
     """
-    2C: blocks rebuilt from the exception table and from jumps, by DAD's
-    structuring. That is what a method the statement tree refuses still
-    goes through, so it is tested with the tree switched off.
+    2C: blocks rebuilt from the exception table and from jumps. Written
+    for the structuring ASC had before the statement tree; what they ask
+    of the code holds for the tree as well, so they stay.
     """
-
-    def setUp(self):
-        self._mode = os.environ.get('ASC_STRUCTURE')
-        os.environ['ASC_STRUCTURE'] = 'dad'
-        self._saved = dict(_sources)
-        _sources.clear()
-
-    def tearDown(self):
-        if self._mode is None:
-            del os.environ['ASC_STRUCTURE']
-        else:
-            os.environ['ASC_STRUCTURE'] = self._mode
-        _sources.clear()
-        _sources.update(self._saved)
 
     def test_p2_9_synchronized_block(self):
         self.assertIn('synchronized (p', basics('syncb'))
@@ -1683,7 +1667,11 @@ class ControlFlowTests(unittest.TestCase):
         # around the loop
         body = squeeze(control('tryAroundLoop'))
         self.assertLess(body.index('try {'), body.index('while ('))
-        self.assertIn('v1_1 = (v1_0 * 2); } catch (NumberFormatException unused1) { v1_1 = -1; }', body)
+        self.assertIn(
+            'v1_1 = (v1_0 * 2); return v1_1; } '
+            'catch (NumberFormatException unused1) { v1_1 = -1; } return v1_1;',
+            body,
+        )
         # inside it, leaving it from the catch block
         body = squeeze(control('tryInLoop'))
         self.assertLess(body.index('while ('), body.index('try {'))
@@ -1691,8 +1679,8 @@ class ControlFlowTests(unittest.TestCase):
         # a loop that exists only through the catch block
         body = squeeze(control('retry'))
         self.assertIn(
-            'do { try { String v0_1 = this.fetch(p1); return v0_1; } '
-            'catch (java.io.IOException unused1) { p1--; } } while(p1 >= 0); return null;',
+            'while(true) { try { String v0_1 = this.fetch(p1); return v0_1; } '
+            'catch (java.io.IOException unused1) { p1--; if (p1 < 0) { return null; } } } }',
             body,
         )
         self.assertNotIn('this =', body)
@@ -1701,26 +1689,31 @@ class ControlFlowTests(unittest.TestCase):
 
     def test_p2_10_code_after_the_try_stays_outside(self):
         body = squeeze(control('tryFinally'))
-        self.assertIn('throw v0_1; } p1.close(); return v0_0;', body)
+        self.assertIn('try { v0_0 = p1.read(); } finally { p1.close(); } return v0_0;', body)
 
     def test_p2_11_labelled_jumps(self):
         self.assertIsNone(re.search(r'while \([^)]*\) \{\s*\}', basics('loops')))
         body = squeeze(control('labelledContinue'))
         self.assertIn('label_1: while (v0 < p6.length) {', body)
         self.assertIn('v0++; continue label_1; }', body)
-        # leaving both loops for a return needs no label
+        # leaving both loops for a return needs no label of its own
         body = squeeze(control('labelledBreak'))
-        self.assertIn('} else { return (v1_0 + 1); } } v1_0++; v0++; }', body)
-        self.assertNotIn('label_', body)
+        self.assertIn('} else { return (v1_0 + 1); } } } return (v1_0 + 1); }', body)
+        self.assertNotIn('break label_', body)
 
     def test_p2_11_no_continue_at_the_end_of_a_loop_body(self):
         for name in ('continues', 'syncLoop'):
             with self.subTest(method=name):
                 self.assertNotIn('continue;', control(name))
 
-    def test_p2_12_shared_branch_end_is_written_in_each_branch(self):
+    def test_p2_12_shared_branch_end(self):
         self.assertIsNone(re.search(r'if \([^)]*\) \{\s*\}', basics('cond')))
-        self.assertEqual(control('sharedTail').count('v1_0 = false;'), 2)
+        # the end two branches share is written once, under both conditions
+        body = squeeze(control('sharedTail'))
+        self.assertIn(
+            'if (((!p2) && (p2)) || ((p2) && (p3 == null))) { v1_0 = false; } return v1_0;',
+            body,
+        )
 
     def test_p2_18_declaration_is_visible_wherever_the_variable_is_used(self):
         body = squeeze(basics('nestedTry'))
@@ -1742,62 +1735,17 @@ class ControlFlowTests(unittest.TestCase):
         for class_name in ('Basics', 'Flow', 'Control'):
             self.assertNotIn('ASC: decompile failed', decompile('corpus.dex', class_name))
 
-    def test_p2_23_every_block_is_placed(self):
+    def test_p2_9_no_lock_is_left_as_a_comment(self):
         for dex_name in ('corpus.dex', 'corpus_nodesugar.dex'):
             for class_name in ('Basics', 'Flow', 'Control'):
                 with self.subTest(dex=dex_name, cls=class_name):
                     source = decompile(dex_name, class_name)
-                    self.assertNotIn('ASC: incomplete', source)
                     self.assertNotIn('// monitor-', source)
-
-    def test_p6_1_jump_to_written_code_is_marked(self):
-        # with repeating shared branch ends switched off, the second branch
-        # of sharedTail jumps to code written in the first one
-        from dadguard.decompiler.writer import Writer
-
-        original = Writer._is_shared_tail
-        Writer._is_shared_tail = lambda writer, node: False
-        try:
-            _sources.pop(('corpus.dex', 'Control'), None)
-            body = control('sharedTail')
-        finally:
-            Writer._is_shared_tail = original
-            _sources.pop(('corpus.dex', 'Control'), None)
-        target = re.search(r'// (L_[0-9a-f]+):\n\s*v1_0 = false;', body)
-        self.assertIsNotNone(target, body)
-        self.assertIn('// ASC: goto %s (' % target.group(1), body)
 
     def test_p2_10_catch_clause_shows_its_own_type(self):
         body = squeeze(flow('fin'))
         self.assertIn('catch (NumberFormatException unused1)', body)
         self.assertIn('catch (Throwable v0_1)', body)
-
-    def test_p2_23_unplaced_block_is_reported(self):
-        # a node the structured walk never reaches is listed, not dropped
-        from dadguard.decompiler import decompile as dad
-        from dadguard.decompiler.writer import Writer
-
-        original = Writer.visit_cond_node
-        seen = []
-
-        def skip_first_branch(writer, cond):
-            if writer.method.name == 'sharedTail' and not seen:
-                seen.append(cond)
-                writer.visit_node(cond.false)
-                return
-            original(writer, cond)
-
-        Writer.visit_cond_node = skip_first_branch
-        try:
-            _sources.pop(('corpus.dex', 'Control'), None)
-            body = control('sharedTail')
-        finally:
-            Writer.visit_cond_node = original
-            _sources.pop(('corpus.dex', 'Control'), None)
-        self.assertTrue(seen)
-        self.assertIn('// ASC: incomplete: 1 block(s) of this method', body)
-        # the condition that was skipped, after the method's last statement
-        self.assertRegex(body, r'return v1_0;\n\s*// ASC: incomplete.*\n\s*// ---\n\s*// p2\n')
 
 
 if __name__ == '__main__':

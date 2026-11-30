@@ -39,8 +39,6 @@ import dadguard.decompiler.util as util
 # add_from_file below, which asc never hits; lazy-imported there. 20260801
 from dadguard.core import dex
 from dadguard.core.analysis import analysis
-from dadguard.decompiler.control_flow import identify_structures
-from dadguard.decompiler.dast import JSONWriter
 from dadguard.decompiler.dataflow import (
     build_def_use,
     dead_code_elimination,
@@ -71,35 +69,6 @@ from dadguard.util import readFile
 
 
 
-# No seperate DvField class currently
-def get_field_ast(field: EncodedField) -> dict:
-    triple = (
-        field.get_class_name()[1:-1],
-        field.get_name(),
-        field.get_descriptor(),
-    )
-
-    expr = None
-    if field.init_value:
-        val = field.init_value.value
-        expr = JSONWriter.dummy(str(val))
-
-        if val is not None:
-            if field.get_descriptor() == 'Ljava/lang/String;':
-                expr = JSONWriter.literal_string(val)
-            elif field.proto == 'B':
-                expr = JSONWriter.literal_hex_int(
-                    struct.unpack('<b', struct.pack("B", val))[0]
-                )
-
-    return {
-        'triple': triple,
-        'type': JSONWriter.parse_descriptor(field.get_descriptor()),
-        'flags': util.get_access_field(field.get_access_flags()),
-        'expr': expr,
-    }
-
-
 class DvMethod:
     """
     This is a wrapper around :class:`~androguard.core.analysis.analysis.MethodAnalysis` and
@@ -118,7 +87,6 @@ class DvMethod:
         self.var_to_name = defaultdict()
         self.writer = None
         self.graph = None
-        self.ast = None
 
         self.access = util.get_access_method(method.get_access_flags())
 
@@ -159,38 +127,22 @@ class DvMethod:
         # __debug__ is True under normal CPython, so it never ran; it only
         # created a hard link to the pydot/graphviz export path. 20260801
 
-    def process(self, doAST: bool = False) -> None:
+    def process(self) -> None:
         """
-        Processes the method and decompile the code.
-
-        There are two modes of operation:
-
-        1) Normal Decompilation to Java Code
-        2) Decompilation into an abstract syntax tree (AST)
-
-        The Decompilation is done twice. First, a rough decompilation is created,
-        which is then optimized. Second, the optimized version is used to create the final version.
-
-        :param doAST: generate AST instead of Java Code
+        Decompile the method: lift the bytecode to a graph of basic blocks,
+        clean up the data flow, build the statement tree and write it.
         """
 
         # Native methods... no blocks.
         if self.start_block is None:
-            if doAST:
-                self.ast = JSONWriter(None, self).get_ast()
-            else:
-                self.writer = Writer(None, self)
-                self.writer.write_method()
+            self.writer = Writer(None, self)
+            self.writer.write_method()
             return
 
         # Construct the CFG
         reset_node_ids()
         graph = construct(self.start_block, self.var_to_name, self.exceptions)
         self.graph = graph
-
-        if not __debug__:
-            # TODO: use tempfile to create a correct tempfile (cross platform compatible)
-            util.create_png(self.cls_name, self.name, graph, '/tmp/dad/blocks')
 
         use_defs, def_uses = build_def_use(graph, self.lparams)
         split_variables(graph, self.var_to_name, def_uses, use_defs)
@@ -222,72 +174,28 @@ class DvMethod:
         simplify(graph)
         graph.compute_rpo()
 
-        if not __debug__:
-            # TODO: use tempfile to create a correct tempfile (cross platform compatible)
-            util.create_png(
-                self.cls_name, self.name, graph, '/tmp/dad/pre-structured'
-            )
-
-        # The statement tree of structure.py; a method it refuses (an
-        # irreducible loop, try blocks that do not nest) goes through DAD's
-        # structuring below, as does everything with ASC_STRUCTURE=dad.
-        # What the tree refuses is written as a state machine
-        # (structure.dispatch), which says any graph; ASC_STRUCTURE=dispatch
-        # does that to every method, which is how it is tested.
-        self.tree = None
+        # The statement tree of structure.py. What it refuses (an
+        # irreducible loop, try blocks that do not nest) is written as a
+        # state machine (structure.dispatch), which says any graph;
+        # ASC_STRUCTURE=dispatch does that to every method, which is how
+        # it is tested. There is nothing after that: a method neither can
+        # say fails, and is shown as one that failed.
         self.tree_refused = None
-        mode = os.environ.get('ASC_STRUCTURE')
-        if not doAST and mode != 'dad':
-            idoms = graph.immediate_dominators()
-            drop_self_protection(graph, idoms)
-            try:
-                if mode == 'dispatch' and not self.name.startswith('<'):
-                    raise structure.Unsupported('ASC_STRUCTURE=dispatch')
-                self.tree = structure.build(graph)
-            except structure.Unsupported as error:
-                self.tree_refused = str(error)
-                try:
-                    self.tree = structure.dispatch(graph)
-                except structure.Unsupported:
-                    self.tree = None
-        if self.tree is not None:
-            tree, caught = self.tree
-            self.writer = TreeWriter(graph, self, tree, caught)
-            self.writer.write_method()
-            return
-
-        identify_structures(graph, graph.immediate_dominators())
-
-        if not __debug__:
-            # TODO: use tempfile to create a correct tempfile (cross platform compatible)
-            util.create_png(
-                self.cls_name, self.name, graph, '/tmp/dad/structured'
-            )
-
-        if doAST:
-            self.ast = JSONWriter(graph, self).get_ast()
-        else:
-            self.writer = Writer(graph, self)
-            self.writer.write_method()
-
-    def get_ast(self) -> dict:
-        """
-        Returns the AST, if previously was generated by calling :meth:`process` with argument :code:`doAST=True`.
-
-        The AST is a :class:`dict` with the following keys:
-
-        * triple
-        * flags
-        * ret
-        * params
-        * comments
-        * body
-
-        The actual AST for the method is in the :code:`body`.
-
-        :return: dict
-        """
-        return self.ast
+        idoms = graph.immediate_dominators()
+        drop_self_protection(graph, idoms)
+        try:
+            if (
+                os.environ.get('ASC_STRUCTURE') == 'dispatch'
+                and not self.name.startswith('<')
+            ):
+                raise structure.Unsupported('ASC_STRUCTURE=dispatch')
+            self.tree = structure.build(graph)
+        except structure.Unsupported as error:
+            self.tree_refused = str(error)
+            self.tree = structure.dispatch(graph)
+        tree, caught = self.tree
+        self.writer = TreeWriter(graph, self, tree, caught)
+        self.writer.write_method()
 
     def show_source(self) -> None:
         print(self.get_source())
@@ -543,7 +451,7 @@ class DvClass:
                     )
         return names
 
-    def process_method(self, num: int, doAST: bool = False) -> None:
+    def process_method(self, num: int) -> None:
         method = self.methods[num]
         if not isinstance(method, DvMethod):
             dvmethod = self.methods[num] = DvMethod(self.vma.get_method(method))
@@ -569,11 +477,11 @@ class DvClass:
             # (names of the constants, {constructor: its extra parameters})
             dvmethod.enum_info = getattr(self, '_enum_info', None)
             dvmethod.enum_rebuilt = getattr(self, 'enum_values', None) is not None
-            dvmethod.process(doAST=doAST)
+            dvmethod.process()
         else:
-            method.process(doAST=doAST)
+            method.process()
 
-    def process(self, doAST: bool = False) -> None:
+    def process(self) -> None:
         # A method that cannot be decompiled must stay visible: record why it
         # failed so get_source can emit a marker and its bytecode instead of
         # silently dropping it from the class.
@@ -612,7 +520,7 @@ class DvClass:
             method = self.methods[i]
             encoded = method.method if isinstance(method, DvMethod) else method
             try:
-                self.process_method(i, doAST=doAST)
+                self.process_method(i)
             except Exception as e:
                 self.failures[i] = (encoded, e)
             if encoded.get_name() == '<clinit>' and self.enum_values is None:
@@ -624,26 +532,6 @@ class DvClass:
     def _method_name(self, index):
         method = self.methods[index]
         return (method.method if isinstance(method, DvMethod) else method).get_name()
-
-    def get_ast(self) -> dict:
-        fields = [get_field_ast(f) for f in self.fields]
-        methods = []
-        for m in self.methods:
-            if isinstance(m, DvMethod) and m.ast:
-                methods.append(m.get_ast())
-        isInterface = 'interface' in self.access
-        return {
-            'rawname': self.thisclass[1:-1],
-            'name': JSONWriter.parse_descriptor(self.thisclass),
-            'super': JSONWriter.parse_descriptor(self.superclass),
-            'flags': self.access,
-            'isInterface': isInterface,
-            'interfaces': list(
-                map(JSONWriter.parse_descriptor, self.interfaces)
-            ),
-            'fields': fields,
-            'methods': methods,
-        }
 
     def get_source(self) -> str:
         # The plain text is the token stream flattened, so the CLI and the
@@ -1161,7 +1049,6 @@ class DvMachine:
             for dvclass in self.vma.get_classes()
         }
         # TODO why not?
-        # util.merge_inner(self.classes)
 
     def get_classes(self) -> list[str]:
         """
@@ -1223,19 +1110,3 @@ class DvMachine:
                 klass = DvClass(klass, self.vma)
             klass.process()
             klass.show_source()
-
-    def get_ast(self) -> dict:
-        """
-        Processes each class with AST enabled and returns a dictionary with all single ASTs
-        Classnames as keys.
-
-        :return: an dictionary for all classes
-        :rtype: dict
-        """
-        ret = dict()
-        for name, cls in sorted(self.classes.items()):
-            if not isinstance(cls, DvClass):
-                cls = DvClass(cls, self.vma)
-            cls.process(doAST=True)
-            ret[name] = cls.get_ast()
-        return ret

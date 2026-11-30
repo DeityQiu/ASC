@@ -23,10 +23,6 @@ from __future__ import annotations
 import re
 
 from struct import pack, unpack
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from dadguard.decompiler.graph import Graph
 
 
 TYPE_DESCRIPTOR = {
@@ -161,40 +157,6 @@ def common_dom(idom, cur, pred):
         while cur.num > pred.num:
             cur = idom[cur]
     return cur
-
-
-def merge_inner(clsdict):
-    """
-    Merge the inner class(es) of a class:
-    e.g class A { ... } class A$foo{ ... } class A$bar{ ... }
-    ==> class A { class foo{...} class bar{...} ... }
-    """
-    samelist = False
-    done = {}
-    while not samelist:
-        samelist = True
-        classlist = list(clsdict.keys())
-        for classname in classlist:
-            parts_name = classname.rsplit('$', 1)
-            if len(parts_name) > 1:
-                mainclass, innerclass = parts_name
-                innerclass = innerclass[:-1]  # remove ';' of the name
-                mainclass += ';'
-                if mainclass in clsdict:
-                    clsdict[mainclass].add_subclass(
-                        innerclass, clsdict[classname]
-                    )
-                    clsdict[classname].name = innerclass
-                    done[classname] = clsdict[classname]
-                    del clsdict[classname]
-                    samelist = False
-                elif mainclass in done:
-                    cls = done[mainclass]
-                    cls.add_subclass(innerclass, clsdict[classname])
-                    clsdict[classname].name = innerclass
-                    done[classname] = done[mainclass]
-                    del clsdict[classname]
-                    samelist = False
 
 
 def get_type_size(param):
@@ -605,22 +567,6 @@ def get_params_type(descriptor: str) -> list[str]:
     if params:
         return [param for param in params]
     return []
-
-
-def create_png(
-    cls_name: str, meth_name: str, graph: Graph, dir_name: str = 'graphs2'
-) -> None:
-    """
-    Creates a PNG from a given :class:`~androguard.decompiler.graph.Graph`.
-
-    :param str cls_name: name of the class
-    :param str meth_name: name of the method
-    :param androguard.decompiler.graph.Graph graph:
-    :param str dir_name: output directory
-    """
-    m_name = ''.join(x for x in meth_name if x.isalnum())
-    name = ''.join((cls_name.split('/')[-1][:-1], '#', m_name))
-    graph.draw(name, dir_name)
 
 
 def java_float_literal(value: float, is_float: bool) -> str:
