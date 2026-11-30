@@ -142,7 +142,7 @@ class TreeWriter(Writer):
         def routes(body):
             for statement in body:
                 if isinstance(statement, structure.Guarded):
-                    for types, exception, _ in statement.routes:
+                    for types, exception, _, _ in statement.routes:
                         if exception is not None:
                             bound.setdefault(exception.ref, set()).add(
                                 types[0] if len(types) == 1 and types[0] else THROWABLE
@@ -198,16 +198,22 @@ class TreeWriter(Writer):
     def write_Dispatch(self, statement):
         self._open_compound('loop')
         name = self.label(statement.label)
-        if self.method.name == '<clinit>':
-            self.leave = name
-        self.line('int asc_pc = %d;' % statement.entry, "DECLARATION")
+        if statement.entry is not None:
+            if self.method.name == '<clinit>':
+                self.leave = name
+            self.line('int asc_pc = %d;' % statement.entry, "DECLARATION")
         self.line('%s:' % name, "LABEL")
         self.line('while (true) {', "WHILE_TRUE")
         self.inc_ind()
         self.line('switch (asc_pc) {', "SWITCH")
         self.inc_ind()
-        for number, body in statement.cases:
-            self.line('case %d:' % number, "CASE_XX")
+        for numbers, body in statement.cases:
+            if isinstance(numbers, int):
+                numbers = [numbers]
+            # (several: the nodes of a synchronized block, which is entered
+            # at whichever of them comes next)
+            for number in numbers:
+                self.line('case %d:' % number, "CASE_XX")
             self.block(body)
         self.line('default:', "CASE_DEFAULT")
         self.inc_ind()
@@ -227,9 +233,9 @@ class TreeWriter(Writer):
         name = 'caught%d' % self.caught_names
         self.line('} catch (Throwable %s) {' % name, "CATCH")
         self.inc_ind()
-        label = self.label(statement.dispatch.label)
         rethrow = True
-        for types, exception, target in statement.routes:
+        for types, exception, target, dispatch in statement.routes:
+            label = self.label(dispatch.label)
             every = any(_type in (None, THROWABLE) for _type in types)
             if not every:
                 self.line(
@@ -267,7 +273,19 @@ class TreeWriter(Writer):
 
     def _write_body(self):
         tree = self.tree
-        if tree and isinstance(tree[0], structure.Dispatch):
+        if tree and isinstance(tree[-1], structure.Dispatch):
+            # (in a constructor, what leads up to `super(...)` comes first.
+            # The call alone: then the declarations follow it, as Java has
+            # always had it. More than the call: they are needed before.)
+            first = tree[:-1]
+            alone = all(
+                isinstance(statement, structure.Basic)
+                and len(statement.instructions) == 1
+                for statement in first
+            )
+            if alone:
+                self.body(first)
+                tree = tree[-1:]
             self.line(
                 '// ASC: control flow no Java statement can say, written as a state machine',
                 "COMMENT",

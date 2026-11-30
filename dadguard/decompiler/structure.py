@@ -37,10 +37,12 @@ import sys
 
 from dadguard.decompiler.instruction import (
     Constant,
+    InvokeInstruction,
     MonitorExitExpression,
     MoveExceptionExpression,
     ReturnInstruction,
     StaticExpression,
+    ThisParam,
 )
 from dadguard.decompiler.regions import find_regions, never_throws
 
@@ -176,8 +178,13 @@ class Dispatch:
         int pc = entry;
         L: while (true) switch (pc) { case 3: ...; pc = 7; continue L; ... }
 
-    cases: [(node number, body)], each body ending in a Jump, a return or a
-    throw. What no arrangement of blocks can say (see dispatch below).
+    cases: [(node number or numbers, body)], each body ending in a Jump, a
+    return or a throw. What no arrangement of blocks can say (see dispatch
+    below).
+
+    One without an entry is inside a case of another, in a synchronized
+    block: the nodes that run with the lock held. It reads the same
+    variable; the case it is in has the numbers of all its nodes.
     """
 
     __slots__ = ('label', 'entry', 'cases')
@@ -191,19 +198,18 @@ class Dispatch:
 class Guarded:
     """
     A protected node in a Dispatch. routes: [(exception types, the
-    instruction binding the exception or None, case to go on at)], in the
-    order the VM tries them. Written as one `catch (Throwable)` that tests
+    instruction binding the exception or None, case to go on at, the
+    Dispatch that case is in)], in the order the VM tries them. Written as one `catch (Throwable)` that tests
     the types itself: javac rejects a clause for a checked exception the
     few statements of one node cannot throw, and a clause after one that
     already caught its type.
     """
 
-    __slots__ = ('body', 'routes', 'dispatch')
+    __slots__ = ('body', 'routes')
 
-    def __init__(self, body, routes, dispatch):
+    def __init__(self, body, routes):
         self.body = body
         self.routes = routes
-        self.dispatch = dispatch
 
 
 class Jump:
@@ -743,7 +749,83 @@ def build(graph):
         raise Unsupported('nesting too deep') from None
 
 
-def dispatch(graph):
+class _Machine:
+    """The nodes of one Dispatch while it is put together."""
+
+    def __init__(self, nodes, parent, enter, entry):
+        self.nodes = nodes
+        self.parent = parent
+        self.enter = enter
+        self.dispatch = Dispatch(Label(), entry, [])
+        self.placed = False
+
+    def reaching(self, target):
+        """The Dispatch to go on in for a jump from here to target: this
+        one, or the first around it that has the node."""
+        machine = self
+        while target not in machine.nodes and machine.parent is not None:
+            machine = machine.parent
+        return machine.dispatch
+
+
+def _locked_regions(graph):
+    """
+    [(marker, nodes)] for the synchronized blocks a state machine can
+    say: nothing gets among the nodes that hold the lock except at the
+    first of them, which is where it is taken. Largest first; any two are
+    one inside the other or apart.
+
+    (Not by the node the monitor-enter was in: nodes are merged after the
+    blocks are marked, and that one may be gone.)
+    """
+    try:
+        groups = find_regions(graph)
+    except Exception:
+        return []
+    found = []
+    for group in groups:
+        markers = [h for h in group.handlers if hasattr(h, 'sync_enter')]
+        if len(markers) != 1:
+            continue
+        nodes = {n for n in group.region if not hasattr(n, 'sync_enter')}
+        entry = group.entry
+        if entry not in nodes:
+            continue
+        if graph.entry in nodes and graph.entry is not entry:
+            continue
+        way_in = all(
+            pred in nodes or hasattr(pred, 'sync_enter')
+            for node in nodes
+            if node is not entry
+            for pred in graph.all_preds(node)
+        )
+        if way_in:
+            found.append((markers[0], nodes))
+    found.sort(key=lambda item: -len(item[1]))
+    accepted = []
+    for marker, nodes in found:
+        if all(
+            (nodes < other) or not (nodes & other) for _, other in accepted
+        ):
+            accepted.append((marker, nodes))
+    return accepted
+
+
+def _constructor_call(instructions):
+    """The position of `super(...)` / `this(...)` among instructions."""
+    for position, ins in enumerate(instructions):
+        # (a call that is a statement is an assignment to nothing)
+        call = getattr(ins, 'rhs', ins)
+        if (
+            isinstance(call, InvokeInstruction)
+            and call.name == '<init>'
+            and isinstance(call.var_map.get(call.base), ThisParam)
+        ):
+            return position
+    return None
+
+
+def dispatch(graph, constructor=False):
     """
     The statement tree of any graph at all, as a state machine: one case
     for each node, a variable saying which comes next. A node that is
@@ -751,41 +833,120 @@ def dispatch(graph):
     handlers. Correct for whatever build() refuses, and compiles; it reads
     like the bytecode it is. Returns (tree, catch parameters).
 
-    A synchronized block cannot be said this way (the lock would have to
-    be held from one case to another): its monitor instructions are
-    written as comments.
+    The nodes of a synchronized block are a state machine of their own
+    inside the block, in one case of the machine around it: going on at a
+    node outside leaves the block, and with it the lock. A block that is
+    not entered at one place only cannot be said this way: its monitor
+    instructions are written as comments.
+
+    constructor: `super(...)` has to be the first statement of the body.
+    Where it is in the first node, and that node is run once and not
+    protected, the node's instructions up to the call come before the
+    machine.
     """
-    machine = Dispatch(Label(), graph.entry.num, [])
+    every = {node for node in graph.rpo if not hasattr(node, 'sync_enter')}
+    root = _Machine(every, None, None, graph.entry.num)
+    owner = {node: root for node in every}
+    said = set()  # the markers written as synchronized blocks
+    for marker, nodes in _locked_regions(graph):
+        nodes = nodes & every
+        if not nodes:
+            continue
+        parent = owner[next(iter(nodes))]
+        if not nodes <= parent.nodes:
+            continue
+        machine = _Machine(nodes, parent, marker.sync_enter, None)
+        said.add(marker)
+        for node in nodes:
+            owner[node] = machine
+
+    def held(node, ins):
+        """Whether the lock a monitor-exit gives back is one of a block
+        the node is written in."""
+        machine = owner[node]
+        while machine is not None:
+            if machine.enter is not None and machine.enter.ref == ins.ref:
+                return True
+            machine = machine.parent
+        return False
+
+    def place(machine):
+        """The case of the machine around it that a synchronized block is."""
+        if machine.placed or machine.parent is None:
+            return
+        machine.placed = True
+        place(machine.parent)
+        machine.parent.dispatch.cases.append(
+            (
+                sorted(node.num for node in machine.nodes),
+                [Sync(machine.enter, [machine.dispatch])],
+            )
+        )
+
+    before = []
     caught = set()
     entered = {}
-    for node in graph.rpo:
-        if hasattr(node, 'sync_enter'):
-            entered.setdefault(getattr(node, 'sync_site', None), []).append(
-                node.sync_enter
-            )
+    started = {}
+    order = {node: position for position, node in enumerate(graph.rpo)}
+    for marker in graph.reverse_catch_edges:
+        if not hasattr(marker, 'sync_enter') or marker in said:
+            continue
+        # a block that stays a comment: where its lock is taken
+        site = getattr(marker, 'sync_site', None)
+        if site in every:
+            entered.setdefault(site, []).append(marker.sync_enter)
+            continue
+        # (the node that was in has been merged into another: the first
+        # of the nodes that hold the lock)
+        locked = [n for n in graph.reverse_catch_edges[marker] if n in every]
+        if locked:
+            first = min(locked, key=lambda node: order.get(node, 0))
+            started.setdefault(first, []).append(marker.sync_enter)
     for node in graph.rpo:
         if hasattr(node, 'sync_enter'):
             continue
         instructions = list(node.get_ins() or ())
         for ins in instructions:
             if isinstance(ins, MonitorExitExpression):
-                ins.matched = False
+                ins.matched = held(node, ins)
         if instructions and isinstance(instructions[0], MoveExceptionExpression):
             caught.add(instructions[0])
         after = entered.get(node, [])
+        instructions = started.get(node, []) + instructions
+        machine = owner[node]
+        place(machine)
+
+        def jump(target, machine=machine):
+            return Jump(machine.reaching(target), target.num)
+
+        if (
+            constructor
+            and node is graph.entry
+            and machine is root
+            and not graph.all_preds(node)
+            and not graph.catch_edges.get(node)
+        ):
+            call = _constructor_call(
+                instructions
+                if not (node.type.is_cond or node.type.is_switch)
+                else instructions[:-1]
+            )
+            if call is not None:
+                before = [Basic(node, instructions[: call + 1], cut=True)]
+                instructions = instructions[call + 1 :]
         if node.type.is_return or node.type.is_throw:
             body = [Basic(node, instructions)]
         elif node.type.is_cond:
             plain = instructions[:-1] + after
             body = [Basic(node, plain, cut=True)] if plain else []
             if node.true is node.false or node.false is None:
-                body.append(Jump(machine, node.true.num))
+                body.append(jump(node.true))
             else:
                 body.append(
                     If(
                         ('ins', node),
-                        [Jump(machine, node.true.num)],
-                        [Jump(machine, node.false.num)],
+                        [jump(node.true)],
+                        [jump(node.false)],
                     )
                 )
         elif node.type.is_switch:
@@ -805,7 +966,7 @@ def dispatch(graph):
                 Switch(
                     node,
                     [
-                        (cases, target is default, [Jump(machine, target.num)])
+                        (cases, target is default, [jump(target)])
                         for target, cases in by_target.items()
                     ],
                 )
@@ -813,7 +974,7 @@ def dispatch(graph):
             if default is None:
                 for target in graph.sucs(node):
                     if target not in by_target:
-                        body.append(Jump(machine, target.num))
+                        body.append(jump(target))
                         break
         else:
             plain = instructions + after
@@ -822,7 +983,7 @@ def dispatch(graph):
             if len(sucs) > 1:
                 raise Unsupported('statement block with several successors')
             if sucs:
-                body.append(Jump(machine, sucs[0].num))
+                body.append(jump(sucs[0]))
         routes = []
         # The VM takes the first clause that fits: those of the innermost
         # try, which protects the fewest nodes, come first. (The edges of
@@ -838,11 +999,11 @@ def dispatch(graph):
             first = (handler.get_ins() or [None])[0]
             exception = first if isinstance(first, MoveExceptionExpression) else None
             types = list(handler.catch_types) or [handler.catch_type]
-            routes.append((types, exception, handler.num))
+            routes.append((types, exception, handler.num, machine.reaching(handler)))
         if routes:
-            body = [Guarded(body, routes, machine)]
-        machine.cases.append((node.num, body))
-    return [machine], caught
+            body = [Guarded(body, routes)]
+        machine.dispatch.cases.append((node.num, body))
+    return before + [root.dispatch], caught
 
 
 # -- simplification -----------------------------------------------------------

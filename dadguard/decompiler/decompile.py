@@ -186,13 +186,15 @@ class DvMethod:
         try:
             if (
                 os.environ.get('ASC_STRUCTURE') == 'dispatch'
-                and not self.name.startswith('<')
+                and self.name != '<clinit>'
             ):
                 raise structure.Unsupported('ASC_STRUCTURE=dispatch')
             self.tree = structure.build(graph)
         except structure.Unsupported as error:
             self.tree_refused = str(error)
-            self.tree = structure.dispatch(graph)
+            self.tree = structure.dispatch(
+                graph, constructor=self.name == '<init>'
+            )
         tree, caught = self.tree
         self.writer = TreeWriter(graph, self, tree, caught)
         self.writer.write_method()

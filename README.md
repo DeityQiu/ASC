@@ -208,9 +208,12 @@ while (true) {
         ...
 ```
 
-One case per basic block; it compiles and does what the bytecode does. A
-`synchronized` block inside such a method cannot be said this way and is shown
-as `// monitor-enter(x)` / `// monitor-exit(x)` comments. `asc_rethrow` is a
+One case per basic block; it compiles and does what the bytecode does. The
+blocks of a `synchronized (x) { ... }` are a machine of their own inside it
+(one case of the machine around it, on the same variable): going on at a block
+outside leaves the statement and gives the lock back. A lock that is not taken
+and given back as one block stays `// monitor-enter(x)` / `// monitor-exit(x)`
+comments. In a constructor `super(...)` comes before the machine. `asc_rethrow` is a
 helper appended to the class (marked as not in the DEX) wherever the code
 rethrows an exception it holds in a variable: javac allows `throw` of a checked
 type for a catch parameter only. `ASC_STRUCTURE=dispatch` writes every method

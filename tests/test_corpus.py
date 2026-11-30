@@ -1442,12 +1442,72 @@ class StateMachineTests(unittest.TestCase):
             r'\{ asc_pc = \d+; continue label_1; \} v5_1 = caught\d+; asc_pc = \d+; continue label_1; \}',
         )
 
-    def test_constructors_and_initialisers_are_left_alone(self):
+    def test_initialisers_are_left_alone(self):
         source = self._dispatched('Basics')
         self.assertIn('asc_pc', source)
-        for header in ('static\n', 'public Basics()'):
-            start = source.index(header)
-            self.assertNotIn('asc_pc', source[start:source.index('\n    }', start)])
+        start = source.index('static\n')
+        self.assertNotIn('asc_pc', source[start:source.index('\n    }', start)])
+
+    def test_a_constructor_calls_the_other_one_first(self):
+        # `this(...)` / `super(...)` has to be the first statement: it is
+        # written before the machine, and the declarations after it
+        body = squeeze(self._dispatched('Flow'))
+        self.assertRegex(
+            body,
+            r'Op\(String p3, corpus\.Flow_IA p4\) \{ this\(p3\); // ASC: control flow[^\n]*? '
+            r'int asc_pc = \d+; label_1: while \(true\)',
+        )
+        self.assertNotRegex(body, r'case \d+: (this|super)\(')
+
+    def test_a_synchronized_block_is_a_machine_of_its_own(self):
+        # the nodes that run with the lock held are cases of a machine
+        # inside the block; going on at a node outside leaves it
+        for name in ('Control', 'Basics', 'Flow'):
+            self.assertNotIn('// monitor-', self._dispatched(name))
+        body = squeeze(method(self._dispatched('Control'), 'syncNested'))
+        self.assertRegex(
+            body,
+            r'synchronized \(p2\) \{ label_2: while \(true\) \{ switch \(asc_pc\) \{ '
+            r'case \d+: this\.count = \(this\.count \+ 1\); asc_pc = \d+; continue label_2; '
+            r'(case \d+: )+synchronized \(p3\) \{ label_3: while \(true\)',
+        )
+        # (the inner block is left for the outer one: label_2, not label_1)
+        self.assertRegex(body, r'v0_3 = \(v0_2 \+ 5\); asc_pc = \d+; continue label_2;')
+        # the variable is declared once, by the outermost machine
+        self.assertEqual(body.count('int asc_pc'), 1)
+
+    def test_a_block_entered_in_two_places_stays_a_comment(self):
+        from dadguard.decompiler import structure
+
+        def regions(edges):
+            graph = _FakeGraph(edges)
+            marker = _FakeNode('sync', 'plain', 9)
+            marker.sync_enter = object()
+            nodes = graph.by_name
+            preds = {}
+            for node, targets in graph.edges.items():
+                for target in targets:
+                    preds.setdefault(target, []).append(node)
+            graph.all_preds = lambda node: preds.get(node, [])
+            group = type('Group', (), {})()
+            group.handlers = [marker]
+            group.region = {nodes['b'], nodes['c']}
+            group.entry = nodes['b']
+            structure.find_regions = lambda _graph: [group]
+            return [
+                sorted(node.name for node in found)
+                for _marker, found in structure._locked_regions(graph)
+            ]
+
+        original = structure.find_regions
+        structure.find_regions = lambda _graph: [group]
+        try:
+            # a jumps into the middle of the block as well: not said
+            self.assertEqual(regions({'a': ['b', 'c'], 'b': ['c'], 'c': []}), [])
+            # entered at its first node only
+            self.assertEqual(regions({'a': ['b'], 'b': ['c'], 'c': []}), [['b', 'c']])
+        finally:
+            structure.find_regions = original
 
 
 class RegionSplitTests(unittest.TestCase):

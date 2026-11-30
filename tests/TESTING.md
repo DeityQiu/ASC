@@ -135,8 +135,10 @@ metadata are tested on it, and it is in all three round trips.
 
 What the statement tree cannot say is written as a state machine
 (`structure.dispatch`). The round-trip test runs a second time with
-`ASC_STRUCTURE=dispatch`, which writes every method of the three corpus
-classes that way: they must still compile and print what the originals print.
+`ASC_STRUCTURE=dispatch`, which writes every method and constructor of the
+corpus classes that way (static initialisers excepted): they must still
+compile and print what the originals print. That is also what checks the
+synchronized blocks inside state machines and `super(...)` before one.
 `decompile_stats.py` reports how many methods of an APK needed it
 (`state_machines=`). A method neither the tree nor the state machine can
 say counts as a failed method.
