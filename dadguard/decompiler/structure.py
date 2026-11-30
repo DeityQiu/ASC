@@ -787,8 +787,38 @@ def build(graph):
     """
     The statement tree of graph, and the instructions that became catch
     parameters. Raises Unsupported.
+
+    A try block is taken whole, as the source most likely had it, unless
+    it would then cover code it does not protect; such a one is cut into
+    pieces that are each entered at one place and share the catch blocks
+    (regions.find_regions). If that cannot be said all are cut that way;
+    and if that cannot either, the whole blocks are used after all and
+    the method says so.
     """
-    regions = find_regions(graph)
+    graph.try_covers_more = False
+    try:
+        return _build(graph, find_regions(graph))
+    except Unsupported as refused:
+        try:
+            return _build(graph, find_regions(graph, by_entry=True))
+        except Unsupported:
+            pass
+        # As whole blocks, then, though some cover code that the bytecode
+        # does not protect: said in a comment (the writer reads the flag).
+        # An exception from that code, of a type the block catches, is
+        # caught here and was not there.
+        regions = find_regions(graph, whole=True)
+        if not any(region.wide for region in regions):
+            raise refused from None
+        try:
+            built = _build(graph, regions)
+        except Unsupported:
+            raise refused from None
+        graph.try_covers_more = True
+        return built
+
+
+def _build(graph, regions):
     for region in regions:
         # the marker of an inner synchronized block is not code
         region.region = {

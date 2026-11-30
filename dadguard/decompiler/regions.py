@@ -596,6 +596,8 @@ class _Group:
     def __init__(self, protected, handlers):
         self.protected = protected
         self.handlers = handlers
+        # covers code that may throw and that it does not protect
+        self.wide = False
         self.entry = None
         self.region = None
 
@@ -645,11 +647,96 @@ def _close_region(graph, idoms, group, blocked=frozenset()):
     group.region = region
 
 
-def find_regions(graph):
+def _entry_pieces(graph, protected):
+    """
+    The protected nodes in pieces that are each entered at one node.
+
+    A try whose instructions are reached at two places (one branch of an
+    `if` comes to the first of them, the other straight to the second)
+    has no entry among them: closed into one region it starts at whatever
+    comes before both, inside the try before it or the code around. As
+    two tries with the same catch block, each starts where it is entered.
+    """
+    wanted = set(protected)
+    heads = [
+        node
+        for node in protected
+        if node is graph.entry
+        or any(pred not in wanted for pred in graph.all_preds(node))
+    ] or [protected[0]]
+    for _ in range(len(protected) + 1):
+        owner, again = {}, None
+        for head in heads:
+            todo = [head]
+            while todo:
+                node = todo.pop()
+                if node is not head and node in heads:
+                    continue
+                if node in owner:
+                    if owner[node] is not head:
+                        again = node  # reached from two: an entry itself
+                    continue
+                owner[node] = head
+                todo.extend(suc for suc in graph.sucs(node) if suc in wanted)
+        if again is None:
+            again = next((node for node in protected if node not in owner), None)
+        if again is None:
+            break
+        heads.append(again)
+    pieces = {}
+    for node in protected:
+        pieces.setdefault(owner.get(node, node), []).append(node)
+    return [
+        sorted(piece, key=lambda node: node.num) for piece in pieces.values()
+    ]
+
+
+def _calls(node):
+    """Whether a node has a call or a throw of its own: something that was
+    not protected in the bytecode either. (What an expression has inside
+    it may have been moved here from a node that was; and of a field read
+    or a cast the optimiser may know that it cannot fail.)"""
+    for ins in node.get_ins():
+        if isinstance(ins, AssignExpression):
+            ins = ins.rhs
+        if isinstance(ins, (InvokeInstruction, ThrowExpression)):
+            return True
+    return False
+
+
+def _reaches_over(graph, group):
+    """
+    Whether the region of a try has code in it that the try does not
+    protect and that may throw: written as one block, the catch clauses
+    would be for that code as well. Code under a try further in is not
+    meant: what it throws gets to this one's handlers through that one's.
+    """
+    protected = set(group.protected)
+    for node in group.core:
+        if node in protected or node in group.handlers:
+            continue
+        if hasattr(node, 'sync_enter') or not _calls(node):
+            continue
+        if any(
+            set(graph.reverse_catch_edges.get(handler, ())) <= group.region
+            for handler in graph.catch_edges.get(node, ())
+        ):
+            continue
+        return True
+    return False
+
+
+def find_regions(graph, by_entry=False, whole=False):
     """
     The protected regions of graph, as _Group objects: the handlers sharing
     one set of protected nodes, that set closed into a region, and its
     entry. Empty if nothing is protected.
+
+    A try that would be for more than it protects (_reaches_over) is cut
+    into the pieces that are entered at one node (_entry_pieces): more
+    try blocks than the source had, with the same catch blocks.
+    by_entry: every try is cut that way. whole: none is; the groups that
+    then cover more than they protect have `wide` set.
     """
     order = {node: pos for pos, node in enumerate(graph.rpo)}
 
@@ -671,6 +758,18 @@ def find_regions(graph):
     # merged and loop headers replaced are only partly kept up to date)
     idoms = graph.immediate_dominators()
     groups = list(by_region.values())
+    if by_entry:
+        cut = []
+        for group in groups:
+            if any(hasattr(h, 'sync_enter') for h in group.handlers):
+                cut.append(group)
+                continue
+            pieces = _entry_pieces(graph, group.protected)
+            if len(pieces) < 2:
+                cut.append(group)
+                continue
+            cut.extend(_Group(piece, list(group.handlers)) for piece in pieces)
+        groups = cut
     for group in groups:
         # the clauses in the order the VM tries them
         first = group.protected[0]
@@ -682,6 +781,24 @@ def find_regions(graph):
         )
     for group in groups:
         _close_region(graph, idoms, group)
+    if not by_entry:
+        # a try that would be for more than it protects: in pieces
+        exact = []
+        for group in groups:
+            pieces = None
+            if not any(hasattr(h, 'sync_enter') for h in group.handlers):
+                if _reaches_over(graph, group):
+                    group.wide = True
+                    if not whole:
+                        pieces = _entry_pieces(graph, group.protected)
+            if not pieces or len(pieces) < 2:
+                exact.append(group)
+                continue
+            for piece in pieces:
+                part = _Group(piece, list(group.handlers))
+                _close_region(graph, idoms, part)
+                exact.append(part)
+        groups = exact
     _separate(graph, idoms, groups)
     return _split_overlapping(graph, idoms, groups)
 

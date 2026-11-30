@@ -273,6 +273,11 @@ class TreeWriter(Writer):
 
     def _write_body(self):
         tree = self.tree
+        if getattr(self.graph, 'try_covers_more', False):
+            self.line(
+                '// ASC: a try block here also covers code the bytecode does not protect',
+                "COMMENT",
+            )
         if tree and isinstance(tree[-1], structure.Dispatch):
             # (in a constructor, what leads up to `super(...)` comes first.
             # The call alone: then the declarations follow it, as Java has

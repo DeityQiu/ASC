@@ -271,8 +271,14 @@ DEX allows names Java does not: members called `switch` or `do`, names with a
 `trySend_JP2dKIU`) with the original name in a comment at the declaration;
 searching (`findrefs`) still uses the original names.
 
-The other marker that can appear in a method body:
+The other markers that can appear in a method body:
 
+- `// ASC: a try block here also covers code the bytecode does not protect`
+  at the top of a method: one of its `try` blocks is entered at several
+  places and could only be written as a block that starts before all of them.
+  An exception from the extra code, of a type the block catches, is caught in
+  this text and was not in the app. (Most such blocks are written as several
+  smaller ones instead, which is exact; this is what is left.)
 - `// monitor-enter(x)` / `// monitor-exit(x)`: a lock that could not be written
   back as a `synchronized (x) { ... }` block.
 - `label_N:` in front of a statement with `break label_N;` inside it is ordinary

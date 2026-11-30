@@ -1440,6 +1440,122 @@ class SharedCatchBlockTests(unittest.TestCase):
                 self.assertEqual(''.join(_run_tree(tree, [], throws)), expected)
 
 
+class EntryPieceTests(unittest.TestCase):
+    """
+    A try whose instructions are reached at two places (R8 threads a jump
+    past a test it already knows the answer to). Built by hand, on the
+    real graph classes, and run next to what the graph says.
+
+        p ? t : f      t is protected by k, f is a call nothing protects
+        t -> m         m is protected by h
+        f -> n         n as well: h's try is entered at m and at n
+        m -> n -> x
+
+    As one block h's try would start at p and have f in it.
+    """
+
+    def _graph(self):
+        from dadguard.decompiler.basic_blocks import CondBlock, ReturnBlock, StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            InvokeInstruction, MoveExceptionExpression, Variable,
+        )
+
+        class Call(InvokeInstruction):
+            def __init__(self):
+                self.var_map = {}
+
+        graph = Graph()
+        nodes = {}
+
+        def add(name, kind):
+            nodes[name] = kind(name, [object() if kind is CondBlock else Call()])
+            graph.add_node(nodes[name])
+
+        add('p', CondBlock)
+        add('t', StatementBlock)
+        add('f', StatementBlock)
+        add('m', StatementBlock)
+        add('n', StatementBlock)
+        add('x', ReturnBlock)
+        for name in ('k', 'h'):
+            add(name, StatementBlock)
+            nodes[name].in_catch = True
+            nodes[name].catch_type = 'Ljava/lang/Throwable;'
+            nodes[name].catch_types = ['Ljava/lang/Throwable;']
+            nodes[name].ins.insert(
+                0, MoveExceptionExpression(Variable(len(nodes)), 'Ljava/lang/Throwable;')
+            )
+        for source, target in ('pt', 'pf', 'tm', 'fn', 'mn', 'nx', 'kx', 'hx'):
+            graph.add_edge(nodes[source], nodes[target])
+        nodes['p'].true, nodes['p'].false = nodes['t'], nodes['f']
+        graph.add_catch_edge(nodes['t'], nodes['k'])
+        graph.add_catch_edge(nodes['m'], nodes['h'])
+        graph.add_catch_edge(nodes['n'], nodes['h'])
+        graph.entry = nodes['p']
+        graph.compute_rpo()
+        return graph, nodes
+
+    def test_the_pieces(self):
+        from dadguard.decompiler import regions
+
+        graph, nodes = self._graph()
+        pieces = regions._entry_pieces(graph, [nodes['m'], nodes['n']])
+        self.assertEqual(
+            sorted(''.join(node.name for node in piece) for piece in pieces), ['m', 'n']
+        )
+        # one that is entered at its first node only stays whole
+        graph.edges[nodes['f']].remove(nodes['n'])
+        graph.reverse_edges[nodes['n']].remove(nodes['f'])
+        pieces = regions._entry_pieces(graph, [nodes['m'], nodes['n']])
+        self.assertEqual([''.join(node.name for node in piece) for piece in pieces], ['mn'])
+
+    def test_whole_it_would_cover_the_call(self):
+        from dadguard.decompiler import regions
+
+        graph, nodes = self._graph()
+        whole = [
+            group for group in regions.find_regions(graph, whole=True)
+            if nodes['h'] in group.handlers
+        ]
+        self.assertEqual(len(whole), 1)
+        self.assertIn(nodes['f'], whole[0].region)
+        self.assertTrue(whole[0].wide)
+        cut = [
+            group for group in regions.find_regions(graph)
+            if nodes['h'] in group.handlers
+        ]
+        self.assertEqual(len(cut), 2)
+        for group in cut:
+            self.assertNotIn(nodes['f'], group.region)
+
+    def test_in_pieces_the_tree_does_what_the_graph_does(self):
+        from dadguard.decompiler import structure
+
+        graph, _nodes = self._graph()
+        saved = os.environ.get('ASC_SUGAR')
+        os.environ['ASC_SUGAR'] = '0'
+        try:
+            tree, _caught = structure.build(graph)
+        finally:
+            if saved is None:
+                del os.environ['ASC_SUGAR']
+            else:
+                os.environ['ASC_SUGAR'] = saved
+        self.assertFalse(graph.try_covers_more)
+        runs = {
+            (True, ()): 'ptmnx', (False, ()): 'pfnx',
+            (True, ('t',)): 'ptkx', (True, ('m',)): 'ptmhx',
+            (True, ('n',)): 'ptmnhx', (False, ('n',)): 'pfnhx',
+        }
+        for (decision, throws), expected in runs.items():
+            with self.subTest(decision=decision, throws=throws):
+                self.assertEqual(''.join(_run_tree(tree, [decision], throws)), expected)
+        # what f throws is nobody's: it leaves the method
+        with self.assertRaises(_Thrown):
+            _run_tree(tree, [False], ('f',))
+
+
 class KotlinTests(unittest.TestCase):
     """Parameter names from @kotlin.Metadata (dadguard/decompiler/kotlin.py)."""
 
