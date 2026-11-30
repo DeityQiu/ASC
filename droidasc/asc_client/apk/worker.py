@@ -31,6 +31,14 @@ def _process_pool_context():
             return None
         if threading.active_count() != 1:
             return None
+        if sys.platform == "darwin" and (
+            "_tkinter" in sys.modules or "tkinter" in sys.modules
+        ):
+            # Once Tk has started Cocoa, a forked child can hang in the
+            # Objective-C runtime before it runs a line of ours (macOS
+            # says fork without exec is unsafe then). Seen in the test
+            # suite: the GUI tests first, a process pool after.
+            return None
         return multiprocessing.get_context("fork")
     except (ImportError, ValueError, OSError):
         return None
