@@ -1212,8 +1212,13 @@ class _Leave(Exception):
         self.kind, self.label = kind, label
 
 
-def _run_tree(tree, decisions):
-    """The nodes the statement tree goes through for the same decisions."""
+class _Thrown(Exception):
+    pass
+
+
+def _run_tree(tree, decisions, throws=()):
+    """The nodes the statement tree goes through for the same decisions.
+    throws: the nodes that throw when they are reached."""
     from dadguard.decompiler import structure as st
 
     decisions = iter(decisions)
@@ -1233,8 +1238,16 @@ def _run_tree(tree, decisions):
         for statement in body:
             if isinstance(statement, st.Basic):
                 trace.append(statement.node.name)
+                if statement.node.name in throws:
+                    raise _Thrown()
                 if statement.node.type.is_return:
                     raise _Leave('return')
+            elif isinstance(statement, st.Try):
+                try:
+                    run(statement.body)
+                except _Thrown:
+                    # (every clause here is for everything: the first)
+                    run(statement.catches[0].body)
             elif isinstance(statement, st.If):
                 run(statement.then if test(statement.cond) else statement.orelse)
             elif isinstance(statement, st.Break):
@@ -1343,6 +1356,88 @@ class IrreducibleTests(unittest.TestCase):
                 st._Level(st._Builder(graph), set(graph.nodes), graph.entry, [], None)
         finally:
             st.MAX_COPIES = saved
+
+
+class SharedCatchBlockTests(unittest.TestCase):
+    """
+    One catch block for try ranges at different depths (R8 thins a range
+    out into the runs that can throw, and one run may lie inside another
+    try). The graph is built by hand: no compiler at hand writes it.
+
+        a          protected by h
+        b c d      protected by k;  c by h as well, before k
+        x          where everything ends
+
+    h does not look at the exception it is for.
+    """
+
+    def _tree(self, takes):
+        from dadguard.decompiler import structure as st
+        from dadguard.decompiler.instruction import MoveExceptionExpression, Variable
+
+        graph = _FakeGraph({
+            'a': ['b'], 'b': ['c'], 'c': ['d'], 'd': ['x'], 'x': [],
+            'k': ['x'], 'h': ['x'],
+        })
+        nodes = graph.by_name
+        preds = {}
+        for node, targets in graph.edges.items():
+            for target in targets:
+                preds.setdefault(target, []).append(node)
+        graph.preds = lambda node: preds.get(node, [])
+        graph.rpo = list(graph.nodes)
+        for name in ('k', 'h'):
+            nodes[name].catch_types, nodes[name].catch_type = [], None
+            if name in takes:
+                nodes[name].ins = [
+                    MoveExceptionExpression(Variable(0), 'Ljava/lang/Throwable;'), object()
+                ]
+
+        def region(names, handler, entry):
+            found = type('Region', (), {})()
+            found.region = {nodes[name] for name in names}
+            found.protected = sorted(found.region, key=lambda node: node.num)
+            found.handlers = [nodes[handler]]
+            found.entry = nodes[entry]
+            return found
+
+        regions = [region('bcd', 'k', 'b'), region('a', 'h', 'a'), region('c', 'h', 'c')]
+        builder = st._Builder(graph)
+        level = st._Level(builder, set(graph.nodes), graph.entry, regions, None)
+        return st.simplify(level.translate())
+
+    RUNS = {
+        (): 'abcdx', ('a',): 'ahx', ('b',): 'abkx', ('c',): 'abchx', ('d',): 'abcdkx',
+    }
+
+    def test_a_block_that_ignores_the_exception_is_jumped_to(self):
+        from dadguard.decompiler import structure as st
+
+        tree = self._tree(takes='k')
+        for throws, expected in self.RUNS.items():
+            with self.subTest(throws=throws):
+                self.assertEqual(''.join(_run_tree(tree, [], throws)), expected)
+
+        # it is written once, as code after the tries
+        def count(body, name):
+            found = 0
+            for statement in body:
+                if isinstance(statement, st.Basic) and statement.node.name == name:
+                    found += 1
+                for inner in st._bodies(statement):
+                    found += count(inner, name)
+                if isinstance(statement, st.Try):
+                    for catch in statement.catches:
+                        found += count(catch.body, name)
+            return found
+
+        self.assertEqual(count(tree, 'h'), 1)
+
+    def test_a_block_that_takes_the_exception_is_written_in_each_try(self):
+        tree = self._tree(takes='kh')
+        for throws, expected in self.RUNS.items():
+            with self.subTest(throws=throws):
+                self.assertEqual(''.join(_run_tree(tree, [], throws)), expected)
 
 
 class KotlinTests(unittest.TestCase):

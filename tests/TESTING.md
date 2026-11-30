@@ -139,6 +139,12 @@ and the round trip is what shows whether it is still there. dx's way of
 writing the unlock is not something D8 produces, so `SynchronizedShapeTests`
 builds those graphs by hand.
 
+`SharedCatchBlockTests` and `IrreducibleTests` translate graphs built by hand
+(shapes only R8 and Kotlin's coroutines make) and run the tree next to the
+graph; `_run_tree` can make chosen nodes throw, so try/catch is covered too.
+`decompile_stats.py` lists why methods became state machines, each reason
+with its particular case.
+
 What the statement tree cannot say is written as a state machine
 (`structure.dispatch`). The round-trip test runs a second time with
 `ASC_STRUCTURE=dispatch`, which writes every method and constructor of the

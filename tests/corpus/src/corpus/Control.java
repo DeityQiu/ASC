@@ -28,6 +28,25 @@ public class Control {
         }
         return n;
     }
+    // The outer catch block does not look at what it caught: it is plain
+    // code, which the try inside (covered by it as well) jumps out to.
+    public String ignored(String s, int n) {
+        String r = "none";
+        try {
+            r = s.trim();
+            if (r.isEmpty()) {
+                try {
+                    r = fetch(n);
+                } catch (IOException e) {
+                    r = "io" + e.getMessage().length();
+                }
+                r = r + n;
+            }
+        } catch (Throwable t) {
+            r = null;
+        }
+        return r;
+    }
     // what is thrown inside the block is caught outside it: the lock is
     // given back on the way, by a handler that throws the exception on
     public int syncCaught(Object o, int n) {

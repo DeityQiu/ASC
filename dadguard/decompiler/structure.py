@@ -257,6 +257,14 @@ class _Copy:
         self.original = original
 
 
+def _takes_exception(handler):
+    """Whether a catch block starts by taking the exception it is for."""
+    instructions = handler.get_ins() or ()
+    return bool(instructions) and isinstance(
+        instructions[0], MoveExceptionExpression
+    )
+
+
 class _Irreducible(Unsupported):
     def __init__(self, source, target):
         super().__init__('irreducible control flow')
@@ -338,6 +346,7 @@ class _Level:
                 # written inside vertex, by the try it belongs to
                 if (
                     handler in self.nodes
+                    and _takes_exception(handler)
                     and handler not in users
                     and self.vertex(handler) is handler
                     and not self.graph.preds(handler)
@@ -351,10 +360,12 @@ class _Level:
         then starts one node further on for this way in; repeated, this
         goes once around it at most.
         """
-        if isinstance(target, _Super) or target is self.entry:
-            raise Unsupported('irreducible control flow')
+        if isinstance(target, _Super):
+            raise Unsupported('irreducible control flow: a loop entered at a try block')
+        if target is self.entry:
+            raise Unsupported('irreducible control flow: at the entry')
         if self.splits >= MAX_COPIES or not builder_allows(self.builder):
-            raise Unsupported('irreducible control flow')
+            raise Unsupported('irreducible control flow: too much to repeat')
         node = target.original if isinstance(target, _Copy) else target
         self.splits += 1
         self.builder.copies += 1
@@ -377,6 +388,11 @@ class _Level:
         # is written in there, see region_code: where it goes on is a way
         # out of this region too)
         for handler in self.outside_handlers(vertex):
+            if not _takes_exception(handler):
+                # (one that does not look at the exception is code like
+                # any other: the catch clause in there is a jump to it)
+                found.append(handler)
+                continue
             found.extend(
                 suc
                 for suc in self.graph.sucs(handler)
@@ -657,13 +673,18 @@ class _Level:
                 # try (one handler for several tries at different depths).
                 # Its first node is written here, what follows is reached
                 # by a jump out.
-                if (
-                    not instructions
-                    or not isinstance(instructions[0], MoveExceptionExpression)
-                    or handler.type.is_cond
-                    or handler.type.is_switch
-                ):
-                    raise Unsupported('catch block outside the code around its try')
+                if not _takes_exception(handler):
+                    # nothing to bind: the clause is the jump out to it
+                    types = list(handler.catch_types) or [handler.catch_type]
+                    clauses.append(
+                        Catch(types, None, self.branch(vertex, handler, context))
+                    )
+                    continue
+                if handler.type.is_cond or handler.type.is_switch:
+                    raise Unsupported(
+                        'catch block outside the code around its try: '
+                        'it starts with a test'
+                    )
                 builder.caught.add(instructions[0])
                 code = [Basic(handler, list(instructions))]
                 for target in self.graph.sucs(handler)[:1]:
