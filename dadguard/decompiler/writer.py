@@ -43,6 +43,9 @@ from dadguard.decompiler.util import (
 )
 
 
+# names this writer gives: v1_2, p3, caught1, label_2, asc_pc, arg0, this$0
+_MADE_UP = re.compile(r'(v\d|p\d|caught\d|label_\d|asc_|arg\d|unused\d|val\$|this\$|vtmp)')
+
 UNPLACED_MARKER = 'ASC: incomplete'
 JUMP_MARKER = 'ASC: goto'
 
@@ -403,6 +406,7 @@ class Writer:
             params_type = enums.without(params_type, extras)
         proto = ''
         self.write_ext(('PARENTHESIS_START', '('))
+        self.param_names = self._parameter_names(params)
         if params_type:
             java_types = [get_type(p_type) for p_type in params_type]
             # A signature lists only source-level parameters; when the
@@ -414,7 +418,7 @@ class Writer:
                 java_types[-1] = java_types[-1][:-2] + '...'
             proto = ', '.join(
                 [
-                    '{} p{}'.format(java_type, param)
+                    '{} {}'.format(java_type, self.param_name(param))
                     for java_type, param in zip(java_types, params)
                 ]
             )
@@ -429,7 +433,7 @@ class Writer:
                 self.write_ext(('ARG_TYPE', '%s' % java_type, p_type))
                 self.write_ext(('SPACE', ' '))
                 self.write_ext(
-                    ('NAME_ARG', 'p%s' % param, p_type, self.method)
+                    ('NAME_ARG', self.param_name(param), p_type, self.method)
                 )
         self.write_ext(('PARENTHESIS_END', ')'))
         self.write('(%s)' % proto)
@@ -1146,9 +1150,30 @@ class Writer:
         self.write('v%s' % var.name)
         self.write_ext(('NAME_VARIABLE', 'v%s' % var.name, var, var_type))
 
+    def _parameter_names(self, params):
+        """
+        {register: name} for the parameters that have a name of their own
+        (decompile.DvMethod.parameter_names: from Kotlin metadata). None of
+        them is used if they do not fit the parameters there are, repeat,
+        or look like a name this writer makes up itself.
+        """
+        names = getattr(self.method, 'parameter_names', None)
+        if not names or len(names) != len(params):
+            return {}
+        shown = [java_name(name) for name in names]
+        if len(set(shown)) != len(shown) or any(
+            _MADE_UP.match(name) for name in shown
+        ):
+            return {}
+        return dict(zip(params, shown))
+
+    def param_name(self, param):
+        return getattr(self, 'param_names', {}).get(param) or 'p%s' % param
+
     def visit_param(self, param, data=None):
-        self.write('p%s' % param)
-        self.write_ext(('NAME_PARAM', 'p%s' % param, data))
+        name = self.param_name(param)
+        self.write(name)
+        self.write_ext(('NAME_PARAM', name, data))
 
     def visit_this(self):
         self.write('this', data="THIS")

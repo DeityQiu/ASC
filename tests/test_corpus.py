@@ -1292,6 +1292,117 @@ class IrreducibleTests(unittest.TestCase):
             st.MAX_COPIES = saved
 
 
+class KotlinTests(unittest.TestCase):
+    """Parameter names from @kotlin.Metadata (dadguard/decompiler/kotlin.py)."""
+
+    @staticmethod
+    def _varint(number):
+        out = bytearray()
+        while True:
+            byte, number = number & 0x7F, number >> 7
+            out.append(byte | 0x80 if number else byte)
+            if not number:
+                return bytes(out)
+
+    @classmethod
+    def _field(cls, number, value):
+        if isinstance(value, int):
+            return cls._varint(number << 3) + cls._varint(value)
+        return cls._varint((number << 3) | 2) + cls._varint(len(value)) + value
+
+    @classmethod
+    def _d1(cls, message, table=b''):
+        data = cls._varint(len(table)) + table + message
+        return ['\x00' + ''.join(chr(byte) for byte in data)]
+
+    def test_functions_and_constructors(self):
+        from dadguard.decompiler import kotlin
+
+        f = self._field
+        strings = ['<init>', '(I)V', 'size', 'run', 'task', 'delay', 'jvmName', '(J)V']
+        message = (
+            f(8, f(2, f(2, 2)) + f(100, f(1, 0) + f(2, 1)))                 # constructor(size)
+            + f(9, f(9, 6) + f(2, 3) + f(6, f(2, 4)) + f(6, f(2, 5)))       # fun run(task, delay)
+            + f(9, f(9, 6 | kotlin.IS_SUSPEND) + f(2, 3) + f(6, f(2, 4)))    # suspend fun run(task)
+            + f(9, f(1, 6) + f(2, 3) + f(5, b'') + f(100, f(1, 6) + f(2, 7)))  # fun T.run() as jvmName(J)V
+        )
+        self.assertEqual(kotlin.entries(1, self._d1(message), strings), [
+            ('<init>', '(I)V', ['size']),
+            ('run', None, ['task', 'delay']),
+            ('run', None, ['task', kotlin.CONTINUATION]),
+            ('jvmName', '(J)V', [kotlin.RECEIVER]),
+        ])
+        # a file facade keeps its functions in another field
+        facade = f(3, f(9, 6) + f(2, 3) + f(6, f(2, 4)))
+        self.assertEqual(kotlin.entries(2, self._d1(facade), strings), [('run', None, ['task'])])
+        # anything unreadable is no names, not an error
+        self.assertEqual(kotlin.entries(1, ['\x00\x05\x01'], strings), [])
+        self.assertEqual(kotlin.entries(1, [], strings), [])
+        self.assertEqual(kotlin.entries(1, self._d1(f(9, f(2, 99))), strings), [])
+
+    def test_the_string_table_edits_strings(self):
+        from dadguard.decompiler import kotlin
+
+        f = self._field
+        # record 0: the string of d2 as it is; record 1: its own string;
+        # record 2: characters 1..4 of d2[2]
+        table = f(1, b'') + f(1, f(6, b'given')) + f(1, f(4, self._varint(1) + self._varint(4)))
+        message = f(9, f(2, 0) + f(6, f(2, 1)) + f(6, f(2, 2)))
+        self.assertEqual(
+            kotlin.entries(1, self._d1(message, table), ['call', 'unused', 'xnamex']),
+            [('call', None, ['given', 'nam'])],
+        )
+
+    def test_names_go_to_the_method_they_can_only_belong_to(self):
+        from dadguard.decompiler import kotlin
+
+        methods = [('a', '(I)V'), ('a', '(ILjava/lang/String;)V'), ('b', '(I)V'), ('b', '(J)V'),
+                   ('<init>', '(I)V')]
+        found = [
+            ('a', None, ['one']), ('a', None, ['first', 'second']),
+            ('b', None, ['which']),                       # two b with one parameter: neither
+            ('<init>', '(I)V', ['size']),
+            ('gone', None, ['x']), ('a', '(Z)V', ['flag']),
+        ]
+        self.assertEqual(kotlin.assign(found, methods), {
+            ('a', '(I)V'): ['one'],
+            ('a', '(ILjava/lang/String;)V'): ['first', 'second'],
+            ('<init>', '(I)V'): ['size'],
+        })
+        self.assertEqual(kotlin._count('([[Ljava/lang/String;J[I)V'), 3)
+
+    def test_parameters_are_written_under_their_names(self):
+        source = decompile('corpus.dex', 'Named')
+        self.assertIn('public Named(String prefix)', source)
+        self.assertIn('this.prefix = prefix;', source)
+        self.assertIn('public String greet(String name, int times)', source)
+        self.assertIn('while (v1_2 < times) {', source)
+        self.assertIn('public String greet(String name)\n', source)
+        self.assertIn('return this.greet(name, 1);', source)
+        # a suspend function's continuation, an extension function's receiver
+        self.assertIn('public Object load(String key, Object continuation)', source)
+        self.assertIn('public String padded(String receiver, int width)', source)
+        # a name Java does not allow
+        self.assertIn('public int twice(int class_)', source)
+        self.assertNotRegex(source, r'\bp\d+\b')
+
+    def test_names_that_look_made_up_are_not_used(self):
+        from dadguard.decompiler.writer import Writer
+
+        class Method:
+            parameter_names = ['p0', 'value']
+
+        writer = Writer.__new__(Writer)
+        writer.method = Method()
+        self.assertEqual(writer._parameter_names([3, 4]), {})   # R8 leaves p0, p1, ...
+        Method.parameter_names = ['same', 'same']
+        self.assertEqual(writer._parameter_names([3, 4]), {})
+        Method.parameter_names = ['one']
+        self.assertEqual(writer._parameter_names([3, 4]), {})   # not as many as there are
+        Method.parameter_names = ['key', 'for']
+        self.assertEqual(writer._parameter_names([3, 4]), {3: 'key', 4: 'for_'})
+
+
 class StateMachineTests(unittest.TestCase):
     """structure.dispatch; test_roundtrip.py runs what it writes."""
 

@@ -133,6 +133,18 @@ def _element(annotation, name):
     return None
 
 
+def _kotlin_metadata(annotation):
+    """(kind, d1, d2) of a @kotlin.Metadata annotation."""
+    def strings(name):
+        value = _element(annotation, name)
+        if value is None:
+            return []
+        return [str(item.get_value()) for item in value.get_value().get_values()]
+
+    kind = _element(annotation, 'k')
+    return (int(kind.get_value()) if kind is not None else 1, strings('d1'), strings('d2'))
+
+
 class _MemberAnnotations:
     """One annotation set split into source annotations and compiler data."""
 
@@ -141,8 +153,14 @@ class _MemberAnnotations:
         self.signature = None  # raw generic signature
         self.throws = []  # thrown type descriptors
         self.defaults = {}  # annotation element name -> Java text
+        self.kotlin = None  # (kind, d1, d2) of @kotlin.Metadata
         for annotation in _annotation_items(cm, annotations_off):
             type_descriptor = cm.get_type(annotation.get_type_idx())
+            if type_descriptor == 'Lkotlin/Metadata;':
+                try:
+                    self.kotlin = _kotlin_metadata(annotation)
+                except Exception:
+                    self.kotlin = None
             if not _is_system_annotation(type_descriptor):
                 self.source.append(_format_encoded_annotation(annotation))
                 continue
@@ -223,6 +241,20 @@ def patched_dvclass_init(self, dvclass, vma):
         # annotations only refine the output; never lose the class over them
         of_class, of_fields, of_methods = _MemberAnnotations(dvclass.CM, 0), {}, {}
     self.class_signature = of_class.signature
+    # {(name, descriptor): [parameter names]} from @kotlin.Metadata
+    self.parameter_names = {}
+    if of_class.kotlin is not None:
+        try:
+            from dadguard.decompiler import kotlin
+
+            found = kotlin.entries(*of_class.kotlin)
+            if found:
+                self.parameter_names = kotlin.assign(
+                    found,
+                    [(method.get_name(), method.get_descriptor()) for method in self.methods],
+                )
+        except Exception:
+            self.parameter_names = {}
     self.class_annotations = of_class.source
     self.annotation_defaults = of_class.defaults
     self.field_signatures = {

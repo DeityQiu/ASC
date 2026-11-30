@@ -129,6 +129,12 @@ ProGuard/R8 mapping file are used, `rename --import-mapping` copies them into
 the project file; names given by hand win over the mapping. The DEX is not
 changed, and `listclass` and `findrefs` keep speaking in the names it has.
 
+Where a class still has its `@kotlin.Metadata`, the parameters of its methods
+are written under the names Kotlin recorded there instead of `p1`, `p2`: an
+extension function's receiver is `receiver`, a suspend function's last
+parameter `continuation`. R8 usually replaces those names with `p0`, `p1`;
+such names are not used.
+
 `listclass` prints Dalvik class descriptors in APK/DEX definition order, one per
 line. With `-o`, output is written to the selected file instead of stdout.
 `--prefix com.poc` filters by `Lcom/poc`; an already normalized prefix such as

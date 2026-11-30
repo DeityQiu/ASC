@@ -491,6 +491,21 @@ corpus.Flow$Res -> corpus.j$f:
 corpus.Flow$Wide -> corpus.j$g:
     0:3:void <init>(int,int,int,int,int,int):48:48 -> <init>
 corpus.Flow-IA -> corpus.m:
+corpus.Named -> corpus.n:
+    java.lang.String prefix -> a
+    0:5:void <init>(java.lang.String):22:22 -> <init>
+    1:5:java.lang.String greet(java.lang.String):28:28 -> a
+    0:9:java.lang.String greet(java.lang.String,int):24:24 -> b
+    10:15:java.lang.String greet(java.lang.String,int):25:25 -> b
+    16:20:java.lang.String greet(java.lang.String,int):26:26 -> b
+    2:24:java.lang.Object load(java.lang.String,java.lang.Object):29:29 -> c
+    0:26:java.lang.String padded(java.lang.String,int):32:32 -> d
+    0:2:int twice(int):0:0 -> e
 java.lang.Record -> com.android.tools.r8.RecordTag:
     0:3:void <init>():0:0 -> <init>
       # {"id":"com.android.tools.r8.synthesized"}
+kotlin.Metadata -> a.a:
+    java.lang.String[] d1() -> d1
+    java.lang.String[] d2() -> d2
+    int k() -> k
+    int[] mv() -> mv

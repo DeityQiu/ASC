@@ -561,6 +561,11 @@ class DvClass:
                 method.get_name()
             )
             dvmethod.declared_name = self._declared_names().get(method_idx)
+            # what the parameters are called, where something says so
+            # (Kotlin metadata)
+            dvmethod.parameter_names = getattr(self, 'parameter_names', {}).get(
+                (method.get_name(), method.get_descriptor().replace(' ', ''))
+            )
             # (names of the constants, {constructor: its extra parameters})
             dvmethod.enum_info = getattr(self, '_enum_info', None)
             dvmethod.enum_rebuilt = getattr(self, 'enum_values', None) is not None

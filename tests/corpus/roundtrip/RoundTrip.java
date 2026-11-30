@@ -57,6 +57,9 @@ public class RoundTrip {
             try { o.append(' ').append(c.sharedHandler(v, new int[]{6, 8, 9})); }
             catch (ArithmeticException e) { o.append(" div"); }
         }
+        corpus.Named named = new corpus.Named("<");
+        o.append(' ').append(named.greet("ab", 2)).append(named.greet("c")).append(named.load("k", null))
+            .append(named.load("k", o)).append(named.padded("x", 3)).append(named.twice(21));
         System.out.println(o);
         System.out.println(basics());
         System.out.println(flow());

@@ -106,8 +106,8 @@ class RoundTripTests(unittest.TestCase):
                 decompiled.append(path)
             original = [
                 CORPUS / 'src' / 'corpus' / (name + '.java')
-                for name in ('Control', 'Basics', 'Flow')
-            ]
+                for name in ('Control', 'Basics', 'Flow', 'Named')
+            ] + [CORPUS / 'src' / 'kotlin' / 'Metadata.java']
             expected = self._run(tmp, 'original', original)
             self.assertEqual(self._run(tmp, 'decompiled', decompiled), expected)
 
@@ -115,12 +115,16 @@ class RoundTripTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             # (member classes are written inside their outer class)
             decompiled, original = [], []
-            for name in ('Control', 'Basics', 'Flow'):
+            for name in ('Control', 'Basics', 'Flow', 'Named'):
                 path = Path(tmp) / 'src' / 'corpus' / (name + '.java')
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(decompile('corpus.dex', name), encoding='utf-8')
                 decompiled.append(path)
                 original.append(CORPUS / 'src' / 'corpus' / (name + '.java'))
+            # (the annotation Named carries: the same source for both)
+            metadata = CORPUS / 'src' / 'kotlin' / 'Metadata.java'
+            decompiled.append(metadata)
+            original.append(metadata)
             # a synthetic class javac makes for Flow's enum (Flow-IA in the
             # DEX): the decompiled Flow refers to it
             path = Path(tmp) / 'src' / 'corpus' / 'Flow_IA.java'

@@ -130,6 +130,10 @@ compile against the driver, which uses the original names, and print the same.
 input formats (the jar and aar tests need a d8: `R8_JAR`, `D8` or an SDK);
 `test_resources.py` the resource table, on tables built by hand.
 
+`corpus/Named.java` carries a `@kotlin.Metadata` annotation encoded by hand as
+kotlinc would (`KotlinTests` has the encoder): parameter names from Kotlin
+metadata are tested on it, and it is in all three round trips.
+
 What the statement tree cannot say is written as a state machine
 (`structure.dispatch`). The round-trip test runs a second time with
 `ASC_STRUCTURE=dispatch`, which writes every method of the three corpus

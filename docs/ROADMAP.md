@@ -259,7 +259,15 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      构造函数；字段、这个构造函数、编译器生成的 `equals` / `hashCode` / `toString` 和 D8 的辅助类
      不再输出。构造函数里还有别的逻辑的保持为普通类。
    - finally、try-with-resources、字符串 switch ✅（6B.4）；Kotlin 的 `use {}`、枚举 switch ✅（6B.6）。
-     Kotlin metadata：未开始。
+   - Kotlin metadata ✅（参数名，`dadguard/decompiler/kotlin.py`）。`@kotlin.Metadata` 的 `d1` 是打包进
+     字符串的 protobuf，`d2` 是它引用的字符串表。按字段号直接拆（不依赖 protobuf 库），取出构造函数
+     和函数的参数名：带 JVM 签名的按签名对上方法，不带的（多数）按"名字 + 参数个数唯一"对上；
+     扩展函数的接收者排第一个（`receiver`），suspend 函数的续体排最后（`continuation`）。
+     对上的方法在声明和方法体里都用这些名字代替 `p1`、`p2`；是 Java 关键字的加下划线。
+     实测：6 个样本里微信、币安、小红书保留了 metadata，但 R8 会把里面的参数名改写成 `p0`、`p1`
+     （币安抽样 872 个带参数的方法里只有 30 个留着真名），这种看起来像本工具自造名字的一律不用。
+     所以收益主要在没混淆或者加了 keep 规则的代码上。属性名、可空性、原始类名等其余信息没有用。
+     语料是纯 Java，`corpus/Named.java` 手工带了一份按 kotlinc 格式编码的注解来测。
 7. 代码全文搜索 ✅：`droidasc grep`。没有索引，每次把所有类并行反编译一遍边出边匹配
    （Clash 3.5 秒），所以不违反"零预处理"；要快速定位字符串/类型/方法/字段的引用仍然用 `findrefs`。
 
