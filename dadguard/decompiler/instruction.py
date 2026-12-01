@@ -1196,6 +1196,14 @@ class BinaryExpression(IRForm):
         if type(operand) is Constant:
             # 0 and 1 are also false and true
             return 'bit' if operand.cst2 in (0, 1) else operand.type
+        if type(operand) is Variable and (
+            operand.type is None or getattr(operand, 'bits', False)
+        ):
+            # A variable that only ever gets 0 or 1 is as much a boolean as
+            # the constants are; and one whose type is being worked out
+            # (dataflow.retype_variables) does not speak against it:
+            # `changed = changed | update()` is what types `changed`.
+            return 'bit'
         try:
             return operand.get_type()
         except Exception:

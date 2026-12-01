@@ -26,6 +26,7 @@ from dadguard.decompiler.instruction import (
     ArrayStoreInstruction,
     AssignExpression,
     BinaryExpression,
+    CastExpression,
     CheckCastExpression,
     ConditionalExpression,
     Constant,
@@ -49,6 +50,7 @@ from dadguard.decompiler.instruction import (
 
 _INTS = ('I', 'B', 'S', 'C', 'J')
 _OBJECT = 'Ljava/lang/Object;'
+_FROM_INT = ('(byte)', '(char)', '(short)')
 
 
 class Coerced(IRForm):
@@ -196,9 +198,27 @@ class _Typer:
         child = node.var_map.get(key)
         if child is None:
             return
+        if type(child) is Coerced and child.type in ('I', 'Z'):
+            # (of an earlier round: a variable may be another type by now)
+            child = node.var_map[key] = child.value
         replacement = typed_constant(child, expected)
         if replacement is not None:
             node.var_map[key] = replacement
+            return
+        if (
+            type(child) is Variable
+            and getattr(child, 'zero', False)
+            and expected
+            and expected[0] in 'L['
+            and child.type
+            and child.type[0] in 'L['
+            and _needs_cast(child.type, expected)
+        ):
+            # A variable that is null and nothing else, used as one class
+            # here and as another there (R8 keeps one null for all): it
+            # has the type of one of them, and is written as what it is
+            # where it is used as the other.
+            node.var_map[key] = RawConstant('null', expected)
             return
         self._adopt(child, expected)
         self.visit(child)
@@ -227,6 +247,7 @@ class _Typer:
         ):
             child.type = expected
             child.weak = False
+            child.adopted = True
             self.retyped_variable = True
 
     def _type_of(self, node, key):
@@ -242,11 +263,28 @@ class _Typer:
         if isinstance(node, AssignExpression):
             lhs = node.var_map.get(node.lhs) if node.lhs is not None else None
             expected = lhs.type if isinstance(lhs, Variable) else None
+            if type(node.rhs) is Coerced and node.rhs.type in ('I', 'Z'):
+                node.rhs = node.rhs.value
             replacement = typed_constant(node.rhs, expected)
             if replacement is not None:
                 node.rhs = replacement
             else:
                 self.visit(node.rhs)
+                # (what is assigned, as the variable has it)
+                try:
+                    actual = node.rhs.get_type()
+                except Exception:
+                    actual = None
+                if not expected or isinstance(node.rhs, (Constant, Coerced)):
+                    pass
+                elif expected in _INTS and actual == 'Z':
+                    node.rhs = Coerced(node.rhs, 'I')
+                elif expected == 'Z' and actual in ('I', 'B', 'S'):
+                    node.rhs = Coerced(node.rhs, 'Z')
+                elif not isinstance(node.rhs, CheckCastExpression) and _needs_cast(
+                    actual, expected
+                ):
+                    node.rhs = Coerced(node.rhs, expected)
         elif isinstance(node, MoveExpression):
             lhs = node.var_map.get(node.lhs)
             expected = lhs.type if isinstance(lhs, Variable) else None
@@ -279,8 +317,17 @@ class _Typer:
                 element = array_type[1:]
             elif node.type in ('Z', 'C'):
                 element = node.type
+            if node.index == node.rhs:
+                # (one register for both: an operand each, as for a call)
+                import copy
+
+                child = node.var_map[node.rhs]
+                node.index = ('index', node.rhs)
+                node.var_map[node.index] = (
+                    copy.copy(child) if isinstance(child, Constant) else child
+                )
             self._child(node, node.rhs, element)
-            self._child(node, node.index, None)
+            self._child(node, node.index, 'I')
             self._child(node, node.array, None)
             if array_type == _OBJECT:
                 # (an array held as an Object: Java indexes arrays only)
@@ -302,12 +349,12 @@ class _Typer:
             if node.op in _SHIFTS:
                 # the shift distance is always an int
                 operand2 = None
-            elif operand is None and node.op in ('&', '|', '^'):
+            elif operand is None and node.get_type() == 'Z':
                 # booleans are ints to Dalvik: `flag ^ 1` is `flag ^ true`
-                if self._type_of(node, node.arg2) == 'Z':
-                    operand1 = 'Z'
-                if self._type_of(node, node.arg1) == 'Z':
-                    operand2 = 'Z'
+                operand1 = operand2 = 'Z'
+            elif operand is None:
+                # (arithmetic: a boolean in it is the number it is to Dalvik)
+                operand1 = operand2 = 'I'
             self._child(node, node.arg1, operand1)
             self._child(node, node.arg2, operand2)
         elif isinstance(node, ConditionalExpression):
@@ -318,6 +365,15 @@ class _Typer:
             # (compared, not converted: any two references can be)
             self._child(node, node.arg1, self._comparable(type2), True)
             self._child(node, node.arg2, self._comparable(type1), True)
+            for mine, other in ((node.arg1, node.arg2), (node.arg2, node.arg1)):
+                # (a boolean against a number: the number it is to Dalvik)
+                child = node.var_map.get(mine)
+                if (
+                    self._type_of(node, mine) == 'Z'
+                    and self._type_of(node, other) in ('I', 'B', 'S', 'C')
+                    and not isinstance(child, (Constant, Coerced))
+                ):
+                    node.var_map[mine] = Coerced(child, 'I')
             if _apart(type1, type2, True) or _apart(type2, type1, True):
                 node.var_map[node.arg1] = Coerced(node.var_map[node.arg1], _OBJECT)
         elif isinstance(node, CheckCastExpression):
@@ -328,8 +384,14 @@ class _Typer:
             self._child(node, node.arg, node.clsdesc)
         elif isinstance(node, ThrowExpression):
             self._child(node, node.ref, 'Ljava/lang/Throwable;')
-        elif isinstance(node, (ArrayLoadExpression, NewArrayExpression)):
-            self._generic(node)
+        elif isinstance(node, ArrayLoadExpression):
+            self._child(node, node.array, None)
+            self._child(node, node.idx, 'I')
+        elif isinstance(node, NewArrayExpression):
+            self._child(node, node.size, 'I')
+        elif isinstance(node, CastExpression):
+            # (int-to-byte and the like: of a number)
+            self._child(node, node.arg, 'I' if node.op in _FROM_INT else None)
         else:
             self._generic(node)
 
@@ -401,7 +463,7 @@ class _Typer:
 
 def type_constants(graph, return_type):
     """Type the raw constants of every instruction in graph."""
-    for _ in range(3):
+    for _ in range(8):
         typer = _Typer(return_type)
         for node in graph.rpo:
             for ins in node.get_ins():

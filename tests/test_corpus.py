@@ -1366,6 +1366,102 @@ class UnimplementedTests(unittest.TestCase):
         )
 
 
+class BooleanOrNumberTests(unittest.TestCase):
+    """
+    One variable for a boolean and a number: R8 keeps both in a register
+    (dataflow.retype_variables says which the variable is, consttype writes
+    the other as it).
+    """
+
+    class _Graph:
+        def __init__(self, instructions):
+            self.instructions = instructions
+
+        def get_ins_from_loc(self, loc):
+            return self.instructions[loc]
+
+    def _typed(self, *values):
+        from dadguard.decompiler import dataflow
+        from dadguard.decompiler.instruction import AssignExpression, Variable
+
+        variable = Variable(0)
+        made = [value(variable) if callable(value) else value for value in values]
+        graph = self._Graph([AssignExpression(variable, value) for value in made])
+        dataflow.retype_variables(graph, [(variable, list(range(len(made))))])
+        return variable
+
+    @staticmethod
+    def _flag():
+        from dadguard.decompiler.instruction import Variable
+
+        flag = Variable(9)
+        flag.type = 'Z'
+        return flag
+
+    def test_or_of_itself_and_a_boolean_is_a_boolean(self):
+        from dadguard.decompiler.instruction import BinaryExpression, Constant
+
+        flag = self._flag()
+        variable = self._typed(
+            Constant(0, 'I'), lambda v: BinaryExpression('|', v, flag, 'I')
+        )
+        self.assertEqual(variable.type, 'Z')
+
+    def test_a_number_as_well_makes_it_the_number(self):
+        from dadguard.decompiler.instruction import BinaryExpression, Constant
+
+        flag = self._flag()
+        variable = self._typed(
+            Constant(2, 'I'), BinaryExpression('^', flag, Constant(1, 'I'), 'I')
+        )
+        self.assertEqual(variable.type, 'I')
+        self.assertFalse(variable.bits)
+
+    def test_zero_and_one_are_bits(self):
+        from dadguard.decompiler.instruction import Constant
+
+        variable = self._typed(Constant(0, 'I'), Constant(1, 'I'))
+        self.assertTrue(variable.weak and variable.bits)
+        variable = self._typed(Constant(0, 'I'), Constant(8, 'I'))
+        self.assertTrue(variable.weak)
+        self.assertFalse(variable.bits)
+
+    def test_conversions_are_written_where_the_types_differ(self):
+        from dadguard.decompiler import consttype
+        from dadguard.decompiler.instruction import (
+            AssignExpression, BinaryExpression, Constant, Variable,
+        )
+
+        flag, number = self._flag(), Variable(1)
+        number.type = 'I'
+        # number = flag;  ->  (flag) ? 1 : 0
+        assign = AssignExpression(number, BinaryExpression('^', flag, Constant(1, 'I'), 'I'))
+        number.type = 'I'  # (lifting gives it the type of the last write)
+        consttype._Typer('V').visit(assign)
+        self.assertIsInstance(assign.rhs, consttype.Coerced)
+        self.assertEqual(assign.rhs.type, 'I')
+        # number + flag  ->  number + ((flag) ? 1 : 0)
+        total = BinaryExpression('+', number, flag, 'I')
+        consttype._Typer('V').visit(total)
+        self.assertIsInstance(total.var_map[total.arg2], consttype.Coerced)
+        self.assertNotIsInstance(total.var_map[total.arg1], consttype.Coerced)
+        # and taken back when the variable turns out to be a boolean
+        number.type = 'Z'
+        consttype._Typer('V').visit(assign)
+        self.assertNotIsInstance(assign.rhs, consttype.Coerced)
+
+    def test_corpus(self):
+        source = AscHandler().getclass(
+            (CORPUS / 'corpus.dex').read_bytes(), 'Lcorpus/Flow;'
+        )
+        start = source.index('static boolean anyTrue(')
+        body = source[start : source.index('\n    }\n', start)]
+        # (the flag starts as a copy of the counter's 0, and is a number
+        # for it: what is put into it and taken out is converted)
+        self.assertIn('v2 |= ((p4[v1]) ? 1 : 0);', body)
+        self.assertIn('return (v2 != 0);', body)
+
+
 class ConstructionTests(unittest.TestCase):
     """
     `new-instance C; invoke-direct Above.<init>(...)`: R8 has the

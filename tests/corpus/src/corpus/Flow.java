@@ -88,6 +88,8 @@ public class Flow {
     interface Sided { String side(); }
     abstract static class Shape { abstract int area(); abstract int sides(); int both() { return area() + sides(); } }
     abstract static class Half extends Shape implements Sided { int area() { return 1; } }
+    static boolean anyTrue(boolean[] a) { boolean c = false; for (boolean b : a) c |= b; return c; }
+    static int counted(boolean a, boolean b, int[] at) { int n = 0; if (a) n++; at[n] = b ? 1 : 0; return n + at[n]; }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }

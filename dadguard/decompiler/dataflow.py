@@ -510,6 +510,8 @@ def _mark_weak_variables(graph, typed):
     gives them the type their use asks for.
     """
     sources = {}
+    wider = set()  # variables given a constant that is neither 0 nor 1
+    nonzero = set()  # ... a constant that is not 0
     for variable, defs in typed:
         feeders = []
         for loc in defs:
@@ -522,6 +524,10 @@ def _mark_weak_variables(graph, typed):
                 feeders = None
                 break
             if type(rhs) is Constant and rhs.type in ('I', 'J'):
+                if rhs.type == 'J' or rhs.cst2 not in (0, 1):
+                    wider.add(variable)
+                if rhs.type == 'J' or rhs.cst2 != 0:
+                    nonzero.add(variable)
                 continue
             if type(rhs) is Variable:
                 feeders.append(rhs)
@@ -538,8 +544,22 @@ def _mark_weak_variables(graph, typed):
             if any(feeder not in sources for feeder in feeders):
                 del sources[variable]
                 changed = True
+    changed = True
+    while changed:
+        changed = False
+        for variable, feeders in sources.items():
+            if variable not in wider and any(feeder in wider for feeder in feeders):
+                wider.add(variable)
+                changed = True
+            if variable not in nonzero and any(feeder in nonzero for feeder in feeders):
+                nonzero.add(variable)
+                changed = True
     for variable, _defs in typed:
         variable.weak = variable in sources
+        # (0 and 1 and nothing else: false and true as well)
+        variable.bits = variable.weak and variable not in wider
+        # (0 and nothing else: where it is a reference, null)
+        variable.zero = variable.weak and variable not in nonzero
 
 
 def retype_variables(graph, typed):
@@ -564,27 +584,40 @@ def retype_variables(graph, typed):
     for _ in range(max(6, min(len(typed) + 1, 200))):
         changed = False
         for variable, defs in typed:
-            computed, constants = [], []
+            computed, constants, numbers = [], [], False
+            # (its own type is what is asked: `v = v | call()` is a boolean
+            # if the call is, whatever v was taken for until now)
+            current, variable.type = variable.type, None
             for loc in defs:
                 if loc < 0:
-                    continue
-                found = _defined_type(graph, loc)
-                if not found:
                     continue
                 try:
                     rhs = graph.get_ins_from_loc(loc).get_rhs()
                 except Exception:
                     rhs = None
+                found = _defined_type(graph, loc)
+                if not found:
+                    continue
                 if type(rhs) is Constant and rhs.type in ('I', 'J'):
                     constants.append(found)
+                    numbers = numbers or rhs.cst2 not in (0, 1)
                 else:
                     computed.append(found)
+            variable.type = current
             # the int type of a null/0 constant gives way to anything else
             types = computed or constants
             if not types:
                 continue
             references = [t for t in types if t[0] in 'L[']
             new_type = (references or types)[0]
+            if not references and 'Z' in types and (
+                numbers or any(t in ('I', 'B', 'S', 'C') for t in types)
+            ):
+                # R8 keeps a boolean and a number in one register where the
+                # two are never alive together and the verifier sees ints
+                # in both. One variable in Java then has to be the number:
+                # the boolean is written into it as 1 or 0 (consttype).
+                new_type = next(t for t in types if t != 'Z') if not numbers else 'I'
             # Objects of different classes in one variable: without the
             # class hierarchy their common type is not known, so the
             # variable is an Object and each use says what it needs
