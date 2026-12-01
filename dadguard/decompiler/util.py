@@ -402,6 +402,17 @@ def resource_comment(value) -> str:
     return ' /* R.%s */' % name.replace('*/', '* /').replace('\n', ' ')
 
 
+# What is known about how the objects of each class are constructed
+# across the program (droidasc/asc_client/constructions.py), or None: its
+# `missing(descriptor)` and `has_constructor(descriptor, constructor)`.
+constructions = None
+
+
+def set_constructions(found) -> None:
+    global constructions
+    constructions = found
+
+
 def set_class_lookup(exists) -> None:
     """
     Tell type names which classes the program being decompiled defines.

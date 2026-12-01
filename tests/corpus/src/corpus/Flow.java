@@ -65,6 +65,11 @@ public class Flow {
         Wider(int a, int b, int c, int d, int e) { super(a, b, c, d, e); sum = a; }
         Wider(int a, int b, int c, int d, int e, int f) { super(e, d, c, b, a); sum = f; }
     }
+    // (test_corpus.ConstructionTests changes the bytes of these two so that
+    // the object is made by the constructor of Five, as R8 leaves it)
+    static class Plainer extends Five { Plainer(int a) { super(a, a, a, a, a); } }
+    static Five plainer(int n) { return new Five(n, 2, 3, 4, 5); }
+    static Five wider(int n) { return new Wider(n, 2, 3, 4, 5); }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }

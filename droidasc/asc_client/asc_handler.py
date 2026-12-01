@@ -160,6 +160,24 @@ class AscHandler:
         cache[descriptor] = found
         return found
 
+    def _constructions(self, dex_buf):
+        """Which constructors are run on the objects of each class of the
+        DEX (constructions.py), or None. Found once for a DEX."""
+        cache = self.__dict__.setdefault("_constructed", {})
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.clear()
+            try:
+                _lazy_import()
+                from droidasc.asc_client.constructions import Constructions
+
+                dex = _DEX.parse(memoryview(dex_buf), "dex")
+                cache[key] = Constructions(dex, _FindRefManager(dex))
+            except Exception:
+                cache[key] = None
+        return cache[key]
+
     def member_owner(self, dex_buf : bytes, dalvik_class : str):
         """The class this one is written inside of, or None."""
         from dadguard.decompiler import util
@@ -289,6 +307,7 @@ class AscHandler:
         names = getattr(self, "names", None)
         inline.named_in_signatures = named_in_signatures
         util.set_class_lookup(exists)
+        util.set_constructions(self._constructions(dex_buf))
         # (how resource ids are called, if whoever opened the APK said so)
         util.set_resource_names(getattr(self, "resource_names", None))
         # (what the enums of this DEX say is the same for every class of it)

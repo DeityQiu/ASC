@@ -864,22 +864,64 @@ class DvClass:
 
     def _missing_constructors(self, is_enum):
         """
-        A class the optimiser left without any constructor: R8 does that
-        where the constructor only called the superclass's, and has
-        objects of the class made by `new C; Super.<init>(...)`. Written
-        down, `new C(...)` needs a constructor C does not have (and a
-        subclass of C one to call). For each constructor of the nearest
-        superclass that has any, one that passes its arguments on: not in
-        the DEX, and said so. Only where that superclass is in the DEX
-        too; of a platform class nothing is known here.
+        Constructors the optimiser took away: R8 does that where one only
+        called the superclass's, and has objects of the class made by
+        `new C; Super.<init>(...)`. Written down, `new C(...)` needs a
+        constructor C does not have (and a subclass of C one to call).
+        Each is written as one that passes its arguments on: not in the
+        DEX, and said so. Which ones: for a class left without any, those
+        of the nearest superclass in the DEX that has some; and for every
+        class those the program is seen to run on its objects.
         """
         if is_enum or 'enum' in self.access or 'annotation' in self.access:
             return []
-        if any(
-            (m.method if isinstance(m, DvMethod) else m).get_name() == '<init>'
+        own = {
+            enums.key((m.method if isinstance(m, DvMethod) else m).get_descriptor())
             for m in self.methods
-        ):
-            return []
+            if (m.method if isinstance(m, DvMethod) else m).get_name() == '<init>'
+        }
+        name = util.member_name(self.thisclass)
+        sections, written = [], set()
+
+        def forward(descriptor, access, above):
+            types = util.get_params_type(descriptor)
+            parameters = ', '.join(
+                '%s p%d' % (util.get_type(_type), number)
+                for number, _type in enumerate(types, 1)
+            )
+            arguments = ', '.join('p%d' % number for number in range(1, len(types) + 1))
+            text = (
+                '\n    /* not in the DEX: the class has no such constructor, '
+                'objects of it are made by that of %s */\n'
+                '    %s%s(%s)\n    {\n        super(%s);\n    }\n'
+                % (util.get_type(above), access, name, parameters, arguments)
+            )
+            written.add(enums.key(descriptor))
+            sections.append(('METHOD', [('ASC_CONSTRUCTOR', text)]))
+
+        if not own:
+            for method, above in self._constructors_above():
+                flags = method.get_access_flags()
+                access = 'public ' if flags & 0x1 else 'protected ' if flags & 0x4 else ''
+                forward(method.get_descriptor(), access, above)
+        # Constructors of classes further up that are run on objects of
+        # this class somewhere in the program (constructions.py): of a
+        # platform class too, and where the class has kept others.
+        found = util.constructions
+        wanted = found.missing(self.thisclass) if found is not None else ()
+        wanted = [
+            (descriptor, above) for descriptor, above in wanted
+            if enums.key(descriptor) not in own | written
+        ]
+        if not own and not sections and [d for d, _ in wanted] == ['()V']:
+            return []  # what Java gives a class by itself
+        for descriptor, above in wanted:
+            forward(descriptor, 'public ', above)
+        return sections
+
+    def _constructors_above(self):
+        """[(constructor, its class)] of the nearest superclass in the DEX
+        that has constructors, for a class that has none."""
         if enums.load_class is None:
             return []
         found, above, seen = None, self.superclass, 0
@@ -900,29 +942,9 @@ class DvClass:
             above = loaded.get_superclassname()
         if not found:
             return []
-        name = util.member_name(self.thisclass)
-        sections = []
-        for method in found:
-            flags = method.get_access_flags()
-            if flags & 0x2:
-                continue  # private: not for a subclass
-            types = util.get_params_type(method.get_descriptor())
-            access = 'public ' if flags & 0x1 else 'protected ' if flags & 0x4 else ''
-            parameters = ', '.join(
-                '%s p%d' % (util.get_type(_type), number)
-                for number, _type in enumerate(types, 1)
-            )
-            arguments = ', '.join('p%d' % number for number in range(1, len(types) + 1))
-            if not types and len(found) == 1:
-                continue  # what Java gives a class by itself
-            text = (
-                '\n    /* not in the DEX: the class has no constructor of its own, '
-                'objects of it are made by that of %s */\n'
-                '    %s%s(%s)\n    {\n        super(%s);\n    }\n'
-                % (util.get_type(above), access, name, parameters, arguments)
-            )
-            sections.append(('METHOD', [('ASC_CONSTRUCTOR', text)]))
-        return sections
+        if len(found) == 1 and enums.key(found[0].get_descriptor()) == '()V':
+            return []  # what Java gives a class by itself
+        return [(method, above) for method in found if not method.get_access_flags() & 0x2]
 
     HOLDER = 'AscStatic'
 

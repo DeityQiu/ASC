@@ -1252,6 +1252,91 @@ class ConstructorThisTests(unittest.TestCase):
         self.assertNotIn('= this;', source)
 
 
+class ConstructionTests(unittest.TestCase):
+    """
+    `new-instance C; invoke-direct Above.<init>(...)`: R8 has the
+    constructor of a class further up run on an object (constructions.py).
+    D8 never does, so the bytes of two corpus methods are changed to it.
+    """
+
+    FIVE, WIDER, PLAINER = 'Lcorpus/Flow$Five;', 'Lcorpus/Flow$Wider;', 'Lcorpus/Flow$Plainer;'
+
+    @classmethod
+    def setUpClass(cls):
+        import struct
+        from droidasc.asc_client import asc_handler
+
+        asc_handler._lazy_import()
+        buf = bytearray((CORPUS / 'corpus.dex').read_bytes())
+        dex = asc_handler._DEX.parse(memoryview(bytes(buf)), 'dex')
+        types = {
+            dex.get_type(index).descriptor: index
+            for index in range(dex.header.types[1])
+        }
+        five = [
+            index for index in range(len(dex.methods))
+            if dex.methods[index].name == '<init>'
+            and dex.methods[index].cls.fullname == cls.FIVE
+        ]
+        wider = [
+            index for index in range(len(dex.methods))
+            if dex.methods[index].name == '<init>'
+            and dex.methods[index].cls.fullname == cls.WIDER
+            and len(dex.methods[index].prototype.parameters_type) == 5
+        ]
+        assert len(five) == 1 and len(wider) == 1
+
+        def change(method, old, new):
+            code = next(
+                found for found in dex.get_class('Lcorpus/Flow;').methods
+                if found.name == method
+            )
+            start = code.code_offset + 16
+            size = len(code.bytecode)
+            at = bytes(buf[start : start + size]).index(old)
+            buf[start + at : start + at + len(old)] = new
+
+        pack = struct.Struct('<H').pack
+        # plainer(): new Five(...) -> an object of Plainer, made by Five's
+        change('plainer', b'\x22\x06' + pack(types[cls.FIVE]), b'\x22\x06' + pack(types[cls.PLAINER]))
+        # wider(): new Wider(...) -> made by Five's, Wider has its own
+        change('wider', b'\x76\x06' + pack(wider[0]), b'\x76\x06' + pack(five[0]))
+        cls.buf = bytes(buf)
+        cls.handler = AscHandler()
+
+    def source(self, name):
+        return self.handler.getclass(self.buf, 'Lcorpus/%s;' % name)
+
+    def test_a_constructor_the_class_does_not_have_is_written(self):
+        source = self.source('Flow$Plainer')
+        self.assertIn(
+            '    /* not in the DEX: the class has no such constructor, objects of '
+            'it are made by that of corpus.Flow.Five */\n'
+            '    public Plainer(int p1, int p2, int p3, int p4, int p5)\n'
+            '    {\n        super(p1, p2, p3, p4, p5);\n    }\n',
+            source,
+        )
+        self.assertIn('    Plainer(int p7)\n', source)  # (its own stays)
+        self.assertIn(
+            'return new corpus.Flow.Plainer(p7, 2, 3, 4, 5);',
+            method(self.source('Flow'), 'plainer'),
+        )
+
+    def test_a_constructor_passed_over_is_said(self):
+        self.assertIn(
+            'return new corpus.Flow.Wider(p7, 2, 3, 4, 5) /* by the constructor of '
+            'corpus.Flow.Five: that of corpus.Flow.Wider is not run */;',
+            method(self.source('Flow'), 'wider'),
+        )
+        self.assertNotIn('not in the DEX', self.source('Flow$Wider'))
+
+    def test_nothing_is_added_to_the_corpus_as_it_is(self):
+        for name in ('Flow', 'Basics', 'Control'):
+            source = decompile('corpus.dex', name)
+            self.assertNotIn('is not run', source)
+            self.assertNotIn('has no such constructor', source)
+
+
 class RecordTests(unittest.TestCase):
     """P5: records, desugared by D8 or not."""
 

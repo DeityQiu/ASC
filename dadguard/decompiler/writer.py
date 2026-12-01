@@ -30,7 +30,7 @@ from dadguard.decompiler.instruction import (
     ThisParam,
     Variable,
 )
-from dadguard.decompiler import enums, inline
+from dadguard.decompiler import enums, inline, util
 from dadguard.decompiler.opcode_ins import Op
 from dadguard.decompiler.util import (
     get_type,
@@ -761,6 +761,28 @@ class Writer:
             comma = True
             arg.visit(self)
         self.write(')', data="PARAM_END")
+        if name == '<init>' and invokeInstr is not None:
+            created = base if isinstance(base, NewInstance) else late_new
+            self._passed_over(getattr(created, 'type', None), invokeInstr)
+
+    def _passed_over(self, made, call):
+        """
+        `new-instance C; invoke-direct Above.<init>(...)` where C has a
+        constructor for the same arguments: R8 found that all of it that
+        matters is what the superclass's does. `new C(...)` is the only
+        way to write it and says the constructor of C is run; a comment
+        says it is not.
+        """
+        found = util.constructions
+        owner = 'L%s;' % call.triple[0]
+        if found is None or made is None or made == owner:
+            return
+        if found.has_constructor(made, enums.key(call.triple[2])):
+            self.write(
+                ' /* by the constructor of %s: that of %s is not run */'
+                % (util.get_type(owner), util.get_type(made)),
+                data="COMMENT_CONSTRUCTOR",
+            )
 
     def visit_class_literal_suffix(self):
         self.write('.class', data="CLASS_LITERAL")
