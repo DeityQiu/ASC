@@ -531,6 +531,39 @@ def set_class_loader(loader, tables=None):
     _tables = {} if tables is None else tables
 
 
+def outline(descriptor):
+    """
+    (superclass, interfaces, [(method name, descriptor, access flags)]) of
+    another class of the DEX, or None. Kept for the DEX: the classes
+    above a class are those above many others.
+    """
+    key_ = ('outline', descriptor)
+    if key_ not in _tables:
+        found = None
+        if util.constructions is not None:
+            # (from the tables of the DEX: nothing is rebuilt for it)
+            try:
+                found = util.constructions.outline(descriptor)
+            except Exception:
+                found = None
+        elif load_class is not None:
+            try:
+                loaded = load_class(descriptor)
+            except Exception:
+                loaded = None
+            if loaded is not None:
+                found = (
+                    loaded.get_superclassname(),
+                    tuple(loaded.get_interfaces() or ()),
+                    tuple(
+                        (m.get_name(), m.get_descriptor(), m.get_access_flags())
+                        for m in loaded.get_methods()
+                    ),
+                )
+        _tables[key_] = found
+    return _tables[key_]
+
+
 def twin_names(methods):
     """
     [(method, name)] for the methods of a class that cannot be declared

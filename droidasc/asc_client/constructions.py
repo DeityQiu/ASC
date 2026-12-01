@@ -303,6 +303,53 @@ class Constructions:
                 table.setdefault(class_idx, []).append((name_idx, proto_idx))
         return table.get(index, ())
 
+    def outline(self, descriptor):
+        """
+        (superclass, interfaces, [(method name, descriptor, access flags)])
+        of a class of the DEX as its tables have it, None for any other.
+        (The descriptor with a space between the parameters, as the
+        decompiler has them.)
+        """
+        index = self._type_index(descriptor)
+        if index is None:
+            return None
+        name = lambda one: (
+            None if one == 0xFFFFFFFF else self.dex.get_type(one).descriptor
+        )
+        methods = []
+        for method in self.dex.get_class(descriptor).methods:
+            prototype = self.dex.get_prototype(method.proto_idx)
+            methods.append((
+                method.name,
+                '(%s)%s' % (
+                    ' '.join(one.descriptor for one in prototype.parameters_type),
+                    self.dex.get_type(prototype.return_type_idx).descriptor,
+                ),
+                method.access_flags,
+            ))
+        return (
+            name(self.superclass[index]),
+            tuple(name(one) for one in self.interfaces.get(index, ())),
+            tuple(methods),
+        )
+
+    def _signatures(self, index):
+        """[(name, parameter descriptors, return descriptor)] of the
+        methods of a class; read once (a class of static helpers has
+        thousands, and is asked about at every call of one)."""
+        cache = self.__dict__.setdefault('_signed', {})
+        found = cache.get(index)
+        if found is None:
+            found = cache[index] = []
+            for name_idx, proto_idx in self._methods_of(index):
+                prototype = self.dex.get_prototype(proto_idx)
+                found.append((
+                    self.dex.get_string(name_idx),
+                    tuple(one.descriptor for one in prototype.parameters_type),
+                    self.dex.get_type(prototype.return_type_idx).descriptor,
+                ))
+        return found
+
     def twins(self, owner, name, parameters):
         """Whether the class has two methods of the name with these
         parameters, which then differ in what they return."""
@@ -341,18 +388,12 @@ class Constructions:
             return not sure and parameters[position] != OBJECT
         seen = 0
         while index in self.superclass and seen < 64:
-            for name_idx, proto_idx in self._methods_of(index):
-                called = self.dex.get_string(name_idx)
-                prototype = self.dex.get_prototype(proto_idx)
-                other = [one.descriptor for one in prototype.parameters_type]
+            for called, other, returned in self._signatures(index):
                 if shown is not None and name != '<init>':
                     called = shown(
                         self.dex.get_type(index).descriptor,
                         called,
-                        '(%s)%s' % (
-                            ''.join(other),
-                            self.dex.get_type(prototype.return_type_idx).descriptor,
-                        ),
+                        '(%s)%s' % (''.join(other), returned),
                     )
                 if called != name:
                     continue
