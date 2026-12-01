@@ -859,6 +859,7 @@ class DvClass:
             source = self._interface_initialiser(source)
         else:
             source.extend(self._missing_constructors(is_rebuilt))
+            source.extend(self._unimplemented())
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source
 
@@ -917,6 +918,111 @@ class DvClass:
             return []  # what Java gives a class by itself
         for descriptor, above in wanted:
             forward(descriptor, 'public ', above)
+        return sections
+
+    def _unimplemented(self):
+        """
+        Abstract methods the class inherits and has no code for. Java does
+        not take a class like that; Dalvik does, and R8 makes them: it puts
+        abstract classes together that had nothing in common (each subclass
+        then has the methods of its own and none of the others'), and takes
+        away a method nothing calls while the declaration stays. Each is
+        written as a method that throws what calling it throws on Android:
+        not in the DEX, and said so.
+
+        Only what the DEX says: a method declared by a class of the DEX
+        above this one, or by an interface of the DEX where no class of the
+        platform is above this one (which could be what implements it).
+        """
+        if (
+            enums.load_class is None
+            or 'abstract' in self.access
+            or 'interface' in self.access
+            or 'annotation' in self.access
+        ):
+            return []
+
+        def signature(method):
+            descriptor = enums.key(method.get_descriptor())
+            return method.get_name(), descriptor[: descriptor.index(')') + 1]
+
+        has = set()
+        for method in self.methods:
+            method = method.method if isinstance(method, DvMethod) else method
+            if not method.get_access_flags() & 0x400:
+                has.add(signature(method))
+        wanted, interfaces, whole = [], list(self.interfaces or ()), True
+        above, seen = self.superclass, {self.thisclass}
+        while above and above != 'Ljava/lang/Object;':
+            if above in seen or len(seen) > 64:
+                break
+            seen.add(above)
+            try:
+                loaded = enums.load_class(above)
+            except Exception:
+                loaded = None
+            if loaded is None:
+                whole = False  # (a class of the platform, or of another DEX)
+                break
+            for method in loaded.get_methods():
+                flags = method.get_access_flags()
+                if flags & 0x8 or method.get_name().startswith('<'):
+                    continue
+                if flags & 0x400:
+                    wanted.append((method, above))
+                else:
+                    has.add(signature(method))
+            interfaces.extend(loaded.get_interfaces() or ())
+            above = loaded.get_superclassname()
+        while whole and interfaces and len(seen) <= 256:
+            name = interfaces.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            try:
+                loaded = enums.load_class(name)
+            except Exception:
+                loaded = None
+            if loaded is None:
+                continue
+            for method in loaded.get_methods():
+                flags = method.get_access_flags()
+                if flags & 0x8 or method.get_name().startswith('<'):
+                    continue
+                if flags & 0x400:
+                    wanted.append((method, name))
+                else:
+                    has.add(signature(method))  # (a default method)
+            interfaces.extend(loaded.get_interfaces() or ())
+        sections = []
+        for method, owner in wanted:
+            if signature(method) in has:
+                continue
+            has.add(signature(method))
+            descriptor = method.get_descriptor()
+            flags = method.get_access_flags()
+            access = 'public ' if flags & 0x1 else 'protected ' if flags & 0x4 else ''
+            types = util.get_params_type(descriptor)
+            parameters = ', '.join(
+                '%s p%d' % (util.get_type(_type), number)
+                for number, _type in enumerate(types, 1)
+            )
+            shown = util.java_name(
+                util.method_alias(owner, method.get_name(), descriptor)
+            )
+            text = (
+                '\n    /* not in the DEX: the class has no code for this method '
+                'of %s, which it would have to */\n'
+                '    %s%s %s(%s)\n    {\n        throw new AbstractMethodError();\n    }\n'
+                % (
+                    util.get_type(owner),
+                    access,
+                    util.get_type(enums.key(descriptor).rsplit(')', 1)[1]),
+                    shown,
+                    parameters,
+                )
+            )
+            sections.append(('METHOD', [('ASC_CONSTRUCTOR', text)]))
         return sections
 
     def _constructors_above(self):

@@ -1320,6 +1320,52 @@ class LooseTypeTests(unittest.TestCase):
         )
 
 
+class UnimplementedTests(unittest.TestCase):
+    """
+    A class that is not abstract and has no code for a method it inherits
+    as abstract (decompile.py, _unimplemented). javac makes none, so the
+    flag is taken off a corpus class that is abstract.
+    """
+
+    def test_methods_without_code_are_written_as_throwing(self):
+        import struct
+        from droidasc.asc_client import asc_handler
+
+        asc_handler._lazy_import()
+        data = (CORPUS / 'corpus.dex').read_bytes()
+        dex = asc_handler._DEX.parse(memoryview(data), 'dex')
+        buf = bytearray(data)
+        offset, size = dex.header.classes
+        changed = 0
+        for index in range(size):
+            at = offset + index * 32
+            name = dex.get_type(struct.unpack_from('<I', buf, at)[0]).descriptor
+            if name == 'Lcorpus/Flow$Half;':
+                flags = struct.unpack_from('<I', buf, at + 4)[0]
+                self.assertTrue(flags & 0x400)
+                struct.pack_into('<I', buf, at + 4, flags & ~0x400)
+                changed += 1
+        self.assertEqual(changed, 1)
+        source = AscHandler().getclass(bytes(buf), 'Lcorpus/Flow$Half;')
+        self.assertIn(
+            '    /* not in the DEX: the class has no code for this method of '
+            'corpus.Flow.Shape, which it would have to */\n'
+            '    int sides()\n    {\n        throw new AbstractMethodError();\n    }\n',
+            source,
+        )
+        self.assertIn(
+            'of corpus.Flow.Sided, which it would have to */\n'
+            '    public String side()\n',
+            source,
+        )
+        # (the one it has is not written again)
+        self.assertEqual(source.count(' area()'), 1)
+        # and nothing for a class that is abstract
+        self.assertNotIn(
+            'not in the DEX', AscHandler().getclass(data, 'Lcorpus/Flow$Half;')
+        )
+
+
 class ConstructionTests(unittest.TestCase):
     """
     `new-instance C; invoke-direct Above.<init>(...)`: R8 has the

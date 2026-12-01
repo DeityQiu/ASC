@@ -83,6 +83,11 @@ public class Flow {
     static String nulls() { return pick((String) null) + only(null) + narrow((byte) 6, (short) 7); }
     static int held(Object o) { return ((List<?>) o).size(); }
     static boolean marked(Lone l) { return (Object) l instanceof Mark; }
+    // a class with no code for a method it inherits as abstract: R8 leaves
+    // those (test_corpus.UnimplementedTests takes `abstract` off Half)
+    interface Sided { String side(); }
+    abstract static class Shape { abstract int area(); abstract int sides(); int both() { return area() + sides(); } }
+    abstract static class Half extends Shape implements Sided { int area() { return 1; } }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }
