@@ -4,7 +4,7 @@
     python tests/java_semantic_stats.py app.apk --classpath android.jar
 
 java_syntax_stats.py stops after the parser. This goes one phase further:
-every class of the first DEX is decompiled into a source tree, the files
+every class of a DEX (`--dex all`: of all of them) is decompiled into a source tree, the files
 that parse are compiled together with the framework on the class path, and
 the errors are grouped. It is the only measure of type errors on real code
 (a boolean passed as an int, `throw 0`, an int assigned to an object).
@@ -21,6 +21,7 @@ since ASC still prints the binary name (docs/ROADMAP.md, P4).
 """
 import argparse
 import collections
+from concurrent.futures import ProcessPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -64,37 +65,70 @@ def kind(message):
     return text[:70]
 
 
+DECLARED = re.compile(
+    r'^(?:(?:public|protected|private|abstract|final|static|strictfp)\s+|/\*.*?\*/\s*)*'
+    r'(?:class|interface|enum|@interface|record)\s+([^\s<{(]+)', re.M)
+
+
+def _decompile(job):
+    """The classes of one DEX as source files; the paths written."""
+    apk, entry, work = job
+    from droidasc.asc_client.apk.dex_reader import list_dex_classes
+    from droidasc.asc_client.asc_handler import AscHandler
+
+    buf = zipfile.ZipFile(apk).read(entry)
+    handler = AscHandler()
+    files = []
+    for name in list_dex_classes(buf):
+        if handler.member_owner(buf, name) is not None:
+            continue  # written inside its outer class
+        try:
+            source = handler.getclass(buf, name)
+        except Exception:
+            continue
+        source = NESTED.sub(lambda match: match.group(1).replace('$', '.'), source)
+        # (the file is called what the class is in the source: a name
+        # Java does not take is written as another, util.java_name)
+        declared = DECLARED.search(source)
+        package = name[1:-1].rsplit('/', 1)[0] if '/' in name else ''
+        short = declared.group(1) if declared else name[1:-1].rsplit('/', 1)[-1]
+        path = Path(work) / 'src' / package / (short + '.java')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            continue  # (the same class in a second DEX)
+        path.write_text(source, encoding='utf-8')
+        files.append(str(path))
+    return files
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('apk')
     parser.add_argument('--classpath', help='jar with the Android framework classes')
-    parser.add_argument('--dex', default='classes.dex')
+    parser.add_argument('--dex', default='classes.dex',
+                        help="the DEX to take, or 'all': an application in several "
+                             'has classes of one that use those of another')
     parser.add_argument('--top', type=int, default=25)
     parser.add_argument('--keep', help='directory to leave the sources and javac output in')
     args = parser.parse_args()
-
-    from droidasc.asc_client.apk.dex_reader import list_dex_classes
-    from droidasc.asc_client.asc_handler import AscHandler
 
     compiler = javac()
     work = Path(args.keep or tempfile.mkdtemp(prefix='asc-semantic-'))
     shutil.rmtree(work / 'src', ignore_errors=True)
     try:
-        buf = zipfile.ZipFile(args.apk).read(args.dex)
-        handler = AscHandler()
+        with zipfile.ZipFile(args.apk) as package:
+            entries = [args.dex]
+            if args.dex == 'all':
+                entries = sorted(
+                    name for name in package.namelist()
+                    if re.fullmatch(r'classes\d*\.dex', name)
+                )
         files = []
-        for name in list_dex_classes(buf):
-            if handler.member_owner(buf, name) is not None:
-                continue  # written inside its outer class
-            path = work / 'src' / (name[1:-1] + '.java')
-            path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                source = handler.getclass(buf, name)
-            except Exception:
-                continue
-            source = NESTED.sub(lambda match: match.group(1).replace('$', '.'), source)
-            path.write_text(source, encoding='utf-8')
-            files.append(str(path))
+        with ProcessPoolExecutor(min(len(entries), os.cpu_count() or 1)) as pool:
+            for written in pool.map(
+                _decompile, [(args.apk, entry, str(work)) for entry in entries]
+            ):
+                files.extend(written)
         base = [compiler, '-J-Duser.language=en', '-proc:none', '-nowarn', '-encoding', 'UTF-8',
                 '-Xmaxerrs', '1000000', '-d', str(work / 'out')]
         unparsed = set()

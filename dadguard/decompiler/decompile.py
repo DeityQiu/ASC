@@ -162,7 +162,10 @@ class DvMethod:
         _join_late_constructors(graph, def_uses)
         enum = getattr(self, 'enum_info', None)
         if enum and self.name == '<clinit>':
-            self.enum_plan = enums.plan(graph, self.cls_name, *enum)
+            self.enum_plan = enums.plan(
+                graph, self.cls_name, *enum,
+                values_field=getattr(self, 'enum_values_field', None),
+            )
             if self.enum_plan is not None and enums.uses_locals(self.enum_plan):
                 # (an argument that is a variable of the initialiser, an
                 # `Integer.valueOf(0)` kept for several constants: there
@@ -573,6 +576,7 @@ class DvClass:
             )
             # (names of the constants, {constructor: its extra parameters})
             dvmethod.enum_info = getattr(self, '_enum_info', None)
+            dvmethod.enum_values_field = self._enum_values_field()
             dvmethod.enum_rebuilt = getattr(self, 'enum_values', None) is not None
             dvmethod.process()
         else:
@@ -682,6 +686,27 @@ class DvClass:
             superclass = None
         modifiers = [name for name in access if name not in drop]
         return notes, modifiers, keyword, superclass, interfaces, relation
+
+    def _enum_values_field(self) -> str:
+        """
+        The name of the field with the array of all constants: `$VALUES`,
+        or whatever an obfuscator made of it, which is then the one static
+        synthetic field that is an array of the enum itself.
+        """
+        found = getattr(self, '_values_field', None)
+        if found is None:
+            wanted = '[' + self.thisclass
+            names = [
+                field.get_name()
+                for field in self.fields
+                if field.get_descriptor() == wanted
+                and field.get_access_flags() & 0x1008 == 0x1008
+            ]
+            found = enums.VALUES_FIELD
+            if enums.VALUES_FIELD not in names and len(names) == 1:
+                found = names[0]
+            self._values_field = found
+        return found
 
     def _enum_constants(self) -> list[str]:
         """
@@ -868,7 +893,7 @@ class DvClass:
                 field.get_access_flags() & 0x4000
             ):
                 continue
-            if is_rebuilt and field.get_name() == enums.VALUES_FIELD:
+            if is_rebuilt and field.get_name() == self._enum_values_field():
                 continue
             if record is not None and not field.get_access_flags() & 0x8:
                 continue  # a component
@@ -1614,11 +1639,24 @@ class DvClass:
             parts = []
             _flatten_tokens(method.get_source_ext(), parts)
             return ''.join(''.join(parts).split()) == 'static{}'
-        if name not in enums.GENERATED_METHODS:
-            return False
         if not encoded.get_access_flags() & 0x8:  # static
             return False
         descriptor = encoded.get_descriptor()
+        if name not in enums.GENERATED_METHODS:
+            # values() under another name (an obfuscator's): the method
+            # that hands out a copy of the array, and nothing else
+            if descriptor.replace(' ', '') != '()[%s' % self.thisclass:
+                return False
+            try:
+                code = [ins.get_name() for ins in encoded.get_instructions()]
+            except Exception:
+                return False
+            return (
+                self._enum_values_field() != enums.VALUES_FIELD
+                and len(code) <= 5
+                and code[:1] == ['sget-object']
+                and code[-1:] == ['return-object']
+            )
         expected = {
             'values': '()[%s' % self.thisclass,
             '$values': '()[%s' % self.thisclass,

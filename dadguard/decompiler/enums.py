@@ -310,8 +310,11 @@ class Plan:
         self.order = []
 
 
-def plan(graph, class_descriptor, names, constructors, methods):
-    """A Plan, or None if the initialiser does not have the shape."""
+def plan(graph, class_descriptor, names, constructors, methods, values_field=None):
+    """A Plan, or None if the initialiser does not have the shape.
+    values_field: what the field with the array of all constants is
+    called where that is not `$VALUES` (an obfuscator renames it)."""
+    values_field = values_field or VALUES_FIELD
     instructions = [ins for node in graph.rpo for ins in node.get_ins() or ()]
     wanted = set(names)
     result = Plan()
@@ -360,7 +363,7 @@ def plan(graph, class_descriptor, names, constructors, methods):
         if ins.clsdesc != class_descriptor:
             continue
         value = ins.var_map.get(ins.rhs)
-        if ins.name == VALUES_FIELD:
+        if ins.name == values_field:
             result.skip.add(ins)
             if type(value) is Variable:
                 arrays.add(ins.rhs)
