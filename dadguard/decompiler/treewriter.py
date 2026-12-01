@@ -151,10 +151,14 @@ class TreeWriter(Writer):
                     routes(inner)
 
         routes(self.tree)
-        self.escaping = {
+        # (and the parameter of every catch clause that is written as
+        # one: declared up here like the rest, it cannot be declared by
+        # the clause again)
+        self.escaping = dict(self._escaping_catch_variables(every=True))
+        self.escaping.update({
             key: types.pop() if len(types) == 1 else THROWABLE
             for key, types in bound.items()
-        }
+        })
         for key, descriptor in self.escaping.items():
             if key in found:
                 found[key].set_type(descriptor)
@@ -345,6 +349,30 @@ class TreeWriter(Writer):
                 and isinstance(last.instructions[-1], ReturnInstruction)
             ):
                 last.instructions = last.instructions[:-1]
+            # ... and none anywhere else in it: the block is given a name
+            # and is left by a `break`
+            inside = []
+
+            def look(inner):
+                inside.extend(
+                    1
+                    for statement in inner
+                    if isinstance(statement, structure.Basic)
+                    and any(
+                        isinstance(ins, ReturnInstruction)
+                        for ins in statement.instructions
+                    )
+                )
+
+            structure._walk(tree, look)
+            if inside and self.leave is None:
+                self.leave = 'asc_end'
+                self.line('asc_end: {', "LABEL")
+                self.inc_ind()
+                self.body(tree)
+                self.dec_ind()
+                self.line('}', "BLOCK_END")
+                return
         self.body(tree)
 
     # -- helpers -----------------------------------------------------------

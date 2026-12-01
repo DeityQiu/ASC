@@ -1226,6 +1226,45 @@ class DefaultValueTests(unittest.TestCase):
         self.assertTrue(enums.uses_locals(plan))
 
 
+class LoopExitTests(unittest.TestCase):
+    """structure._hoist_loop_exits: what follows a block in a loop is taken
+    out of the loop only if nothing in it means that loop."""
+
+    def _loop(self, rest):
+        from dadguard.decompiler import structure as st
+
+        outer, inner = st.Label(), st.Label()
+        body = [st.Block(inner, [st.Break(inner)])] + rest(st, outer)
+        return st, st.Loop(outer, body)
+
+    def test_code_that_leaves_by_a_jump_elsewhere_is_taken_out(self):
+        other = []
+
+        def rest(st, label):
+            other.append(st.Label())
+            return [st.Break(other[0])]
+
+        st, loop = self._loop(rest)
+        tree = [st.Block(other[0], [loop])]
+        st._hoist_loop_exits(tree)
+        self.assertIsInstance(tree[0].body[0], st.Block)  # F: { while ... }
+        self.assertIsInstance(tree[0].body[1], st.Break)
+
+    def test_a_break_without_a_label_stays_in_its_loop(self):
+        st, loop = self._loop(lambda st, label: [st.Break(None)])
+        tree = [loop]
+        st._hoist_loop_exits(tree)
+        self.assertEqual(tree, [loop])
+        self.assertEqual(len(loop.body), 2)
+        # (one of a loop inside it is that loop's own)
+        self.assertFalse(
+            st._plain_jump_of_the_loop([st.Loop(st.Label(), [st.Break(None)])])
+        )
+        self.assertTrue(
+            st._plain_jump_of_the_loop([st.If(None, [st.Continue(None)], [])])
+        )
+
+
 class LateConstructorTests(unittest.TestCase):
     """
     `new T` and the call of its constructor apart (decompile.

@@ -1562,6 +1562,37 @@ def _strip_all(body):
     _strip(body, set(), set(), set())
 
 
+def _plain_jump_of_the_loop(body):
+    """Whether body has a `break` or `continue` without a label that means
+    the loop around it (not one of a loop or switch inside it)."""
+    for statement in body:
+        if isinstance(statement, (Break, Continue)):
+            if statement.label is None:
+                return True
+        elif isinstance(statement, Loop):
+            continue
+        elif isinstance(statement, Switch):
+            # (a plain break there is the switch's; a continue is not)
+            for group in statement.groups:
+                if _plain_continue(group[2]):
+                    return True
+        elif any(_plain_jump_of_the_loop(inner) for inner in _bodies(statement)):
+            return True
+    return False
+
+
+def _plain_continue(body):
+    for statement in body:
+        if isinstance(statement, Continue):
+            if statement.label is None:
+                return True
+        elif isinstance(statement, Loop):
+            continue
+        elif any(_plain_continue(inner) for inner in _bodies(statement)):
+            return True
+    return False
+
+
 def _hoist_loop_exits(body):
     """
     while (true) { F: { body } rest }  ->  F: { while (true) { body } } rest
@@ -1581,7 +1612,13 @@ def _hoist_loop_exits(body):
                 and isinstance(statement.body[0], Block)
             ):
                 first, rest = statement.body[0], statement.body[1:]
-                if not _uses(rest, statement.label) and not _completes(rest):
+                if (
+                    not _uses(rest, statement.label)
+                    and not _completes(rest)
+                    # (a `break` with no label is this loop's as well:
+                    # _plain_jumps of an earlier round took its label off)
+                    and not _plain_jump_of_the_loop(rest)
+                ):
                     statement.body = first.body
                     first.body = [statement]
                     inner[position : position + 1] = [first] + rest
