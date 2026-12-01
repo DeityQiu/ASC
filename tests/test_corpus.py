@@ -1145,6 +1145,113 @@ class EnumTests(unittest.TestCase):
         self.assertIn('Op(String p3, corpus.Flow_IA p4)\n    {\n        this(p3);\n', source)
 
 
+class _Instructions:
+    """A graph of one block, for enums.plan."""
+
+    def __init__(self, instructions):
+        self.rpo = [self]
+        self.instructions = instructions
+
+    def get_ins(self):
+        return self.instructions
+
+
+class EnumPlanTests(unittest.TestCase):
+    """What R8 leaves of an enum's initialiser, built by hand: Java source
+    compiled with D8 never has these shapes."""
+
+    ENUM = 'Lx/E;'
+
+    def make(self, name, ordinal):
+        from dadguard.decompiler import instruction as ir
+
+        base = ir.Variable(100 + ordinal)
+        call = ir.InvokeInstruction(
+            'x.E', '<init>', base, 'V', ['Ljava/lang/String;', 'I'],
+            [ir.Constant(name, 'Ljava/lang/String;'), ir.Constant(ordinal, 'I')],
+            ('java/lang/Enum', '<init>', '(Ljava/lang/String; I)V'),
+        )
+        call.var_map[call.base] = ir.NewInstance(self.ENUM)
+        return call
+
+    def store(self, array, index, value):
+        from dadguard.decompiler import instruction as ir
+
+        inline = not isinstance(value, ir.Variable)
+        stored = ir.ArrayStoreInstruction(
+            ir.Variable(200 + index) if inline else value,
+            array, ir.Constant(index, 'I'), self.ENUM,
+        )
+        if inline:
+            stored.var_map[stored.rhs] = value
+        return stored
+
+    def plan(self, build):
+        from dadguard.decompiler import enums, instruction as ir
+
+        variables = [ir.Variable(number) for number in range(6)]
+        instructions = build(ir, *variables)
+        return instructions, enums.plan(
+            _Instructions(instructions), self.ENUM, ['A'], {}, {}
+        )
+
+    def test_constants_without_a_field_and_a_copied_one(self):
+        # A = v0 = new E("A", 0), kept in v4 until the array is filled;
+        # C is made in a variable, B where it is stored; none of them in
+        # the order of the enum
+        def build(ir, v0, v1, v2, v3, v4, v5):
+            return [
+                ir.AssignExpression(v2, self.make('C', 2)),
+                ir.AssignExpression(v0, self.make('A', 0)),
+                ir.StaticInstruction(v0, self.ENUM, self.ENUM, 'A'),
+                ir.MoveExpression(v4, v0),
+                ir.AssignExpression(v3, ir.Constant(3, 'I')),  # (new E[3])
+                self.store(v3, 2, v2),
+                self.store(v3, 1, self.make('B', 1)),
+                self.store(v3, 0, v4),
+                ir.StaticInstruction(v3, self.ENUM, '[' + self.ENUM, '$VALUES'),
+            ]
+
+        instructions, plan = self.plan(build)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.order, ['A', 'B', 'C'])
+        self.assertEqual(plan.skip, set(instructions))
+
+    def test_a_constant_used_for_something_else_is_no_plan(self):
+        def build(ir, v0, v1, v2, v3, v4, v5):
+            return [
+                ir.AssignExpression(v0, self.make('A', 0)),
+                ir.StaticInstruction(v0, self.ENUM, self.ENUM, 'A'),
+                ir.MoveExpression(v4, v0),
+                ir.AssignExpression(v3, ir.Constant(1, 'I')),
+                self.store(v3, 0, v4),
+                ir.StaticInstruction(v3, self.ENUM, '[' + self.ENUM, '$VALUES'),
+                ir.StaticInstruction(v4, 'Lx/Other;', self.ENUM, 'kept'),
+            ]
+
+        self.assertIsNone(self.plan(build)[1])
+
+
+class ConstructorThisTests(unittest.TestCase):
+    """`super(...)` with more arguments than a plain call takes. The call
+    is on `this` in a range of registers, or on a copy of it; what follows
+    is still `this` (a final field cannot be assigned through anything
+    else)."""
+
+    def test_this_after_a_range_call(self):
+        source = decompile('corpus.dex', 'Flow$Wider')
+        self.assertIn(
+            '        super(p1, p2, p3, p4, p5);\n        this.sum = p1;\n', source
+        )
+
+    def test_this_after_a_call_on_its_copy(self):
+        source = decompile('corpus.dex', 'Flow$Wider')
+        self.assertIn(
+            '        super(p11, p10, p9, p8, p7);\n        this.sum = p12;\n', source
+        )
+        self.assertNotIn('= this;', source)
+
+
 class RecordTests(unittest.TestCase):
     """P5: records, desugared by D8 or not."""
 

@@ -981,11 +981,19 @@ def invokedirectrange(ins, vmap, ret):
     base = get_variables(vmap, ins.CCCC)
     if ret_type != 'V':
         returned = ret.new()
-    elif name == '<init>':
+    elif name != '<init>':
+        returned = None
+    elif isinstance(base, ThisParam) and (
+        method.get_class_name() not in base.new_types
+    ):
+        # this(...) / super(...), as in invokedirect: `this` stays `this`.
+        # (Assigning it made what follows a variable of its own, `T v1 =
+        # this; v1.field = p2;`, and javac will not have a final field
+        # assigned through anything but `this`.)
+        returned = None
+    else:
         returned = base
         ret.set_to(base)
-    else:
-        returned = None
     exp = InvokeRangeInstruction(
         cls_name,
         name,

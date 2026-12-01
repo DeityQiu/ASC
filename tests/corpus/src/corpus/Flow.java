@@ -56,6 +56,15 @@ public class Flow {
         sb.append(n);
         return sb.toString();
     }
+    static class Five { final int a, b; Five(int a, int b, int c, int d, int e) { this.a = a + c + e; this.b = b + d; } }
+    // super(...) with more arguments than a plain call takes: the range
+    // form, on `this` itself or (the arguments in another order) on a copy
+    // of it in a register next to them
+    static class Wider extends Five {
+        final int sum;
+        Wider(int a, int b, int c, int d, int e) { super(a, b, c, d, e); sum = a; }
+        Wider(int a, int b, int c, int d, int e, int f) { super(e, d, c, b, a); sum = f; }
+    }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }

@@ -36,6 +36,7 @@ from dadguard.decompiler.instruction import (
     AssignExpression,
     Constant,
     InvokeInstruction,
+    MoveExpression,
     NewInstance,
     StaticInstruction,
     Variable,
@@ -318,8 +319,41 @@ def plan(graph, class_descriptor, names, constructors, methods):
     for ins in instructions:
         if isinstance(ins, AssignExpression) and ins.lhs is not None:
             definitions.setdefault(ins.lhs, []).append(ins)
+    named = {}  # the instruction creating a constant with a field -> its name
     holders = set()  # variables holding a constant
     arrays = set()  # variables holding the $VALUES array
+    # `v2 = v1`: a constant kept in a second register until the array is
+    # filled. The copy is the variable it was made from.
+    copies = {}
+    for ins in instructions:
+        if (
+            isinstance(ins, MoveExpression)
+            and ins.lhs != ins.rhs
+            and type(ins.var_map.get(ins.lhs)) is Variable
+            and type(ins.var_map.get(ins.rhs)) is Variable
+            and ins.lhs not in definitions
+        ):
+            copies.setdefault(ins.lhs, []).append(ins)
+    writes = {}
+    for ins in instructions:
+        try:
+            written = ins.get_lhs()
+        except Exception:
+            written = None
+        if written is not None:
+            writes[written] = writes.get(written, 0) + 1
+    # (written once: by that move)
+    copies = {copy: moves[0] for copy, moves in copies.items() if writes.get(copy) == 1}
+
+    def original(variable):
+        for _ in range(len(copies) + 1):
+            move = copies.get(variable)
+            if move is None:
+                break
+            variable = move.rhs
+        return variable
+
+    places = {}  # constant name -> its place in the $VALUES array
     for ins in instructions:
         if not isinstance(ins, StaticInstruction):
             continue
@@ -348,6 +382,8 @@ def plan(graph, class_descriptor, names, constructors, methods):
         if created is None:
             return None
         result.skip.add(ins)
+        if creator is not ins:
+            named[creator] = ins.name
         result.creations[creator] = ins.name
         result.calls[ins.name] = value
         result.arguments[ins.name] = created[0]
@@ -357,33 +393,47 @@ def plan(graph, class_descriptor, names, constructors, methods):
         return None
     # A constant nothing refers to by name has no field left (R8 removes
     # it): it is made, and put into the $VALUES array, and that is all.
-    # What it is called is the first argument of its constructor.
+    # What it is called is the first argument of its constructor. It is
+    # made in a variable of its own, or where it is stored.
     for ins in instructions:
         if not (isinstance(ins, ArrayStoreInstruction) and ins.array in arrays):
             continue
-        if ins.rhs in holders or type(ins.var_map.get(ins.rhs)) is not Variable:
+        place = ins.var_map.get(ins.index)
+        place = place.cst if isinstance(place, Constant) else None
+        stored = ins.var_map.get(ins.rhs)
+        if type(stored) is Variable:
+            variable = original(ins.rhs)
+            defined = definitions.get(variable, [])
+            if len(defined) != 1:
+                return None
+            creator = defined[0]
+            if creator in named:
+                places[named[creator]] = place
+                holders.add(ins.rhs)
+                continue
+            value = creator.rhs
+        elif isinstance(stored, InvokeInstruction):
+            variable, creator, value = None, ins, stored
+        else:
             continue
-        defined = definitions.get(ins.rhs, [])
-        if len(defined) != 1:
-            return None
-        creator = defined[0]
-        value = creator.rhs
         created = _creation(value, class_descriptor, methods)
         if created is None:
             return None
-        named = value.var_map.get(value.args[0]) if value.args else None
-        name = named.cst if isinstance(named, Constant) else None
-        if not isinstance(name, str) or not name or name in result.calls:
+        first = value.var_map.get(value.args[0]) if value.args else None
+        name = first.cst if isinstance(first, Constant) else None
+        if not isinstance(name, str) or not name:
             return None
         if name.startswith(("'", '"')):
             name = name[1:-1]
-        if not name.isidentifier():
+        if not name.isidentifier() or name in result.calls:
             return None
-        holders.add(ins.rhs)
+        if variable is not None:
+            holders.update((ins.rhs, variable))
         result.skip.add(creator)
         result.creations[creator] = name
         result.calls[name] = value
         result.arguments[name] = created[0]
+        places[name] = place
         if created[1] is not None:
             result.bodies[name] = created[1]
     if not result.calls:
@@ -391,6 +441,16 @@ def plan(graph, class_descriptor, names, constructors, methods):
     made = {name: position for position, creator in enumerate(instructions)
             for name in [result.creations.get(creator)] if name is not None}
     result.order = sorted(result.calls, key=lambda name: made.get(name, len(made)))
+    if all(isinstance(places.get(name), int) for name in result.calls) and len(
+        set(places.values())
+    ) == len(result.calls):
+        # Where a constant stands in the array is what it is in the enum;
+        # the order they are made in is the optimiser's.
+        result.order = sorted(result.calls, key=places.get)
+    for copy, move in copies.items():
+        if original(copy) in holders:
+            holders.add(copy)
+            result.skip.add(move)
     # the variables may only be used to build the $VALUES array
     for ins in instructions:
         if ins in result.skip:

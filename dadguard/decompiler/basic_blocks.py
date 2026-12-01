@@ -17,7 +17,7 @@
 
 
 
-from dadguard.decompiler.instruction import MoveExpression
+from dadguard.decompiler.instruction import MoveExpression, ThisParam
 from dadguard.decompiler.node import Node
 from dadguard.decompiler.opcode_ins import INSTRUCTION_SET
 
@@ -185,6 +185,15 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
                 call.replace_var(base, vmap[root])
                 if ir.get_lhs() == base:
                     ir.replace_lhs(vmap[root])
+                    if _is_this(vmap[root], call):
+                        # `move-object v2, p0; invoke-direct/range {v2 ..}`:
+                        # super(...) called on a copy of `this`. Nothing is
+                        # assigned (opcode_ins.invokedirect); assigning it
+                        # made what follows a variable of its own, `T v1 =
+                        # this; v1.field = p2;`, and javac will not have a
+                        # final field assigned through anything but `this`.
+                        ir.var_map.pop(ir.lhs, None)
+                        ir.lhs = None
                 base = root
             uninit.discard(base)
             for copy in [c for c, r in aliases.items() if r == base]:
@@ -201,6 +210,14 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
         _reroot(lins, vmap, uninit, aliases, deferred, written)
         uninit.discard(written)
         aliases.pop(written, None)
+
+
+def _is_this(variable, call) -> bool:
+    """Whether the constructor call on it is `this(...)` or `super(...)`:
+    not an object of the same class made in the register of `this`."""
+    if not isinstance(variable, ThisParam):
+        return False
+    return 'L%s;' % call.triple[0] not in variable.new_types
 
 
 def _copied_from_earlier_block(lins, base):
