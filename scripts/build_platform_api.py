@@ -1,0 +1,150 @@
+"""Write droidasc/asc_client/platform_api.bin from an SDK's android.jar.
+
+What the decompiler knows of the classes an application does not bring
+along (java.*, android.*): what each extends and implements, and the
+public and protected methods it declares. The DEX being decompiled only
+names those classes; whether `Service` is an `IBinder`, or whether
+`TrustManagerFactory.init(null)` could mean two methods, is in the
+platform. See droidasc/asc_client/platform_api.py for how it is read.
+
+    python scripts/build_platform_api.py <android.jar> [more.jar ...]
+
+android.jar is the stub library of an SDK platform
+(<sdk>/platforms/android-NN/android.jar, or the archive named in
+https://dl.google.com/android/repository/repository2-3.xml). It has the
+public API only, the core library (java.*) included. The file written
+holds names and signatures, no code.
+
+One line for a class, the lines sorted by name:
+
+    name|flags|superclass|interface,interface|method method ...
+
+names as in a descriptor without `L` and `;`; flags of a class: `i`
+interface, `a` abstract, `f` final; a method is
+`name(parameters)return` with `:` and its flags after it where it has
+any: `s` static, `a` abstract, `f` final. The whole is zlib-compressed
+after one line saying what it was made from.
+"""
+import struct
+import sys
+import zipfile
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / 'droidasc' / 'asc_client' / 'platform_api.bin'
+
+PUBLIC, PROTECTED, STATIC, FINAL = 0x1, 0x4, 0x8, 0x10
+INTERFACE, ABSTRACT, SYNTHETIC = 0x200, 0x400, 0x1000
+
+
+def read_class(data):
+    """(name, flags, superclass, interfaces, [(name, descriptor, flags)])
+    of a class file: its constant pool and the headers of its methods."""
+    if data[:4] != b'\xca\xfe\xba\xbe':
+        return None
+    count = struct.unpack_from('>H', data, 8)[0]
+    pool, position, index = [None] * count, 10, 1
+    while index < count:
+        tag = data[position]
+        if tag == 1:  # Utf8
+            size = struct.unpack_from('>H', data, position + 1)[0]
+            pool[index] = data[position + 3 : position + 3 + size].decode(
+                'utf-8', 'replace'
+            )
+            position += 3 + size
+        elif tag in (7, 8, 16, 19, 20):  # Class, String, MethodType, Module, Package
+            pool[index] = struct.unpack_from('>H', data, position + 1)[0]
+            position += 3
+        elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+            position += 5
+        elif tag in (5, 6):  # Long, Double: two entries
+            position += 9
+            index += 1
+        elif tag == 15:  # MethodHandle
+            position += 4
+        else:
+            raise ValueError('constant pool tag %d' % tag)
+        index += 1
+
+    def name_of(entry):
+        return pool[pool[entry]] if entry else None
+
+    flags, this, above, interfaces = struct.unpack_from('>HHHH', data, position)
+    position += 8
+    implemented = [
+        name_of(struct.unpack_from('>H', data, position + 2 * each)[0])
+        for each in range(interfaces)
+    ]
+    position += 2 * interfaces
+
+    def members():
+        nonlocal position
+        found = []
+        size = struct.unpack_from('>H', data, position)[0]
+        position += 2
+        for _ in range(size):
+            access, name, descriptor, attributes = struct.unpack_from(
+                '>HHHH', data, position
+            )
+            position += 8
+            for _ in range(attributes):
+                position += 6 + struct.unpack_from('>I', data, position + 2)[0]
+            found.append((pool[name], pool[descriptor], access))
+        return found
+
+    members()  # (the fields)
+    return name_of(this), flags, name_of(above), implemented, members()
+
+
+def line(found):
+    name, flags, above, implemented, methods = found
+    kinds = (
+        ('i' if flags & INTERFACE else '')
+        + ('a' if flags & ABSTRACT and not flags & INTERFACE else '')
+        + ('f' if flags & FINAL else '')
+    )
+    written = []
+    for method, descriptor, access in sorted(methods):
+        if not access & (PUBLIC | PROTECTED) or access & SYNTHETIC:
+            continue
+        if method == '<clinit>':
+            continue
+        marks = (
+            ('s' if access & STATIC else '')
+            + ('a' if access & ABSTRACT else '')
+            + ('f' if access & FINAL else '')
+        )
+        written.append(method + descriptor + (':' + marks if marks else ''))
+    return '|'.join(
+        (name, kinds, above or '', ','.join(implemented), ' '.join(written))
+    )
+
+
+def build(jars, output=OUTPUT, source=None):
+    classes = {}
+    for jar in jars:
+        with zipfile.ZipFile(jar) as archive:
+            for entry in sorted(archive.namelist()):
+                if not entry.endswith('.class') or entry.endswith('-info.class'):
+                    continue
+                found = read_class(archive.read(entry))
+                # (a member class is public by its InnerClasses attribute,
+                # not by these flags: the stubs have nothing else in them)
+                if found is not None and found[0] not in classes:
+                    classes[found[0]] = line(found)
+    header = 'ASC platform API 1: %s, %d classes\n' % (
+        source or ', '.join(Path(jar).name for jar in jars),
+        len(classes),
+    )
+    body = '\n'.join(classes[name] for name in sorted(classes))
+    Path(output).write_bytes(
+        header.encode('utf-8') + zlib.compress(body.encode('utf-8'), 9)
+    )
+    return len(classes)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    print('%d classes -> %s' % (build(sys.argv[1:]), OUTPUT))

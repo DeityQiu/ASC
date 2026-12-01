@@ -64,6 +64,9 @@ class Constructions:
         self.own = {}  # type idx -> the proto idx of its constructors
         self.wanted = {}  # type idx -> {proto idx: type idx of the constructor run}
         self._descriptors = {}
+        from droidasc.asc_client import platform_api
+
+        self.platform = platform_api.get()
         self._read_tables()
         try:
             self._scan(manager)
@@ -223,74 +226,87 @@ class Constructions:
             }
         return found.get(descriptor)
 
+    def above(self, descriptor):
+        """
+        The descriptors of what a class extends and implements: from the
+        DEX for a class it defines, from the platform (platform_api.py)
+        for one of that. None where neither knows the class: one of
+        another DEX of the application, or of a newer platform.
+        """
+        cache = self.__dict__.setdefault('_above', {})
+        if descriptor not in cache:
+            index = self._type_index(descriptor)
+            if index is not None:
+                found = [
+                    self.dex.get_type(one).descriptor
+                    for one in (self.superclass[index],) + tuple(
+                        self.interfaces.get(index, ())
+                    )
+                    if one != 0xFFFFFFFF
+                ]
+            else:
+                known = self.platform.cls(descriptor)
+                found = None
+                if known is not None:
+                    found = ([known[1]] if known[1] else []) + list(known[2])
+            cache[descriptor] = found
+        return cache[descriptor]
+
     def is_a(self, descriptor, wanted):
         """
         Whether an object of the one class is one of the other: True, False,
-        or None where the DEX does not say (a class of the platform is in
-        the way, and what that extends is not known here).
+        or None where that is not known (a class neither the DEX nor the
+        platform file has is in the way).
         """
         if descriptor == wanted or wanted == OBJECT:
             return True
         cache = self.__dict__.setdefault('_related', {})
         key = (descriptor, wanted)
         if key not in cache:
-            start = self._type_index(descriptor)
-            if start is None:
-                # (a class of the platform is none of the application)
-                defined = self._type_index(wanted) is not None
-                cache[key] = False if defined and _platform(descriptor) else None
-            else:
-                goal = self._type_index(wanted)
-                if goal is None:
-                    goal = self._outside(wanted)
-                cache[key] = self._reaches(start, goal)
+            cache[key] = self._reaches(descriptor, wanted)
         return cache[key]
-
-    def _outside(self, descriptor):
-        """The type index of a class the DEX names and does not define."""
-        found = self.__dict__.get('_named')
-        if found is None:
-            found = self._named = {}
-            for index in set(self.superclass.values()) | {
-                one for listed in self.interfaces.values() for one in listed
-            }:
-                if index not in self.superclass and index != 0xFFFFFFFF:
-                    found[self.dex.get_type(index).descriptor] = index
-        return found.get(descriptor, -1)
 
     def _reaches(self, start, goal):
         unknown, beyond, seen, queue = False, False, set(), [start]
         while queue:
-            index = queue.pop()
-            if index == goal:
+            name = queue.pop()
+            if name == goal:
                 return True
-            if index in seen or index == 0xFFFFFFFF:
+            if name in seen or name == OBJECT:
                 continue
-            seen.add(index)
-            if index not in self.superclass:
-                # (of the platform; Object has nothing above it)
-                name = self.dex.get_type(index).descriptor
-                if name != OBJECT:
-                    unknown = True
-                    # (a class of another DEX of the application can be
-                    # anything, one of this DEX as well)
-                    beyond = beyond or not _platform(name)
+            seen.add(name)
+            found = self.above(name)
+            if found is None:
+                unknown = True
+                # (a class of another DEX of the application can be
+                # anything, one of this DEX as well)
+                beyond = beyond or not _platform(name)
                 continue
-            queue.append(self.superclass[index])
-            queue.extend(self.interfaces.get(index, ()))
+            queue.extend(found)
         # (no class of the platform is one of a class of the DEX)
-        if unknown and (beyond or goal not in self.superclass):
+        if unknown and (beyond or self._type_index(goal) is None):
             return None
         return False
 
+    def defines(self, descriptor):
+        """Whether the class is one of this DEX."""
+        return self._type_index(descriptor) is not None
+
     def is_final(self, descriptor):
         index = self._type_index(descriptor)
-        return index is not None and bool(self.flags[index] & 0x10)
+        if index is not None:
+            return bool(self.flags[index] & 0x10)
+        known = self.platform.cls(descriptor)
+        return known is not None and 'f' in known[0]
 
     def is_interface(self, descriptor):
-        """True or False for a class of the DEX, None for any other."""
+        """True or False for a class of the DEX or of the platform, None
+        for one that is not known."""
         index = self._type_index(descriptor)
-        return None if index is None else bool(self.flags[index] & 0x200)
+        if index is not None:
+            return bool(self.flags[index] & 0x200)
+        known = self.platform.cls(descriptor)
+        return None if known is None else 'i' in known[0]
 
     def _methods_of(self, index):
         table = self.__dict__.get('_methods')
@@ -370,45 +386,60 @@ class Constructions:
             self._twins[index] = found
         return (name, tuple(parameters)) in found
 
-    def overloaded(self, owner, name, parameters, position, shown=None, sure=False):
+    def overloaded(
+        self, owner, name, parameters, position, shown=None, sure=False, actual=None
+    ):
         """
-        Whether `null` for the parameter at `position` could be meant for
-        another method: one of the same name and as many parameters, with
-        another class there. True for a class the DEX does not define,
-        whose methods are not known.
+        Whether an argument at `position` could be meant for another
+        method: one of the same name and as many parameters, with another
+        class there. The methods of the class and of everything above it,
+        as the DEX and the platform file have them.
         parameters: the descriptors of the parameters of the method called.
         shown(class, name, descriptor): what a method is written as, where
         that is not its name (two methods an obfuscator told apart by name
         are one name again once they have their own back); `name` is then
         the name the method called is written as.
-        sure: only what the DEX says, False for what is not known.
+        sure: False for what is not known (a class neither has), which is
+        otherwise taken for a yes.
+        actual: the class of the argument where it is not `null`. Then
+        only a method Java would call instead counts: one whose parameter
+        the argument is as well, and that is the narrower of the two
+        (`append(String)` for a String handed to `append(Object)`).
         """
-        index = self._type_index(owner)
-        if index is None:
-            return not sure and parameters[position] != OBJECT
-        seen = 0
-        while index in self.superclass and seen < 64:
-            for called, other, returned in self._signatures(index):
-                if shown is not None and name != '<init>':
-                    called = shown(
-                        self.dex.get_type(index).descriptor,
-                        called,
-                        '(%s)%s' % (''.join(other), returned),
-                    )
+        unknown, seen, queue = False, set(), [owner]
+        while queue and len(seen) < 256:
+            current = queue.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            index = self._type_index(current)
+            if index is not None:
+                listed = self._signatures(index)
+            else:
+                listed = self.platform.methods(current)
+                if listed is None:
+                    unknown = unknown or current != OBJECT
+                    continue
+            for entry in listed:
+                called, other, returned = entry[0], entry[1], entry[2]
+                if shown is not None and name != '<init>' and index is not None:
+                    called = shown(current, called, '(%s)%s' % (''.join(other), returned))
                 if called != name:
                     continue
                 if (
-                    len(other) == len(parameters)
-                    and other[position] != parameters[position]
-                    and other[position][0] in 'L['
+                    len(other) != len(parameters)
+                    or other[position] == parameters[position]
+                    or other[position][0] not in 'L['
+                ):
+                    continue
+                if actual is None or (
+                    self.is_a(actual, other[position]) is True
+                    and self.is_a(other[position], parameters[position]) is True
                 ):
                     return True
-            if name == '<init>':
-                return False
-            index = self.superclass[index]
-            seen += 1
-        # (what a class of the platform above it has is not known)
-        return not sure and index != 0xFFFFFFFF and self.dex.get_type(index).descriptor != OBJECT
+            if name != '<init>':
+                queue.extend(self.above(current) or ())
+        return unknown and not sure and parameters[position] != OBJECT
 
     def missing(self, descriptor):
         """

@@ -1545,22 +1545,76 @@ class LooseTypeTests(unittest.TestCase):
         self.assertIs(known.is_a(wider, five), True)
         self.assertIs(known.is_a(five, wider), False)
         self.assertIs(known.is_a(five, 'Lcorpus/Flow$Mark;'), False)
-        # a class of the platform is none of the DEX; what it is, is not known
+        # a class of the platform is none of the DEX
         self.assertIs(known.is_a('Ljava/lang/String;', five), False)
-        self.assertIsNone(known.is_a('Ljava/lang/String;', 'Ljava/lang/CharSequence;'))
         self.assertIs(known.is_a('Lcorpus/Flow$Res;', 'Ljava/lang/AutoCloseable;'), True)
-        self.assertIsNone(known.is_a('Lcorpus/Flow$Op;', 'Ljava/lang/Comparable;'))
         self.assertTrue(known.is_final('Lcorpus/Flow$Lone;'))
         self.assertIs(known.is_interface('Lcorpus/Flow$Mark;'), True)
-        self.assertIsNone(known.is_interface('Ljava/util/List;'))
+
+    def test_what_the_platform_file_says_of_its_classes(self):
+        known = self.known
+        self.assertGreater(len(known.platform), 6000)
+        self.assertIs(known.is_a('Ljava/lang/String;', 'Ljava/lang/CharSequence;'), True)
+        self.assertIs(known.is_a('Ljava/lang/String;', 'Ljava/util/List;'), False)
+        self.assertIs(
+            known.is_a('Ljava/lang/NumberFormatException;', 'Ljava/lang/RuntimeException;'),
+            True,
+        )
+        self.assertIs(known.is_a('Landroid/app/Service;', 'Landroid/os/IBinder;'), False)
+        # through a class of the DEX into the platform: an enum is Comparable
+        self.assertIs(known.is_a('Lcorpus/Flow$Op;', 'Ljava/lang/Comparable;'), True)
+        self.assertIs(known.is_interface('Ljava/util/List;'), True)
+        self.assertIs(known.is_interface('Ljava/util/ArrayList;'), False)
+        self.assertTrue(known.is_final('Ljava/lang/String;'))
+        # a class neither has: not known
+        self.assertIsNone(known.is_a('Lnot/there/Thing;', 'Ljava/util/List;'))
+        self.assertIsNone(known.is_interface('Lnot/there/Thing;'))
+        self.assertIsNone(known.is_a('Lcorpus/Flow$Five;', 'Lnot/there/Thing;') or None)
+
+    def test_a_catch_clause_names_no_class_another_of_its_covers(self):
+        from dadguard.decompiler import treewriter, util
+
+        util.set_constructions(self.known)
+        try:
+            self.assertEqual(
+                treewriter._alternatives([
+                    'Ljava/lang/IllegalArgumentException;',
+                    'Ljava/lang/NumberFormatException;',
+                    'Ljava/io/IOException;',
+                ]),
+                ['Ljava/lang/IllegalArgumentException;', 'Ljava/io/IOException;'],
+            )
+            both = ['Ljava/io/IOException;', 'Ljava/lang/IllegalStateException;']
+            self.assertEqual(treewriter._alternatives(both), both)
+        finally:
+            util.set_constructions(None)
 
     def test_null_and_the_methods_of_a_name(self):
         known, flow = self.known, 'Lcorpus/Flow;'
         self.assertTrue(known.overloaded(flow, 'pick', ['Ljava/lang/String;'], 0))
         self.assertFalse(known.overloaded(flow, 'only', ['Ljava/lang/String;'], 0))
-        # (the methods of a class of the platform are not known)
+        # the methods of a class of the platform, and of what it extends
         self.assertTrue(
             known.overloaded('Ljava/io/PrintStream;', 'println', ['Ljava/lang/String;'], 0)
+        )
+        self.assertTrue(
+            known.overloaded(
+                'Ljavax/net/ssl/TrustManagerFactory;', 'init', ['Ljava/security/KeyStore;'], 0
+            )
+        )
+        self.assertFalse(
+            known.overloaded(
+                'Landroid/view/View;', 'setOnClickListener',
+                ['Landroid/view/View$OnClickListener;'], 0,
+            )
+        )
+        self.assertTrue(
+            known.overloaded('Ljava/io/FileWriter;', 'write', ['Ljava/lang/String;'], 0)
+        )  # (Writer.write(char[]))
+        # a class that is not known: yes for null, no for anything else
+        self.assertTrue(known.overloaded('Lnot/there/Thing;', 'm', ['Ljava/lang/String;'], 0))
+        self.assertFalse(
+            known.overloaded('Lnot/there/Thing;', 'm', ['Ljava/lang/String;'], 0, None, True)
         )
 
 

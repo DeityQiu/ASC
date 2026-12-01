@@ -22,4 +22,4 @@ droidasc = "droidasc:main"
 include = ["droidasc", "droidasc.*", "dadguard", "dadguard.*"]
 
 [tool.setuptools.package-data]
-"droidasc" = ["py.typed"]
+"droidasc" = ["py.typed", "asc_client/platform_api.bin"]

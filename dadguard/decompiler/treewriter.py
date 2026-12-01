@@ -52,6 +52,36 @@ def _normal(cond):
     return (kind, _normal(cond[1]), _normal(cond[2]))
 
 
+def _alternatives(types):
+    """
+    The types of one catch clause without those another of them covers:
+    Java does not take `catch (IllegalArgumentException |
+    NumberFormatException e)`, the second being one of the first. (Two
+    handlers that go to the same code are one clause here, whatever their
+    types are to each other.)
+    """
+    from dadguard.decompiler import util
+
+    known = util.constructions
+    if known is None or len(types) < 2:
+        return types
+    kept = []
+    for position, one in enumerate(types):
+        covered = False
+        for other_position, other in enumerate(types):
+            if other_position == position or not one or not other:
+                continue
+            if one == other:
+                covered = other_position < position
+            elif known.is_a(one, other):
+                covered = True
+            if covered:
+                break
+        if not covered:
+            kept.append(one)
+    return kept or types
+
+
 class TreeWriter(Writer):
     def __init__(self, graph, method, tree, caught):
         super().__init__(graph, method)
@@ -571,6 +601,7 @@ class TreeWriter(Writer):
         self.block(statement.body)
         self.write('%s}' % self.space(), data="TRY_START_END")
         for catch in statement.catches:
+            catch.types = _alternatives(catch.types)
             self.write(' catch (', data="CATCH")
             escaped = None
             if (

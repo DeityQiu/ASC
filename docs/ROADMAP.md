@@ -732,6 +732,32 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        的继承关系判断不了。multi-catch 里列了父子类（1 条）同理。
      - 测试：循环出口有手工搭的语句树测试；初始化块的 `return` 和 catch 变量只靠 Clash 的
        javac 结果，没有单独的测试。
+   - **平台类的继承关系和方法签名**（Clash：97 → 94，无错误的类 1,467 / 1,518）：
+     DEX 只提到 `java.*` / `android.*` 的类名，它们继承什么、有哪些方法都不在 DEX 里，
+     之前这些问题一律回答"不知道"。现在随项目带一份索引 `droidasc/asc_client/platform_api.bin`
+     （400 KB，zlib 压缩的文本，首次查询时加载约 4 ms），由 `scripts/build_platform_api.py`
+     从 SDK 的 `android.jar` 生成：每个类的父类、接口、是否接口 / final / abstract，以及它声明的
+     public 和 protected 方法的签名。当前这份来自官方 SDK platform 36 r02 的 `android.jar` 加
+     `org.apache.http.legacy.jar`，共 6,634 个类；只有名字和签名，没有代码。
+     读取在 `platform_api.py`，`Constructions.is_a` / `is_final` / `is_interface` / `overloaded`
+     先查 DEX、再查这份索引，两边都没有的类（别的 DEX 的类、更新的平台加的类）才回答"不知道"。
+     - `(T) null`：385 处 → 31 处。平台方法有没有同名重载现在能查到，不再一律加。
+     - 实参强转成形参类型：只在 Java 真的会选中另一个重载时加（实参的类型也符合那个重载，
+       且那个重载的形参更窄，如把 String 传给 `append(Object)`）。接入索引后第一版对平台方法
+       也按"有同名重载就加"，`(Object)` 一下从 91 处涨到 642 处，还把 `compareTo` 的实参转成了
+       擦除后的 `Enum`（javac 要的是 `E`）；按上面的规则收紧后是 40 处。
+     - multi-catch 里被别的类型覆盖的类型去掉（`IllegalArgumentException | NumberFormatException`）。
+     - 只存 null 的变量在别的类型处直接写 `null`，现在平台类之间也能判断（4 条）。
+     - 赋给参数的值不再强转成参数类型（`Object` 除外）：寄存器从这里起就是另一种类型的值，
+       强转可能在运行时失败。有了索引之后 `p4 = (ArrayList) p1.relative` 这种向下转型能通过
+       javac，看上去少了 3 条错误，实际是把问题藏起来，所以关掉了；之前对 DEX 里的类也是这么
+       转的（`JobKt` 一条因此重新报错）。这 7 条"参数被重新赋成别的类型的值"仍然没修。
+     - 多出 1 条：`setRemoteInputHistory(null)` 二义。javac 检查用的是 Robolectric 的
+       android-all（含隐藏 API，那里有第二个重载），公开 SDK 里只有一个，所以没加强转。
+       用公开 SDK 编译不会报。
+     - 局限：索引是一个版本的平台。应用自带、与平台同名的类以 DEX 为准。`_unimplemented`
+       （抽象方法桩）还没有用它，继承链上有平台类时仍然不补接口的方法。
+     - MT 全量 320 s（上一轮 310 s），MT 和 Clash 语法错误为 0，失败方法为 0。
      - 还剩的大类：引用类型不匹配 52；找不到符号 48；boolean 当 int 用 36；对象当 int 用 16。
 6. 6B.6 ✅ catch 变量的作用域、Kotlin `use {}`、枚举 switch。
    - **catch 变量在块外被用到**（两个处理器汇合到同一段读异常的代码，或者块后面还在读）：

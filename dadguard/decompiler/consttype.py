@@ -162,6 +162,7 @@ def _apart(value, other, compared=False):
         or other[:1] != 'L'
         or _OBJECT in (value, other)
         or known.is_interface(value) is None
+        or (known.is_interface(other) is None and not known.defines(value))
     ):
         return False
     down, up = known.is_a(value, other), known.is_a(other, value)
@@ -281,15 +282,25 @@ class _Typer:
                     node.rhs = Coerced(node.rhs, 'I')
                 elif expected == 'Z' and actual in ('I', 'B', 'S'):
                     node.rhs = Coerced(node.rhs, 'Z')
-                elif not isinstance(node.rhs, CheckCastExpression) and _needs_cast(
-                    actual, expected
+                elif (
+                    # (a value of another class is not cast into a
+                    # parameter: the register is of that class from here
+                    # on, and a cast to the parameter's would refuse it
+                    # when it runs. An Object is: nothing says what it is)
+                    (not isinstance(lhs, Param) or actual == _OBJECT)
+                    and not isinstance(node.rhs, CheckCastExpression)
+                    and _needs_cast(actual, expected)
                 ):
                     node.rhs = Coerced(node.rhs, expected)
         elif isinstance(node, MoveExpression):
             lhs = node.var_map.get(node.lhs)
             expected = lhs.type if isinstance(lhs, Variable) else None
             if node.rhs != node.lhs:
-                self._child(node, node.rhs, expected)
+                self._child(
+                    node, node.rhs, expected,
+                    isinstance(lhs, Param)
+                    and self._type_of(node, node.rhs) != _OBJECT,
+                )
         elif isinstance(node, ReturnInstruction):
             if node.arg is not None:
                 self._child(node, node.arg, self.return_type)
@@ -409,6 +420,7 @@ class _Typer:
             node.var_map[key] = Narrowed(child, ptype)
         elif ptype[:1] in ('L', '['):
             null = type(child) is RawConstant and child.cst == 'null'
+            actual = None
             if not null:
                 # Any other value says which method by its type, and that
                 # can be the wrong one: of m(Object) and m(Text), Java
@@ -434,7 +446,8 @@ class _Typer:
                     shown = util.method_alias
                     name = shown('L%s;' % owner, name, node.triple[2])
                 if known.overloaded(
-                    'L%s;' % owner, name, list(node.ptype), position, shown, not null
+                    'L%s;' % owner, name, list(node.ptype), position, shown,
+                    not null, actual,
                 ):
                     node.var_map[key] = Coerced(child, ptype)
 
