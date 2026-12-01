@@ -455,28 +455,20 @@ class DvClass:
         `Foo clone()`) or an obfuscator's overload therefore has no valid
         declaration next to its twin. The first of each set keeps the
         name (a real method before a synthetic one), the others get a
-        suffix. Calls are not changed: in source they resolve to the one
-        that kept the name, as they did in the original program.
+        suffix (enums.twin_names). A call of a static one is written with
+        the name its method got (writer.visit_invoke); of any other the
+        call is not changed: in source it resolves to the one that kept
+        the name, as it did in the original program.
         """
         names = getattr(self, '_method_names', None)
         if names is None:
-            names = self._method_names = {}
-            groups = {}
-            for method in self.methods:
-                encoded = method.method if isinstance(method, DvMethod) else method
-                descriptor = encoded.get_descriptor()
-                key = (encoded.get_name(), descriptor[: descriptor.index(')') + 1])
-                groups.setdefault(key, []).append(encoded)
-            for (name, _), twins in groups.items():
-                if len(twins) < 2 or name.startswith('<'):
-                    continue
-                twins.sort(key=lambda encoded: bool(encoded.get_access_flags() & 0x1040))
-                for position, encoded in enumerate(twins[1:], 2):
-                    bridge = encoded.get_access_flags() & 0x1040
-                    names[encoded.get_method_idx()] = '%s_%s' % (
-                        util.java_name(name),
-                        'bridge' if bridge and position == 2 else position,
-                    )
+            names = self._method_names = {
+                encoded.get_method_idx(): shown
+                for encoded, shown in enums.twin_names(
+                    method.method if isinstance(method, DvMethod) else method
+                    for method in self.methods
+                )
+            }
         return names
 
     def process_method(self, num: int) -> None:

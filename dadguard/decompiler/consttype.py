@@ -407,7 +407,23 @@ class _Typer:
                 )
         elif isinstance(child, Coerced) and child.type == 'I' and ptype in ('B', 'S'):
             node.var_map[key] = Narrowed(child, ptype)
-        elif type(child) is RawConstant and child.cst == 'null':
+        elif ptype[:1] in ('L', '['):
+            null = type(child) is RawConstant and child.cst == 'null'
+            if not null:
+                # Any other value says which method by its type, and that
+                # can be the wrong one: of m(Object) and m(Text), Java
+                # calls the second for a Text, whichever the code called.
+                try:
+                    actual = child.get_type()
+                except Exception:
+                    return
+                if (
+                    isinstance(child, (Constant, Coerced))
+                    or not isinstance(actual, str)
+                    or actual == ptype
+                    or actual[:1] not in ('L', '[')
+                ):
+                    return
             known = util.constructions
             owner = getattr(node, 'triple', (None,))[0]
             if known is not None and isinstance(owner, str) and owner[:1] != '[':
@@ -418,7 +434,7 @@ class _Typer:
                     shown = util.method_alias
                     name = shown('L%s;' % owner, name, node.triple[2])
                 if known.overloaded(
-                    'L%s;' % owner, name, list(node.ptype), position, shown
+                    'L%s;' % owner, name, list(node.ptype), position, shown, not null
                 ):
                     node.var_map[key] = Coerced(child, ptype)
 

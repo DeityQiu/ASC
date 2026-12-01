@@ -1270,6 +1270,39 @@ class LooseTypeTests(unittest.TestCase):
         # (one method of the name: nothing to say)
         self.assertIn('corpus.Flow.only(null)', self.source)
 
+    def test_an_argument_says_which_method_where_its_type_would_not(self):
+        self.assertIn(
+            'append(corpus.Flow.kind(((Object) p2))).append(corpus.Flow.kind(p2))',
+            self.source,
+        )
+
+    def test_methods_that_differ_in_what_they_return(self):
+        # (javac makes none; D8's outline classes are full of them)
+        from dadguard.decompiler import enums
+
+        class Method:
+            def __init__(self, descriptor, flags):
+                self.descriptor, self.flags = descriptor, flags
+
+            def get_name(self):
+                return 'm'
+
+            def get_descriptor(self):
+                return self.descriptor
+
+            def get_access_flags(self):
+                return self.flags
+
+        first, second, third, other = (
+            Method('(I)I', 0x1008), Method('(I)Ljava/lang/String;', 0x8),
+            Method('(I)J', 0x1008), Method('(J)I', 0x8),
+        )
+        self.assertEqual(
+            enums.twin_names([first, second, third, other]),
+            [(first, 'm_bridge'), (third, 'm_3')],
+        )
+        self.assertFalse(self.known.twins('Lcorpus/Flow;', 'pick', ['Ljava/lang/String;']))
+
     def test_an_int_literal_is_cast_for_a_byte_parameter(self):
         self.assertIn('corpus.Flow.narrow(((byte) 6), ((short) 7))', self.source)
 

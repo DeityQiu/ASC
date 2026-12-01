@@ -81,6 +81,9 @@ public class Flow {
     static String only(String s) { return s; }
     static int narrow(byte b, short s) { return b + s; }
     static String nulls() { return pick((String) null) + only(null) + narrow((byte) 6, (short) 7); }
+    static String kind(Object o) { return "o"; }
+    static String kind(String s) { return "s"; }
+    static String kinds(String s) { return kind((Object) s) + kind(s); }
     static int held(Object o) { return ((List<?>) o).size(); }
     static boolean marked(Lone l) { return (Object) l instanceof Mark; }
     // a class with no code for a method it inherits as abstract: R8 leaves

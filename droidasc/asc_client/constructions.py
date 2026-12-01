@@ -292,7 +292,38 @@ class Constructions:
         index = self._type_index(descriptor)
         return None if index is None else bool(self.flags[index] & 0x200)
 
-    def overloaded(self, owner, name, parameters, position, shown=None):
+    def _methods_of(self, index):
+        table = self.__dict__.get('_methods')
+        if table is None:
+            table = self._methods = {}
+            offset, size = self.dex.header.methods
+            for class_idx, proto_idx, name_idx in struct.iter_unpack(
+                '<HHI', bytes(self.buf[offset : offset + size * 8])
+            ):
+                table.setdefault(class_idx, []).append((name_idx, proto_idx))
+        return table.get(index, ())
+
+    def twins(self, owner, name, parameters):
+        """Whether the class has two methods of the name with these
+        parameters, which then differ in what they return."""
+        index = self._type_index(owner)
+        if index is None:
+            return False
+        found = self.__dict__.setdefault('_twins', {}).get(index)
+        if found is None:
+            seen, found = set(), set()
+            for name_idx, proto_idx in self._methods_of(index):
+                one = (name_idx, tuple(
+                    kind.descriptor
+                    for kind in self.dex.get_prototype(proto_idx).parameters_type
+                ))
+                if one in seen:
+                    found.add((self.dex.get_string(one[0]), one[1]))
+                seen.add(one)
+            self._twins[index] = found
+        return (name, tuple(parameters)) in found
+
+    def overloaded(self, owner, name, parameters, position, shown=None, sure=False):
         """
         Whether `null` for the parameter at `position` could be meant for
         another method: one of the same name and as many parameters, with
@@ -303,21 +334,14 @@ class Constructions:
         that is not its name (two methods an obfuscator told apart by name
         are one name again once they have their own back); `name` is then
         the name the method called is written as.
+        sure: only what the DEX says, False for what is not known.
         """
         index = self._type_index(owner)
         if index is None:
-            return parameters[position] != OBJECT
-        table = self.__dict__.get('_methods')
-        if table is None:
-            table = self._methods = {}
-            offset, size = self.dex.header.methods
-            for class_idx, proto_idx, name_idx in struct.iter_unpack(
-                '<HHI', bytes(self.buf[offset : offset + size * 8])
-            ):
-                table.setdefault(class_idx, []).append((name_idx, proto_idx))
+            return not sure and parameters[position] != OBJECT
         seen = 0
         while index in self.superclass and seen < 64:
-            for name_idx, proto_idx in table.get(index, ()):
+            for name_idx, proto_idx in self._methods_of(index):
                 called = self.dex.get_string(name_idx)
                 prototype = self.dex.get_prototype(proto_idx)
                 other = [one.descriptor for one in prototype.parameters_type]
@@ -343,7 +367,7 @@ class Constructions:
             index = self.superclass[index]
             seen += 1
         # (what a class of the platform above it has is not known)
-        return index != 0xFFFFFFFF and self.dex.get_type(index).descriptor != OBJECT
+        return not sure and index != 0xFFFFFFFF and self.dex.get_type(index).descriptor != OBJECT
 
     def missing(self, descriptor):
         """

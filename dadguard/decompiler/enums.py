@@ -531,6 +531,60 @@ def set_class_loader(loader, tables=None):
     _tables = {} if tables is None else tables
 
 
+def twin_names(methods):
+    """
+    [(method, name)] for the methods of a class that cannot be declared
+    under their own: Java tells methods apart by name and parameters, the
+    VM by what they return as well. The first of each set keeps the name
+    (a real method before a synthetic one), the others get a suffix.
+    """
+    groups, found = {}, []
+    for encoded in methods:
+        descriptor = encoded.get_descriptor()
+        groups.setdefault(
+            (encoded.get_name(), descriptor[: descriptor.index(')') + 1]), []
+        ).append(encoded)
+    for (name, _), twins in groups.items():
+        if len(twins) < 2 or name.startswith('<'):
+            continue
+        twins.sort(key=lambda encoded: bool(encoded.get_access_flags() & 0x1040))
+        for position, encoded in enumerate(twins[1:], 2):
+            bridge = encoded.get_access_flags() & 0x1040
+            found.append((encoded, '%s_%s' % (
+                util.java_name(name),
+                'bridge' if bridge and position == 2 else position,
+            )))
+    return found
+
+
+def twin_name(owner, name, descriptor):
+    """
+    What a static method of another class of the DEX is declared as, where
+    that is not its name (twin_names): D8 and R8 make classes of static
+    methods `m` that differ in nothing but what they return, and a call
+    written `m(...)` would be of the first of them. None for its own name.
+    """
+    known = util.constructions
+    if known is None or load_class is None:
+        return None
+    try:
+        if not known.twins(owner, name, util.get_params_type(descriptor)):
+            return None
+        table = _tables.get(('twins', owner))
+        if table is None:
+            loaded = load_class(owner)
+            table = _tables[('twins', owner)] = {
+                (encoded.get_name(), key(encoded.get_descriptor())): shown
+                for encoded, shown in twin_names(
+                    loaded.get_methods() if loaded is not None else ()
+                )
+                if encoded.get_access_flags() & 0x8
+            }
+        return table.get((name, key(descriptor)))
+    except Exception:
+        return None
+
+
 def _initialiser(descriptor):
     if load_class is None:
         return None

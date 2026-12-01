@@ -740,12 +740,19 @@ class Writer:
                 call_name = "{} -> {}".format(base.type, name)
             else:
                 call_name = "UNKNOWN_TODO2"
-            self.write('.%s' % java_name(name))
+            shown = java_name(name)
+            if isinstance(base, BaseClass) and invokeInstr is not None:
+                # (a static method declared under another name, as it has
+                # a twin that differs in what it returns only)
+                shown = enums.twin_name(
+                    'L%s;' % invokeInstr.triple[0], name, invokeInstr.triple[2]
+                ) or shown
+            self.write('.%s' % shown)
             self.write_ext(('INVOKE', '.'))
             self.write_ext(
                 (
                     'NAME_METHOD_INVOKE',
-                    '%s' % java_name(name),
+                    '%s' % shown,
                     call_name,
                     ptype,
                     rtype,
