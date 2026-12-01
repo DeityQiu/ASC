@@ -1156,6 +1156,178 @@ class _Instructions:
         return self.instructions
 
 
+class DefaultValueTests(unittest.TestCase):
+    def test_a_constant_without_a_value_in_the_dex_is_written_with_it(self):
+        source = AscHandler().getclass(
+            (CORPUS / 'corpus.dex').read_bytes(), 'Lcorpus/Flow$Seek;'
+        )
+        self.assertIn('int CUR = 1;', source)
+        self.assertIn('int SET = 0;', source)
+        self.assertIn('String NONE = null;', source)
+
+    def test_an_interface_initialiser_that_sets_no_field(self):
+        # (R8's stand-ins for classes that are not there: all they do is throw)
+        from dadguard.decompiler import decompile
+
+        class Interface:
+            thisclass, HOLDER, access = 'Lx/I;', 'AscStatic', ['interface']
+
+        block = ('METHOD', [
+            ('NEWLINE', '\n'),
+            ('COMMENT', '    /* synthetic */ '),
+            ('PROTOTYPE_ACCESS', 'static'),
+            ('METHOD_START', '\n    {\n'),
+            ('INDENTATION', '        '),
+            ('THROW', 'throw new NoClassDefFoundError()'),
+            ('END_INSTRUCTION', ';\n'),
+            ('METHOD_END', '    }\n'),
+        ])
+        start = ('CLASS_START', [('CLASS', 'interface I {\n')])
+        source = decompile.DvClass._interface_initialiser(Interface(), [start, block])
+        parts = []
+        for section in source:
+            decompile._flatten_tokens(section[1], parts)
+        text = ''.join(parts)
+        self.assertNotIn('    static\n    {', text)
+        self.assertIn('    boolean ASC_INITIALISED = AscStatic.done();\n', text)
+        self.assertIn(
+            '    final class AscStatic {\n        static\n        {\n'
+            '            throw new NoClassDefFoundError();\n        }\n',
+            text,
+        )
+
+    def test_an_enum_declared_with_variables_is_left_as_it_is(self):
+        from dadguard.decompiler import enums
+        from dadguard.decompiler import instruction as ir
+
+        class Plan:
+            pass
+
+        def call(argument):
+            made = ir.InvokeInstruction(
+                'x.E', '<init>', ir.Variable(1), 'V', ['Ljava/lang/Integer;'],
+                [ir.Variable(2)], ('x/E', '<init>', '(Ljava/lang/Integer;)V'),
+            )
+            made.var_map[made.args[0]] = argument
+            return made
+
+        plan = Plan()
+        plan.arguments = {'A': [('arg', 0)]}
+        plan.calls = {'A': call(ir.Constant(3, 'I'))}
+        self.assertFalse(enums.uses_locals(plan))
+        plan.calls = {'A': call(ir.Variable(8))}
+        self.assertTrue(enums.uses_locals(plan))
+        # (inside an expression as well)
+        boxed = ir.InvokeInstruction(
+            'java.lang.Integer', 'valueOf', ir.BaseClass('Integer'), 'Ljava/lang/Integer;',
+            ['I'], [ir.Variable(9)], ('java/lang/Integer', 'valueOf', '(I)Ljava/lang/Integer;'),
+        )
+        plan.calls = {'A': call(boxed)}
+        self.assertTrue(enums.uses_locals(plan))
+
+
+class LateConstructorTests(unittest.TestCase):
+    """
+    `new T` and the call of its constructor apart (decompile.
+    _join_late_constructors), in the two shapes D8 does not make: the call
+    moved into another expression, and the reference copied before the
+    object is constructed (R8). Built by hand.
+    """
+
+    T = 'Lx/T;'
+
+    class _Graph:
+        def __init__(self, instructions):
+            self.instructions = instructions
+            self.nodes = [self]
+
+        def get_ins(self):
+            return self.instructions
+
+        def get_ins_from_loc(self, loc):
+            return self.instructions[loc]
+
+    def _made(self):
+        from dadguard.decompiler import instruction as ir
+
+        variable = ir.Variable(1)
+        created = ir.AssignExpression(variable, ir.NewInstance(self.T))
+        call = ir.InvokeInstruction(
+            'x.T', '<init>', variable, 'V', ['I'], [ir.Constant(7, 'I')],
+            ('x/T', '<init>', '(I)V'),
+        )
+        return ir, variable, created, call
+
+    def _text(self, instruction):
+        from dadguard.decompiler.writer import Writer
+
+        class Method:
+            enum_plan = None
+
+        writer = Writer(None, Method())
+        writer.visit_ins(instruction)
+        return ''.join(str(part) for part in writer.buffer).strip()
+
+    def _use(self, ir, call):
+        other = ir.Variable(5)
+        use = ir.InvokeInstruction(
+            'x.U', 'use', ir.BaseClass('x.U', 'Lx/U;'), 'V', [self.T], [other],
+            ('x/U', 'use', '(Lx/T;)V'),
+        )
+        use.var_map[other.v] = call  # (where register propagation put it)
+        return ir.AssignExpression(None, use)
+
+    def test_a_call_inside_another_expression(self):
+        from dadguard.decompiler import decompile
+
+        ir, variable, created, call = self._made()
+        use = self._use(ir, call)
+        graph = self._Graph([created, use])
+        decompile._join_late_constructors(graph, {(variable.v, 0): [1]})
+        self.assertTrue(created.silent)
+        self.assertIs(call.late_new, created.rhs)
+        self.assertFalse(call.late_assign)
+        self.assertEqual(self._text(use), 'x.U.use(new x.T(7));')
+
+    def test_the_variable_is_read_elsewhere_as_well(self):
+        from dadguard.decompiler import decompile
+
+        ir, variable, created, call = self._made()
+        use = self._use(ir, call)
+        again = ir.ReturnInstruction(variable)
+        graph = self._Graph([created, use, again])
+        decompile._join_late_constructors(graph, {(variable.v, 0): [1, 2]})
+        self.assertTrue(call.late_assign)
+        variable.declared = True
+        self.assertEqual(self._text(use), 'x.U.use((v1 = new x.T(7)));')
+
+    def test_the_call_gives_its_value_to_the_variable_itself(self):
+        from dadguard.decompiler import decompile
+
+        ir, variable, created, call = self._made()
+        construct = ir.AssignExpression(variable, call)  # v = v.<init>(7)
+        again = ir.ReturnInstruction(variable)
+        graph = self._Graph([created, construct, again])
+        decompile._join_late_constructors(graph, {(variable.v, 0): [1, 2]})
+        self.assertTrue(created.silent)
+        self.assertIs(call.late_new, created.rhs)
+
+    def test_a_copy_taken_before_the_object_is_constructed(self):
+        from dadguard.decompiler import decompile
+
+        ir, variable, created, call = self._made()
+        copy = ir.MoveExpression(ir.Variable(2), variable)
+        construct = ir.AssignExpression(None, call)
+        later = ir.MoveExpression(ir.Variable(3), variable)
+        graph = self._Graph([created, copy, construct, later])
+        decompile._join_late_constructors(graph, {(variable.v, 0): [1, 2, 3]})
+        self.assertTrue(created.silent)
+        self.assertTrue(copy.silent)
+        self.assertEqual(construct.followers, [copy])
+        self.assertEqual(construct.lhs, variable.v)  # v1 = new x.T(7)
+        self.assertFalse(getattr(later, 'silent', False))
+
+
 class EnumPlanTests(unittest.TestCase):
     """What R8 leaves of an enum's initialiser, built by hand: Java source
     compiled with D8 never has these shapes."""

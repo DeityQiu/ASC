@@ -50,6 +50,7 @@ from dadguard.decompiler.graph import construct, simplify, split_if_nodes
 from dadguard.decompiler.instruction import (
     AssignExpression,
     InvokeInstruction,
+    MoveExpression,
     NewInstance,
     Param,
     ThisParam,
@@ -162,6 +163,12 @@ class DvMethod:
         enum = getattr(self, 'enum_info', None)
         if enum and self.name == '<clinit>':
             self.enum_plan = enums.plan(graph, self.cls_name, *enum)
+            if self.enum_plan is not None and enums.uses_locals(self.enum_plan):
+                # (an argument that is a variable of the initialiser, an
+                # `Integer.valueOf(0)` kept for several constants: there
+                # are no variables where the constants are declared. The
+                # enum stays as the bytecode has it.)
+                self.enum_plan = None
         del def_uses, use_defs
         # After the DCE pass, some nodes may be empty, so we can simplify the
         # graph to delete these nodes.
@@ -278,9 +285,11 @@ def _join_late_constructors(graph, def_uses) -> None:
             created.rhs, NewInstance
         ):
             continue
-        calls, others = [], 0
+        calls, inside, others, copies = [], [], 0, []
         for use in uses:
             ins = graph.get_ins_from_loc(use)
+            if isinstance(ins, MoveExpression) and ins.rhs == var and ins.lhs != var:
+                copies.append((use, ins))
             call = getattr(ins, 'rhs', None)
             if (
                 isinstance(ins, AssignExpression)
@@ -292,17 +301,53 @@ def _join_late_constructors(graph, def_uses) -> None:
                     calls = None
                     break
                 calls.append((ins, call))
+                continue
+            # The constructor call hands the object on, and that value was
+            # moved to where it is used: `use(v.<init>(a))`.
+            nested = _constructor_calls_in(ins, var)
+            if nested:
+                inside.extend(nested)
             else:
                 others += 1
-        if not calls:
+        if calls is not None and inside and not calls:
+            if any(var in call.args for call in inside):
+                continue
+            created.silent = True
+            for call in inside:
+                call.late_new = created.rhs
+                # (read elsewhere as well: the variable gets its value
+                # where the object is made, `use(v = new T(a))`)
+                call.late_assign = bool(others) or len(inside) > 1
+            continue
+        if not calls or inside:
             continue
         if others and (
-            any(ins.lhs is not None for ins, _ in calls)
+            # (to the variable itself is what is wanted: `v = new T(...)`)
+            any(ins.lhs is not None and ins.lhs != var for ins, _ in calls)
             or (len(calls) > 1 and not _apart(graph, [ins for ins, _ in calls]))
         ):
             # (the call already gives its value to another variable)
             continue
         created.silent = True
+        if len(calls) == 1 and copies:
+            # `new-instance v1; move-object v2, v1; invoke-direct {v1, ...}`:
+            # the reference is copied before the object is constructed
+            # (R8 does that). Until then there is nothing Java could
+            # copy: the copy is written after the call.
+            # (the instructions are numbered as they lie in the method:
+            # between the two, the copy is of what is not constructed yet)
+            call_ins = calls[0][0]
+            at = next(
+                (use for use in uses if graph.get_ins_from_loc(use) is call_ins),
+                None,
+            )
+            early = [
+                ins for use, ins in copies if at is not None and loc < use < at
+            ]
+            for ins in early:
+                ins.silent = True
+            if early:
+                call_ins.followers = early
         for ins, call in calls:
             call.late_new = created.rhs
             if others:
@@ -311,6 +356,29 @@ def _join_late_constructors(graph, def_uses) -> None:
                 # the variable its value, `v = new T(...)`.
                 ins.lhs = var
                 ins.var_map[var] = call.var_map[var]
+
+
+def _constructor_calls_in(ins, var, depth=0) -> list:
+    """The `<init>` calls on the variable somewhere inside an instruction."""
+    found = []
+    if depth > 12:
+        return found
+    children = list(getattr(ins, 'var_map', {}).values())
+    rhs = getattr(ins, 'rhs', None)
+    if hasattr(rhs, 'var_map'):
+        children.append(rhs)
+    for child in children:
+        if child is ins:
+            continue
+        if (
+            isinstance(child, InvokeInstruction)
+            and child.name == '<init>'
+            and child.base == var
+        ):
+            found.append(child)
+        if hasattr(child, 'var_map'):
+            found.extend(_constructor_calls_in(child, var, depth + 1))
+    return found
 
 
 def _apart(graph, instructions) -> bool:
@@ -849,6 +917,9 @@ class DvClass:
                 source.append(("METHOD", method.get_source_ext()))
         if 'interface' in self.access:
             source = self._interface_initialiser(source)
+        source = self._default_values(source)
+        if 'interface' in self.access:
+            pass
         else:
             source.extend(self._missing_constructors(is_rebuilt))
             source.extend(self._unimplemented())
@@ -911,6 +982,48 @@ class DvClass:
         for descriptor, above in wanted:
             forward(descriptor, 'public ', above)
         return sections
+
+    def _default_values(self, source):
+        """
+        A constant that is 0, false or null has no value in the DEX: that
+        is what a field is before anything is assigned to it. Java wants it
+        written for a field of an interface, and for a `static final` one
+        of a class that has no initialiser to assign it.
+        """
+        interface = 'interface' in self.access
+        if not interface and any(
+            (m.method if isinstance(m, DvMethod) else m).get_name() == '<clinit>'
+            for m in self.methods
+        ):
+            return source
+        changed = []
+        for section in source:
+            tokens = section[1] if section[0] == 'FIELD' else ()
+            kinds = [token[0] for token in tokens]
+            if (
+                tokens
+                and kinds[-1] == 'FIELD_END'
+                and 'FIELD_VALUE' not in kinds
+                and 'FIELD_TYPE' in kinds
+            ):
+                access = next(
+                    (token[1] for token in tokens if token[0] == 'FIELD_ACCESS'), ''
+                ).split()
+                descriptor = tokens[kinds.index('FIELD_TYPE')][2]
+                if interface or ('static' in access and 'final' in access):
+                    value = (
+                        'false' if descriptor == 'Z'
+                        else 'null' if descriptor[:1] in ('L', '[')
+                        else {'J': '0L', 'F': '0.0f', 'D': '0.0', 'C': "'\\0'"}.get(
+                            descriptor, '0'
+                        )
+                    )
+                    section = (
+                        'FIELD',
+                        list(tokens[:-1]) + [('FIELD_VALUE', ' = %s' % value), tokens[-1]],
+                    )
+            changed.append(section)
+        return changed
 
     def _unimplemented(self):
         """
@@ -1045,17 +1158,30 @@ class DvClass:
         block = None
         for position, section in enumerate(source):
             tokens = section[1]
+            if section[0] != 'METHOD' or len(tokens) <= 3:
+                continue
+            # (after the indentation, and a comment where the block is
+            # synthetic)
+            opened = next(
+                (
+                    index for index, token in enumerate(tokens[:6])
+                    if token[0] == 'METHOD_START'
+                ),
+                None,
+            )
             if (
-                section[0] == 'METHOD'
-                and len(tokens) > 3
-                and tokens[1][:2] == ('PROTOTYPE_ACCESS', 'static')
-                and tokens[2][0] == 'METHOD_START'
+                opened
+                and tokens[opened - 1][:2] == ('PROTOTYPE_ACCESS', 'static')
                 and tokens[-1][0] == 'METHOD_END'
             ):
-                block = position
+                block, start = position, opened + 1
         if block is None:
             return source
-        body = source[block][1][3:-1]
+        body = source[block][1][start:-1]
+        if all(token[0] == 'INDENTATION' or not str(token[1]).strip() for token in body):
+            # (nothing left in it: `String NONE = null;` makes javac write
+            # an initialiser, and D8 takes the assignment out again)
+            return source[:block] + source[block + 1 :]
         mine = util.get_type(self.thisclass)
 
         def own(token):
@@ -1147,7 +1273,38 @@ class DvClass:
             if token[0] == 'PUT_STATIC' and own(token) and token[1] not in moved:
                 moved.append(token[1])
         if not moved:
-            return source
+            # Code and no field of the interface to hang it on: the class
+            # gets it all the same, and a constant of the interface (not
+            # in the DEX either) is what has that class initialised when
+            # the interface is.
+            holder = [
+                ('NEWLINE', '\n'),
+                (
+                    'COMMENT',
+                    '    /* not in the DEX: an interface has no static initialiser; '
+                    'this constant has the class below run what the bytecode has '
+                    'as one */\n',
+                ),
+                (
+                    'HOLDER_FIELD',
+                    '    boolean ASC_INITIALISED = %s.done();\n\n' % self.HOLDER,
+                ),
+                ('HOLDER_START', '    final class %s {\n' % self.HOLDER),
+                ('HOLDER_BLOCK', '        static\n        {\n'),
+            ]
+            holder += util.indent_tokens(list(body), '    ', [True])
+            holder += [
+                ('HOLDER_BLOCK_END', '        }\n'),
+                (
+                    'HOLDER_METHOD',
+                    '\n        static boolean done()\n        {\n'
+                    '            return true;\n        }\n',
+                ),
+                ('HOLDER_END', '    }\n'),
+            ]
+            return (
+                source[:block] + source[block + 1 :] + [('ASC_HELPER', holder)]
+            )
         result, declared = [], []
         for position, section in enumerate(source):
             if position == block:

@@ -88,6 +88,9 @@ public class Flow {
     static boolean marked(Lone l) { return (Object) l instanceof Mark; }
     // a class with no code for a method it inherits as abstract: R8 leaves
     // those (test_corpus.UnimplementedTests takes `abstract` off Half)
+    // (a constant that is 0 has no value in the DEX)
+    interface Seek { int CUR = 1; int END = 2; int SET = 0; String NONE = null; }
+    static int seek(int how) { return how == Seek.SET ? Seek.CUR : Seek.END; }
     interface Sided { String side(); }
     abstract static class Shape { abstract int area(); abstract int sides(); int both() { return area() + sides(); } }
     abstract static class Half extends Shape implements Sided { int area() { return 1; } }

@@ -187,6 +187,14 @@ class Writer:
         self.buffer2.append(('DECLARATION', ''))
         self.visit_ins(ins)
         self.statement_slot = None
+        for follower in getattr(ins, 'followers', ()):
+            # (a copy of a reference taken before its object was
+            # constructed: decompile._join_late_constructors)
+            follower.silent = False
+            try:
+                self.statement(follower)
+            finally:
+                follower.silent = True
 
     def _shown_type(self, descriptor):
         """The Java type of a variable: an anonymous class has no name, so a
@@ -707,7 +715,14 @@ class Writer:
             info = inline.registry.get(getattr(created, 'type', None))
             if info is not None and self._write_inline(info, args, invokeInstr):
                 return
+        assigned = False
         if late_new is not None and name == '<init>' and type(base) is Variable:
+            if getattr(invokeInstr, 'late_assign', False):
+                # inside an expression, and the variable is read elsewhere
+                self.write('(', data="ASSIGN_OPEN")
+                base.visit(self)
+                self.write(' = ', data="ASSIGN")
+                assigned = True
             late_new.visit(self)  # `new T`, see _join_late_constructors
         else:
             base.visit(self)
@@ -768,6 +783,8 @@ class Writer:
             comma = True
             arg.visit(self)
         self.write(')', data="PARAM_END")
+        if assigned:
+            self.write(')', data="ASSIGN_CLOSE")
         if name == '<init>' and invokeInstr is not None:
             created = base if isinstance(base, NewInstance) else late_new
             self._passed_over(getattr(created, 'type', None), invokeInstr)

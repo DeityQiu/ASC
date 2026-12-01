@@ -483,6 +483,30 @@ def own_arguments(plan, name):
     return operands
 
 
+def uses_locals(plan):
+    """Whether a constant is declared with a variable among its arguments."""
+
+    def local(node, depth=0):
+        if type(node) is Variable:
+            return True
+        if depth > 16:
+            return False
+        children = list(getattr(node, 'var_map', {}).values())
+        rhs = getattr(node, 'rhs', None)
+        if hasattr(rhs, 'var_map') or type(rhs) is Variable:
+            children.append(rhs)
+        return any(child is not node and local(child, depth + 1) for child in children)
+
+    for name in plan.calls:
+        try:
+            operands = own_arguments(plan, name)
+        except Exception:
+            return True
+        if any(not isinstance(operand, str) and local(operand) for operand in operands):
+            return True
+    return False
+
+
 def body_tokens(descriptor):
     """The members of a constant's body: its class without constructors."""
     sections = []
