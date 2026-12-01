@@ -22,7 +22,8 @@ One line for a class, the lines sorted by name:
 names as in a descriptor without `L` and `;`; flags of a class: `i`
 interface, `a` abstract, `f` final; a method is
 `name(parameters)return` with `:` and its flags after it where it has
-any: `s` static, `a` abstract, `f` final. The whole is zlib-compressed
+any: `s` static, `a` abstract, `f` final, `b` a bridge the compiler added
+(`compareTo(Object)` of an Enum). The whole is zlib-compressed
 after one line saying what it was made from.
 """
 import struct
@@ -106,7 +107,7 @@ def line(found):
     )
     written = []
     for method, descriptor, access in sorted(methods):
-        if not access & (PUBLIC | PROTECTED) or access & SYNTHETIC:
+        if not access & (PUBLIC | PROTECTED):
             continue
         if method == '<clinit>':
             continue
@@ -114,6 +115,10 @@ def line(found):
             ('s' if access & STATIC else '')
             + ('a' if access & ABSTRACT else '')
             + ('f' if access & FINAL else '')
+            # (what the compiler adds for a generic or covariant method:
+            # no method of the source, and the code an inherited
+            # `compareTo(Object)` has all the same)
+            + ('b' if access & SYNTHETIC else '')
         )
         written.append(method + descriptor + (':' + marks if marks else ''))
     return '|'.join(
@@ -133,7 +138,7 @@ def build(jars, output=OUTPUT, source=None):
                 # not by these flags: the stubs have nothing else in them)
                 if found is not None and found[0] not in classes:
                     classes[found[0]] = line(found)
-    header = 'ASC platform API 1: %s, %d classes\n' % (
+    header = 'ASC platform API 2: %s, %d classes\n' % (
         source or ', '.join(Path(jar).name for jar in jars),
         len(classes),
     )

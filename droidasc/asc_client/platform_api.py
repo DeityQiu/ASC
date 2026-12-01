@@ -80,7 +80,8 @@ class PlatformApi:
         """
         [(name, parameter descriptors, return descriptor, flags)] the
         class declares (public and protected ones), None if it is not
-        known. flags: `s` static, `a` abstract, `f` final.
+        known. flags: `s` static, `a` abstract, `f` final, `b` a bridge
+        the compiler added (no method of the source).
         """
         found = self._methods.get(descriptor, False)
         if found is False:

@@ -588,6 +588,34 @@ def outline(descriptor):
     return _tables[key_]
 
 
+def _narrowest(twins):
+    """
+    Of instance methods that differ in what they return, the one that
+    returns the narrowest class, if there is one: `Foo clone()` beside
+    `Object clone()`. That is the method of the source, and the one Java
+    can declare where a superclass has the method too (what it returns
+    must be what the overridden one does, or less); the others are what
+    the compiler made of it for callers that know the wider type. R8
+    copies the body into each and takes the flags off, so neither the
+    flags nor a call from one to the other says which is which.
+    """
+    known = util.constructions
+    if known is None or any(encoded.get_access_flags() & 0x8 for encoded in twins):
+        return None
+    returned = [
+        key(encoded.get_descriptor()).rsplit(')', 1)[1] for encoded in twins
+    ]
+    if any(kind[:1] != 'L' for kind in returned):
+        return None
+    for position, kind in enumerate(returned):
+        if all(
+            other == position or (one != kind and known.is_a(kind, one) is True)
+            for other, one in enumerate(returned)
+        ):
+            return twins[position]
+    return None
+
+
 def twin_names(methods):
     """
     [(method, name)] for the methods of a class that cannot be declared
@@ -604,7 +632,17 @@ def twin_names(methods):
     for (name, _), twins in groups.items():
         if len(twins) < 2 or name.startswith('<'):
             continue
-        twins.sort(key=lambda encoded: bool(encoded.get_access_flags() & 0x1040))
+        # (an instance method before a static one: it may be what a
+        # method of a class above is overridden by, and has to be called
+        # what that is)
+        twins.sort(key=lambda encoded: (
+            bool(encoded.get_access_flags() & 0x8),
+            bool(encoded.get_access_flags() & 0x1040),
+        ))
+        narrowest = _narrowest(twins)
+        if narrowest is not None:
+            twins.remove(narrowest)
+            twins.insert(0, narrowest)
         for position, encoded in enumerate(twins[1:], 2):
             bridge = encoded.get_access_flags() & 0x1040
             found.append((encoded, '%s_%s' % (
@@ -640,6 +678,61 @@ def twin_name(owner, name, descriptor):
         return table.get((name, key(descriptor)))
     except Exception:
         return None
+
+
+def _above_has(owner, name, parameters, platform_only=False):
+    """
+    Whether a class or interface above `owner` declares an instance method
+    of this name and these parameters (a tuple of descriptors): 'platform'
+    or 'dex' for where the nearest one found is, None for none.
+    """
+    known = util.constructions
+    if known is None:
+        return None
+    seen, queue = {owner}, list(known.above(owner) or ())
+    while queue and len(seen) < 256:
+        current = queue.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        if known.defines(current):
+            found = outline(current)
+            if found is not None and not platform_only:
+                for method, descriptor, flags in found[2]:
+                    if (
+                        method == name
+                        and not flags & 0xA  # (private, static)
+                        and _parameter_types(descriptor) == list(parameters)
+                    ):
+                        return 'dex'
+        else:
+            for method, other, _, flags in known.platform.methods(current) or ():
+                if method == name and 's' not in flags and other == tuple(parameters):
+                    return 'platform'
+        queue.extend(known.above(current) or ())
+    return None
+
+
+def static_name(owner, name, descriptor):
+    """
+    The name a static method is written under where its own would be that
+    of an instance method the class inherits, with the same parameters:
+    Java does not have the two side by side ("overriding method is
+    static"), Dalvik does, and R8 makes a method static that does not use
+    `this`. None for its own name. For the declaration and for every call.
+    """
+    if name.startswith('<'):
+        return None
+    slot = ('static', owner, name, key(descriptor))
+    if slot not in _tables:
+        found = None
+        try:
+            if _above_has(owner, name, tuple(_parameter_types(descriptor))):
+                found = '%s_static' % util.java_name(name)
+        except Exception:
+            found = None
+        _tables[slot] = found
+    return _tables[slot]
 
 
 def _initialiser(descriptor):

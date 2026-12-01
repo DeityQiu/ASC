@@ -530,13 +530,22 @@ class DvClass:
         """
         names = getattr(self, '_method_names', None)
         if names is None:
+            every = [
+                method.method if isinstance(method, DvMethod) else method
+                for method in self.methods
+            ]
             names = self._method_names = {
                 encoded.get_method_idx(): shown
-                for encoded, shown in enums.twin_names(
-                    method.method if isinstance(method, DvMethod) else method
-                    for method in self.methods
-                )
+                for encoded, shown in enums.twin_names(every)
             }
+            for encoded in every:
+                # (a static method under the name of an inherited one)
+                if encoded.get_access_flags() & 0x8:
+                    shown = enums.static_name(
+                        self.thisclass, encoded.get_name(), encoded.get_descriptor()
+                    )
+                    if shown:
+                        names.setdefault(encoded.get_method_idx(), shown)
         return names
 
     def process_method(self, num: int) -> None:
@@ -1035,9 +1044,10 @@ class DvClass:
         written as a method that throws what calling it throws on Android:
         not in the DEX, and said so.
 
-        Only what the DEX says: a method declared by a class of the DEX
-        above this one, or by an interface of the DEX where no class of the
-        platform is above this one (which could be what implements it).
+        What the DEX and the platform file say: the abstract methods of
+        the classes above this one and of their interfaces, less those one
+        of these classes has code for. Nothing of the interfaces where a
+        class above is not known (it could be what implements them).
         """
         if (
             enums.load_class is None
@@ -1054,27 +1064,64 @@ class DvClass:
         has = set()
         for method in self.methods:
             method = method.method if isinstance(method, DvMethod) else method
-            if not method.get_access_flags() & 0x400:
-                has.add(signature(method.get_name(), method.get_descriptor()))
+            # (a static method is no code for an inherited one, whatever
+            # it is called: enums.static_name)
+            if not method.get_access_flags() & 0x408:
+                # (by the name it is written under: with a mapping file a
+                # method the DEX calls `a` is the `run` of a Runnable)
+                has.add(signature(
+                    util.method_alias(
+                        self.thisclass, method.get_name(), method.get_descriptor()
+                    ),
+                    method.get_descriptor(),
+                ))
         wanted, interfaces, whole = [], list(self.interfaces or ()), True
         above, seen = self.superclass, {self.thisclass}
+
+        def outline(descriptor):
+            # a class of the DEX, or one of the platform as the file that
+            # comes along has it (asc_client/platform_api.py)
+            found = enums.outline(descriptor)
+            known = util.constructions
+            if found is not None or known is None or known.defines(descriptor):
+                return found
+            kind, methods = known.platform.cls(descriptor), known.platform.methods(descriptor)
+            if kind is None or methods is None:
+                return None
+            return (
+                kind[1],
+                kind[2],
+                [
+                    (
+                        name,
+                        '(%s)%s' % (' '.join(parameters), returned),
+                        0x1 | (0x8 if 's' in flags else 0) | (0x400 if 'a' in flags else 0),
+                    )
+                    for name, parameters, returned, flags in methods
+                ],
+            )
 
         def take(owner, methods):
             for name, descriptor, flags in methods:
                 if flags & 0x8 or name.startswith('<'):
                     continue
+                shown = util.method_alias(owner, name, descriptor)
                 if flags & 0x400:
-                    wanted.append((name, descriptor, flags, owner))
+                    wanted.append((name, shown, descriptor, flags, owner))
                 else:  # (in an interface: a default method)
-                    has.add(signature(name, descriptor))
+                    has.add(signature(shown, descriptor))
 
+        # (what every class has from Object: an interface may declare
+        # `equals` again, as Comparator does, and it is implemented)
+        for name in ('equals', 'hashCode', 'toString'):
+            has.add((name, '(Ljava/lang/Object;)' if name == 'equals' else '()'))
         while above and above != 'Ljava/lang/Object;':
             if above in seen or len(seen) > 64:
                 break
             seen.add(above)
-            loaded = enums.outline(above)
+            loaded = outline(above)
             if loaded is None:
-                whole = False  # (a class of the platform, or of another DEX)
+                whole = False  # (a class neither the DEX nor the platform file has)
                 break
             take(above, loaded[2])
             interfaces.extend(loaded[1])
@@ -1084,16 +1131,16 @@ class DvClass:
             if name in seen:
                 continue
             seen.add(name)
-            loaded = enums.outline(name)
+            loaded = outline(name)
             if loaded is None:
                 continue
             take(name, loaded[2])
             interfaces.extend(loaded[1])
         sections = []
-        for name, descriptor, flags, owner in wanted:
-            if signature(name, descriptor) in has:
+        for name, written, descriptor, flags, owner in wanted:
+            if signature(written, descriptor) in has:
                 continue
-            has.add(signature(name, descriptor))
+            has.add(signature(written, descriptor))
             access = 'public ' if flags & 0x1 else 'protected ' if flags & 0x4 else ''
             types = util.get_params_type(descriptor)
             parameters = ', '.join(
@@ -1443,8 +1490,19 @@ class DvClass:
             if not (
                 twin_descriptor[: twin_descriptor.index(')') + 1] == parameters
                 or (
-                    getattr(self, 'class_signature', None)
-                    and len(util.get_params_type(twin_descriptor)) == count
+                    len(util.get_params_type(twin_descriptor)) == count
+                    and (
+                        getattr(self, 'class_signature', None)
+                        # (or a class of the platform above has the typed
+                        # method as well: `setAdapter(ListAdapter)` of an
+                        # AdapterView<ListAdapter>. The compiler knows the
+                        # type parameters of those whatever R8 left of
+                        # this class's signature.)
+                        or enums._above_has(
+                            owner, twin.get_name(),
+                            tuple(enums._parameter_types(twin_descriptor)), True,
+                        )
+                    )
                 )
             ):
                 continue

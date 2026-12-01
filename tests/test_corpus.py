@@ -1514,6 +1514,69 @@ class LooseTypeTests(unittest.TestCase):
         )
         self.assertFalse(self.known.twins('Lcorpus/Flow;', 'pick', ['Ljava/lang/String;']))
 
+    def _twin(self, descriptor, flags=0x1):
+        class Method:
+            def get_name(self):
+                return 'm'
+
+            def get_descriptor(self):
+                return descriptor
+
+            def get_access_flags(self):
+                return flags
+
+        return Method()
+
+    def test_the_twin_that_returns_the_narrowest_class_keeps_the_name(self):
+        from dadguard.decompiler import enums, util
+
+        wide = self._twin('()Ljava/lang/Object;')
+        middle = self._twin('()Ljava/lang/CharSequence;', 0x1041)
+        narrow = self._twin('()Ljava/lang/String;')
+        util.set_constructions(self.known)
+        try:
+            self.assertEqual(
+                enums.twin_names([wide, middle, narrow]),
+                [(wide, 'm_2'), (middle, 'm_3')],
+            )
+            # (neither is the other: as they come)
+            apart = self._twin('()Ljava/util/List;')
+            self.assertEqual(enums.twin_names([narrow, apart]), [(apart, 'm_2')])
+            # an instance method before a static one
+            static = self._twin('()I', 0x9)
+            instance = self._twin('()Ljava/lang/Object;', 0x1041)
+            self.assertEqual(enums.twin_names([static, instance]), [(static, 'm_2')])
+        finally:
+            util.set_constructions(None)
+
+    def test_a_static_method_under_the_name_of_an_inherited_one(self):
+        from dadguard.decompiler import enums, util
+
+        util.set_constructions(self.known)
+        enums.set_class_loader(lambda descriptor: None)
+        try:
+            res = 'Lcorpus/Flow$Res;'  # (implements AutoCloseable)
+            self.assertEqual(enums._above_has(res, 'close', ()), 'platform')
+            self.assertEqual(enums.static_name(res, 'close', '()V'), 'close_static')
+            self.assertIsNone(enums.static_name(res, 'close', '(I)V'))
+            self.assertIsNone(enums.static_name(res, 'other', '()V'))
+            # of a class of the DEX above it
+            wider = 'Lcorpus/Flow$Half;'
+            self.assertEqual(enums._above_has(wider, 'both', ()), 'dex')
+            self.assertIsNone(enums._above_has(wider, 'both', (), True))
+        finally:
+            enums.set_class_loader(None)
+            util.set_constructions(None)
+
+    def test_bridges_of_the_platform_are_marked(self):
+        known = self.known
+        found = {
+            (name, parameters): flags
+            for name, parameters, _, flags in known.platform.methods('Ljava/lang/Enum;')
+        }
+        self.assertIn('b', found[('compareTo', ('Ljava/lang/Object;',))])
+        self.assertNotIn('b', found[('compareTo', ('Ljava/lang/Enum;',))])
+
     def test_an_int_literal_is_cast_for_a_byte_parameter(self):
         self.assertIn('corpus.Flow.narrow(((byte) 6), ((short) 7))', self.source)
 
@@ -1625,7 +1688,7 @@ class UnimplementedTests(unittest.TestCase):
     flag is taken off a corpus class that is abstract.
     """
 
-    def test_methods_without_code_are_written_as_throwing(self):
+    def _not_abstract(self, wanted):
         import struct
         from droidasc.asc_client import asc_handler
 
@@ -1638,13 +1701,30 @@ class UnimplementedTests(unittest.TestCase):
         for index in range(size):
             at = offset + index * 32
             name = dex.get_type(struct.unpack_from('<I', buf, at)[0]).descriptor
-            if name == 'Lcorpus/Flow$Half;':
+            if name == wanted:
                 flags = struct.unpack_from('<I', buf, at + 4)[0]
                 self.assertTrue(flags & 0x400)
                 struct.pack_into('<I', buf, at + 4, flags & ~0x400)
                 changed += 1
         self.assertEqual(changed, 1)
-        source = AscHandler().getclass(bytes(buf), 'Lcorpus/Flow$Half;')
+        return data, AscHandler().getclass(bytes(buf), wanted)
+
+    def test_methods_of_the_platform_as_well(self):
+        _, source = self._not_abstract('Lcorpus/Flow$Late;')
+        self.assertIn(
+            'of Runnable, which it would have to */\n    public void run()\n', source
+        )
+        self.assertIn(
+            'of java.util.Comparator, which it would have to */\n'
+            '    public int compare(Object p1, Object p2)\n',
+            source,
+        )
+        # (Comparator declares equals again; every class has it from Object)
+        self.assertNotIn('equals', source)
+        self.assertEqual(source.count('AbstractMethodError'), 2)
+
+    def test_methods_without_code_are_written_as_throwing(self):
+        data, source = self._not_abstract('Lcorpus/Flow$Half;')
         self.assertIn(
             '    /* not in the DEX: the class has no code for this method of '
             'corpus.Flow.Shape, which it would have to */\n'

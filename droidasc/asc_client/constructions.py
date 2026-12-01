@@ -422,6 +422,8 @@ class Constructions:
                     continue
             for entry in listed:
                 called, other, returned = entry[0], entry[1], entry[2]
+                if index is None and 'b' in entry[3]:
+                    continue  # (a bridge: nothing a call can mean)
                 if shown is not None and name != '<init>' and index is not None:
                     called = shown(current, called, '(%s)%s' % (''.join(other), returned))
                 if called != name:

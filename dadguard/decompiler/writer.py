@@ -21,6 +21,7 @@ from struct import unpack
 
 from dadguard.core import mutf8
 from dadguard.decompiler.instruction import (
+    InvokeStaticInstruction,
     BaseClass,
     BinaryCompExpression,
     BinaryExpression,
@@ -756,12 +757,19 @@ class Writer:
             else:
                 call_name = "UNKNOWN_TODO2"
             shown = java_name(name)
-            if isinstance(base, BaseClass) and invokeInstr is not None:
+            if isinstance(invokeInstr, InvokeStaticInstruction):
                 # (a static method declared under another name, as it has
                 # a twin that differs in what it returns only)
-                shown = enums.twin_name(
-                    'L%s;' % invokeInstr.triple[0], name, invokeInstr.triple[2]
-                ) or shown
+                shown = (
+                    enums.twin_name(
+                        'L%s;' % invokeInstr.triple[0], name, invokeInstr.triple[2]
+                    )
+                    # (or of an instance method the class inherits)
+                    or enums.static_name(
+                        'L%s;' % invokeInstr.triple[0], name, invokeInstr.triple[2]
+                    )
+                    or shown
+                )
             self.write('.%s' % shown)
             self.write_ext(('INVOKE', '.'))
             self.write_ext(
