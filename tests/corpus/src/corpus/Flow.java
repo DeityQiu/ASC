@@ -70,6 +70,19 @@ public class Flow {
     static class Plainer extends Five { Plainer(int a) { super(a, a, a, a, a); } }
     static Five plainer(int n) { return new Five(n, 2, 3, 4, 5); }
     static Five wider(int n) { return new Wider(n, 2, 3, 4, 5); }
+    // what Java wants written and Dalvik does not (consttype.py): which
+    // method `null` is for, an int literal for a byte, and (once
+    // test_corpus.LooseTypeTests has taken the check-cast away, as R8 does)
+    // the class an Object is used as
+    static final class Lone { int n; }
+    interface Mark { }
+    static String pick(String s) { return "s"; }
+    static String pick(Integer i) { return "i"; }
+    static String only(String s) { return s; }
+    static int narrow(byte b, short s) { return b + s; }
+    static String nulls() { return pick((String) null) + only(null) + narrow((byte) 6, (short) 7); }
+    static int held(Object o) { return ((List<?>) o).size(); }
+    static boolean marked(Lone l) { return (Object) l instanceof Mark; }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }

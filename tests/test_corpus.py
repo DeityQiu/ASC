@@ -1252,6 +1252,74 @@ class ConstructorThisTests(unittest.TestCase):
         self.assertNotIn('= this;', source)
 
 
+class LooseTypeTests(unittest.TestCase):
+    """
+    What Java wants written where Dalvik wants nothing (consttype.py), with
+    what the DEX says of its classes (constructions.py) to go by.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.buf = (CORPUS / 'corpus.dex').read_bytes()
+        cls.handler = AscHandler()
+        cls.source = cls.handler.getclass(cls.buf, 'Lcorpus/Flow;')
+        cls.known = cls.handler._constructions(cls.buf)
+
+    def test_null_says_which_method_it_is_for(self):
+        self.assertIn('corpus.Flow.pick(((String) null))', self.source)
+        # (one method of the name: nothing to say)
+        self.assertIn('corpus.Flow.only(null)', self.source)
+
+    def test_an_int_literal_is_cast_for_a_byte_parameter(self):
+        self.assertIn('corpus.Flow.narrow(((byte) 6), ((short) 7))', self.source)
+
+    def test_a_final_class_is_tested_as_an_object(self):
+        self.assertIn(
+            'return (((Object) p0) instanceof corpus.Flow.Mark);', self.source
+        )
+
+    def test_an_object_is_cast_to_the_class_it_is_used_as(self):
+        # R8 leaves the check-cast out before a call of an interface method
+        from droidasc.asc_client import asc_handler
+
+        asc_handler._lazy_import()
+        buf = bytearray(self.buf)
+        dex = asc_handler._DEX.parse(memoryview(self.buf), 'dex')
+        code = next(
+            found for found in dex.get_class('Lcorpus/Flow;').methods
+            if found.name == 'held'
+        )
+        start = code.code_offset + 16
+        self.assertEqual(buf[start], 0x1F)  # check-cast vAA, type@BBBB
+        buf[start : start + 4] = bytes(4)
+        source = AscHandler().getclass(bytes(buf), 'Lcorpus/Flow;')
+        self.assertIn('        return ((java.util.List) p0).size();\n', source)
+
+    def test_what_the_dex_says_of_its_classes(self):
+        known = self.known
+        five, wider = 'Lcorpus/Flow$Five;', 'Lcorpus/Flow$Wider;'
+        self.assertIs(known.is_a(wider, five), True)
+        self.assertIs(known.is_a(five, wider), False)
+        self.assertIs(known.is_a(five, 'Lcorpus/Flow$Mark;'), False)
+        # a class of the platform is none of the DEX; what it is, is not known
+        self.assertIs(known.is_a('Ljava/lang/String;', five), False)
+        self.assertIsNone(known.is_a('Ljava/lang/String;', 'Ljava/lang/CharSequence;'))
+        self.assertIs(known.is_a('Lcorpus/Flow$Res;', 'Ljava/lang/AutoCloseable;'), True)
+        self.assertIsNone(known.is_a('Lcorpus/Flow$Op;', 'Ljava/lang/Comparable;'))
+        self.assertTrue(known.is_final('Lcorpus/Flow$Lone;'))
+        self.assertIs(known.is_interface('Lcorpus/Flow$Mark;'), True)
+        self.assertIsNone(known.is_interface('Ljava/util/List;'))
+
+    def test_null_and_the_methods_of_a_name(self):
+        known, flow = self.known, 'Lcorpus/Flow;'
+        self.assertTrue(known.overloaded(flow, 'pick', ['Ljava/lang/String;'], 0))
+        self.assertFalse(known.overloaded(flow, 'only', ['Ljava/lang/String;'], 0))
+        # (the methods of a class of the platform are not known)
+        self.assertTrue(
+            known.overloaded('Ljava/io/PrintStream;', 'println', ['Ljava/lang/String;'], 0)
+        )
+
+
 class ConstructionTests(unittest.TestCase):
     """
     `new-instance C; invoke-direct Above.<init>(...)`: R8 has the

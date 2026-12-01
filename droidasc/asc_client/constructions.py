@@ -48,12 +48,18 @@ def _init_name_index(dex):
     return None
 
 
+def _platform(descriptor):
+    return descriptor.startswith(('Ljava/', 'Ljavax/', 'Landroid/', 'Ldalvik/'))
+
+
 class Constructions:
     def __init__(self, dex, manager):
         """dex: the parsed DEX (tinydex); manager: a FindRefManager of it."""
         self.dex = dex
         self.buf = dex.buf
         self.superclass = {}  # type idx of a class of the DEX -> of its superclass
+        self.flags = {}  # type idx of a class of the DEX -> its access flags
+        self.interfaces = {}  # type idx -> the type idx of what it implements
         self.inits = {}  # method idx of a constructor -> (type idx, proto idx)
         self.own = {}  # type idx -> the proto idx of its constructors
         self.wanted = {}  # type idx -> {proto idx: type idx of the constructor run}
@@ -72,6 +78,12 @@ class Constructions:
         for index in range(size):
             class_idx = _I(buf, offset + index * 32)[0]
             self.superclass[class_idx] = _I(buf, offset + index * 32 + 8)[0]
+            self.flags[class_idx] = _I(buf, offset + index * 32 + 4)[0]
+            listed = _I(buf, offset + index * 32 + 12)[0]
+            if listed:
+                self.interfaces[class_idx] = struct.unpack_from(
+                    '<%dH' % _I(buf, listed)[0], buf, listed + 4
+                )
         name = _init_name_index(dex)
         if name is None:
             return
@@ -210,6 +222,128 @@ class Constructions:
                 self.dex.get_type(index).descriptor: index for index in self.superclass
             }
         return found.get(descriptor)
+
+    def is_a(self, descriptor, wanted):
+        """
+        Whether an object of the one class is one of the other: True, False,
+        or None where the DEX does not say (a class of the platform is in
+        the way, and what that extends is not known here).
+        """
+        if descriptor == wanted or wanted == OBJECT:
+            return True
+        cache = self.__dict__.setdefault('_related', {})
+        key = (descriptor, wanted)
+        if key not in cache:
+            start = self._type_index(descriptor)
+            if start is None:
+                # (a class of the platform is none of the application)
+                defined = self._type_index(wanted) is not None
+                cache[key] = False if defined and _platform(descriptor) else None
+            else:
+                goal = self._type_index(wanted)
+                if goal is None:
+                    goal = self._outside(wanted)
+                cache[key] = self._reaches(start, goal)
+        return cache[key]
+
+    def _outside(self, descriptor):
+        """The type index of a class the DEX names and does not define."""
+        found = self.__dict__.get('_named')
+        if found is None:
+            found = self._named = {}
+            for index in set(self.superclass.values()) | {
+                one for listed in self.interfaces.values() for one in listed
+            }:
+                if index not in self.superclass and index != 0xFFFFFFFF:
+                    found[self.dex.get_type(index).descriptor] = index
+        return found.get(descriptor, -1)
+
+    def _reaches(self, start, goal):
+        unknown, beyond, seen, queue = False, False, set(), [start]
+        while queue:
+            index = queue.pop()
+            if index == goal:
+                return True
+            if index in seen or index == 0xFFFFFFFF:
+                continue
+            seen.add(index)
+            if index not in self.superclass:
+                # (of the platform; Object has nothing above it)
+                name = self.dex.get_type(index).descriptor
+                if name != OBJECT:
+                    unknown = True
+                    # (a class of another DEX of the application can be
+                    # anything, one of this DEX as well)
+                    beyond = beyond or not _platform(name)
+                continue
+            queue.append(self.superclass[index])
+            queue.extend(self.interfaces.get(index, ()))
+        # (no class of the platform is one of a class of the DEX)
+        if unknown and (beyond or goal not in self.superclass):
+            return None
+        return False
+
+    def is_final(self, descriptor):
+        index = self._type_index(descriptor)
+        return index is not None and bool(self.flags[index] & 0x10)
+
+    def is_interface(self, descriptor):
+        """True or False for a class of the DEX, None for any other."""
+        index = self._type_index(descriptor)
+        return None if index is None else bool(self.flags[index] & 0x200)
+
+    def overloaded(self, owner, name, parameters, position, shown=None):
+        """
+        Whether `null` for the parameter at `position` could be meant for
+        another method: one of the same name and as many parameters, with
+        another class there. True for a class the DEX does not define,
+        whose methods are not known.
+        parameters: the descriptors of the parameters of the method called.
+        shown(class, name, descriptor): what a method is written as, where
+        that is not its name (two methods an obfuscator told apart by name
+        are one name again once they have their own back); `name` is then
+        the name the method called is written as.
+        """
+        index = self._type_index(owner)
+        if index is None:
+            return parameters[position] != OBJECT
+        table = self.__dict__.get('_methods')
+        if table is None:
+            table = self._methods = {}
+            offset, size = self.dex.header.methods
+            for class_idx, proto_idx, name_idx in struct.iter_unpack(
+                '<HHI', bytes(self.buf[offset : offset + size * 8])
+            ):
+                table.setdefault(class_idx, []).append((name_idx, proto_idx))
+        seen = 0
+        while index in self.superclass and seen < 64:
+            for name_idx, proto_idx in table.get(index, ()):
+                called = self.dex.get_string(name_idx)
+                prototype = self.dex.get_prototype(proto_idx)
+                other = [one.descriptor for one in prototype.parameters_type]
+                if shown is not None and name != '<init>':
+                    called = shown(
+                        self.dex.get_type(index).descriptor,
+                        called,
+                        '(%s)%s' % (
+                            ''.join(other),
+                            self.dex.get_type(prototype.return_type_idx).descriptor,
+                        ),
+                    )
+                if called != name:
+                    continue
+                if (
+                    len(other) == len(parameters)
+                    and other[position] != parameters[position]
+                    and other[position][0] in 'L['
+                ):
+                    return True
+            if name == '<init>':
+                return False
+            index = self.superclass[index]
+            seen += 1
+        # (what a class of the platform above it has is not known)
+        return index != 0xFFFFFFFF and self.dex.get_type(index).descriptor != OBJECT
 
     def missing(self, descriptor):
         """

@@ -472,8 +472,21 @@ def split_variables(graph, lvars, DU, UD):
             except Exception:
                 continue
             variable = ins.var_map.get(key) if key is not None else None
-            if type(variable) is Variable and id(variable) not in known:
+            if type(variable) is not Variable:
+                continue
+            if id(variable) not in known:
                 unread.setdefault(id(variable), (variable, []))[1].append(loc)
+            elif (key, loc) not in DU and key in lvars and lvars[key] is variable:
+                # The register has one variable that is read, and this is
+                # another write to it that is not: a value of its own, which
+                # the type of the variable says nothing about.
+                apart = Variable(nb_vars)
+                apart.type = variable.type
+                apart.name = '%s_%d' % (variable.name, loc)
+                lvars[nb_vars] = apart
+                nb_vars += 1
+                ins.replace_lhs(apart)
+                unread[id(apart)] = (apart, [loc])
     typed.extend(unread.values())
     retype_variables(graph, typed)
 

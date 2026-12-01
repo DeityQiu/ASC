@@ -26,6 +26,7 @@ from dadguard.decompiler.instruction import (
     ArrayStoreInstruction,
     AssignExpression,
     BinaryExpression,
+    CheckCastExpression,
     ConditionalExpression,
     Constant,
     FilledArrayExpression,
@@ -47,6 +48,7 @@ from dadguard.decompiler.instruction import (
 )
 
 _INTS = ('I', 'B', 'S', 'C', 'J')
+_OBJECT = 'Ljava/lang/Object;'
 
 
 class Coerced(IRForm):
@@ -115,6 +117,73 @@ def typed_constant(cst, expected):
     return None
 
 
+def _needs_cast(actual, expected):
+    """
+    Whether a value of the one type has to be cast to be used as the other.
+    Dalvik asks for less than Java: an interface method is called on any
+    object, and R8 leaves a field the type `Object`, or that of the class
+    all its values happen to be of, and no check-cast where it is used.
+    """
+    if (
+        not isinstance(actual, str)
+        or not expected
+        or expected[0] not in 'L['
+        or expected == _OBJECT
+        or actual == expected
+    ):
+        return False
+    if actual == _OBJECT:
+        return True
+    known = util.constructions
+    if known is None or actual[0] != 'L' or expected[0] != 'L':
+        return False
+    return known.is_a(actual, expected) is False
+
+
+def _apart(value, other, compared=False):
+    """
+    Whether Java refuses to cast a value of the one class to the other, or
+    to compare the two: neither is the other, and one is final or both are
+    classes. Dalvik takes any two references (R8 puts classes together that
+    had nothing in common, and leaves `this instanceof X` in a class that is
+    no X), and so does Java once one of them is an Object.
+
+    Only for a value of a class of the DEX: what a class of the platform
+    is, is not known here, and a cast from one was a cast in the source.
+    """
+    known = util.constructions
+    if (
+        known is None
+        or not isinstance(value, str)
+        or not isinstance(other, str)
+        or value[:1] != 'L'
+        or other[:1] != 'L'
+        or _OBJECT in (value, other)
+        or known.is_interface(value) is None
+    ):
+        return False
+    down, up = known.is_a(value, other), known.is_a(other, value)
+    if down or up:
+        return False
+    if down is None or up is None:
+        # (a final class is what it says and nothing more; whether one of
+        # the platform above it is the other is not known: an Object then,
+        # which is never wrong)
+        return not compared and known.is_final(value)
+    return (
+        known.is_final(value)
+        or known.is_final(other)
+        or (known.is_interface(value) is False and known.is_interface(other) is False)
+    )
+
+
+class Narrowed(Coerced):
+    """An int made the byte or short a method takes."""
+
+    def visit(self, visitor):
+        return visitor.visit_cast('(%s)' % util.get_type(self.type), self.value)
+
+
 class _Typer:
     def __init__(self, return_type):
         self.return_type = return_type
@@ -122,7 +191,7 @@ class _Typer:
 
     # -- one child ---------------------------------------------------------
 
-    def _child(self, node, key, expected):
+    def _child(self, node, key, expected, compared=False):
         """Type the child stored under var_map[key] of node."""
         child = node.var_map.get(key)
         if child is None:
@@ -144,12 +213,7 @@ class _Typer:
         elif expected == 'Z' and actual in ('I', 'B', 'S'):
             # (a number where Java wants a boolean: 0 is false to Dalvik)
             node.var_map[key] = Coerced(child, 'Z')
-        elif (
-            expected[0] in 'L['
-            and expected != 'Ljava/lang/Object;'
-            and type(child) is Variable
-            and getattr(child, 'vague', False)
-        ):
+        elif not compared and _needs_cast(actual, expected):
             node.var_map[key] = Coerced(child, expected)
 
     def _adopt(self, child, expected):
@@ -193,8 +257,9 @@ class _Typer:
                 self._child(node, node.arg, self.return_type)
         elif isinstance(node, InvokeInstruction):
             self._apart(node)
-            for key, ptype in zip(node.args, node.ptype):
+            for position, (key, ptype) in enumerate(zip(node.args, node.ptype)):
                 self._child(node, key, ptype)
+                self._argument(node, position, key, ptype)
             owner = None
             if node.name != '<init>' and isinstance(node.triple[0], str):
                 # (the triple has the class name without L...;)
@@ -217,6 +282,10 @@ class _Typer:
             self._child(node, node.rhs, element)
             self._child(node, node.index, None)
             self._child(node, node.array, None)
+            if array_type == _OBJECT:
+                # (an array held as an Object: Java indexes arrays only)
+                of = node.type if node.type in ('Z', 'B', 'S', 'C', 'I', 'J', 'F', 'D') else _OBJECT
+                node.var_map[node.array] = Coerced(node.var_map[node.array], '[' + of)
         elif isinstance(node, FilledArrayExpression):
             element = node.type[1:] if node.type.startswith('[') else None
             for key in node.args:
@@ -224,6 +293,12 @@ class _Typer:
         elif isinstance(node, BinaryExpression):
             operand = node.type if node.type in ('F', 'D', 'J') else None
             operand1 = operand2 = operand
+            if node.op == 'instanceof':
+                self._generic(node)
+                tested = getattr(node.var_map.get(node.arg2), 'clsdesc', None)
+                if _apart(self._type_of(node, node.arg1), tested):
+                    node.var_map[node.arg1] = Coerced(node.var_map[node.arg1], _OBJECT)
+                return
             if node.op in _SHIFTS:
                 # the shift distance is always an int
                 operand2 = None
@@ -240,8 +315,15 @@ class _Typer:
             # of what it is compared with (p == null, flag == false)
             type1 = self._type_of(node, node.arg1)
             type2 = self._type_of(node, node.arg2)
-            self._child(node, node.arg1, self._comparable(type2))
-            self._child(node, node.arg2, self._comparable(type1))
+            # (compared, not converted: any two references can be)
+            self._child(node, node.arg1, self._comparable(type2), True)
+            self._child(node, node.arg2, self._comparable(type1), True)
+            if _apart(type1, type2, True) or _apart(type2, type1, True):
+                node.var_map[node.arg1] = Coerced(node.var_map[node.arg1], _OBJECT)
+        elif isinstance(node, CheckCastExpression):
+            self._generic(node)
+            if _apart(self._type_of(node, node.arg), node.clsdesc):
+                node.var_map[node.arg] = Coerced(node.var_map[node.arg], _OBJECT)
         elif isinstance(node, InstanceExpression):
             self._child(node, node.arg, node.clsdesc)
         elif isinstance(node, ThrowExpression):
@@ -250,6 +332,33 @@ class _Typer:
             self._generic(node)
         else:
             self._generic(node)
+
+    @staticmethod
+    def _argument(node, position, key, ptype):
+        """What Java needs written with an argument, and Dalvik does not."""
+        child = node.var_map.get(key)
+        if type(child) is Constant and ptype in ('B', 'S') and child.type == 'I':
+            # (an int literal is no byte to a method; it is to a variable)
+            if isinstance(child.cst2, int) and not isinstance(child.cst2, bool):
+                node.var_map[key] = RawConstant(
+                    '((%s) %d)' % (util.get_type(ptype), child.cst2), ptype
+                )
+        elif isinstance(child, Coerced) and child.type == 'I' and ptype in ('B', 'S'):
+            node.var_map[key] = Narrowed(child, ptype)
+        elif type(child) is RawConstant and child.cst == 'null':
+            known = util.constructions
+            owner = getattr(node, 'triple', (None,))[0]
+            if known is not None and isinstance(owner, str) and owner[:1] != '[':
+                # (`null` fits every class: which method is meant, where
+                # there are several of the name)
+                name, shown = node.name, None
+                if util._method_alias is not None:
+                    shown = util.method_alias
+                    name = shown('L%s;' % owner, name, node.triple[2])
+                if known.overloaded(
+                    'L%s;' % owner, name, list(node.ptype), position, shown
+                ):
+                    node.var_map[key] = Coerced(child, ptype)
 
     @staticmethod
     def _apart(node):
