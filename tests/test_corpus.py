@@ -1226,6 +1226,45 @@ class DefaultValueTests(unittest.TestCase):
         self.assertTrue(enums.uses_locals(plan))
 
 
+class EmptyCatchTests(unittest.TestCase):
+    """`while (true) { try { A; } catch (E e) { } }` has no code for its
+    catch block: the handler is the head of the loop. Taken for a catch
+    block lying in its own try, it was dropped with the try, and what the
+    program caught got out of the method that was written."""
+
+    def test_a_handler_that_is_the_head_of_the_loop_is_a_catch_block(self):
+        body = method(decompile('corpus.dex', 'Flow'), 'again')
+        self.assertIn('while(true) {\n            try {', body)
+        self.assertIn('p1.take()', body)
+        self.assertIn('} catch (InterruptedException unused1) {\n            }', body)
+
+    def test_the_catch_clauses_stay_in_the_order_they_are_tried(self):
+        from dadguard.decompiler import graph as graphs
+        from dadguard.decompiler.basic_blocks import StatementBlock
+
+        graph = graphs.Graph()
+        head, body, other = (StatementBlock(name, []) for name in ('head', 'body', 'other'))
+        for node in (head, body, other):
+            graph.add_node(node)
+        graph.entry = head
+        graph.add_edge(head, body)
+        graph.add_edge(body, head)
+        head.catch_types = ['La/First;']
+        other.catch_types = ['La/Second;']
+        other.in_catch = True
+        graph.add_catch_edge(body, head)
+        graph.add_catch_edge(body, other)
+        graphs.split_shared_handlers(graph)
+        first, second = graph.catch_edges[body]
+        self.assertIsNot(first, head)
+        self.assertEqual(first.catch_types, ['La/First;'])
+        self.assertEqual(first.get_ins(), [])
+        self.assertEqual(graph.sucs(first), [head])
+        self.assertIs(second, other)
+        self.assertEqual(head.catch_types, [])
+        self.assertNotIn(head, graph.reverse_catch_edges)
+
+
 class LoopExitTests(unittest.TestCase):
     """structure._hoist_loop_exits: what follows a block in a loop is taken
     out of the loop only if nothing in it means that loop."""

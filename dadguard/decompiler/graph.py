@@ -22,7 +22,7 @@ from dadguard.decompiler.basic_blocks import (
     StatementBlock,
     build_node_from_block,
 )
-from dadguard.decompiler.instruction import Variable
+from dadguard.decompiler.instruction import MoveExceptionExpression, Variable
 from dadguard.decompiler.regions import (
     drop_needless_protection,
     mark_synchronized,
@@ -199,6 +199,46 @@ class Graph:
             yield node
 
 
+def split_shared_handlers(graph):
+    """
+    Give a handler that is also reached without an exception a node of
+    its own to be the handler.
+
+    `while (true) { try { A; } catch (E e) { } }` has no code for its
+    catch block: the handler is the head of the loop, where the method
+    may begin, and which the try covers. Taken for a catch block it is
+    one that lies in its own try, and that says nothing (regions.py,
+    drop_self_protection): the try was dropped, and what was caught in
+    the program got out of the method in what was written. An empty node
+    in front of it is a catch block like any other: nothing in it, and
+    on to the head of the loop.
+    """
+    for handler in list(graph.reverse_catch_edges):
+        protected = list(graph.reverse_catch_edges.get(handler, ()))
+        if not protected:
+            continue
+        instructions = handler.get_ins()
+        if instructions and isinstance(instructions[0], MoveExceptionExpression):
+            continue  # (the code of a catch block: nothing else gets there)
+        if handler is not graph.entry and not graph.reverse_edges.get(handler):
+            continue
+        stub = StatementBlock('%s-caught' % handler.name, [])
+        stub.in_catch = True
+        stub.catch_type = handler.catch_type
+        stub.catch_types = list(handler.catch_types)
+        handler.in_catch = False
+        handler.catch_types = []
+        graph.add_node(stub)
+        for node in protected:
+            # (in its place: the order is that in which the VM tries the
+            # handlers, and the catch clauses are written in)
+            tried = graph.catch_edges[node]
+            tried[tried.index(handler)] = stub
+        graph.reverse_catch_edges[stub] = protected
+        del graph.reverse_catch_edges[handler]
+        graph.add_edge(stub, handler)
+
+
 def split_if_nodes(graph):
     """
     Split IfNodes in two nodes, the first node is the header node, the
@@ -301,6 +341,17 @@ def simplify(graph):
                         # all that is left of a try block whose contents
                         # were moved elsewhere; without it the catch block
                         # would be cut off
+                        continue
+                    if graph.reverse_catch_edges.get(node) and (
+                        suc is graph.entry
+                        or any(
+                            pred is not node
+                            for pred in graph.reverse_edges.get(suc, ())
+                        )
+                    ):
+                        # an empty catch block in front of code that is
+                        # also got to without an exception: it stays
+                        # what is caught (split_shared_handlers)
                         continue
                     node_map[node] = suc
                     if node in graph.reverse_catch_edges:
@@ -522,6 +573,7 @@ def construct(start_block, vmap, exceptions):
     graph.entry = block_to_node[start_block]
     del block_to_node, bfs_blocks
 
+    split_shared_handlers(graph)
     mark_synchronized(graph)
     drop_needless_protection(graph)
 

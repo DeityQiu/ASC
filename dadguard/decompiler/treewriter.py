@@ -320,7 +320,7 @@ class TreeWriter(Writer):
                 '// ASC: a try block here also covers code the bytecode does not protect',
                 "COMMENT",
             )
-        if tree and isinstance(tree[-1], structure.Dispatch):
+        if tree and isinstance(tree[-1], structure.Dispatch) and not tree[-1].knot:
             # (in a constructor, what leads up to `super(...)` comes first.
             # The call alone: then the declarations follow it, as Java has
             # always had it. More than the call: they are needed before.)

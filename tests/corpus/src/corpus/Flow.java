@@ -98,6 +98,10 @@ public class Flow {
     abstract static class Late implements Runnable, java.util.Comparator<String> { }
     static boolean anyTrue(boolean[] a) { boolean c = false; for (boolean b : a) c |= b; return c; }
     static int counted(boolean a, boolean b, int[] at) { int n = 0; if (a) n++; at[n] = b ? 1 : 0; return n + at[n]; }
+    // (the handler is the head of the loop: there is no code for the catch block)
+    static int again(java.util.concurrent.BlockingQueue<Integer> q, StringBuilder log) {
+        while (true) { try { log.append('t'); return q.take(); } catch (InterruptedException e) { } }
+    }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }
