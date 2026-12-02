@@ -38,7 +38,7 @@ def fingerprint(dex_buf):
 
 
 class Siblings:
-    def __init__(self, loaders, kept : int = 2):
+    def __init__(self, loaders, kept : int = 4):
         """loaders: for each DEX entry of the app a function without
         arguments giving its DEX buffers (one, or those of a container)."""
         self.loaders = list(loaders)
@@ -48,6 +48,9 @@ class Siblings:
         self._wanted = None
         self._thrown = None
         self._classes = None
+        self._where = {}
+        self._outlines = {}
+        self._parsed = {}  # where a DEX is -> it parsed, the last used
         self._places = {}  # a member class, or a class with members -> where it is
         self._members = []  # the classes with `$` in their name, sorted
         self._buffers = {}  # index of a loader -> its buffers, the last used
@@ -134,16 +137,50 @@ class Siblings:
             self._classes = self._hierarchy()
         return self._classes.get(descriptor)
 
+    def outline(self, descriptor):
+        """
+        (superclass, interfaces, ((method name, descriptor, access
+        flags))) of a class `cls` knows, as Constructions.outline has it
+        for a class of its DEX; None for any other. The DEX the class is
+        in is read for it, and the answer kept.
+        """
+        known = self.cls(descriptor)
+        if known is None:
+            return None
+        if descriptor not in self._outlines:
+            found = None
+            try:
+                from droidasc.asc_client import asc_handler
+                from droidasc.asc_client.constructions import methods_of
+
+                asc_handler._lazy_import()
+                place = self._where[descriptor]
+                dex = self._parsed.get(place)
+                if dex is None:
+                    buffer = self.buffer(place)
+                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
+                    while len(self._parsed) >= self.kept:
+                        del self._parsed[next(iter(self._parsed))]
+                    self._parsed[place] = dex
+                found = (known[0], tuple(known[1]), methods_of(dex, descriptor))
+            except Exception:
+                found = None
+            self._outlines[descriptor] = found
+        return self._outlines[descriptor]
+
     def _hierarchy(self):
-        every, named, shared = {}, set(), {}
+        every, named, shared, where = {}, set(), {}, {}
         for index in range(len(self.loaders)):
             for buffer in self._load(index):
                 try:
                     classes, others = class_table(buffer, shared)
+                    place = (index, fingerprint(buffer))
                 except Exception:
                     continue
                 for name, found in classes.items():
-                    every.setdefault(name, found)
+                    if name not in every:
+                        every[name] = found
+                        where[name] = place
                 named |= others
         kept, queue = {}, [name for name in named if name in every]
         while queue:
@@ -154,6 +191,7 @@ class Siblings:
             for above in (found[0],) + found[1]:
                 if above in every and above not in kept:
                     queue.append(above)
+        self._where = {name: where[name] for name in kept}
         return kept
 
     def thrown(self):

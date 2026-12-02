@@ -52,6 +52,24 @@ def _platform(descriptor):
     return descriptor.startswith(('Ljava/', 'Ljavax/', 'Landroid/', 'Ldalvik/'))
 
 
+def methods_of(dex, descriptor):
+    """((name, descriptor, access flags)) of the methods a class of the
+    DEX declares; the descriptor with a space between the parameters, as
+    the decompiler has them."""
+    methods = []
+    for method in dex.get_class(descriptor).methods:
+        prototype = dex.get_prototype(method.proto_idx)
+        methods.append((
+            method.name,
+            '(%s)%s' % (
+                ' '.join(one.descriptor for one in prototype.parameters_type),
+                dex.get_type(prototype.return_type_idx).descriptor,
+            ),
+            method.access_flags,
+        ))
+    return tuple(methods)
+
+
 class Constructions:
     def __init__(self, dex, manager):
         """dex: the parsed DEX (tinydex); manager: a FindRefManager of it."""
@@ -434,25 +452,15 @@ class Constructions:
         """
         index = self._type_index(descriptor)
         if index is None:
-            return None
+            # (a class of another DEX of the app, where that is known)
+            return self.app.outline(descriptor) if self.app is not None else None
         name = lambda one: (
             None if one == 0xFFFFFFFF else self.dex.get_type(one).descriptor
         )
-        methods = []
-        for method in self.dex.get_class(descriptor).methods:
-            prototype = self.dex.get_prototype(method.proto_idx)
-            methods.append((
-                method.name,
-                '(%s)%s' % (
-                    ' '.join(one.descriptor for one in prototype.parameters_type),
-                    self.dex.get_type(prototype.return_type_idx).descriptor,
-                ),
-                method.access_flags,
-            ))
         return (
             name(self.superclass[index]),
             tuple(name(one) for one in self.interfaces.get(index, ())),
-            tuple(methods),
+            methods_of(self.dex, descriptor),
         )
 
     def _signatures(self, index):

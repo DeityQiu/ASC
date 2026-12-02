@@ -2010,6 +2010,21 @@ class OtherDexTests(unittest.TestCase):
         self.assertIs(known.is_a('Lcorpus/Flow$Op$1;', 'Ljava/lang/Enum;'), True)
         self.assertIs(known.is_final('Lcorpus/Flow$Op;'), False)
 
+    def test_the_methods_of_a_class_of_another_dex(self):
+        # (what a class above has and what it leaves abstract decides
+        # which methods a class has to be given: DvClass._unimplemented)
+        app = self.app(self.enum, self.bodies)
+        above, interfaces, methods = app.outline('Lcorpus/Flow$Op;')
+        self.assertEqual(above, 'Ljava/lang/Enum;')
+        self.assertIn(('ap', '(I I)I', 0x400), methods)
+        self.assertIsNone(app.outline('Lcorpus/Nothing;'))
+        known = AscHandler()._constructions(self.bodies)
+        self.assertIsNone(known.outline('Lcorpus/Flow$Op;'))
+        known.app = app
+        self.assertEqual(known.outline('Lcorpus/Flow$Op;'), app.outline('Lcorpus/Flow$Op;'))
+        # (and of its own classes as before)
+        self.assertEqual(known.outline('Lcorpus/Flow$Op$1;')[0], 'Lcorpus/Flow$Op;')
+
     def test_a_constructor_another_dex_runs_on_the_objects_of_a_class(self):
         class App:
             @staticmethod
