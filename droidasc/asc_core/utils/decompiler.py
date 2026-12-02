@@ -322,6 +322,18 @@ def patched_instance_instruction_visit(self, visitor):
 
 
 def patched_writer_get_static(self, cls, name, data=None):
+    if (
+        getattr(self.method, "enum_rebuilt", False)
+        and name == getattr(self.method, "enum_values_field", None)
+        and cls == dadguard_writer.get_type(self.method.cls_name)
+    ):
+        # the array of an enum's constants, which an enum does not declare:
+        # what is left reading it (a second values() under another name)
+        # gets a copy
+        value = "%s.values()" % cls
+        self.write(value)
+        self.write_ext(("GET_STATIC", value))
+        return
     value = f"{cls}.{dadguard_writer.field_name(name)}"
     self.write(value)
     self.write_ext(("GET_STATIC", value, data))

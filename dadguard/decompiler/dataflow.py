@@ -465,6 +465,17 @@ def split_variables(graph, lvars, DU, UD):
     # read for the class it initialises).
     known = {id(variable) for variable, _ in typed}
     unread = {}
+    taken = {str(variable.name) for variable in lvars.values()}
+
+    def named(variable, loc):
+        # (not what a version of the register is called already: `0_52`
+        # is the 52nd of v0 as well as v0 written at 52)
+        name = '%s_%d' % (variable.name, loc)
+        while name in taken:
+            name += '_'
+        taken.add(name)
+        return name
+
     for node in graph.rpo:
         for loc, ins in node.get_loc_with_ins():
             try:
@@ -475,14 +486,27 @@ def split_variables(graph, lvars, DU, UD):
             if type(variable) is not Variable:
                 continue
             if id(variable) not in known:
-                unread.setdefault(id(variable), (variable, []))[1].append(loc)
+                if id(variable) in unread:
+                    # A register written several times and read never
+                    # (fields read one after the other for the classes
+                    # they initialise): each value is its own, of its
+                    # own type.
+                    apart = Variable(nb_vars)
+                    apart.type = variable.type
+                    apart.name = named(variable, loc)
+                    lvars[nb_vars] = apart
+                    nb_vars += 1
+                    ins.replace_lhs(apart)
+                    unread[id(apart)] = (apart, [loc])
+                else:
+                    unread[id(variable)] = (variable, [loc])
             elif (key, loc) not in DU and key in lvars and lvars[key] is variable:
                 # The register has one variable that is read, and this is
                 # another write to it that is not: a value of its own, which
                 # the type of the variable says nothing about.
                 apart = Variable(nb_vars)
                 apart.type = variable.type
-                apart.name = '%s_%d' % (variable.name, loc)
+                apart.name = named(variable, loc)
                 lvars[nb_vars] = apart
                 nb_vars += 1
                 ins.replace_lhs(apart)
