@@ -647,6 +647,14 @@ def retype_variables(graph, typed):
                 continue
             references = [t for t in types if t[0] in 'L[']
             new_type = (references or types)[0]
+            if not references and new_type in ('B', 'S', 'C') and any(
+                t == 'I' or (t in ('B', 'S', 'C') and t != new_type) for t in types
+            ):
+                # A char, a byte, a short are ints to Dalvik, and a
+                # register has one after the other. A variable given both
+                # is the one that takes both: `char c = codePointAt(...)`
+                # is no Java, `int c = text.charAt(0)` is.
+                new_type = 'I'
             if not references and 'Z' in types and (
                 numbers or any(t in ('I', 'B', 'S', 'C') for t in types)
             ):

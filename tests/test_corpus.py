@@ -2145,6 +2145,59 @@ class OtherDexTests(unittest.TestCase):
             actual='Ljava/lang/String;',
         ))
 
+    def test_an_overload_of_the_class_the_object_is_written_as(self):
+        # The call names Above.m(Object); the object is a Below, which
+        # has m(String) too: Java chooses among both. And a Long's
+        # compareTo(Long) is the compareTo(Object) that is called, as
+        # Long declares it: no other method.
+        from dadguard.decompiler import consttype, instruction as ir, util
+
+        class App:
+            @staticmethod
+            def outline(descriptor):
+                return {
+                    'Lx/Above;': ('Ljava/lang/Object;', (), (
+                        ('m', '(Ljava/lang/Object;)V', 0x1),
+                    )),
+                    'Lx/Below;': ('Lx/Above;', (), (
+                        ('m', '(Ljava/lang/String;)V', 0x1),
+                    )),
+                }.get(descriptor)
+
+            @staticmethod
+            def cls(descriptor):
+                found = App.outline(descriptor)
+                return None if found is None else (found[0], found[1], 0x1)
+
+        known = AscHandler()._constructions(self.bodies)
+        known.app = App
+        known.__dict__.pop('_above', None)
+        known.__dict__.pop('_related', None)
+
+        def cast(owner, name, written, argument):
+            receiver = ir.Variable(0)
+            receiver.type = written
+            value = ir.Variable(1)
+            value.type = argument
+            node = ir.InvokeInstruction(
+                owner, name, receiver, 'V', ['Ljava/lang/Object;'], [value],
+                (owner[1:-1], name, '(Ljava/lang/Object;)V'),
+            )
+            consttype._Typer._argument(node, 0, node.args[0], 'Ljava/lang/Object;')
+            return isinstance(node.var_map[node.args[0]], consttype.Coerced)
+
+        saved = util.constructions
+        util.set_constructions(known)
+        try:
+            self.assertTrue(cast('Lx/Above;', 'm', 'Lx/Below;', 'Ljava/lang/String;'))
+            # (written as the class the call names: one method, no cast)
+            self.assertFalse(cast('Lx/Above;', 'm', 'Lx/Above;', 'Ljava/lang/String;'))
+            self.assertFalse(cast(
+                'Ljava/lang/Comparable;', 'compareTo', 'Ljava/lang/Long;', 'Ljava/lang/Long;',
+            ))
+        finally:
+            util.set_constructions(saved)
+
     def test_a_constructor_another_dex_runs_on_the_objects_of_a_class(self):
         class App:
             @staticmethod
