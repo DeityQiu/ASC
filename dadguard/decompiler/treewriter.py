@@ -5,7 +5,7 @@ Statements, expressions, declarations and tokens are written by Writer as
 before; only the walk differs: over the tree instead of over the graph.
 """
 
-from dadguard.decompiler import structure
+from dadguard.decompiler import assigned, structure
 from dadguard.decompiler.instruction import (
     MonitorEnterExpression,
     MonitorExitExpression,
@@ -13,7 +13,7 @@ from dadguard.decompiler.instruction import (
     Variable,
 )
 from dadguard.decompiler.util import get_type, resource_comment
-from dadguard.decompiler.writer import Writer
+from dadguard.decompiler.writer import Writer, default_value
 
 
 # the helper method visit_throw relies on, and its text
@@ -89,6 +89,7 @@ class TreeWriter(Writer):
         self.caught = caught
         self.escaping = self._escaping_catch_variables()
         self.caught_names = 0
+        self.unseen = set()
         # the label that ends a state machine in a static initialiser
         self.leave = None
 
@@ -196,12 +197,7 @@ class TreeWriter(Writer):
             if variable.declared:
                 continue
             descriptor = variable.get_type() or 'unknownType'
-            if descriptor == 'Z':
-                value = 'false'
-            elif descriptor in ('B', 'S', 'C', 'I', 'J', 'F', 'D'):
-                value = '0'
-            else:
-                value = 'null'
+            value = default_value(descriptor)
             self.line(
                 '%s v%s = %s;' % (self._shown_type(descriptor), variable.name, value),
                 "DECLARATION",
@@ -320,6 +316,9 @@ class TreeWriter(Writer):
                 '// ASC: a try block here also covers code the bytecode does not protect',
                 "COMMENT",
             )
+        # the variables declared without a value that Java would not see
+        # assigned where they are read
+        self.unseen = assigned.unseen(tree)
         if tree and isinstance(tree[-1], structure.Dispatch) and not tree[-1].knot:
             # (in a constructor, what leads up to `super(...)` comes first.
             # The call alone: then the declarations follow it, as Java has
@@ -455,6 +454,21 @@ class TreeWriter(Writer):
 
     def write_Basic(self, statement):
         for var in statement.node.var_to_declare:
+            if var.v in self.unseen and not var.declared:
+                # (read where Java does not see it assigned: assigned.py)
+                descriptor = var.get_type() or 'unknownType'
+                marks = (len(self.buffer), len(self.buffer2))
+                self.write(
+                    '%s%s v%s = %s' % (
+                        self.space(), self._shown_type(descriptor), var.name,
+                        default_value(descriptor),
+                    ),
+                    data="DECLARATION",
+                )
+                self.end_ins()
+                self._declared_here(var, *marks)
+                var.declared = True
+                continue
             var.visit_decl(self)
             var.declared = True
         closing = {}

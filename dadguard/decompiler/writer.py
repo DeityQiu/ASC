@@ -536,9 +536,16 @@ class Writer:
         var.decl_scope = scope[:depth]
 
     def _fill_slot(self, slot):
+        # (with a value where Java would not see the variable assigned
+        # at some place it is read: assigned.py)
+        unseen = getattr(self, 'unseen', ())
         text = ''.join(
-            '%s%s v%s;\n'
-            % (slot[3], get_type(var.get_type() or 'unknownType'), var.name)
+            '%s%s v%s%s;\n'
+            % (
+                slot[3], get_type(var.get_type() or 'unknownType'), var.name,
+                ' = %s' % default_value(var.get_type() or 'unknownType')
+                if var.v in unseen else '',
+            )
             for var in slot[4]
         )
         self.main_buffer[slot[1]] = text
@@ -1230,6 +1237,16 @@ class Writer:
             # another name) gets a copy
             return self.write('%s.values()' % cls, data="GET_STATIC")
         self.write('{}.{}'.format(cls, field_name(name)), data="GET_STATIC")
+
+
+def default_value(descriptor):
+    """What a variable of the type is given where it has to have a value
+    and none of its own."""
+    if descriptor == 'Z':
+        return 'false'
+    if descriptor in ('B', 'S', 'C', 'I', 'J', 'F', 'D'):
+        return '0'
+    return 'null'
 
 
 def string(s):

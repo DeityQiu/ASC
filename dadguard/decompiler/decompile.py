@@ -909,7 +909,11 @@ class DvClass:
             access = util.get_access_field(field.get_access_flags())
             # not Java modifiers: keep them visible as a comment
             notes = [name for name in access if name in ('synthetic', 'enum')]
-            if 'final' in access and field.get_name() in self._reassigned():
+            if 'final' in access and (
+                field.get_name() in self._reassigned()
+                # (or Java could not tell that it is assigned once)
+                or (record is None and field.get_name() in self._final_doubts()[0])
+            ):
                 # final to the VM, but R8 moved its initialisation out of
                 # the constructor, where Java does not allow it
                 notes.append('final')
@@ -1044,14 +1048,12 @@ class DvClass:
         A constant that is 0, false or null has no value in the DEX: that
         is what a field is before anything is assigned to it. Java wants it
         written for a field of an interface, and for a `static final` one
-        of a class that has no initialiser to assign it.
+        of a class whose initialiser does not assign it (or which has
+        none).
         """
         interface = 'interface' in self.access
-        if not interface and any(
-            (m.method if isinstance(m, DvMethod) else m).get_name() == '<clinit>'
-            for m in self.methods
-        ):
-            return source
+        # (of a class with an initialiser: the fields that does not assign)
+        unassigned = self._final_doubts()[1]
         changed = []
         for section in source:
             tokens = section[1] if section[0] == 'FIELD' else ()
@@ -1066,7 +1068,16 @@ class DvClass:
                     (token[1] for token in tokens if token[0] == 'FIELD_ACCESS'), ''
                 ).split()
                 descriptor = tokens[kinds.index('FIELD_TYPE')][2]
-                if interface or ('static' in access and 'final' in access):
+                name = next(
+                    (
+                        token[3].get_name() for token in tokens
+                        if token[0] == 'NAME_FIELD' and len(token) > 3
+                    ),
+                    None,
+                )
+                if interface or (
+                    'static' in access and 'final' in access and name in unassigned
+                ):
                     value = (
                         'false' if descriptor == 'Z'
                         else 'null' if descriptor[:1] in ('L', '[')
@@ -1652,6 +1663,152 @@ class DvClass:
         except Exception:
             pass
         return names
+
+    def _final_doubts(self):
+        """
+        (the final fields Java would not take as final, the static final
+        ones nothing assigns).
+
+        Java wants a final field assigned once on every way through each
+        constructor (the static initialiser, for a static one) and can
+        see that it is: not in a loop, not in one branch only, not in a
+        try. Bytecode wants nothing of the kind, and an obfuscator that
+        winds a constructor into a loop with a switch in it leaves
+        fields that are final to the VM and to nobody else. Such a field
+        is written without the word (it stays as a comment). This looks
+        at the bytecode and errs on that side: a field assigned in an
+        `if` and in its `else` loses the word as well.
+        """
+        found = getattr(self, '_doubted_fields', None)
+        if found is not None:
+            return found
+        doubted, unassigned = set(), set()
+        found = self._doubted_fields = (doubted, unassigned)
+        try:
+            instance, static = set(), set()
+            for field in self.fields:
+                flags = field.get_access_flags()
+                if flags & 0x10:
+                    (static if flags & 0x8 else instance).add(field.get_name())
+            initialiser, constructors = False, []
+            for method in self.methods:
+                encoded = method.method if isinstance(method, DvMethod) else method
+                name = encoded.get_name()
+                if name not in ('<init>', '<clinit>') or encoded.get_code() is None:
+                    continue
+                wanted = static if name == '<clinit>' else instance
+                constructors.append(name)
+                counted = self._assigned_plainly(encoded, name == '<init>')
+                if name == '<clinit>':
+                    initialiser = True
+                    unassigned.update(
+                        field for field in static if field not in counted
+                    )
+                if counted.get(None):  # this(...): the other one assigns
+                    doubted.update(field for field in counted if field in wanted)
+                    continue
+                if self._as_machine(method):
+                    # (written as a loop over its blocks: assigned in a
+                    # loop, whatever the bytecode looked like)
+                    doubted.update(field for field in counted if field in wanted)
+                for field in wanted:
+                    times = counted.get(field, 0)
+                    if times != 1 and not (name == '<clinit>' and times == 0):
+                        doubted.add(field)
+            if not initialiser:
+                unassigned.update(static)
+            # (a constructor that is not in the DEX and is written all the
+            # same assigns nothing: _missing_constructors)
+            known = util.constructions
+            if instance and (
+                not any(name == '<init>' for name in constructors)
+                or (known is not None and known.missing(self.thisclass))
+            ):
+                doubted.update(instance)
+        except Exception:
+            doubted.clear()
+            unassigned.clear()
+        return found
+
+    @staticmethod
+    def _as_machine(method) -> bool:
+        """Whether the method was written as a state machine, or with
+        one in it."""
+        tree = getattr(method, 'tree', None)
+        if not tree:
+            return False
+        found = []
+
+        def look(body):
+            found.extend(
+                1 for statement in body if isinstance(statement, structure.Dispatch)
+            )
+
+        try:
+            structure._walk(tree[0], look)
+        except Exception:
+            return True
+        return bool(found)
+
+    def _assigned_plainly(self, encoded, constructor):
+        """
+        {field of this class: 1 if the method assigns it once, where
+        nothing jumps over or back and no try is; else 2}, for the fields
+        it assigns (through `this`, in a constructor). The key None is
+        there if a constructor calls another of the class.
+        """
+        code = encoded.get_code()
+        this = code.get_registers_size() - code.get_ins_size()
+        places, jumps, switches, offset = {}, [], [], 0
+        found = {}
+        for ins in encoded.get_instructions():
+            opcode = ins.get_op_value()
+            if constructor and 0x59 <= opcode <= 0x5F:
+                cls, _, field = ins.cm.get_field(ins.CCCC)
+                if cls == self.thisclass and ins.B == this:
+                    places.setdefault(field, []).append(offset)
+            elif not constructor and 0x67 <= opcode <= 0x6D:
+                cls, _, field = ins.cm.get_field(ins.BBBB)
+                if cls == self.thisclass:
+                    places.setdefault(field, []).append(offset)
+            elif opcode in (0x28, 0x29, 0x2A):
+                jump = ins.AA if opcode == 0x28 else ins.AAAA if opcode == 0x29 else ins.AAAAAAAA
+                jumps.append((offset, offset + jump * 2))
+            elif 0x32 <= opcode <= 0x3D:
+                jump = ins.CCCC if opcode <= 0x37 else ins.BBBB
+                jumps.append((offset, offset + jump * 2))
+            elif opcode in (0x2B, 0x2C):
+                switches.append(offset)
+            elif constructor and opcode in (0x70, 0x76):
+                called = ins.cm.get_method_ref(ins.BBBB)
+                receiver = ins.C if opcode == 0x70 else ins.CCCC
+                if (
+                    called.get_name() == '<init>'
+                    and called.get_class_name() == self.thisclass
+                    and receiver == this
+                ):
+                    found[None] = 1
+            offset += ins.get_length()
+        tries = [
+            (item.get_start_addr() * 2, (item.get_start_addr() + item.get_insn_count()) * 2)
+            for item in (code.get_tries() or ())
+        ]
+        for field, offsets in places.items():
+            plain = len(offsets) == 1
+            if plain:
+                at = offsets[0]
+                plain = not (
+                    any(start <= at < end for start, end in tries)
+                    # (a switch before it may go anywhere)
+                    or any(switch < at for switch in switches)
+                    # over it, or back to before it
+                    or any(
+                        source < at < target or target <= at <= source
+                        for source, target in jumps
+                    )
+                )
+            found[field] = 1 if plain else 2
+        return found
 
     def _marked_by_body(self, method) -> bool:
         """

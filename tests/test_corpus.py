@@ -1226,6 +1226,179 @@ class DefaultValueTests(unittest.TestCase):
         self.assertTrue(enums.uses_locals(plan))
 
 
+class AssignedTests(unittest.TestCase):
+    """Bytecode is verified: every read has an assignment before it. Java
+    wants to see that for itself, statement by statement (JLS 16), and
+    an obfuscator's conditions hide it."""
+
+    def setUp(self):
+        from dadguard.decompiler import instruction as ir
+
+        self.ir = ir
+        self.v = [ir.Variable(number) for number in range(6)]
+
+    def basic(self, *instructions):
+        from dadguard.decompiler import structure
+
+        class Node:
+            var_to_declare = {}
+
+        return structure.Basic(Node, list(instructions))
+
+    def put(self, variable, value=0):
+        return self.ir.AssignExpression(variable, self.ir.Constant(value, 'I'))
+
+    def get(self, variable, into=None):
+        return self.ir.MoveExpression(into or self.v[5], variable)
+
+    def reads(self, variable):
+        class Node:
+            @staticmethod
+            def get_ins(ins=self.get(variable)):
+                return [ins]
+
+        return ('ins', Node, False)
+
+    def unseen(self, *tree):
+        from dadguard.decompiler import assigned
+
+        return assigned.unseen(list(tree))
+
+    def test_both_branches_or_one(self):
+        from dadguard.decompiler import structure as st
+
+        a, b, c = self.v[:3]
+        both = st.If(self.reads(c), [self.basic(self.put(a))], [self.basic(self.put(a))])
+        one = st.If(self.reads(c), [self.basic(self.put(b))], [])
+        self.assertEqual(
+            self.unseen(
+                self.basic(self.put(c)), both, one, self.basic(self.get(a), self.get(b))
+            ),
+            {b.v},
+        )
+        # a branch that does not end counts for nothing
+        gone = st.If(
+            self.reads(c),
+            [self.basic(self.put(b))],
+            [self.basic(self.ir.ReturnInstruction(None))],
+        )
+        self.assertEqual(
+            self.unseen(self.basic(self.put(c)), gone, self.basic(self.get(b))), set()
+        )
+
+    def test_a_block_left_by_break(self):
+        from dadguard.decompiler import structure as st
+
+        a, b, c = self.v[:3]
+        label = st.Label()
+        block = st.Block(label, [
+            st.If(self.reads(c), [self.basic(self.put(a)), st.Break(label)], []),
+            self.basic(self.put(a), self.put(b)),
+        ])
+        # a at the break and at the end; b only at the end
+        self.assertEqual(
+            self.unseen(self.basic(self.put(c)), block, self.basic(self.get(a), self.get(b))),
+            {b.v},
+        )
+
+    def test_loops(self):
+        from dadguard.decompiler import structure as st
+
+        a, b, c = self.v[:3]
+        label = st.Label()
+        forever = st.Loop(label, [
+            self.basic(self.put(a)),
+            st.If(self.reads(c), [st.Break(None)], []),
+            self.basic(self.put(b)),
+        ])
+        self.assertEqual(
+            self.unseen(self.basic(self.put(c)), forever, self.basic(self.get(a), self.get(b))),
+            {b.v},
+        )
+        tested = st.Loop(st.Label(), [self.basic(self.put(a))])
+        tested.cond = self.reads(c)
+        self.assertEqual(
+            self.unseen(self.basic(self.put(c)), tested, self.basic(self.get(a))), {a.v}
+        )
+        tested.posttest = True  # do { a = 0; } while (c): once at least
+        self.assertEqual(
+            self.unseen(self.basic(self.put(c)), tested, self.basic(self.get(a))), set()
+        )
+
+    def test_a_catch_block_starts_from_before_the_try(self):
+        from dadguard.decompiler import structure as st
+
+        a, b = self.v[:2]
+        guarded = st.Try(
+            [self.basic(self.put(a), self.put(b))],
+            [st.Catch(['Ljava/lang/Exception;'], None, [self.basic(self.put(a))])],
+        )
+        self.assertEqual(
+            self.unseen(guarded, self.basic(self.get(a), self.get(b))), {b.v}
+        )
+        guarded.final = [self.basic(self.put(b))]
+        self.assertEqual(self.unseen(guarded, self.basic(self.get(a), self.get(b))), set())
+
+    def test_a_switch_without_a_default(self):
+        from dadguard.decompiler import structure as st
+
+        a, c = self.v[0], self.v[2]
+
+        class Node:
+            @staticmethod
+            def get_ins(ins=self.get(c)):
+                return [ins]
+
+        cases = [([1], False, [self.basic(self.put(a)), st.Break(None)])]
+        self.assertEqual(
+            self.unseen(self.basic(self.put(c)), st.Switch(Node, cases), self.basic(self.get(a))),
+            {a.v},
+        )
+        cases.append(([], True, [self.basic(self.put(a))]))
+        self.assertEqual(
+            self.unseen(self.basic(self.put(c)), st.Switch(Node, cases), self.basic(self.get(a))),
+            set(),
+        )
+
+    def test_what_javac_wrote_needs_nothing(self):
+        # (the corpus is javac's: every variable is assigned where Java
+        # looks for it, and none gets a value it does not need)
+        from dadguard.decompiler import assigned
+
+        found = []
+        real = assigned.unseen
+
+        def note(tree):
+            found.append(real(tree))
+            return found[-1]
+
+        from unittest import mock
+
+        with mock.patch.object(assigned, 'unseen', note):
+            _sources.pop(('corpus.dex', 'Control'), None)
+            decompile('corpus.dex', 'Control')
+        self.assertTrue(found)
+        self.assertEqual([one for one in found if one], [])
+
+
+class FinalFieldTests(unittest.TestCase):
+    """A field is final to Java where it can see it assigned once on
+    every way through each constructor. To the VM the word means less,
+    and R8 and obfuscators use that."""
+
+    def test_a_field_assigned_in_two_places_is_not_written_final(self):
+        source = decompile('corpus.dex', 'Flow$Fin')
+        self.assertIn('    final int a;\n', source)
+        self.assertIn('    /* final */ int b;\n', source)
+        self.assertIn('    static final Object LOCK;\n', source)
+
+    def test_a_constant_the_initialiser_does_not_assign_has_its_value(self):
+        # (0 is not in the DEX, and the class has an initialiser, for LOCK)
+        source = decompile('corpus.dex', 'Flow$Fin')
+        self.assertIn('    static final int NONE = 0;\n', source)
+        self.assertIn('LOCK = new Object();', source)
+
+
 class EmptyCatchTests(unittest.TestCase):
     """`while (true) { try { A; } catch (E e) { } }` has no code for its
     catch block: the handler is the head of the loop. Taken for a catch

@@ -102,6 +102,11 @@ public class Flow {
     static int again(java.util.concurrent.BlockingQueue<Integer> q, StringBuilder log) {
         while (true) { try { log.append('t'); return q.take(); } catch (InterruptedException e) { } }
     }
+    // (b is assigned once whichever way, which Java sees and the decompiler does not look for;
+    //  NONE has no value in the DEX and no assignment in the initialiser LOCK makes necessary)
+    static class Fin { static final int NONE = 0; static final Object LOCK = new Object();
+        final int a; final int b; Fin(boolean c) { a = 1; if (c) { b = 2; seen(this); } else b = 3; }
+        static void seen(Fin f) { } }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }
