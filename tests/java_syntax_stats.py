@@ -23,6 +23,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from droidasc.asc_client import siblings  # noqa: E402
 from droidasc.asc_client.apk.dex_reader import list_dex_classes  # noqa: E402
 from droidasc.asc_client.apk.loader import _inflate_dex, _parse_cd_dex_entries  # noqa: E402
 from droidasc.asc_client.asc_handler import AscHandler  # noqa: E402
@@ -69,6 +70,9 @@ def main():
     args = parser.parse_args()
 
     handler = AscHandler()
+    if args.apk:
+        # (the bodies of an enum's constants may be in another DEX)
+        handler.siblings = siblings.of_apk(args.apk)
     compiler = javac()
     errors = collections.defaultdict(list)  # file -> [message]
     total = 0

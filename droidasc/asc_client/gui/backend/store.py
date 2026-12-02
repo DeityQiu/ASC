@@ -238,6 +238,20 @@ class GuiDexStore:
         mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
         return fp, mm
 
+    def _siblings(self):
+        """The DEX files of the app, for what a class of one has in
+        another (siblings.py). Made again when other files are loaded."""
+        from droidasc.asc_client.siblings import Siblings
+
+        buffers = list(self.dex_buffers.values())
+        held = getattr(self, "_siblings_of", None)
+        if held is None or held[0] != [id(buffer) for buffer in buffers]:
+            held = self._siblings_of = (
+                [id(buffer) for buffer in buffers],
+                Siblings([lambda one=one: [one] for one in buffers], kept=len(buffers) + 1),
+            )
+        return held[1]
+
     def _load_worker_count(self, total : int):
         workers = self.max_workers
         if workers is None or workers <= 0:
@@ -407,6 +421,7 @@ class GuiDexStore:
                 handler = AscHandler(self.debug)
                 handler.resource_names = self._resource_names()
                 handler.names = self._known_names()
+                handler.siblings = self._siblings()
                 source, references = handler.getclass_with_metadata(
                     dex_buf, dalvik_class
                 )

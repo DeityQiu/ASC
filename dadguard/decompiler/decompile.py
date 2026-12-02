@@ -166,9 +166,11 @@ class DvMethod:
                 graph, self.cls_name, *enum,
                 values_field=getattr(self, 'enum_values_field', None),
             )
-            if self.enum_plan is not None and enums.uses_locals(self.enum_plan):
-                # (an argument that is a variable of the initialiser, an
-                # `Integer.valueOf(0)` kept for several constants: there
+            if self.enum_plan is not None and not enums.settle(
+                self.enum_plan, graph
+            ):
+                # (an argument that is a variable of the initialiser and
+                # not one that stands for a field or a constant: there
                 # are no variables where the constants are declared. The
                 # enum stays as the bytecode has it.)
                 self.enum_plan = None
@@ -944,6 +946,8 @@ class DvClass:
             elif isinstance(method, DvMethod):
                 if is_rebuilt and self._enum_generated(method):
                     continue
+                if is_rebuilt and self._marked_by_body(method):
+                    continue
                 if self._bridge_forwarder(method):
                     continue
                 if record is not None and self._record_generated(method):
@@ -1631,6 +1635,22 @@ class DvClass:
             pass
         return names
 
+    def _marked_by_body(self, method) -> bool:
+        """
+        Whether this is a constructor of the enum only the body of a
+        constant calls: R8 gives it a parameter of that body's class to
+        tell it from the others. The body is written after its constant,
+        where it has no constructor and its class no name.
+        """
+        encoded = method.method if isinstance(method, DvMethod) else method
+        if encoded.get_name() != '<init>':
+            return False
+        bodies = set((getattr(self, 'enum_bodies', None) or {}).values())
+        return any(
+            parameter in bodies
+            for parameter in enums._parameter_types(encoded.get_descriptor())
+        )
+
     def _enum_generated(self, method) -> bool:
         """values(), valueOf(String), $values() and an emptied initialiser."""
         encoded = method.method
@@ -1643,20 +1663,10 @@ class DvClass:
             return False
         descriptor = encoded.get_descriptor()
         if name not in enums.GENERATED_METHODS:
-            # values() under another name (an obfuscator's): the method
-            # that hands out a copy of the array, and nothing else
-            if descriptor.replace(' ', '') != '()[%s' % self.thisclass:
-                return False
-            try:
-                code = [ins.get_name() for ins in encoded.get_instructions()]
-            except Exception:
-                return False
-            return (
-                self._enum_values_field() != enums.VALUES_FIELD
-                and len(code) <= 5
-                and code[:1] == ['sget-object']
-                and code[-1:] == ['return-object']
-            )
+            # (values() under another name, an obfuscator's, stays: what
+            # calls it calls it by that name. It reads `values()` where
+            # it read the array: Writer.visit_get_static)
+            return False
         expected = {
             'values': '()[%s' % self.thisclass,
             '$values': '()[%s' % self.thisclass,

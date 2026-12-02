@@ -1373,13 +1373,14 @@ class EnumPlanTests(unittest.TestCase):
 
     ENUM = 'Lx/E;'
 
-    def make(self, name, ordinal):
+    def make(self, name, ordinal, *more):
         from dadguard.decompiler import instruction as ir
 
         base = ir.Variable(100 + ordinal)
         call = ir.InvokeInstruction(
             'x.E', '<init>', base, 'V', ['Ljava/lang/String;', 'I'],
-            [ir.Constant(name, 'Ljava/lang/String;'), ir.Constant(ordinal, 'I')],
+            [ir.Constant(name, 'Ljava/lang/String;'), ir.Constant(ordinal, 'I')]
+            + list(more),
             ('java/lang/Enum', '<init>', '(Ljava/lang/String; I)V'),
         )
         call.var_map[call.base] = ir.NewInstance(self.ENUM)
@@ -1428,7 +1429,8 @@ class EnumPlanTests(unittest.TestCase):
         self.assertEqual(plan.order, ['A', 'B', 'C'])
         self.assertEqual(plan.skip, set(instructions))
 
-    def test_a_constant_used_for_something_else_is_no_plan(self):
+    def test_what_else_uses_a_constant_reads_the_constant(self):
+        # Other.kept = v4, the variable A was kept in: Other.kept = E.A
         def build(ir, v0, v1, v2, v3, v4, v5):
             return [
                 ir.AssignExpression(v0, self.make('A', 0)),
@@ -1440,7 +1442,166 @@ class EnumPlanTests(unittest.TestCase):
                 ir.StaticInstruction(v4, 'Lx/Other;', self.ENUM, 'kept'),
             ]
 
-        self.assertIsNone(self.plan(build)[1])
+        from dadguard.decompiler import enums
+
+        instructions, plan = self.plan(build)
+        self.assertIsNotNone(plan)
+        self.assertTrue(enums.settle(plan, _Instructions(instructions)))
+        self.assertEqual(plan.skip, set(instructions[:-1]))
+        self.assertEqual(str(instructions[-1]), 'x.Other.kept = x.E.A')
+
+    def field(self, name, value):
+        # E.name = value, the value written where it is assigned
+        from dadguard.decompiler import instruction as ir
+
+        put = ir.StaticInstruction(ir.Variable(300), self.ENUM, self.ENUM, name)
+        put.var_map[put.rhs] = value
+        return put
+
+    def settled(self, build):
+        from dadguard.decompiler import enums
+
+        instructions, plan = self.plan(build)
+        self.assertIsNotNone(plan)
+        done = enums.settle(plan, _Instructions(instructions))
+        return instructions, plan, done
+
+    def argument(self, plan, name='A'):
+        from dadguard.decompiler import enums
+
+        return [str(operand) for operand in enums.own_arguments(plan, name)]
+
+    def test_a_field_read_once_for_two_constants_is_read_for_each(self):
+        # v1 = Other.F; A = new E("A", 0, v1); B (in the array) the same
+        def build(ir, v0, v1, v2, v3, v4, v5):
+            return [
+                ir.AssignExpression(v1, ir.StaticExpression('Lx/Other;', 'I', 'F')),
+                self.field('A', self.make('A', 0, v1)),
+                ir.AssignExpression(v3, ir.Constant(2, 'I')),
+                self.store(v3, 1, self.make('B', 1, v1)),
+                ir.StaticInstruction(v3, self.ENUM, '[' + self.ENUM, '$VALUES'),
+            ]
+
+        instructions, plan, done = self.settled(build)
+        self.assertTrue(done)
+        self.assertEqual(self.argument(plan), ['x.Other.F'])
+        self.assertEqual(self.argument(plan, 'B'), ['x.Other.F'])
+        self.assertIn(instructions[0], plan.skip)
+
+    def call(self, ir, name, *args):
+        return ir.InvokeStaticInstruction(
+            'x.Other', name, ir.BaseClass('x.Other'), 'I', ['I'] * len(args),
+            list(args), ('x/Other', name, '(%s)I' % ' '.join('I' * len(args))),
+        )
+
+    def test_an_array_filled_for_a_constant_is_written_where_it_is_passed(self):
+        # v1 = f(); v2 = new int[2]; v2[0] = v1; v2[1] = 7;
+        # A = new E("A", 0, v2): A(new int[] {f(), 7})
+        def build(ir, v0, v1, v2, v3, v4, v5):
+            return [
+                ir.AssignExpression(v1, self.call(ir, 'f')),
+                ir.AssignExpression(v2, ir.NewArrayExpression(ir.Constant(2, 'I'), '[I')),
+                ir.ArrayStoreInstruction(v1, v2, ir.Constant(0, 'I'), 'I'),
+                ir.ArrayStoreInstruction(ir.Constant(7, 'I'), v2, ir.Constant(1, 'I'), 'I'),
+                self.field('A', self.make('A', 0, v2)),
+                ir.AssignExpression(v3, ir.Constant(1, 'I')),
+                ir.StaticInstruction(v3, self.ENUM, '[' + self.ENUM, '$VALUES'),
+            ]
+
+        instructions, plan, done = self.settled(build)
+        self.assertTrue(done)
+        (argument,) = self.argument(plan)
+        self.assertTrue(argument.startswith('new [I {'), argument)
+        self.assertIn('.f(', argument)
+        self.assertEqual(plan.skip, set(instructions))
+
+    def test_a_call_read_twice_or_out_of_its_place_stays_a_variable(self):
+        # v1 = f(), passed to two constants: f() would be called twice
+        def twice(ir, v0, v1, v2, v3, v4, v5):
+            return [
+                ir.AssignExpression(v1, self.call(ir, 'f')),
+                self.field('A', self.make('A', 0, v1)),
+                ir.AssignExpression(v3, ir.Constant(2, 'I')),
+                self.store(v3, 1, self.make('B', 1, v1)),
+                ir.StaticInstruction(v3, self.ENUM, '[' + self.ENUM, '$VALUES'),
+            ]
+
+        # v1 = f(); Other.kept = 1; A = new E("A", 0, v1): f() after the
+        # field was written, not before
+        def later(ir, v0, v1, v2, v3, v4, v5):
+            return [
+                ir.AssignExpression(v1, self.call(ir, 'f')),
+                ir.StaticInstruction(v5, 'Lx/Other;', 'I', 'kept'),
+                self.field('A', self.make('A', 0, v1)),
+                ir.AssignExpression(v3, ir.Constant(1, 'I')),
+                ir.StaticInstruction(v3, self.ENUM, '[' + self.ENUM, '$VALUES'),
+            ]
+
+        for build in (twice, later):
+            instructions, plan, done = self.settled(build)
+            self.assertFalse(done)
+            self.assertNotIn(instructions[0], plan.skip)
+
+
+class EnumBodyElsewhereTests(unittest.TestCase):
+    """The body of an enum's constant is a class extending the enum. With
+    the classes of an app shared out over several DEX files it is often
+    in another one than the enum, and an obfuscator calls it anything:
+    that it extends the enum is what says whose it is."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.whole = (CORPUS / 'corpus.dex').read_bytes()
+        cls.enum = (CORPUS / 'corpus_enum.dex').read_bytes()
+        cls.bodies = [(CORPUS / 'corpus_enum_bodies.dex').read_bytes()]
+
+    def handler(self, *others):
+        from droidasc.asc_client.siblings import Siblings
+
+        handler = AscHandler()
+        handler.siblings = Siblings([lambda one=one: [one] for one in others])
+        return handler
+
+    def test_the_classes_flagged_as_enums_say_whose_body_one_is(self):
+        from droidasc.asc_client import siblings
+        from droidasc.asc_client.apk.dex_reader import enum_classes
+
+        found = siblings.bodies(enum_classes(self.whole))
+        self.assertEqual(
+            found,
+            {
+                'Lcorpus/Flow$Op$1;': 'Lcorpus/Flow$Op;',
+                'Lcorpus/Flow$Op$2;': 'Lcorpus/Flow$Op;',
+            },
+        )
+
+    def test_an_enum_is_written_with_the_bodies_another_dex_has(self):
+        together = AscHandler().getclass(self.whole, 'Lcorpus/Flow$Op;')
+        apart = self.handler(self.enum, *self.bodies).getclass(
+            self.enum, 'Lcorpus/Flow$Op;'
+        )
+        # (in the whole DEX it is a member of Flow, and called `Op`)
+        expected = together[together.index('enum Op') :].replace('Op', 'Flow$Op')
+        self.assertEqual(apart[apart.index('enum Flow$Op') :], expected)
+        self.assertIn('ADD("+") {', apart)
+        self.assertNotIn('new ', apart)
+
+    def test_without_the_other_dex_files_it_is_not_an_enum_that_compiles(self):
+        alone = AscHandler().getclass(self.enum, 'Lcorpus/Flow$Op;')
+        self.assertIn('ADD = new corpus.Flow$Op._1("ADD", 0, "+"', alone)
+
+    def test_the_body_is_not_a_class_of_its_own(self):
+        handler = self.handler(self.enum, *self.bodies)
+        self.assertEqual(
+            handler.member_owner(self.bodies[0], 'Lcorpus/Flow$Op$1;'),
+            'Lcorpus/Flow$Op;',
+        )
+        self.assertIsNone(
+            AscHandler().member_owner(self.bodies[0], 'Lcorpus/Flow$Op$1;')
+        )
+        source = handler.getclass(self.bodies[0], 'Lcorpus/Flow$Op$1;')
+        self.assertIn('// member class of corpus.Flow$Op\n', source)
+        self.assertIn('class _1 extends corpus.Flow$Op {', source)
 
 
 class ConstructorThisTests(unittest.TestCase):

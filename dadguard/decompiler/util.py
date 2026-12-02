@@ -431,6 +431,22 @@ def set_class_lookup(exists) -> None:
 
 _parents = {}
 
+# The enum a class is the body of a constant of, where only what it extends
+# says so (dex_reader.enum_bodies): descriptor -> descriptor or None.
+_body_owner = None
+
+
+def set_body_lookup(owner_of) -> None:
+    global _body_owner
+    _body_owner = owner_of
+    _types.clear()
+    _parents.clear()
+
+
+def enum_of_body(atype: str):
+    """The enum a class is the body of a constant of, or None."""
+    return _body_owner(atype) if _body_owner is not None else None
+
 
 def _dex_parent(atype: str):
     """nested_parent going by the name the DEX has."""
@@ -521,6 +537,13 @@ def nested_parent(atype: str):
                     found = (parent, alias[cut + 1 : -1])
                     break
             cut = alias.rfind('$', start, cut)
+    if found is None and _body_owner is not None:
+        # the body of an enum's constant, called anything: a member of
+        # the enum, under the name it has
+        owner = _body_owner(atype)
+        if owner is not None and owner != atype and _class_exists(owner):
+            shown = alias or atype
+            found = (owner, shown[shown.rfind('/') + 1 : -1])
     _parents[atype] = found
     return found
 
@@ -576,7 +599,9 @@ def _get_type(atype: str, size: int = None) -> str:
             else:
                 alias = class_alias(atype)
                 nested = (
-                    nested_parent(atype) if alias or '$' in atype else None
+                    nested_parent(atype)
+                    if alias or '$' in atype or _body_owner is not None
+                    else None
                 )
                 if nested is not None:
                     # a member class by its source name: Outer.Inner

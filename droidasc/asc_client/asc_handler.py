@@ -178,6 +178,44 @@ class AscHandler:
                 cache[key] = None
         return cache[key]
 
+    def _enum_bodies(self, dex_buf):
+        """
+        ({class: the enum it is a constant's body of}, {enum: those
+        classes}, {such a class or enum of another DEX: where it is}).
+        Found once for a DEX. The other DEX files of the app are looked
+        at if `self.siblings` says which they are (siblings.py).
+        """
+        cache = self.__dict__.setdefault("_bodies", {})
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.clear()
+            from droidasc.asc_client import siblings
+            from droidasc.asc_client.apk.dex_reader import enum_classes
+
+            app = getattr(self, "siblings", None)
+            try:
+                if app is not None:
+                    above, elsewhere = app.enums(dex_buf)
+                else:
+                    above, elsewhere = enum_classes(dex_buf), {}
+                owners = siblings.bodies(above)
+            except Exception:
+                owners, elsewhere = {}, {}
+            bodies = {}
+            for body, owner in owners.items():
+                bodies.setdefault(owner, []).append(body)
+            for found in bodies.values():
+                found.sort()
+            # (of the classes elsewhere only these are asked for)
+            elsewhere = {
+                descriptor: place
+                for descriptor, place in elsewhere.items()
+                if descriptor in owners or descriptor in bodies
+            }
+            cache[key] = (owners, bodies, elsewhere)
+        return cache[key]
+
     def member_owner(self, dex_buf : bytes, dalvik_class : str):
         """The class this one is written inside of, or None."""
         from dadguard.decompiler import util
@@ -185,18 +223,23 @@ class AscHandler:
         self._classes_with_prefix(dex_buf, "")
         defined = self._names_of[2]
         names = getattr(self, "names", None)
+        owners, _, elsewhere = self._enum_bodies(dex_buf)
         if not (names and names.classes):
-            if "$" not in dalvik_class:
+            if "$" not in dalvik_class and dalvik_class not in owners:
                 return None
             names = None
         # (by the names the classes go by, as when they are written)
-        util.set_class_lookup(defined.__contains__)
+        util.set_class_lookup(
+            lambda descriptor: descriptor in defined or descriptor in elsewhere
+        )
+        util.set_body_lookup(owners.get)
         if names:
             util.set_class_names(names.cls, names.original_class)
         try:
             found = util.nested_parent(dalvik_class)
         finally:
             util.set_class_lookup(None)
+            util.set_body_lookup(None)
             util.set_class_names(None)
         return found[0] if found else None
 
@@ -255,10 +298,24 @@ class AscHandler:
                     known[descriptor] = False
             return known[descriptor]
 
+        owners, bodies, elsewhere = self._enum_bodies(dex_buf)
+
+        def named(descriptor):
+            # what a name may be a member of: a class of this DEX, and an
+            # enum whose constants have their bodies in another, or the
+            # other way round
+            return exists(descriptor) or descriptor in elsewhere
+
         warnings = []
 
         def rebuild(descriptor):
-            manager = _DexManager(view, debug=self.debug)
+            source = view
+            if descriptor in elsewhere and not exists(descriptor):
+                # (the body of a constant, in another DEX of the app)
+                other = self.siblings.buffer(elsewhere[descriptor])
+                if other is not None:
+                    source = memoryview(other)
+            manager = _DexManager(source, debug=self.debug)
             rebuilt = manager.extract_and_rebuild(descriptor)
             warnings.extend(manager.warnings)
             return rebuilt
@@ -273,6 +330,11 @@ class AscHandler:
                 candidates = candidates + [
                     name for name in called if name not in candidates and exists(name)
                 ]
+            # (and the bodies of an enum's constants, whatever they are
+            # called)
+            candidates = candidates + [
+                name for name in bodies.get(descriptor, ()) if name not in candidates
+            ]
             found = []
             for name in candidates:
                 parent = util.nested_parent(name)
@@ -306,7 +368,8 @@ class AscHandler:
 
         names = getattr(self, "names", None)
         inline.named_in_signatures = named_in_signatures
-        util.set_class_lookup(exists)
+        util.set_class_lookup(named)
+        util.set_body_lookup(owners.get)
         util.set_constructions(self._constructions(dex_buf))
         # (how resource ids are called, if whoever opened the APK said so)
         util.set_resource_names(getattr(self, "resource_names", None))
@@ -343,6 +406,7 @@ class AscHandler:
                 tree = tree[:position] + [note] + tree[position:]
         finally:
             util.set_class_lookup(None)
+            util.set_body_lookup(None)
             util.set_resource_names(None)
             util.set_class_names(None)
             util.set_method_names(None)

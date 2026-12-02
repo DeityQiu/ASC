@@ -75,6 +75,14 @@ class Coerced(IRForm):
     def get_type(self):
         return self.type
 
+    def replace(self, old, new):
+        value = self.value
+        if value.is_ident() or value.is_const():
+            if value.is_ident() and value.value() == old:
+                self.value = self.var_map['value'] = new
+        else:
+            value.replace(old, new)
+
     def visit(self, visitor):
         if self.type == 'I':
             return visitor.visit_boolean_as_int(self.value)

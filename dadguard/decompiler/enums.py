@@ -36,8 +36,12 @@ from dadguard.decompiler.instruction import (
     AssignExpression,
     Constant,
     InvokeInstruction,
+    InvokeStaticInstruction,
+    IRForm,
     MoveExpression,
+    NewArrayExpression,
     NewInstance,
+    StaticExpression,
     StaticInstruction,
     Variable,
 )
@@ -85,6 +89,19 @@ def _call_registers(ins):
     return [ins.C, ins.D, ins.E, ins.F, ins.G][: ins.A]
 
 
+def _move(ins):
+    """(register written, register read) of a move, else None."""
+    opcode = ins.get_op_value()
+    if not 0x01 <= opcode <= 0x09:
+        return None
+    kind = (opcode - 1) % 3
+    if kind == 0:
+        return ins.A, ins.B
+    if kind == 1:
+        return ins.AA, ins.BBBB
+    return ins.AAAA, ins.BBBB
+
+
 def constructor_extras(methods, class_descriptor):
     """
     {constructor descriptor: indices of its (name, ordinal) parameters},
@@ -120,6 +137,15 @@ def _extras_of(encoded, class_descriptor, known):
     written = set()
     for ins in encoded.get_instructions():
         opcode = ins.get_op_value()
+        moved = _move(ins)
+        if moved is not None:
+            # (a call with many arguments takes them from registers in a
+            # row, and they are moved there first)
+            if moved[1] in index_of:
+                index_of[moved[0]] = index_of[moved[1]]
+            else:
+                index_of.pop(moved[0], None)
+            continue
         if opcode not in (0x70, 0x76):
             # (a parameter register overwritten before the call would make
             # the mapping wrong; constructors do not do that before super())
@@ -152,6 +178,10 @@ def _extras_of(encoded, class_descriptor, known):
 members = {}
 
 
+class Text(str):
+    """A string a constructor passes on, as against a number."""
+
+
 def _literal(ins):
     for name in ('B', 'BBBB', 'BBBBBBBB'):
         if hasattr(ins, name):
@@ -174,11 +204,27 @@ def _forwarding(encoded):
     constants = {}
     for ins in encoded.get_instructions():
         opcode = ins.get_op_value()
+        moved = _move(ins)
+        if moved is not None:
+            for table in (index_of, constants):
+                if moved[1] in table:
+                    table[moved[0]] = table[moved[1]]
+                else:
+                    table.pop(moved[0], None)
+            continue
         if 0x12 <= opcode <= 0x15:  # const
             value = _literal(ins)
             if value is None:
                 return None
-            constants[ins.AA if hasattr(ins, 'AA') else ins.A] = value
+            register = ins.AA if hasattr(ins, 'AA') else ins.A
+            constants[register] = value
+            index_of.pop(register, None)
+            continue
+        if opcode in (0x1A, 0x1B):  # const-string
+            # (R8 moves what a constant with a body is called, and what
+            # else it is made with, into the constructor of the body)
+            constants[ins.AA] = Text(ins.get_raw_string())
+            index_of.pop(ins.AA, None)
             continue
         if opcode not in (0x70, 0x76):
             continue
@@ -200,7 +246,7 @@ def _forwarding(encoded):
     return None
 
 
-def resolve(methods, enum_descriptor, cls, descriptor, count):
+def resolve(methods, enum_descriptor, cls, descriptor, count, extras=None):
     """
     What a constant passes to the enum's own constructor, name and ordinal
     left out: a list of ('arg', i), the i-th argument of the call that
@@ -215,7 +261,19 @@ def resolve(methods, enum_descriptor, cls, descriptor, count):
             return None
         forward = _forwarding(encoded)
         if forward is None:
-            return None
+            # A constructor of the enum that works out what it passes on
+            # (`this(name, ordinal, listOf(flags), ...)`): the constant is
+            # declared with what this one takes, and it is written as it
+            # is.
+            own = (extras or {}).get(key(descriptor)) if cls == enum_descriptor else None
+            types = _parameter_types(encoded.get_descriptor())
+            if own is None or len(values) != len(types):
+                return None
+            return [
+                value + (types[index],) if value[0] == 'const' else value
+                for index, value in enumerate(values)
+                if index not in own
+            ]
         target, callee, sources = forward
         types = _parameter_types(encoded.get_descriptor())
         if target == ENUM:
@@ -242,6 +300,10 @@ def resolve(methods, enum_descriptor, cls, descriptor, count):
 
 
 def constant_text(value, _type):
+    if isinstance(value, Text):
+        from dadguard.decompiler.writer import string
+
+        return string(value) if _type[0] == 'L' else None
     if _type == 'Z':
         return 'true' if value else 'false'
     if _type[0] in 'L[' and value == 0:
@@ -258,7 +320,7 @@ def without(items, extras):
 # -- the static initialiser ---------------------------------------------------
 
 
-def _creation(value, class_descriptor, methods):
+def _creation(value, class_descriptor, methods, extras=None):
     """
     (arguments, class of the body) for a call creating a constant, else
     None. The arguments are those of `resolve`; the class is that of the
@@ -286,7 +348,9 @@ def _creation(value, class_descriptor, methods):
         if any(section[0] not in _BODY_SECTIONS for section in member[1]):
             return None
         body = base.type
-    arguments = resolve(methods, class_descriptor, base.type, value.triple[2], count)
+    arguments = resolve(
+        methods, class_descriptor, base.type, value.triple[2], count, extras
+    )
     if arguments is None:
         return None
     for argument in arguments:
@@ -308,6 +372,9 @@ class Plan:
         # the constants in the order they are made, those without a field
         # among them (see plan)
         self.order = []
+        self.held = {}  # variable holding a constant -> the constant's name
+        self.arrays = set()  # variables holding the array of all constants
+        self.enum = None  # descriptor of the enum
 
 
 def plan(graph, class_descriptor, names, constructors, methods, values_field=None):
@@ -380,8 +447,9 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
             creator = defined[0]
             value = creator.rhs
             holders.add(ins.rhs)
+            result.held[ins.rhs] = ins.name
             result.skip.add(creator)
-        created = _creation(value, class_descriptor, methods)
+        created = _creation(value, class_descriptor, methods, constructors)
         if created is None:
             return None
         result.skip.add(ins)
@@ -413,13 +481,14 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
             if creator in named:
                 places[named[creator]] = place
                 holders.add(ins.rhs)
+                result.held[ins.rhs] = named[creator]
                 continue
             value = creator.rhs
         elif isinstance(stored, InvokeInstruction):
             variable, creator, value = None, ins, stored
         else:
             continue
-        created = _creation(value, class_descriptor, methods)
+        created = _creation(value, class_descriptor, methods, constructors)
         if created is None:
             return None
         first = value.var_map.get(value.args[0]) if value.args else None
@@ -432,6 +501,7 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
             return None
         if variable is not None:
             holders.update((ins.rhs, variable))
+            result.held[ins.rhs] = result.held[variable] = name
         result.skip.add(creator)
         result.creations[creator] = name
         result.calls[name] = value
@@ -439,7 +509,9 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
         places[name] = place
         if created[1] is not None:
             result.bodies[name] = created[1]
-    if not result.calls:
+    if not result.calls and not (arrays or result.skip):
+        # (an enum without a constant, which is one way to write a class
+        # nothing is made of, still has its empty array)
         return None
     made = {name: position for position, creator in enumerate(instructions)
             for name in [result.creations.get(creator)] if name is not None}
@@ -454,7 +526,10 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
         if original(copy) in holders:
             holders.add(copy)
             result.skip.add(move)
-    # the variables may only be used to build the $VALUES array
+            if original(copy) in result.held:
+                result.held[copy] = result.held[original(copy)]
+    # the variables are there to build the $VALUES array with; what else
+    # uses one is written with the constant, or with values(): `settle`
     for ins in instructions:
         if ins in result.skip:
             continue
@@ -469,9 +544,302 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
             used = set(ins.get_used_vars())
         except Exception:
             return None
-        if used & (holders | arrays):
+        if used & holders - set(result.held):
             return None
+    result.arrays = arrays
+    result.enum = class_descriptor
     return result
+
+
+class Values(StaticExpression):
+    """`values()` of the enum, where the initialiser goes on with the
+    array it has just made (Kotlin's `$ENTRIES`)."""
+
+    def visit(self, visitor):
+        return visitor.write('%s.values()' % self.cls, data='GET_STATIC')
+
+    def __str__(self):
+        return '%s.values()' % self.cls
+
+
+_BOXES = (
+    'Ljava/lang/Integer;', 'Ljava/lang/Long;', 'Ljava/lang/Short;',
+    'Ljava/lang/Byte;', 'Ljava/lang/Character;', 'Ljava/lang/Boolean;',
+    'Ljava/lang/Float;', 'Ljava/lang/Double;',
+)
+_BOX_NAMES = tuple(box[1:-1] for box in _BOXES)
+
+
+def _variables_in(node, found, depth=0):
+    """The variables read in an expression, into `found`."""
+    if type(node) is Variable:
+        found.add(node.v)
+        return
+    if depth > 16 or isinstance(node, str):
+        return
+    children = list(getattr(node, 'var_map', {}).values())
+    rhs = getattr(node, 'rhs', None)
+    if hasattr(rhs, 'var_map') or type(rhs) is Variable:
+        children.append(rhs)
+    for child in children:
+        if child is not node:
+            _variables_in(child, found, depth + 1)
+
+
+_SLOTS = ('base', 'arg', 'arg1', 'arg2', 'array', 'index', 'rhs', 'src', 'size', 'ref')
+
+
+def _count_reads(node, counts, written=None, depth=0):
+    """
+    How often each variable is read in an instruction, into `counts`: at
+    least as often as it is. An operand read in two places (`f(v, v)`) is
+    in the var_map once, so the places are counted.
+    """
+    if type(node) is Variable:
+        counts[node.v] = counts.get(node.v, 0) + 1
+        return
+    if depth > 24 or node is None or isinstance(node, str):
+        return
+    operands = getattr(node, 'var_map', None) or {}
+    args = list(getattr(node, 'args', None) or ())
+    for key, child in list(operands.items()):
+        times = 0
+        for one in args:
+            times += one == key
+        for slot in _SLOTS:
+            held = getattr(node, slot, None)
+            times += not isinstance(held, IRForm) and held is not None and held == key
+        if times == 0:
+            if key == written:
+                continue  # (only what the instruction writes)
+            times = 1
+        for _ in range(times):
+            _count_reads(child, counts, None, depth + 1)
+    rhs = getattr(node, 'rhs', None)
+    if isinstance(rhs, IRForm):
+        _count_reads(rhs, counts, None, depth + 1)
+
+
+class ArrayOf(IRForm):
+    """`new T[] {a, b}`: an array made and filled one element after the
+    other, as what is passed to a constant's constructor."""
+
+    def __init__(self, atype, elements):
+        super().__init__()
+        self.type = atype
+        self.count = len(elements)
+        for position, element in enumerate(elements):
+            self.var_map[position] = element
+
+    def get_type(self):
+        return self.type
+
+    def get_used_vars(self):
+        used = []
+        for position in range(self.count):
+            used.extend(self.var_map[position].get_used_vars())
+        return list(dict.fromkeys(used))
+
+    def has_side_effect(self):
+        return True
+
+    def replace(self, old, new):
+        for position in range(self.count):
+            element = self.var_map[position]
+            if element.is_ident():
+                if element.value() == old:
+                    self.var_map[position] = new
+            elif not element.is_const():
+                element.replace(old, new)
+
+    def visit(self, visitor):
+        visitor.write('new %s {' % util.get_type(self.type), data='NEW_ARRAY')
+        for position in range(self.count):
+            if position:
+                visitor.write(', ', data='COMMA')
+            self.var_map[position].visit(visitor)
+        visitor.write('}', data='NEW_ARRAY_END')
+
+    def __str__(self):
+        return 'new %s {%s}' % (
+            self.type, ', '.join(str(self.var_map[i]) for i in range(self.count))
+        )
+
+
+class _Source:
+    """What is written where a variable was read."""
+
+    def __init__(self, value, leave=(), once=False):
+        self.value = value
+        self.leave = list(leave)  # the instructions that made the variable
+        # worked out where it is written, and so written in one place
+        # only, with nothing in between that is still done
+        self.once = once
+
+
+def settle(plan, graph):
+    """
+    Have the initialiser do without the variables an enum has no place
+    for. False if it cannot, and then nothing is changed.
+
+    Where the constants are declared there are no variables. An argument
+    that is one is written as what the variable was given: a field read
+    once for several constants (`v1 = Other.A`), an array filled element
+    after element (`new T[] {a, b}`), a call whose result goes nowhere
+    else. And the variables the constants were in are gone: what else
+    uses one (a second array of some of them, a map they are put in)
+    reads the constant.
+    """
+    instructions = [ins for node in graph.rpo for ins in node.get_ins() or ()]
+    position = {ins: index for index, ins in enumerate(instructions)}
+    written = {}  # variable -> the instructions writing it
+    reads = {}  # variable -> how often it is read
+    readers = {}  # variable -> the instructions reading it
+    for ins in instructions:
+        try:
+            lhs = ins.get_lhs()
+        except Exception:
+            lhs = None
+        if lhs is not None:
+            written.setdefault(lhs, []).append(ins)
+        counts = {}
+        _count_reads(ins, counts, lhs)
+        for variable, times in counts.items():
+            reads[variable] = reads.get(variable, 0) + times
+            readers.setdefault(variable, []).append(ins)
+    stores = {}  # variable of an array -> the instructions storing into it
+    for ins in instructions:
+        if isinstance(ins, ArrayStoreInstruction):
+            stores.setdefault(ins.array, []).append(ins)
+
+    sources = {}
+
+    def filled(variable, definition, value):
+        # `v = new T[2]; v[0] = a; v[1] = b`, and v read in one place
+        size = value.var_map.get(value.size)
+        size = size.get_int_value() if size is not None and size.is_const() else None
+        into = stores.get(variable, [])
+        if not isinstance(size, int) or size != len(into) or size > 256:
+            return None
+        if reads.get(variable, 0) != size + 1:
+            return None
+        elements = []
+        for place, store in enumerate(into):
+            index = store.var_map.get(store.index)
+            if index is None or not index.is_const() or index.get_int_value() != place:
+                return None
+            if position[store] < position[definition]:
+                return None
+            elements.append(store.var_map[store.rhs])
+        return _Source(ArrayOf(value.type, elements), [definition] + into, True)
+
+    def source(variable, depth=0):
+        if variable in sources:
+            return sources[variable]
+        found = None
+        if variable in plan.held:
+            found = _Source(StaticExpression(plan.enum, plan.enum, plan.held[variable]))
+        elif variable in plan.arrays:
+            found = _Source(Values(plan.enum, '[' + plan.enum, 'values'))
+        elif len(written.get(variable, ())) == 1 and depth < 8:
+            ins = written[variable][0]
+            value = None
+            if isinstance(ins, MoveExpression):
+                value = ins.var_map.get(ins.rhs)
+            elif isinstance(ins, AssignExpression):
+                value = ins.rhs
+            if type(value) is Variable:
+                inner = source(value.v, depth + 1)
+                if inner is not None and not inner.once:
+                    found = _Source(inner.value, [ins])
+            elif value is None or isinstance(value, NewInstance):
+                pass
+            elif value.is_const():
+                found = _Source(value, [ins])
+            elif type(value) is StaticExpression:
+                # (a field of the enum itself may be given another value
+                # while it is being initialised)
+                if value.clsdesc != plan.enum:
+                    found = _Source(value, [ins])
+            elif (
+                type(value) is InvokeStaticInstruction
+                and value.name == 'valueOf'
+                and value.triple[0] in _BOX_NAMES
+                and all(value.var_map[arg].is_const() for arg in value.args)
+            ):
+                found = _Source(value, [ins])
+            elif isinstance(value, NewArrayExpression):
+                found = filled(variable, ins, value)
+            elif reads.get(variable, 0) == 1:
+                found = _Source(value, [ins], True)
+        sources[variable] = found
+        return found
+
+    # the variables the constants are declared with
+    wanted = set()
+    for name in plan.calls:
+        try:
+            operands = own_arguments(plan, name)
+        except Exception:
+            return False
+        for operand in operands:
+            if not isinstance(operand, str):
+                _variables_in(operand, wanted)
+    # (what one is written as may read another)
+    for _ in range(8):
+        more = set()
+        for variable in wanted:
+            found = source(variable)
+            if found is None:
+                return False
+            _variables_in(found.value, more)
+        if more <= wanted:
+            break
+        wanted |= more
+    else:
+        return False
+    left_out = set()
+    for variable in wanted:
+        left_out.update(source(variable).leave)
+    # What is worked out in another place than before is not worked out
+    # in another order: between where the variable was given it and where
+    # it is read, nothing is left that is still done there.
+    gone = left_out | {ins for ins in plan.skip if ins not in plan.creations}
+    for variable in wanted:
+        found = source(variable)
+        if not found.once:
+            continue
+        reading = [ins for ins in readers.get(variable, ()) if ins not in found.leave]
+        if len(reading) != 1:
+            return False
+        start = min(position[ins] for ins in found.leave)
+        for between in instructions[start + 1 : position[reading[0]]]:
+            if between not in gone:
+                return False
+    replaced = wanted | set(plan.held) | plan.arrays
+    changes = []
+    for ins in instructions:
+        if ins in left_out or (ins in plan.skip and ins not in plan.creations):
+            continue
+        try:
+            used = set(ins.get_used_vars()) & replaced
+        except Exception:
+            return False
+        if not used:
+            continue
+        if any(source(variable) is None for variable in used):
+            return False
+        changes.append(ins)
+    for ins in changes:
+        for _ in range(16):
+            # (the one put in may read a second)
+            left = set(ins.get_used_vars()) & replaced
+            if not left:
+                break
+            for variable in left:
+                ins.replace(variable, source(variable).value)
+    plan.skip.update(left_out)
+    return not uses_locals(plan)
 
 
 def own_arguments(plan, name):

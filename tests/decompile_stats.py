@@ -35,9 +35,11 @@ SEED = 7
 
 def _scan_entry(job):
     apk, entry, sample = job
+    from droidasc.asc_client import siblings
     from droidasc.asc_client.asc_handler import AscHandler
 
     handler = AscHandler()
+    handler.siblings = siblings.of_apk(apk)
     # methods the statement tree (structure.py) refused, by reason: they
     # are written as state machines
     from dadguard.decompiler import decompile as dad

@@ -51,7 +51,7 @@ def _names(spec):
 def _sources(apk_path, entry, prefix, share, shares, names=None):
     """(dex name, class, source or None, error or None) for one share of
     the top-level classes of one DEX entry."""
-    from droidasc.asc_client import resources
+    from droidasc.asc_client import resources, siblings
     from droidasc.asc_client.asc_handler import AscHandler
 
     mm = _get_worker_apk_mm(apk_path)
@@ -59,6 +59,9 @@ def _sources(apk_path, entry, prefix, share, shares, names=None):
     handler = AscHandler(False)
     handler.resource_names = resources.names_for(apk_path)
     handler.names = _names(names)
+    # (an enum is written with the bodies of its constants, which may be
+    # in another DEX of the app; and such a body is not a file of its own)
+    handler.siblings = siblings.of_apk(apk_path)
     for dex_name, dex_buf in iter_logical_dex_buffers(entry[0], data):
         if not is_dex(dex_buf):
             continue

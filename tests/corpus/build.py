@@ -4,6 +4,8 @@ corpus.dex is a normal D8 release build. corpus_nodesugar.dex is built with
 --no-desugaring so lambdas, string concatenation and records stay as
 invoke-custom call sites. corpus_obfuscated.dex is an R8 build that only
 renames, with corpus_obfuscated_mapping.txt saying what everything was called.
+corpus_enum.dex and corpus_enum_bodies.dex are one enum and the bodies of its
+constants, apart.
 
 Both are committed so the test suite needs no Java toolchain. Rerun this
 only when the sources change:
@@ -53,6 +55,23 @@ def main():
             subprocess.run(
                 [tool('java'), '-cp', r8, 'com.android.tools.r8.D8', '--release',
                  '--min-api', MIN_API, *extra, '--output', str(out), *class_files],
+                check=True,
+            )
+            shutil.copyfile(out / 'classes.dex', HERE / name)
+            print(f'wrote {HERE / name}')
+        # An enum in one DEX and the bodies of its constants in another,
+        # as the classes of an app are shared out over its DEX files.
+        for name, wanted in (
+            ('corpus_enum.dex', ['Flow$Op.class']),
+            ('corpus_enum_bodies.dex', ['Flow$Op$1.class', 'Flow$Op$2.class']),
+        ):
+            out = Path(tmp) / name
+            out.mkdir()
+            subprocess.run(
+                [tool('java'), '-cp', r8, 'com.android.tools.r8.D8', '--release',
+                 '--min-api', MIN_API, '--classpath', str(classes),
+                 '--output', str(out),
+                 *[str(classes / 'corpus' / one) for one in wanted]],
                 check=True,
             )
             shutil.copyfile(out / 'classes.dex', HERE / name)

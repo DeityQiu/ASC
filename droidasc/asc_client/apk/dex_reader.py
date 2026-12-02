@@ -147,3 +147,42 @@ def list_dex_classes(buf, prefix : str = None, prefix_bytes : bytes = None):
             if prefix is None or name.startswith(prefix):
                 append(name)
     return names
+
+
+_ACC_ENUM = 0x4000
+
+
+def enum_classes(buf) -> dict:
+    """
+    {class flagged as an enum: what it extends}, by descriptor.
+
+    That is an enum, extending java.lang.Enum, and the body of a constant
+    (`RED { ... }`): a class extending the enum. It is called `Color$1`,
+    until an obfuscator calls it something else and leaves out what said
+    where it was declared; what it extends is still there.
+    """
+    if len(buf) < 0x70 or buf[:3] != b"dex":
+        return {}
+    string_ids_off = _U32_FROM(buf, 0x3C)[0]
+    type_ids_off = _U32_FROM(buf, 0x44)[0]
+    class_defs_size = _U32_FROM(buf, 0x60)[0]
+    class_defs_off = _U32_FROM(buf, 0x64)[0]
+
+    def name(type_idx):
+        string_idx = _U32_FROM(buf, type_ids_off + (type_idx << 2))[0]
+        return _decode_name(
+            _read_string_data_bytes(
+                buf, _U32_FROM(buf, string_ids_off + (string_idx << 2))[0]
+            )
+        )
+
+    found = {}
+    try:
+        for offset in range(class_defs_off, class_defs_off + class_defs_size * 32, 32):
+            if _U32_FROM(buf, offset + 4)[0] & _ACC_ENUM:
+                above = _U32_FROM(buf, offset + 8)[0]
+                if above != 0xFFFFFFFF:
+                    found[name(_U32_FROM(buf, offset)[0])] = name(above)
+    except (IndexError, struct.error):
+        return {}
+    return found

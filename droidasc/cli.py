@@ -85,12 +85,14 @@ def _handle_getclass(args):
         t_hit_end = time.perf_counter()
 
     from droidasc.asc_client.asc_handler import AscHandler
-    from droidasc.asc_client import resources
+    from droidasc.asc_client import resources, siblings
 
     handler = AscHandler(args.debug)
     # resources.arsc is read if the class has a number that could be an id
     handler.resource_names = resources.names_for(args.apk_path)
     handler.names = names
+    # (the bodies of an enum's constants may be in another DEX)
+    handler.siblings = siblings.of_apk(args.apk_path)
     source_code = handler.getclass(dex_buf, dalvik_class)
     t_end = time.perf_counter()
 

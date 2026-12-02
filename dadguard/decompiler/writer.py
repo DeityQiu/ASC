@@ -717,6 +717,14 @@ class Writer:
             if info is not None and self._write_inline(info, args, invokeInstr):
                 return
         assigned = False
+        # A static method of the body of an enum's constant, called in
+        # that body: the body is written after the constant and has no
+        # name there to call it by.
+        own_static = (
+            type(invokeInstr) is InvokeStaticInstruction
+            and 'L%s;' % invokeInstr.triple[0] == self.method.cls_name
+            and util.enum_of_body(self.method.cls_name) is not None
+        )
         if late_new is not None and name == '<init>' and type(base) is Variable:
             if getattr(invokeInstr, 'late_assign', False):
                 # inside an expression, and the variable is read elsewhere
@@ -725,7 +733,7 @@ class Writer:
                 self.write(' = ', data="ASSIGN")
                 assigned = True
             late_new.visit(self)  # `new T`, see _join_late_constructors
-        else:
+        elif not own_static:
             base.visit(self)
         if isinstance(base, ThisParam):
             # `super` only names the constructor call; later uses of the same
@@ -770,8 +778,11 @@ class Writer:
                     )
                     or shown
                 )
-            self.write('.%s' % shown)
-            self.write_ext(('INVOKE', '.'))
+            if own_static:
+                self.write(shown)
+            else:
+                self.write('.%s' % shown)
+                self.write_ext(('INVOKE', '.'))
             self.write_ext(
                 (
                     'NAME_METHOD_INVOKE',
@@ -1208,6 +1219,15 @@ class Writer:
         self.write_ext(('NAME_CLASS_INSTANCE', '%s' % java_name(name), data))
 
     def visit_get_static(self, cls, name):
+        if (
+            getattr(self.method, 'enum_rebuilt', False)
+            and name == getattr(self.method, 'enum_values_field', None)
+            and cls == get_type(self.method.cls_name)
+        ):
+            # the array of an enum's constants, which an enum does not
+            # declare: what is left reading it (a second values() under
+            # another name) gets a copy
+            return self.write('%s.values()' % cls, data="GET_STATIC")
         self.write('{}.{}'.format(cls, java_name(name)), data="GET_STATIC")
 
 

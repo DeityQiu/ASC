@@ -74,10 +74,13 @@ def _decompile(job):
     """The classes of one DEX as source files; the paths written."""
     apk, entry, work = job
     from droidasc.asc_client.apk.dex_reader import list_dex_classes
+    from droidasc.asc_client import siblings
     from droidasc.asc_client.asc_handler import AscHandler
 
     buf = zipfile.ZipFile(apk).read(entry)
     handler = AscHandler()
+    # (the bodies of an enum's constants may be in another DEX)
+    handler.siblings = siblings.of_apk(apk)
     files = []
     for name in list_dex_classes(buf):
         if handler.member_owner(buf, name) is not None:
