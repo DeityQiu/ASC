@@ -377,7 +377,14 @@ class TreeWriter(Writer):
                 and last.instructions
                 and isinstance(last.instructions[-1], ReturnInstruction)
             ):
-                last.instructions = last.instructions[:-1]
+                # (of this statement here, not of the statement: the same
+                # one may stand where a branch ends that was given the
+                # end of the block to itself, structure._repeat_returns,
+                # and there the return is what keeps the branch from
+                # going on into the rest)
+                tree = tree[:-1] + [
+                    structure.Basic(last.node, last.instructions[:-1], last.cut)
+                ]
             # ... and none anywhere else in it: the block is given a name
             # and is left by a `break`
             inside = []

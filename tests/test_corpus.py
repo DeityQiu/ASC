@@ -1381,6 +1381,32 @@ class AssignedTests(unittest.TestCase):
         self.assertEqual([one for one in found if one], [])
 
 
+class HiddenFieldTests(unittest.TestCase):
+    """The VM finds a field by its name and type from the class named,
+    Java by its name from the class the expression has: a field called
+    like one of a class above hides that one. R8 leaves such where it
+    puts classes together, and `this.x = a; this.x = b;` was written for
+    two fields."""
+
+    def test_the_field_of_the_class_above_is_reached_through_a_cast(self):
+        source = decompile('corpus.dex', 'Flow$Hides')
+        self.assertIn('this.tag = "h";', source)
+        self.assertIn('((corpus.Flow.Base) this).tag = p2;', source)
+        self.assertIn('(((corpus.Flow.Base) this).tag + this.tag.length())', source)
+        self.assertIn('return ((corpus.Flow.Base) p1).tag;', source)
+        # (nothing where there is nothing to hide it)
+        self.assertNotIn('((corpus.Flow.Base)', decompile('corpus.dex', 'Flow$Base'))
+
+    def test_where_a_field_is_found(self):
+        known = AscHandler()._constructions((CORPUS / 'corpus.dex').read_bytes())
+        hides, base = 'Lcorpus/Flow$Hides;', 'Lcorpus/Flow$Base;'
+        self.assertEqual(known.field_owner(hides, 'tag'), hides)
+        self.assertEqual(known.field_owner(hides, 'tag', 'I'), base)
+        self.assertEqual(known.field_owner(base, 'tag'), base)
+        self.assertIsNone(known.field_owner(hides, 'nothing'))
+        self.assertIsNone(known.field_owner('Ljava/lang/Thread;', 'name'))
+
+
 class FinalFieldTests(unittest.TestCase):
     """A field is final to Java where it can see it assigned once on
     every way through each constructor. To the VM the word means less,

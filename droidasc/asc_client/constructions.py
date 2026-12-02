@@ -390,6 +390,34 @@ class Constructions:
             )
         return found
 
+    def field_owner(self, start, name, kind=None):
+        """
+        The class a field is found in, looking as Java and the VM do: in
+        the class, then in what it extends, and so on. kind: the type the
+        field has to have (the VM goes by name and type, Java by name
+        alone: R8 puts classes together and leaves a class with a field
+        called like one of a class above it). None if there is none, or
+        the way up leaves the DEX before one is found.
+        """
+        table = self.__dict__.setdefault('_declared', {})
+        current, steps = start, 0
+        while current is not None and steps < 64:
+            index = self._type_index(current)
+            if index is None:
+                return None
+            fields = table.get(index)
+            if fields is None:
+                fields = table[index] = {}
+                for field in self.dex.get_class(current).fields:
+                    if not getattr(field, 'is_static', False):
+                        fields.setdefault(field.name, set()).add(field.type.descriptor)
+            if name in fields and (kind is None or kind in fields[name]):
+                return current
+            above = self.superclass[index]
+            current = None if above == 0xFFFFFFFF else self.dex.get_type(above).descriptor
+            steps += 1
+        return None
+
     def outline(self, descriptor):
         """
         (superclass, interfaces, [(method name, descriptor, access flags)])

@@ -107,6 +107,12 @@ public class Flow {
     static class Fin { static final int NONE = 0; static final Object LOCK = new Object();
         final int a; final int b; Fin(boolean c) { a = 1; if (c) { b = 2; seen(this); } else b = 3; }
         static void seen(Fin f) { } }
+    // (a field called like one of the class above: R8 leaves such where it puts classes together)
+    static class Base { int tag = 1; }
+    static class Hides extends Base { String tag = "h";
+        Hides(int n) { super.tag = n; }
+        int both() { return ((Base) this).tag + tag.length(); }
+        static int of(Hides h) { ((Base) h).tag++; return ((Base) h).tag; } }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }

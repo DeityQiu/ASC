@@ -678,6 +678,15 @@ class Writer:
         self.end_ins()
 
     def visit_put_instance(self, lhs, name, rhs, data=None):
+        if self._hidden_field(lhs, data) is not None:
+            # (the field of a class above, hidden by one of this name)
+            writer, base = self, lhs
+
+            class lhs:
+                @staticmethod
+                def visit(_):
+                    writer._visit_base(base, data)
+
         self.write_ind_visit_end_ext(
             lhs,
             '.',
@@ -1220,8 +1229,42 @@ class Writer:
             else:
                 self.write(' %s null' % op, data="TODO65")
 
+    def _hidden_field(self, base, access):
+        """
+        The class `base` has to be cast to for `.name` to be the field the
+        bytecode means, None where it is that anyway. R8 merges classes
+        and leaves one with a field called like a field of a class above
+        it; to Java the nearer one hides the other, and
+        `this.registry = a; this.registry = b;` assigned one field twice
+        where the program assigned two.
+        """
+        known = util.constructions
+        owner = getattr(access, 'clsdesc', None)
+        if known is None or not owner:
+            return None
+        try:
+            static = base.get_type()
+            if not isinstance(static, str) or static[:1] != 'L':
+                return None
+            kind = getattr(access, 'ftype', None) or getattr(access, 'atype', None)
+            meant = known.field_owner(owner, access.name, kind)
+            found = known.field_owner(static, access.name)
+        except Exception:
+            return None
+        if meant is None or found is None or meant == found:
+            return None
+        return meant
+
+    def _visit_base(self, base, access):
+        owner = self._hidden_field(base, access)
+        if owner is None:
+            return base.visit(self)
+        self.write('((%s) ' % get_type(owner), data="CAST")
+        base.visit(self)
+        self.write(')', data="CAST_END")
+
     def visit_get_instance(self, arg, name, data=None):
-        arg.visit(self)
+        self._visit_base(arg, data)
         self.write('.%s' % field_name(name))
         self.write_ext(('GET_INSTANCE', '.'))
         self.write_ext(('NAME_CLASS_INSTANCE', '%s' % field_name(name), data))
