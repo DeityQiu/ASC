@@ -1570,7 +1570,62 @@ class DvClass:
             # nothing else it could be.)
             if flags & 0x400 or self._calls(encoded, twin):
                 return True
-        return False
+        return self._bridge_to_above(encoded)
+
+    def _bridge_to_above(self, encoded) -> bool:
+        """
+        Whether a bridge does nothing but call the method of its name and
+        parameters that a class above has, which returns no less:
+        `Object parseFrom(InputStream)` in a class whose superclass has
+        `Message parseFrom(InputStream)`. That one is inherited, and is
+        what Java takes to implement the interface the bridge was made
+        for; written out, the bridge overrides it with a return type that
+        does not fit.
+        """
+        known = util.constructions
+        if known is None:
+            return False
+        try:
+            if encoded.get_code() is None:
+                return False
+            descriptor = encoded.get_descriptor().replace(' ', '')
+            parameters, _, returned = descriptor.rpartition(')')
+            name = encoded.get_name()
+            code = [
+                ins for ins in encoded.get_instructions() if ins.get_op_value() != 0x00
+            ]
+            # the call, what it returns taken, cast perhaps, and returned
+            if not 2 <= len(code) <= 4 or code[0].get_op_value() not in (
+                0x6E, 0x6F, 0x72, 0x74, 0x75, 0x78
+            ):
+                return False
+            if not 0x0E <= code[-1].get_op_value() <= 0x11:
+                return False
+            if any(
+                not (0x0A <= ins.get_op_value() <= 0x0C or ins.get_op_value() == 0x1F)
+                for ins in code[1:-1]
+            ):
+                return False
+            called = code[0].cm.get_method_ref(code[0].BBBB)
+            target = called.get_descriptor().replace(' ', '')
+            above = called.get_class_name()
+            if (
+                util.method_alias(above, called.get_name(), target)
+                != util.method_alias(self.thisclass, name, descriptor)
+                or target.rpartition(')')[0] != parameters
+                or target == descriptor
+            ):
+                return False
+            if above != self.thisclass and known.is_a(self.thisclass, above) is not True:
+                return False
+            # (named as of this class and declared above it: inherited)
+            result = target.rpartition(')')[2]
+            return result[:1] in 'L[' and (
+                returned == 'Ljava/lang/Object;'
+                or known.is_a(result, returned) is True
+            )
+        except Exception:
+            return False
 
     def _calls(self, encoded, target) -> bool:
         """Whether the code of encoded has a call of target, a method of

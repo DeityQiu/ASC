@@ -113,6 +113,11 @@ public class Flow {
         Hides(int n) { super.tag = n; }
         int both() { return ((Base) this).tag + tag.length(); }
         static int of(Hides h) { ((Base) h).tag++; return ((Base) h).tag; } }
+    // (the bridge `Object make(String)` is in Makes, the method it calls in the class above)
+    interface Maker<T> { T make(String s); }
+    static class Made { public StringBuilder make(String s) { return new StringBuilder(s); } }
+    static class Makes extends Made implements Maker<StringBuilder> { }
+    static String made(String s) { Maker<StringBuilder> m = new Makes(); return m.make(s).append('!').toString(); }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }

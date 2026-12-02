@@ -1381,6 +1381,21 @@ class AssignedTests(unittest.TestCase):
         self.assertEqual([one for one in found if one], [])
 
 
+class BridgeAboveTests(unittest.TestCase):
+    """A bridge is the compiler's: `Object make(String)` calling the
+    `StringBuilder make(String)` the source has. Where that one is in a
+    class above, the bridge written out overrides it with a return type
+    that does not fit; left out, the class inherits what Java wants."""
+
+    def test_a_bridge_to_the_method_of_a_class_above_is_not_written(self):
+        source = decompile('corpus.dex', 'Flow$Makes')
+        self.assertIn('extends corpus.Flow.Made implements corpus.Flow.Maker', source)
+        self.assertNotIn(' make(', source)
+        # the method itself, and the call through the interface
+        self.assertIn('public StringBuilder make(String p1)', decompile('corpus.dex', 'Flow$Made'))
+        self.assertIn('new corpus.Flow.Makes().make(p1)', decompile('corpus.dex', 'Flow'))
+
+
 class HiddenFieldTests(unittest.TestCase):
     """The VM finds a field by its name and type from the class named,
     Java by its name from the class the expression has: a field called
