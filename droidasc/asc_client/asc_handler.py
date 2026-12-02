@@ -178,6 +178,22 @@ class AscHandler:
                 cache[key] = None
         return cache[key]
 
+    def _thrown(self, dex_buf):
+        """What the methods are to declare they throw (throws.py): of the
+        app where `self.siblings` says what that is, else of this DEX."""
+        app = getattr(self, "siblings", None)
+        if app is not None:
+            return app.thrown()
+        cache = self.__dict__.setdefault("_throws", {})
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.clear()
+            from droidasc.asc_client import throws
+
+            cache[key] = throws.for_buffers(lambda: [dex_buf], [repr(key)])
+        return cache[key]
+
     def _package_roots(self, dex_buf):
         """(the outermost packages of the app, its classes without a
         package): of this DEX and, where `self.siblings` says which they
@@ -429,6 +445,10 @@ class AscHandler:
             constructions.app = app
         util.set_constructions(constructions)
         util.set_package_roots(*self._package_roots(dex_buf))
+        try:
+            util.set_thrown(self._thrown(dex_buf).of)
+        except Exception:
+            util.set_thrown(None)
         util.set_field_lookup(
             constructions.field_names if constructions is not None else None
         )
@@ -471,6 +491,7 @@ class AscHandler:
             util.set_class_lookup(None)
             util.set_body_lookup(None)
             util.set_package_roots(None)
+            util.set_thrown(None)
             util.set_field_lookup(None)
             util.set_resource_names(None)
             util.set_class_names(None)

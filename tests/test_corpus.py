@@ -1778,6 +1778,172 @@ class OtherDexTests(unittest.TestCase):
         self.assertEqual(self.app(self.whole, self.enum).wanted('Lcorpus/Flow$Lone;'), {})
 
 
+class ThrowsTests(unittest.TestCase):
+    """`throws IOException` is an annotation in a DEX, and R8 takes it
+    out. What a method throws is worked out again over the whole app
+    (droidasc/asc_client/throws.py), and declared where that does not
+    only move the error to what calls the method."""
+
+    OBJECT = 'Ljava/lang/Object;'
+    READ = ('call', ('Ljava/io/InputStream;', 'read', '()I'))
+
+    def solve(self, classes, methods):
+        from droidasc.asc_client import platform_api, throws
+
+        scanned = {
+            'classes': classes,
+            'methods': {
+                key: (flags, [site + (handlers,) for site, handlers in sites], rethrown)
+                for key, (flags, sites, rethrown) in methods.items()
+            },
+            'handles': set(),
+        }
+        return throws.solve([scanned], platform_api.get())
+
+    def test_what_the_platform_declares(self):
+        from droidasc.asc_client import platform_api
+
+        platform = platform_api.get()
+        thrown = platform.thrown('Ljava/io/InputStream;')
+        self.assertEqual(thrown['read', ()], ('Ljava/io/IOException;',))
+        # (not what a bridge declares: `Appendable append(CharSequence)
+        # throws IOException` beside StringBuilder's own)
+        self.assertNotIn(
+            ('append', ('Ljava/lang/CharSequence;',)),
+            platform.thrown('Ljava/lang/StringBuilder;'),
+        )
+        self.assertIsNone(platform.thrown('Lno/Such;'))
+        # the methods are read as before
+        self.assertIn(('read', (), 'I', 'a'), platform.methods('Ljava/io/InputStream;'))
+
+    def test_the_corpus_gets_the_declarations_of_its_source(self):
+        from droidasc.asc_client import platform_api, throws
+
+        found = throws.solve(
+            [throws.scan((CORPUS / 'corpus.dex').read_bytes())], platform_api.get()
+        )
+        self.assertEqual(
+            {(cls[8:-1], name): thrown for (cls, name, _), thrown in found.items()},
+            {
+                ('Basics', 'tryit'): ('Ljava/io/IOException;',),
+                ('Control', 'fetch'): ('Ljava/io/IOException;',),
+                ('Control', 'store'): ('Ljava/io/IOException;',),
+                ('Control', 'tryFinally'): ('Ljava/io/IOException;',),
+                ('Flow', 'closeFinally'): ('Ljava/lang/Exception;',),
+                ('Flow', 'useLike'): ('Ljava/lang/Exception;',),
+            },
+        )
+        # (fetchQuiet catches what fetch throws, tryFinally has a finally
+        # that passes it on: both are in that answer)
+        thrown = AscHandler()._thrown((CORPUS / 'corpus.dex').read_bytes())
+        self.assertEqual(
+            thrown.of('Lcorpus/Control;', 'fetch', '(I)Ljava/lang/String;'),
+            ('Ljava/io/IOException;',),
+        )
+        self.assertEqual(thrown.of('Lcorpus/Control;', 'fetchQuiet', '(I)Ljava/lang/String;'), ())
+
+    def test_an_exception_goes_up_to_what_calls_the_method(self):
+        found = self.solve(
+            {'LA;': (self.OBJECT, ())},
+            {
+                ('LA;', 'read', '()V'): (0x1, [(self.READ, [])], {}),
+                ('LA;', 'twice', '()V'): (
+                    0x1, [(('call', ('LA;', 'read', '()V')), [])], {},
+                ),
+                # caught: nothing gets out
+                ('LA;', 'quiet', '()V'): (
+                    0x1,
+                    [(('call', ('LA;', 'read', '()V')), [('Ljava/io/IOException;', 40)])],
+                    {40: []},
+                ),
+                # a finally: caught, and thrown on where nothing catches
+                ('LA;', 'after', '()V'): (
+                    0x1,
+                    [(('call', ('LA;', 'read', '()V')), [('Ljava/lang/Throwable;', 40)])],
+                    {40: [[]]},
+                ),
+                ('LA;', 'made', '()V'): (
+                    0x1, [(('throw', 'Ljava/io/FileNotFoundException;'), [])], {},
+                ),
+                ('LA;', 'unchecked', '()V'): (
+                    0x1, [(('throw', 'Ljava/lang/IllegalStateException;'), [])], {},
+                ),
+            },
+        )
+        io = ('Ljava/io/IOException;',)
+        self.assertEqual(found.get(('LA;', 'read', '()V')), io)
+        self.assertEqual(found.get(('LA;', 'twice', '()V')), io)
+        self.assertEqual(found.get(('LA;', 'after', '()V')), io)
+        self.assertNotIn(('LA;', 'quiet', '()V'), found)
+        self.assertEqual(
+            found.get(('LA;', 'made', '()V')), ('Ljava/io/FileNotFoundException;',)
+        )
+        self.assertNotIn(('LA;', 'unchecked', '()V'), found)
+
+    def test_nothing_is_declared_where_the_error_would_only_move(self):
+        # B.run() overrides Runnable.run(), which throws nothing, and
+        # calls A.read() without catching: were A.read() to declare
+        # IOException, the error would be in run() instead. And a static
+        # initialiser cannot declare anything.
+        classes = {
+            'LA;': (self.OBJECT, ()),
+            'LB;': (self.OBJECT, ('Ljava/lang/Runnable;',)),
+            'LC;': (self.OBJECT, ()),
+        }
+        found = self.solve(
+            classes,
+            {
+                ('LA;', 'read', '()V'): (0x1, [(self.READ, [])], {}),
+                ('LA;', 'other', '()V'): (0x1, [(self.READ, [])], {}),
+                ('LB;', 'run', '()V'): (
+                    0x1, [(('call', ('LA;', 'read', '()V')), [])], {},
+                ),
+                ('LC;', '<clinit>', '()V'): (
+                    0x8, [(('call', ('LC;', 'load', '()V')), [])], {},
+                ),
+                ('LC;', 'load', '()V'): (0x8, [(self.READ, [])], {}),
+            },
+        )
+        self.assertEqual(found, {('LA;', 'other', '()V'): ('Ljava/io/IOException;',)})
+        # an interface of the app is declared with what implements it
+        classes['LI;'] = (self.OBJECT, ())
+        classes['LD;'] = (self.OBJECT, ('LI;',))
+        found = self.solve(
+            classes,
+            {
+                ('LI;', 'go', '()V'): (0x401, [], {}),
+                ('LD;', 'go', '()V'): (0x1, [(self.READ, [])], {}),
+                ('LA;', 'use', '(LI;)V'): (
+                    0x1, [(('call', ('LI;', 'go', '()V')), [])], {},
+                ),
+            },
+        )
+        io = ('Ljava/io/IOException;',)
+        self.assertEqual(found.get(('LI;', 'go', '()V')), io)
+        self.assertEqual(found.get(('LD;', 'go', '()V')), io)
+        self.assertEqual(found.get(('LA;', 'use', '(LI;)V')), io)
+
+    def test_a_method_is_written_with_what_was_worked_out(self):
+        from dadguard.decompiler import util
+
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+        handler = AscHandler()
+
+        class Thrown:
+            @staticmethod
+            def of(cls, name, descriptor):
+                if name == 'fetchQuiet':
+                    return ('Ljava/lang/InterruptedException;',)
+                return ()
+
+        handler._thrown = lambda dex_buf: Thrown
+        source = handler.getclass(dex, 'Lcorpus/Control;')
+        self.assertIn('fetchQuiet(int p1) throws InterruptedException\n', source)
+        # (what the DEX says itself stays, once)
+        self.assertIn(' fetch(int p1) throws java.io.IOException\n', source)
+        self.assertEqual(util.thrown('Lcorpus/Control;', 'fetch', '(I)V'), ())
+
+
 class JavacGivesUpTests(unittest.TestCase):
     """javac checks class after class and does not survive every error:
     an assertion of its own fails, it prints what it had and stops, and

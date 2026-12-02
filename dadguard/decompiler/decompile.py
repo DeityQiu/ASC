@@ -563,10 +563,17 @@ class DvClass:
             dvmethod.generic = (
                 parse_method_signature(raw_signature) if raw_signature else None
             )
-            dvmethod.throws = [
-                util.get_type(name)
-                for name in self.method_throws.get(method_idx, ())
+            # (what the DEX says, and what was worked out where it says
+            # nothing: R8 takes the annotation out)
+            declared = list(self.method_throws.get(method_idx, ()))
+            declared += [
+                name
+                for name in util.thrown(
+                    self.thisclass, method.get_name(), method.get_descriptor()
+                )
+                if name not in declared
             ]
+            dvmethod.throws = [util.get_type(name) for name in declared]
             dvmethod.annotation_default = self.annotation_defaults.get(
                 method.get_name()
             )
@@ -992,11 +999,22 @@ class DvClass:
                 for number, _type in enumerate(types, 1)
             )
             arguments = ', '.join('p%d' % number for number in range(1, len(types) + 1))
+            # (it throws what the one it calls does)
+            thrown = list(util.thrown(above, '<init>', descriptor))
+            if not thrown and util.constructions is not None:
+                known = util.constructions.platform.thrown(above) or {}
+                thrown = list(known.get(
+                    ('<init>', tuple(enums._parameter_types(descriptor))), ()
+                ))
+            throws = (
+                ' throws %s' % ', '.join(util.get_type(one) for one in thrown)
+                if thrown else ''
+            )
             text = (
                 '\n    /* not in the DEX: the class has no such constructor, '
                 'objects of it are made by that of %s */\n'
-                '    %s%s(%s)\n    {\n        super(%s);\n    }\n'
-                % (util.get_type(above), access, name, parameters, arguments)
+                '    %s%s(%s)%s\n    {\n        super(%s);\n    }\n'
+                % (util.get_type(above), access, name, parameters, throws, arguments)
             )
             written.add(enums.key(descriptor))
             sections.append(('METHOD', [('ASC_CONSTRUCTOR', text)]))

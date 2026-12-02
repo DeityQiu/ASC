@@ -42,6 +42,7 @@ class PlatformApi:
         self._lines = {}
         self._classes = {}
         self._methods = {}
+        self._thrown = {}
         try:
             raw = Path(path).read_bytes()
             end = raw.index(b'\n')
@@ -94,7 +95,8 @@ class PlatformApi:
                         continue
                     opened = entry.index('(')
                     closed = entry.index(')', opened)
-                    signature, _, flags = entry[closed + 1 :].partition(':')
+                    signature = entry[closed + 1 :].partition('!')[0]
+                    signature, _, flags = signature.partition(':')
                     found.append((
                         entry[:opened],
                         parameters(entry[opened : closed + 1]),
@@ -102,6 +104,34 @@ class PlatformApi:
                         flags,
                     ))
             self._methods[descriptor] = found
+        return found
+
+
+    def thrown(self, descriptor):
+        """
+        {(method name, parameter descriptors): the classes it is declared
+        to throw, as descriptors} for the methods of a class that declare
+        any; None if the class is not known.
+        """
+        found = self._thrown.get(descriptor, False)
+        if found is False:
+            found = None
+            line = self._lines.get(descriptor[1:-1]) if descriptor[:1] == 'L' else None
+            if line is not None:
+                found = {}
+                for entry in line.split('|', 4)[4].split(' '):
+                    head, _, declared = entry.partition('!')
+                    # (not of a bridge: `Appendable append(CharSequence)
+                    # throws IOException` beside the `StringBuilder
+                    # append(CharSequence)` it was made for, which is the
+                    # method Java knows)
+                    if declared and 'b' not in head.rpartition(')')[2].partition(':')[2]:
+                        opened = entry.index('(')
+                        closed = entry.index(')', opened)
+                        found[entry[:opened], parameters(entry[opened : closed + 1])] = tuple(
+                            'L%s;' % one for one in declared.split(',')
+                        )
+            self._thrown[descriptor] = found
         return found
 
 

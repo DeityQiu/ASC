@@ -46,6 +46,7 @@ class Siblings:
         self._tables = None
         self._roots = set(), set()
         self._wanted = None
+        self._thrown = None
         self._classes = None
         self._places = {}  # a member class, or a class with members -> where it is
         self._members = []  # the classes with `$` in their name, sorted
@@ -154,6 +155,22 @@ class Siblings:
                 if above in every and above not in kept:
                     queue.append(above)
         return kept
+
+    def thrown(self):
+        """What the methods of the app are to declare they throw
+        (throws.py): its `of(class, name, descriptor)`. Worked out over
+        all the DEX files when first asked, or read from where another
+        process left it."""
+        if self._thrown is None:
+            from droidasc.asc_client import throws
+
+            def buffers():
+                for index in range(len(self.loaders)):
+                    yield from self._load(index)
+
+            marks = [repr(mark) for _, mark, _ in self.tables()]
+            self._thrown = throws.for_buffers(buffers, marks)
+        return self._thrown
 
     def wanted(self, descriptor):
         """

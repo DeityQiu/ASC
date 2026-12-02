@@ -23,8 +23,9 @@ names as in a descriptor without `L` and `;`; flags of a class: `i`
 interface, `a` abstract, `f` final; a method is
 `name(parameters)return` with `:` and its flags after it where it has
 any: `s` static, `a` abstract, `f` final, `b` a bridge the compiler added
-(`compareTo(Object)` of an Enum). The whole is zlib-compressed
-after one line saying what it was made from.
+(`compareTo(Object)` of an Enum); and after that `!` and the exceptions
+it is declared to throw, with commas between, where it declares any. The
+whole is zlib-compressed after one line saying what it was made from.
 """
 import struct
 import sys
@@ -89,9 +90,17 @@ def read_class(data):
                 '>HHHH', data, position
             )
             position += 8
+            thrown = ()
             for _ in range(attributes):
-                position += 6 + struct.unpack_from('>I', data, position + 2)[0]
-            found.append((pool[name], pool[descriptor], access))
+                size = struct.unpack_from('>I', data, position + 2)[0]
+                if pool[struct.unpack_from('>H', data, position)[0]] == 'Exceptions':
+                    count = struct.unpack_from('>H', data, position + 6)[0]
+                    thrown = tuple(
+                        name_of(struct.unpack_from('>H', data, position + 8 + 2 * each)[0])
+                        for each in range(count)
+                    )
+                position += 6 + size
+            found.append((pool[name], pool[descriptor], access, thrown))
         return found
 
     members()  # (the fields)
@@ -106,7 +115,7 @@ def line(found):
         + ('f' if flags & FINAL else '')
     )
     written = []
-    for method, descriptor, access in sorted(methods):
+    for method, descriptor, access, thrown in sorted(methods):
         if not access & (PUBLIC | PROTECTED):
             continue
         if method == '<clinit>':
@@ -120,7 +129,10 @@ def line(found):
             # `compareTo(Object)` has all the same)
             + ('b' if access & SYNTHETIC else '')
         )
-        written.append(method + descriptor + (':' + marks if marks else ''))
+        written.append(
+            method + descriptor + (':' + marks if marks else '')
+            + ('!' + ','.join(thrown) if thrown else '')
+        )
     return '|'.join(
         (name, kinds, above or '', ','.join(implemented), ' '.join(written))
     )
@@ -138,7 +150,7 @@ def build(jars, output=OUTPUT, source=None):
                 # not by these flags: the stubs have nothing else in them)
                 if found is not None and found[0] not in classes:
                     classes[found[0]] = line(found)
-    header = 'ASC platform API 2: %s, %d classes\n' % (
+    header = 'ASC platform API 3: %s, %d classes\n' % (
         source or ', '.join(Path(jar).name for jar in jars),
         len(classes),
     )

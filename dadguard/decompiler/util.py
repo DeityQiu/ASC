@@ -454,6 +454,26 @@ def class_name(name: str) -> str:
     return fixed + '_' if fixed in _packages else fixed
 
 
+# What a method is to declare it throws where the DEX does not say
+# (droidasc/asc_client/throws.py): (class, name, descriptor) -> the
+# descriptors of the exceptions.
+_thrown = None
+
+
+def set_thrown(lookup) -> None:
+    global _thrown
+    _thrown = lookup
+
+
+def thrown(cls: str, name: str, descriptor: str) -> tuple:
+    if _thrown is None:
+        return ()
+    try:
+        return tuple(_thrown(cls, name, descriptor))
+    except Exception:
+        return ()
+
+
 # The names of the fields of a class, where something knows them
 # (Constructions.field_names): descriptor -> names, or None.
 _fields_of = None
