@@ -1396,6 +1396,43 @@ class BridgeAboveTests(unittest.TestCase):
         self.assertIn('new corpus.Flow.Makes().make(p1)', decompile('corpus.dex', 'Flow'))
 
 
+class LiteralOverloadTests(unittest.TestCase):
+    """`m("text")` where the bytecode calls m(Object) and the class has
+    m(String) as well: Java calls the second for a literal as for a
+    variable, and it compiles."""
+
+    def test_a_literal_is_cast_where_another_method_would_take_it(self):
+        from dadguard.decompiler import consttype, instruction as ir, util
+
+        class Known:
+            asked = []
+
+            @classmethod
+            def overloaded(cls, owner, name, parameters, position, shown, sure, actual):
+                cls.asked.append((owner, name, position, actual))
+                return actual == 'Ljava/lang/String;'
+
+        def call(argument):
+            node = ir.InvokeInstruction(
+                'x.Far', 'm', ir.Variable(0), 'V', ['Ljava/lang/Object;'], [argument],
+                ('x/Far', 'm', '(Ljava/lang/Object;)V'),
+            )
+            consttype._Typer._argument(node, 0, node.args[0], 'Ljava/lang/Object;')
+            return node.var_map[node.args[0]]
+
+        saved = util.constructions
+        util.set_constructions(Known)
+        try:
+            text = call(ir.Constant('text', 'Ljava/lang/String;'))
+            self.assertIsInstance(text, consttype.Coerced)
+            self.assertEqual(text.type, 'Ljava/lang/Object;')
+            self.assertEqual(Known.asked[-1], ('Lx/Far;', 'm', 0, 'Ljava/lang/String;'))
+            # (a number is no object to tell methods apart by)
+            self.assertNotIsInstance(call(ir.Constant(3, 'I')), consttype.Coerced)
+        finally:
+            util.set_constructions(saved)
+
+
 class ZeroTests(unittest.TestCase):
     """To Dalvik 0 and null are one constant. A compiler has it once and
     copies it; a copy of a register that can only be that constant is

@@ -437,8 +437,10 @@ class _Typer:
                     actual = child.get_type()
                 except Exception:
                     return
+                # (a literal as well: `"text"` handed to m(Object) is a
+                # String to Java like any other)
                 if (
-                    isinstance(child, (Constant, Coerced))
+                    isinstance(child, Coerced)
                     or not isinstance(actual, str)
                     or actual == ptype
                     or actual[:1] not in ('L', '[')
