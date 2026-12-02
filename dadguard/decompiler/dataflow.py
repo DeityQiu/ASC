@@ -483,6 +483,18 @@ def split_variables(graph, lvars, DU, UD):
             except Exception:
                 continue
             variable = ins.var_map.get(key) if key is not None else None
+            if isinstance(variable, Param) and (key, loc) not in DU:
+                # The same in the register of a parameter: a value that
+                # is written there and never read is not the parameter
+                # given another value (`p1 = Other.count;`, an int in a
+                # parameter that is an object).
+                apart = Variable(nb_vars)
+                apart.name = named(variable, loc)
+                lvars[nb_vars] = apart
+                nb_vars += 1
+                ins.replace_lhs(apart)
+                unread[id(apart)] = (apart, [loc])
+                continue
             if type(variable) is not Variable:
                 continue
             if id(variable) not in known:

@@ -275,10 +275,13 @@ class AssignExpression(IRForm):
 
 
 class MoveExpression(IRForm):
-    def __init__(self, lhs, rhs):
+    def __init__(self, lhs, rhs, kind=None):
         super().__init__()
         self.lhs = lhs.v
         self.rhs = rhs.v
+        # what the instruction moves, where it is one of the bytecode:
+        # 'I' a number of one register, 'J' of two, 'L' a reference
+        self.kind = kind
         self.var_map.update([(lhs.v, lhs), (rhs.v, rhs)])
         lhs.set_type(rhs.get_type())
 

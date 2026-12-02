@@ -153,55 +153,55 @@ def nop(ins, vmap):
 # move vA, vB ( 4b, 4b )
 def move(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.A, ins.B)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'I')
 
 
 # move/from16 vAA, vBBBB ( 8b, 16b )
 def movefrom16(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.AA, ins.BBBB)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'I')
 
 
 # move/16 vAAAA, vBBBB ( 16b, 16b )
 def move16(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.AAAA, ins.BBBB)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'I')
 
 
 # move-wide vA, vB ( 4b, 4b )
 def movewide(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.A, ins.B)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'J')
 
 
 # move-wide/from16 vAA, vBBBB ( 8b, 16b )
 def movewidefrom16(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.AA, ins.BBBB)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'J')
 
 
 # move-wide/16 vAAAA, vBBBB ( 16b, 16b )
 def movewide16(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.AAAA, ins.BBBB)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'J')
 
 
 # move-object vA, vB ( 4b, 4b )
 def moveobject(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.A, ins.B)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'L')
 
 
 # move-object/from16 vAA, vBBBB ( 8b, 16b )
 def moveobjectfrom16(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.AA, ins.BBBB)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'L')
 
 
 # move-object/16 vAAAA, vBBBB ( 16b, 16b )
 def moveobject16(ins, vmap):
     reg_a, reg_b = get_variables(vmap, ins.AAAA, ins.BBBB)
-    return MoveExpression(reg_a, reg_b)
+    return MoveExpression(reg_a, reg_b, 'L')
 
 
 # move-result vAA ( 8b )
