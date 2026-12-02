@@ -14,6 +14,11 @@ from an SDK platform, or `org.robolectric:android-all` from Maven Central.
 Without --classpath every framework type is a missing symbol and javac
 never gets to the method bodies.
 
+javac is run with --should-stop=ifError=FLOW, so that a class with an
+error is still checked through to the end, and more than once where it
+gives up on the way (check_all): its plain count of errors is that of the
+classes it happened to get to.
+
 Read the numbers with two things in mind. Classes that do not parse are
 left out, so whatever refers to them is a "cannot find symbol". And nested
 framework classes are renamed for the run (`Map$Entry` -> `Map.Entry`),
@@ -21,7 +26,7 @@ since ASC still prints the binary name (docs/ROADMAP.md, P4).
 """
 import argparse
 import collections
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
@@ -68,6 +73,108 @@ def kind(message):
 DECLARED = re.compile(
     r'^(?:(?:public|protected|private|abstract|final|static|strictfp)\s+|/\*.*?\*/\s*)*'
     r'(?:class|interface|enum|@interface|record)\s+([^\s<{(]+)', re.M)
+
+
+BLOCK = re.compile(r'^(\S+\.java):\d+: (?:error|warning): ', re.M)
+ATTRIBUTED = re.compile(r'^\[attribute (\S+)\]$', re.M)
+CRASH = 'An exception has occurred in the compiler'
+
+
+def check_all(command, files, work, jobs=4):
+    """
+    javac over all the files, and what it says of each: (the errors as
+    javac prints them, the files it gave up in, how often it was run).
+
+    One run is not enough. javac checks class after class, and there are
+    errors it does not survive: an assertion of its own fails (`void
+    cannot be dereferenced` in front of a generic call does it, in every
+    version tried), and without -XDdev it says nothing of that, prints
+    the errors it had found so far and their number, and leaves the
+    classes it had not got to unchecked. One such class early in the
+    list, and most of an app counts as free of errors.
+
+    So: what javac had finished when it gave up is kept, and it is run
+    again on the classes it had not got to, without the one it gave up
+    in. The files are shared out over `jobs` such series of runs.
+    """
+    unchecked = []  # (what no run got through, should that happen)
+    by_class = {}
+    for path in files:
+        relative = Path(path).relative_to(work / 'src').with_suffix('')
+        by_class['.'.join(relative.parts)] = path
+
+    def file_of(name):
+        while name and name not in by_class:
+            name = name.rpartition('.')[0]
+        return by_class.get(name)
+
+    def check(number, chunk):
+        # (the files of the chunk are named, the rest is found by
+        # -sourcepath where one of these needs it: only what is named is
+        # checked through, so a run costs what its chunk does)
+        remaining, gave_up, kept, runs, stuck = list(chunk), [], [], 0, False
+        listing = work / ('files%d.txt' % number)
+        while remaining and runs < 256:
+            runs += 1
+            listing.write_text('\n'.join(remaining), encoding='utf-8')
+            output = subprocess.run(
+                command + ['-sourcepath', str(work / 'src'), '@%s' % listing],
+                capture_output=True, text=True,
+            ).stderr
+            crashed = CRASH in output
+            said = output.split(CRASH)[0]
+            among = set(remaining)
+            checked = list(dict.fromkeys(
+                file_of(name) for name in ATTRIBUTED.findall(said)
+            ))
+            # (javac also checks classes it found by -sourcepath, among
+            # those named: where it gives up in one of them, the named
+            # ones it had got to are all through)
+            outside = crashed and bool(checked) and checked[-1] not in among
+            checked = [path for path in checked if path in among]
+            last = checked[-1] if crashed and checked and not outside else None
+            finished = among if not crashed else set(checked) - {last}
+            wanted = finished | ({last} if last else set())
+            # (the errors of a file: from its line to the next file's)
+            starts = [match.start() for match in BLOCK.finditer(said)]
+            for position, start in enumerate(starts):
+                stop = starts[position + 1] if position + 1 < len(starts) else len(said)
+                block = re.split(
+                    r'^(?:Note: .*|\d+ (?:errors?|warnings?)|\[\w+ \S+\])$',
+                    said[start:stop], flags=re.M,
+                )[0]
+                if BLOCK.match(block).group(1) in wanted:
+                    kept.append(block)
+            if not crashed:
+                remaining = []
+                break
+            if last is not None:
+                gave_up.append(last)
+            if not wanted:
+                # (given up before any of these was through: once more
+                # the other way round, then no more)
+                if stuck:
+                    break
+                stuck = True
+                remaining.reverse()
+                continue
+            stuck = False
+            remaining = [path for path in remaining if path not in wanted]
+        unchecked.extend(remaining)
+        listing.unlink(missing_ok=True)
+        return ''.join(kept), gave_up, runs
+
+    jobs = max(1, min(jobs, len(files)))
+    size = -(-len(files) // jobs)
+    chunks = [files[start : start + size] for start in range(0, len(files), size)]
+    with ThreadPoolExecutor(jobs) as pool:
+        found = list(pool.map(check, range(len(chunks)), chunks))
+    (work / 'files.txt').write_text('\n'.join(files), encoding='utf-8')
+    return (
+        ''.join(one[0] for one in found),
+        [path for one in found for path in one[1]] + unchecked,
+        sum(one[2] for one in found),
+    )
 
 
 def _decompile(job):
@@ -140,13 +247,16 @@ def main():
                                     capture_output=True, text=True)
             unparsed.update(match.group(1) for match in ERROR.finditer(result.stderr))
         parsed = [path for path in files if path not in unparsed]
-        listing = work / 'files.txt'
-        listing.write_text('\n'.join(parsed), encoding='utf-8')
-        command = base + ['-J-Xmx4g']
+        command = base + ['-J-Xmx3g', '--should-stop=ifError=FLOW', '-XDdev',
+                          '-XDverboseCompilePolicy']
         if args.classpath:
             command += ['-cp', args.classpath]
-        result = subprocess.run(command + ['@%s' % listing], capture_output=True, text=True)
-        (work / 'errors.txt').write_text(result.stderr, encoding='utf-8')
+        report, gave_up, runs = check_all(command, parsed, work)
+        (work / 'errors.txt').write_text(report, encoding='utf-8')
+        result = argparse.Namespace(stderr=report)
+        if gave_up:
+            print('javac gave up in %d files (%d runs): %s' % (
+                len(gave_up), runs, ' '.join(Path(path).name for path in gave_up[:8])))
         kinds = collections.Counter(kind(match.group(2)) for match in ERROR.finditer(result.stderr))
         failing = {match.group(1) for match in ERROR.finditer(result.stderr)}
         print('classes=%d parsed=%d compiled_without_error=%d semantic_errors=%d' % (

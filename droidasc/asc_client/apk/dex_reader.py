@@ -207,3 +207,59 @@ def package_roots(buf, shown=None):
             cut = name.find("$")
             classes.add(name[1 : cut if cut > 0 else -1])
     return packages, classes
+
+
+_PLATFORM_PREFIXES = (b"Ljava/", b"Ljavax/", b"Landroid/", b"Ldalvik/")
+
+
+def class_table(buf, names=None):
+    """
+    ({class of the DEX: (superclass or None, interfaces, access flags)},
+    {classes it names and does not have}), by descriptor; those of the
+    platform are left out of the second.
+    names: a dict the descriptors are taken from where it has them, so
+    that the tables of several DEX files share them.
+    """
+    if len(buf) < 0x70 or buf[:3] != b"dex":
+        return {}, set()
+    if names is None:
+        names = {}
+    string_ids_off = _U32_FROM(buf, 0x3C)[0]
+    type_ids_size = _U32_FROM(buf, 0x40)[0]
+    type_ids_off = _U32_FROM(buf, 0x44)[0]
+    class_defs_size = _U32_FROM(buf, 0x60)[0]
+    class_defs_off = _U32_FROM(buf, 0x64)[0]
+    types = [None] * type_ids_size
+    named = set()
+    for index in range(type_ids_size):
+        string_idx = _U32_FROM(buf, type_ids_off + (index << 2))[0]
+        raw = bytes(
+            _read_string_data_bytes(
+                buf, _U32_FROM(buf, string_ids_off + (string_idx << 2))[0]
+            )
+        )
+        if raw[:1] != b"L":
+            continue
+        name = _decode_name(raw)
+        name = types[index] = names.setdefault(name, name)
+        if not raw.startswith(_PLATFORM_PREFIXES):
+            named.add(name)
+    unpack_u16 = struct.Struct("<H").unpack_from
+    found = {}
+    for offset in range(class_defs_off, class_defs_off + class_defs_size * 32, 32):
+        name = types[_U32_FROM(buf, offset)[0]]
+        above = _U32_FROM(buf, offset + 8)[0]
+        listed = _U32_FROM(buf, offset + 12)[0]
+        interfaces = ()
+        if listed:
+            interfaces = tuple(
+                types[unpack_u16(buf, listed + 4 + 2 * position)[0]]
+                for position in range(_U32_FROM(buf, listed)[0])
+            )
+        found[name] = (
+            None if above == 0xFFFFFFFF else types[above],
+            interfaces,
+            _U32_FROM(buf, offset + 4)[0],
+        )
+        named.discard(name)
+    return found, named

@@ -1694,6 +1694,144 @@ class EnumBodyElsewhereTests(unittest.TestCase):
         self.assertIn('class _1 extends corpus.Flow$Op {', source)
 
 
+class OtherDexTests(unittest.TestCase):
+    """What a class of one DEX needs to know of the others of the app
+    (siblings.py): where a member class or its outer class is, what a
+    class extends, which constructors are run on its objects."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.whole = (CORPUS / 'corpus.dex').read_bytes()
+        cls.enum = (CORPUS / 'corpus_enum.dex').read_bytes()
+        cls.bodies = (CORPUS / 'corpus_enum_bodies.dex').read_bytes()
+
+    def app(self, *buffers):
+        from droidasc.asc_client.siblings import Siblings
+
+        return Siblings([lambda one=one: [one] for one in buffers])
+
+    def test_where_a_member_class_and_its_outer_class_are(self):
+        app = self.app(self.enum, self.bodies)
+        self.assertIsNotNone(app.place('Lcorpus/Flow$Op$1;'))
+        self.assertIsNotNone(app.place('Lcorpus/Flow$Op;'))
+        self.assertIsNone(app.place('Lcorpus/Flow;'))  # (no DEX has it)
+        self.assertEqual(
+            app.members('Lcorpus/Flow$Op$'),
+            ['Lcorpus/Flow$Op$1;', 'Lcorpus/Flow$Op$2;'],
+        )
+        self.assertEqual(
+            bytes(app.buffer(app.place('Lcorpus/Flow$Op$1;'))), self.bodies
+        )
+
+    def test_a_member_class_belongs_to_an_outer_class_of_another_dex(self):
+        handler = AscHandler()
+        self.assertIsNone(handler.member_owner(self.enum, 'Lcorpus/Flow$Op;'))
+        handler = AscHandler()
+        handler.siblings = self.app(self.enum, self.whole)
+        self.assertEqual(
+            handler.member_owner(self.enum, 'Lcorpus/Flow$Op;'), 'Lcorpus/Flow;'
+        )
+        # and is called as one where it is named
+        source = handler.getclass(self.bodies, 'Lcorpus/Flow$Op$1;')
+        self.assertIn('extends corpus.Flow.Op {', source)
+
+    def test_what_a_class_of_another_dex_extends(self):
+        from droidasc.asc_client.apk.dex_reader import class_table
+
+        classes, named = class_table(self.whole)
+        above, interfaces, flags = classes['Lcorpus/Flow$Half;']
+        self.assertEqual(above, 'Lcorpus/Flow$Shape;')
+        self.assertEqual(interfaces, ('Lcorpus/Flow$Sided;',))
+        self.assertTrue(flags & 0x400)  # abstract
+        self.assertNotIn('Lcorpus/Flow$Half;', named)
+        # the bodies name the enum, which the other DEX has
+        self.assertIn('Lcorpus/Flow$Op;', class_table(self.bodies)[1])
+        app = self.app(self.enum, self.bodies)
+        self.assertEqual(app.cls('Lcorpus/Flow$Op;')[0], 'Ljava/lang/Enum;')
+        self.assertIsNone(app.cls('Lcorpus/Nothing;'))
+        known = AscHandler()._constructions(self.bodies)
+        self.assertIsNone(known.is_a('Lcorpus/Flow$Op;', 'Ljava/lang/Enum;'))
+        known.app = app
+        known.__dict__.pop('_above', None)
+        known.__dict__.pop('_related', None)
+        self.assertIs(known.is_a('Lcorpus/Flow$Op$1;', 'Ljava/lang/Enum;'), True)
+        self.assertIs(known.is_final('Lcorpus/Flow$Op;'), False)
+
+    def test_a_constructor_another_dex_runs_on_the_objects_of_a_class(self):
+        class App:
+            @staticmethod
+            def wanted(descriptor):
+                return {'(I)V': 'Lx/Above;', '()V': 'Lx/Above;'}
+
+            @staticmethod
+            def cls(descriptor):
+                return None
+
+        known = AscHandler()._constructions(self.whole)
+        before = known.missing('Lcorpus/Flow$Lone;')
+        known.app = App
+        # (what the class has itself is not missing)
+        self.assertEqual(
+            known.missing('Lcorpus/Flow$Lone;'), before + [('(I)V', 'Lx/Above;')]
+        )
+        # no DEX of the corpus makes an object by a constructor further up
+        self.assertEqual(self.app(self.whole, self.enum).wanted('Lcorpus/Flow$Lone;'), {})
+
+
+class JavacGivesUpTests(unittest.TestCase):
+    """javac checks class after class and does not survive every error:
+    an assertion of its own fails, it prints what it had and stops, and
+    says so only with -XDdev. tests/java_semantic_stats.py runs it again
+    on what it had not got to."""
+
+    def test_the_classes_not_got_to_are_checked_in_another_run(self):
+        import importlib.util
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location(
+            'java_semantic_stats', Path(__file__).with_name('java_semantic_stats.py')
+        )
+        stats = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stats)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / 'src' / 'p').mkdir(parents=True)
+            files = []
+            for name in 'ABC':
+                path = work / 'src' / 'p' / (name + '.java')
+                path.write_text('package p; class %s {}' % name)
+                files.append(str(path))
+            asked = []
+
+            def run(command, **_):
+                listing = [part for part in command if part.startswith('@')][0][1:]
+                named = Path(listing).read_text().split('\n')
+                asked.append([Path(path).stem for path in named])
+                said = ''
+                for path in named:
+                    stem = Path(path).stem
+                    said += '[attribute p.%s]\n' % stem
+                    said += '%s:1: error: wrong in %s\n  x\n  ^\n' % (path, stem)
+                    if stem == 'B':
+                        # (C is not got to in this run)
+                        said += stats.CRASH + ' (26)\njava.lang.AssertionError\n'
+                        break
+                    said += '[flow p.%s]\n' % stem
+                return mock.Mock(stderr=said + '2 errors\n')
+
+            with mock.patch.object(subprocess, 'run', run):
+                report, gave_up, runs = stats.check_all(['javac'], files, work, jobs=1)
+        self.assertEqual(asked, [['A', 'B', 'C'], ['C']])
+        self.assertEqual(runs, 2)
+        self.assertEqual([Path(path).stem for path in gave_up], ['B'])
+        self.assertEqual(
+            sorted(Path(match[0]).stem for match in stats.ERROR.findall(report)),
+            ['A', 'B', 'C'],
+        )
+
+
 class ConstructorThisTests(unittest.TestCase):
     """`super(...)` with more arguments than a plain call takes. The call
     is on `this` in a range of registers, or on a copy of it; what follows

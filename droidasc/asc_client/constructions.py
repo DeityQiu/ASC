@@ -63,6 +63,14 @@ class Constructions:
         self.inits = {}  # method idx of a constructor -> (type idx, proto idx)
         self.own = {}  # type idx -> the proto idx of its constructors
         self.wanted = {}  # type idx -> {proto idx: type idx of the constructor run}
+        # the same for an object of a class the DEX does not have, or one
+        # whose way up to the constructor leaves it: (type idx of the
+        # class, of the constructor's, proto idx). Another DEX of the app
+        # has the class (siblings.py puts these together).
+        self.abroad = set()
+        # what the other DEX files of the app say of the classes of this
+        # one: an object with `wanted(descriptor)`, or None
+        self.app = None
         self._descriptors = {}
         from droidasc.asc_client import platform_api
 
@@ -125,7 +133,15 @@ class Constructions:
             return zip(locator.locate(offsets), marks)
 
         made, called = {}, {}
-        for method, index in hits(b'\x22', set(self.superclass)):
+        # (objects of the classes of the DEX, and of those another DEX of
+        # the app may have)
+        news = set(self.superclass)
+        for index in range(self.dex.header.types[1]):
+            if index not in news:
+                descriptor = self.dex.get_type(index).descriptor
+                if descriptor[:1] == 'L' and not _platform(descriptor):
+                    news.add(index)
+        for method, index in hits(b'\x22', news):
             if method is not None:
                 key = method if isinstance(method, int) else method[0]
                 made.setdefault(key, []).append(index)
@@ -215,6 +231,28 @@ class Constructions:
             self.wanted.setdefault(made, {}).setdefault(proto_idx, owner)
             made = self.superclass[made]
             seen += 1
+        if made != owner and made != 0xFFFFFFFF and seen < 64:
+            # (the rest of the way is in another DEX)
+            self.abroad.add((made, owner, proto_idx))
+
+    def wanted_abroad(self):
+        """[(class, class whose constructor is run on its objects, that
+        constructor's descriptor)] for the classes this DEX does not
+        have, by descriptor."""
+        name = lambda index: self.dex.get_type(index).descriptor
+        return [
+            (name(made), name(owner), self._descriptor(proto))
+            for made, owner, proto in self.abroad
+        ]
+
+    def superclasses(self):
+        """{class of the DEX: its superclass}, by descriptor."""
+        name = lambda index: self.dex.get_type(index).descriptor
+        return {
+            name(index): name(above)
+            for index, above in self.superclass.items()
+            if above != 0xFFFFFFFF
+        }
 
     # -- what the decompiler asks ----------------------------------------------
 
@@ -249,6 +287,11 @@ class Constructions:
                 found = None
                 if known is not None:
                     found = ([known[1]] if known[1] else []) + list(known[2])
+                elif self.app is not None:
+                    # (a class of another DEX of the app)
+                    known = self.app.cls(descriptor)
+                    if known is not None:
+                        found = ([known[0]] if known[0] else []) + list(known[1])
             cache[descriptor] = found
         return cache[descriptor]
 
@@ -297,6 +340,9 @@ class Constructions:
         if index is not None:
             return bool(self.flags[index] & 0x10)
         known = self.platform.cls(descriptor)
+        if known is None and self.app is not None:
+            known = self.app.cls(descriptor)
+            return known is not None and bool(known[2] & 0x10)
         return known is not None and 'f' in known[0]
 
     def is_interface(self, descriptor):
@@ -306,6 +352,9 @@ class Constructions:
         if index is not None:
             return bool(self.flags[index] & 0x200)
         known = self.platform.cls(descriptor)
+        if known is None and self.app is not None:
+            known = self.app.cls(descriptor)
+            return None if known is None else bool(known[2] & 0x200)
         return None if known is None else 'i' in known[0]
 
     def _methods_of(self, index):
@@ -473,11 +522,18 @@ class Constructions:
         """
         index = self._type_index(descriptor)
         own = self.own.get(index, ())
-        return sorted(
-            (self._descriptor(proto), self.dex.get_type(owner).descriptor)
+        found = {
+            self._descriptor(proto): self.dex.get_type(owner).descriptor
             for proto, owner in self.wanted.get(index, {}).items()
             if proto not in own
-        )
+        }
+        if self.app is not None and index is not None:
+            # (objects of it made in the other DEX files of the app)
+            has = {self._descriptor(proto) for proto in own}
+            for constructor, owner in self.app.wanted(descriptor).items():
+                if constructor not in has:
+                    found.setdefault(constructor, owner)
+        return sorted(found.items())
 
     def has_constructor(self, descriptor, constructor):
         """Whether the class is in the DEX and has this constructor. (Where

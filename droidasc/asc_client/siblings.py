@@ -8,6 +8,10 @@ with the classes of an app shared out over several DEX files the enum is
 often in one and that class in another. The enum is not written without
 it: it does not say what the constant is made with.
 
+The same goes for any member class: `Outer$Inner` is written inside
+`Outer`, wherever the two are, and what refers to it calls it
+`Outer.Inner` whether or not `Outer` is in the DEX it is in itself.
+
 A Siblings is given a way to read every DEX of the app and reads each
 once, for the classes flagged as enums and what they extend, and for
 its outermost packages (what a field is written as depends on them, and
@@ -16,7 +20,14 @@ file is read again when a class of it is wanted, and the last ones are
 kept.
 """
 
-from droidasc.asc_client.apk.dex_reader import enum_classes, package_roots
+import bisect
+
+from droidasc.asc_client.apk.dex_reader import (
+    class_table,
+    enum_classes,
+    list_dex_classes,
+    package_roots,
+)
 
 ENUM = "Ljava/lang/Enum;"
 
@@ -34,6 +45,10 @@ class Siblings:
         self.kept = kept
         self._tables = None
         self._roots = set(), set()
+        self._wanted = None
+        self._classes = None
+        self._places = {}  # a member class, or a class with members -> where it is
+        self._members = []  # the classes with `$` in their name, sorted
         self._buffers = {}  # index of a loader -> its buffers, the last used
 
     def _load(self, index):
@@ -56,17 +71,129 @@ class Siblings:
         extends})] for every DEX of the app."""
         if self._tables is None:
             tables = []
+            every = {}  # (all the names, while the files are read)
             for index in range(len(self.loaders)):
                 for buffer in self._load(index):
                     try:
-                        tables.append((index, fingerprint(buffer), enum_classes(buffer)))
+                        mark = fingerprint(buffer)
+                        tables.append((index, mark, enum_classes(buffer)))
                         packages, classes = package_roots(buffer)
                         self._roots[0].update(packages)
                         self._roots[1].update(classes)
+                        for name in list_dex_classes(buffer):
+                            every.setdefault(name, (index, mark))
                     except Exception:
                         continue
+            # What is kept of the names: the classes called `Outer$...`,
+            # and those that are the `Outer` of one. The rest (most, of
+            # an app with a hundred thousand classes) is never asked for.
+            places, members = {}, []
+            for name, place in every.items():
+                start = name.rfind('/') + 1
+                cut = name.find('$', start)
+                if cut < 0:
+                    continue
+                members.append(name)
+                places[name] = place
+                while cut > 0:
+                    outer = name[:cut] + ';'
+                    if outer in every:
+                        places[outer] = every[outer]
+                    cut = name.find('$', cut + 1)
+            members.sort()
+            self._places, self._members = places, members
             self._tables = tables
         return self._tables
+
+    def place(self, descriptor):
+        """Where a class of the app is, None if it has none of that
+        name. Asked for a member class and for what may be the outer
+        class of one (`buffer` takes what this gives)."""
+        self.tables()
+        return self._places.get(descriptor)
+
+    def members(self, prefix):
+        """The classes of the app whose descriptor starts with prefix
+        (`Lcom/example/Outer$`)."""
+        self.tables()
+        names = self._members
+        start = end = bisect.bisect_left(names, prefix)
+        while end < len(names) and names[end].startswith(prefix):
+            end += 1
+        return names[start:end]
+
+    def cls(self, descriptor):
+        """
+        (superclass or None, interfaces, access flags) of a class of the
+        app, None if it is not known. Known are the classes a DEX names
+        that another one has, and what they extend and implement: what a
+        DEX has itself it knows, and of the rest nothing is asked.
+        """
+        if self._classes is None:
+            self._classes = self._hierarchy()
+        return self._classes.get(descriptor)
+
+    def _hierarchy(self):
+        every, named, shared = {}, set(), {}
+        for index in range(len(self.loaders)):
+            for buffer in self._load(index):
+                try:
+                    classes, others = class_table(buffer, shared)
+                except Exception:
+                    continue
+                for name, found in classes.items():
+                    every.setdefault(name, found)
+                named |= others
+        kept, queue = {}, [name for name in named if name in every]
+        while queue:
+            name = queue.pop()
+            if name in kept:
+                continue
+            found = kept[name] = every[name]
+            for above in (found[0],) + found[1]:
+                if above in every and above not in kept:
+                    queue.append(above)
+        return kept
+
+    def wanted(self, descriptor):
+        """
+        {constructor descriptor: class whose constructor it is} for the
+        constructors of classes further up that are run on objects of a
+        class somewhere in the app, in another DEX than the class is in
+        (constructions.py has what this is about, and the same for one
+        DEX). Every DEX is searched for it, once, when first asked.
+        """
+        if self._wanted is None:
+            self._wanted = self._constructions()
+        return self._wanted.get(descriptor, {})
+
+    def _constructions(self):
+        from droidasc.asc_client import asc_handler
+        from droidasc.asc_client.constructions import Constructions
+
+        asc_handler._lazy_import()
+        above, asked = {}, []
+        for index in range(len(self.loaders)):
+            for buffer in self._load(index):
+                try:
+                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
+                    found = Constructions(dex, asc_handler._FindRefManager(dex))
+                except Exception:
+                    continue
+                for name, superclass in found.superclasses().items():
+                    above.setdefault(name, superclass)
+                asked.extend(found.wanted_abroad())
+        # an object of `made` is constructed by `owner`'s constructor:
+        # `made` and every class between the two needs one like it
+        wanted = {}
+        for made, owner, constructor in asked:
+            seen = 0
+            while made is not None and made != owner and seen < 64:
+                if made in above:
+                    wanted.setdefault(made, {}).setdefault(constructor, owner)
+                made = above.get(made)
+                seen += 1
+        return wanted
 
     def roots(self, names=None):
         """

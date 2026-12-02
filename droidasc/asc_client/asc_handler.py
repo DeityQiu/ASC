@@ -259,8 +259,11 @@ class AscHandler:
                 return None
             names = None
         # (by the names the classes go by, as when they are written)
+        app = getattr(self, "siblings", None)
         util.set_class_lookup(
-            lambda descriptor: descriptor in defined or descriptor in elsewhere
+            lambda descriptor: descriptor in defined
+            or descriptor in elsewhere
+            or (app is not None and app.place(descriptor) is not None)
         )
         util.set_body_lookup(owners.get)
         if names:
@@ -330,19 +333,29 @@ class AscHandler:
 
         owners, bodies, elsewhere = self._enum_bodies(dex_buf)
 
+        app = getattr(self, "siblings", None)
+
+        def abroad(descriptor):
+            # where a class is that another DEX of the app has: a member
+            # class or the class it is a member of, the body of an enum's
+            # constant or that enum
+            if app is None:
+                return None
+            return elsewhere.get(descriptor) or app.place(descriptor)
+
         def named(descriptor):
-            # what a name may be a member of: a class of this DEX, and an
-            # enum whose constants have their bodies in another, or the
-            # other way round
-            return exists(descriptor) or descriptor in elsewhere
+            # what a name may be a member of, or one: a class of this DEX
+            # or of another
+            return exists(descriptor) or abroad(descriptor) is not None
 
         warnings = []
 
         def rebuild(descriptor):
             source = view
-            if descriptor in elsewhere and not exists(descriptor):
-                # (the body of a constant, in another DEX of the app)
-                other = self.siblings.buffer(elsewhere[descriptor])
+            if not exists(descriptor):
+                # (a member class, in another DEX of the app)
+                place = abroad(descriptor)
+                other = app.buffer(place) if place is not None else None
                 if other is not None:
                     source = memoryview(other)
             manager = _DexManager(source, debug=self.debug)
@@ -365,6 +378,13 @@ class AscHandler:
             candidates = candidates + [
                 name for name in bodies.get(descriptor, ()) if name not in candidates
             ]
+            if app is not None:
+                # (and its members in the other DEX files of the app)
+                candidates = candidates + [
+                    name
+                    for name in app.members(descriptor[:-1] + "$")
+                    if name not in candidates
+                ]
             found = []
             for name in candidates:
                 parent = util.nested_parent(name)
@@ -379,6 +399,10 @@ class AscHandler:
             # whether an anonymous or lambda class has to keep a name: it
             # is the type of a field or parameter, or code of another
             # class names it (R8 has classes share them)
+            if not exists(descriptor):
+                # (of another DEX of the app: what names it there is not
+                # looked at, so it keeps its name)
+                return True
             try:
                 type_idx = _find_type_idx(dex_buf, descriptor.encode("utf-8"))
             except Exception:
@@ -401,6 +425,8 @@ class AscHandler:
         util.set_class_lookup(named)
         util.set_body_lookup(owners.get)
         constructions = self._constructions(dex_buf)
+        if constructions is not None:
+            constructions.app = app
         util.set_constructions(constructions)
         util.set_package_roots(*self._package_roots(dex_buf))
         util.set_field_lookup(
