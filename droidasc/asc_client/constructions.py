@@ -562,6 +562,18 @@ class Constructions:
                 if listed is None:
                     unknown = unknown or current != OBJECT
                     continue
+            if not own and any(
+                entry[0] == name
+                and tuple(entry[1]) == tuple(parameters)
+                and 'b' in entry[3]
+                for entry in listed
+            ):
+                # The class of the platform has the method called as a
+                # bridge: `compareTo(Object)` of a Long, beside the
+                # `compareTo(Long)` it is the bridge of. That one is no
+                # other method, it is this one as the class declares it,
+                # and what Java has to find.
+                continue
             for entry in listed:
                 called, other, returned = entry[0], entry[1], entry[2]
                 if not own and 'b' in entry[3]:
