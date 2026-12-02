@@ -2077,6 +2077,37 @@ class OtherDexTests(unittest.TestCase):
         # (and of its own classes as before)
         self.assertEqual(known.outline('Lcorpus/Flow$Op$1;')[0], 'Lcorpus/Flow$Op;')
 
+    def test_an_overload_in_another_dex_is_one_to_tell_apart(self):
+        # `far.m(text)` with `m(Object)` meant and `m(String)` beside it:
+        # Java calls the second for a String, and nothing says so. The
+        # argument is cast where the class called is known to have both.
+        class App:
+            @staticmethod
+            def outline(descriptor):
+                if descriptor != 'Lx/Far;':
+                    return None
+                return ('Ljava/lang/Object;', (), (
+                    ('m', '(Ljava/lang/Object;)V', 0x1),
+                    ('m', '(Ljava/lang/String;)V', 0x1),
+                    ('one', '(Ljava/lang/Object;)V', 0x1),
+                ))
+
+            @staticmethod
+            def cls(descriptor):
+                return None
+
+        known = AscHandler()._constructions(self.bodies)
+        asked = ('Lx/Far;', 'm', ('Ljava/lang/Object;',), 0)
+        self.assertFalse(known.overloaded(*asked, sure=True, actual='Ljava/lang/String;'))
+        known.app = App
+        self.assertTrue(known.overloaded(*asked, sure=True, actual='Ljava/lang/String;'))
+        # (not for what the other method does not take, nor without one)
+        self.assertFalse(known.overloaded(*asked, sure=True, actual='Ljava/lang/Integer;'))
+        self.assertFalse(known.overloaded(
+            'Lx/Far;', 'one', ('Ljava/lang/Object;',), 0, sure=True,
+            actual='Ljava/lang/String;',
+        ))
+
     def test_a_constructor_another_dex_runs_on_the_objects_of_a_class(self):
         class App:
             @staticmethod

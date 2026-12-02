@@ -480,6 +480,27 @@ class Constructions:
                 ))
         return found
 
+    def _abroad(self, descriptor):
+        """[(name, parameter descriptors, return descriptor)] of the
+        methods of a class another DEX of the app has, None if nothing
+        knows the class."""
+        if self.app is None:
+            return None
+        cache = self.__dict__.setdefault('_signed_abroad', {})
+        if descriptor not in cache:
+            found = None
+            try:
+                known = self.app.outline(descriptor)
+            except Exception:
+                known = None
+            if known is not None:
+                found = []
+                for name, signature, _ in known[2]:
+                    taken, _, returned = signature.rpartition(')')
+                    found.append((name, tuple(taken[1:].split()), returned))
+            cache[descriptor] = found
+        return cache[descriptor]
+
     def twins(self, owner, name, parameters):
         """Whether the class has two methods of the name with these
         parameters, which then differ in what they return."""
@@ -527,18 +548,25 @@ class Constructions:
                 continue
             seen.add(current)
             index = self._type_index(current)
-            if index is not None:
+            own = index is not None
+            if own:
                 listed = self._signatures(index)
             else:
                 listed = self.platform.methods(current)
+                if listed is None:
+                    # (a class of another DEX of the app: a call there
+                    # that Java reads as of another method is not seen
+                    # by anything, it compiles)
+                    listed = self._abroad(current)
+                    own = listed is not None
                 if listed is None:
                     unknown = unknown or current != OBJECT
                     continue
             for entry in listed:
                 called, other, returned = entry[0], entry[1], entry[2]
-                if index is None and 'b' in entry[3]:
+                if not own and 'b' in entry[3]:
                     continue  # (a bridge: nothing a call can mean)
-                if shown is not None and name != '<init>' and index is not None:
+                if shown is not None and name != '<init>' and own:
                     called = shown(current, called, '(%s)%s' % (''.join(other), returned))
                 if called != name:
                     continue
