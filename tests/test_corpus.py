@@ -1396,6 +1396,58 @@ class BridgeAboveTests(unittest.TestCase):
         self.assertIn('new corpus.Flow.Makes().make(p1)', decompile('corpus.dex', 'Flow'))
 
 
+class ZeroTests(unittest.TestCase):
+    """To Dalvik 0 and null are one constant. A compiler has it once and
+    copies it; a copy of a register that can only be that constant is
+    the constant (dataflow.zero_moves), `0` or `null` as its use wants,
+    and the two variables are not one kind for being copies."""
+
+    def test_a_null_copied_from_another_variables_null(self):
+        body = method(decompile('corpus.dex', 'Flow'), 'nil')
+        self.assertIn('int v0 = 0;', body)
+        self.assertIn('String v1 = null;', body)
+        self.assertIn('String v2_0 = null;', body)
+        self.assertNotIn('v2_0 = v1;', body)
+
+    def test_only_where_nothing_else_can_be_copied(self):
+        from dadguard.decompiler import dataflow, instruction as ir
+
+        class Graph:
+            def __init__(self, instructions):
+                self.instructions = dict(enumerate(instructions))
+                self.rpo = [self]
+
+            def get_loc_with_ins(self):
+                return list(self.instructions.items())
+
+            def get_ins_from_loc(self, loc):
+                return self.instructions.get(loc)
+
+        def moved(*before):
+            zero, other, target = ir.Variable(0), ir.Variable(1), ir.Variable(2)
+            copy = ir.MoveExpression(target, zero, 'I')
+            made = [
+                ir.AssignExpression(zero, value) if value is not None
+                else ir.MoveExpression(zero, other, 'I')
+                for value in before
+            ]
+            graph = Graph(made + [copy])
+            at = len(made)
+            use_defs = {(0, at): list(range(at))}
+            def_uses = {(0, loc): [at] for loc in range(at)}
+            dataflow.zero_moves(graph, def_uses, use_defs)
+            return copy, use_defs, def_uses
+
+        copy, use_defs, def_uses = moved(ir.Constant(0, 'I'), ir.Constant(0, 'I'))
+        self.assertIsInstance(copy.var_map[copy.rhs], ir.Constant)
+        self.assertEqual((use_defs, def_uses), ({}, {}))
+        # one way has another value: a copy it stays
+        for others in ([ir.Constant(0, 'I'), ir.Constant(1, 'I')], [ir.Constant(0, 'I'), None]):
+            copy, use_defs, def_uses = moved(*others)
+            self.assertIsInstance(copy.var_map[copy.rhs], ir.Variable)
+            self.assertEqual(len(def_uses), 2)
+
+
 class HiddenFieldTests(unittest.TestCase):
     """The VM finds a field by its name and type from the class named,
     Java by its name from the class the expression has: a field called
@@ -2657,10 +2709,14 @@ class BooleanOrNumberTests(unittest.TestCase):
         )
         start = source.index('static boolean anyTrue(')
         body = source[start : source.index('\n    }\n', start)]
-        # (the flag starts as a copy of the counter's 0, and is a number
-        # for it: what is put into it and taken out is converted)
-        self.assertIn('v2 |= ((p4[v1]) ? 1 : 0);', body)
-        self.assertIn('return (v2 != 0);', body)
+        # (the flag starts as a copy of the counter's 0. As a copy it was
+        # a number like the counter, and what was put into it and taken
+        # out converted; the copy of a register that can only be 0 is
+        # written as the constant, dataflow.zero_moves, and the flag is
+        # the boolean of the source)
+        self.assertIn('boolean v2 = false;', body)
+        self.assertIn('v2 |= p4[v1];', body)
+        self.assertIn('return v2;', body)
 
 
 class ConstructionTests(unittest.TestCase):

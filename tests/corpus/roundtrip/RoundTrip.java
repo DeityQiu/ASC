@@ -80,6 +80,9 @@ public class RoundTrip {
         java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
         System.setOut(new java.io.PrintStream(captured));
         try { for (int a : new int[]{1, 3, 4, 9}) o.append(Flow.fin(a)).append(','); } finally { System.setOut(saved); }
+        // (one 0 that is the counter's start and two variables' null)
+        o.append(Flow.nil(0, new String[0])).append(',').append(Flow.nil(1, new String[]{"a"})).append(',')
+            .append(Flow.nil(3, new String[]{"a", "b", "c"})).append(';');
         o.append(captured.toString().replace('\n', '|'));
         o.append(f.whileTry(Arrays.asList("1", "x", "30", "40", "5").iterator()));
         java.util.ArrayList<Object> sink = new java.util.ArrayList<>();

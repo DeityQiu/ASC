@@ -23,6 +23,7 @@ from dadguard.decompiler.instruction import (
     AssignExpression,
     Constant,
     MoveExceptionExpression,
+    MoveExpression,
     MoveResultExpression,
     Param,
     ThisParam,
@@ -734,6 +735,59 @@ def build_def_use(graph, lparams):
             DU[var, def_loc].append(loc)
 
     return UD, DU
+
+
+def zero_moves(graph, DU, UD):
+    """
+    Write `v1 = v0` as `v1 = 0` where v0 can only be the constant 0 there.
+
+    To Dalvik 0 and null are one constant, and a register that has it is
+    read as either: an obfuscator keeps one zero for all purposes,
+    passes it where an object is wanted and copies it, with the `move`
+    that is for numbers, into the number a switch goes by. Left as a
+    copy, the two variables are of one kind to Java, and one of them
+    wrong: `StringBuilder v0 = v28;` and then `switch (v0)`. As the
+    constant it is each time what its use takes it for (consttype:
+    `0`, or `null`).
+
+    Only where every assignment that reaches the copy is that constant:
+    then nothing else can be copied, whatever way was taken. The copy
+    is no longer a use of the register; DU and UD are kept in step.
+    """
+    for node in graph.rpo:
+        for loc, ins in node.get_loc_with_ins():
+            if not isinstance(ins, MoveExpression) or ins.kind not in ('I', 'L'):
+                continue
+            source = ins.rhs
+            if source == ins.lhs or type(ins.var_map.get(source)) is not Variable:
+                continue
+            reaching = UD.get((source, loc))
+            if not reaching:
+                continue
+            zero = True
+            for at in reaching:
+                value = None
+                if at >= 0:
+                    made = graph.get_ins_from_loc(at)
+                    if type(made) is AssignExpression:
+                        value = made.rhs
+                if not (
+                    type(value) is Constant
+                    and value.type == 'I'
+                    and value.cst2 == 0
+                ):
+                    zero = False
+                    break
+            if not zero:
+                continue
+            ins.replace(source, Constant(0, 'I'))
+            for at in reaching:
+                uses = DU.get((source, at))
+                if uses and loc in uses:
+                    uses.remove(loc)
+                    if not uses:
+                        del DU[source, at]
+            del UD[source, loc]
 
 
 def place_declarations(graph, dvars, du, ud):

@@ -118,6 +118,9 @@ public class Flow {
     static class Made { public StringBuilder make(String s) { return new StringBuilder(s); } }
     static class Makes extends Made implements Maker<StringBuilder> { }
     static String made(String s) { Maker<StringBuilder> m = new Makes(); return m.make(s).append('!').toString(); }
+    // (one 0 for the counter and for the null: D8 copies it from one register to the other)
+    public static String nil(int n, String[] from) { int i = 0; String s = null; String t = null;
+        while (i < n) { if (s == null) s = from[i]; else t = s + from[i]; i++; } return s + "/" + t + "/" + i; }
     record Rec(int a, String b) { }
     enum Op { ADD("+") { int ap(int a, int b) { return a + b; } }, SUB("-") { int ap(int a, int b) { return a - b; } };
         final String sym; Op(String s) { sym = s; } abstract int ap(int a, int b); }
