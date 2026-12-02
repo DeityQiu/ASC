@@ -57,7 +57,7 @@ def _format_annotation_value(value):
         # raw_value is the field reference [class, type, name]
         return "%s.%s" % (
             _format_annotation_type(str(raw_value[0])),
-            dadguard_util.java_name(
+            dadguard_util.field_name(
                 dadguard_util.field_alias(
                     str(raw_value[0]), str(raw_value[2]), str(raw_value[1])
                 )
@@ -322,7 +322,7 @@ def patched_instance_instruction_visit(self, visitor):
 
 
 def patched_writer_get_static(self, cls, name, data=None):
-    value = f"{cls}.{dadguard_writer.java_name(name)}"
+    value = f"{cls}.{dadguard_writer.field_name(name)}"
     self.write(value)
     self.write_ext(("GET_STATIC", value, data))
 
@@ -333,7 +333,7 @@ def patched_static_expression_visit(self, visitor):
 
 def patched_writer_put_static(self, cls, name, rhs, data=None):
     self.write_ind()
-    name = dadguard_writer.java_name(name)
+    name = dadguard_writer.field_name(name)
     value = f"{cls}.{name}"
     if self.method.name == "<clinit>" and cls == dadguard_writer.get_type(
         self.method.cls_name
@@ -551,7 +551,9 @@ def _source_with_member_references(source_ext):
                 ))
             elif kind in ("GET_STATIC", "PUT_STATIC") and len(token) >= 3:
                 field = token[2]
-                field_start = offset - len(field.name)
+                # (by what is written: the name may be another than the
+                # DEX has, util.field_name or a mapping file's)
+                field_start = start + value.rfind(".") + 1
                 class_name = _dalvik_class_name(field.clsdesc)
                 if field_start > start:
                     references.append((

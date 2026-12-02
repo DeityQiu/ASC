@@ -9,12 +9,14 @@ often in one and that class in another. The enum is not written without
 it: it does not say what the constant is made with.
 
 A Siblings is given a way to read every DEX of the app and reads each
-once, for the classes flagged as enums and what they extend. The buffer
-of a file is read again when a class of it is wanted, and the last ones
-are kept.
+once, for the classes flagged as enums and what they extend, and for
+its outermost packages (what a field is written as depends on them, and
+must not depend on the DEX the class reading it is in). The buffer of a
+file is read again when a class of it is wanted, and the last ones are
+kept.
 """
 
-from droidasc.asc_client.apk.dex_reader import enum_classes
+from droidasc.asc_client.apk.dex_reader import enum_classes, package_roots
 
 ENUM = "Ljava/lang/Enum;"
 
@@ -31,6 +33,7 @@ class Siblings:
         self.loaders = list(loaders)
         self.kept = kept
         self._tables = None
+        self._roots = set(), set()
         self._buffers = {}  # index of a loader -> its buffers, the last used
 
     def _load(self, index):
@@ -57,10 +60,39 @@ class Siblings:
                 for buffer in self._load(index):
                     try:
                         tables.append((index, fingerprint(buffer), enum_classes(buffer)))
+                        packages, classes = package_roots(buffer)
+                        self._roots[0].update(packages)
+                        self._roots[1].update(classes)
                     except Exception:
                         continue
             self._tables = tables
         return self._tables
+
+    def roots(self, names=None):
+        """
+        (the outermost packages of the app, its classes without a
+        package): dex_reader.package_roots. A field of any of its classes
+        may be in the way of either.
+        names: what says how the classes are called where that is not
+        what the DEX calls them (its `cls(descriptor)`); the files are
+        read again for it, once.
+        """
+        if names is None:
+            self.tables()
+            return self._roots
+        held = getattr(self, '_named_roots', None)
+        if held is None or held[0] is not names:
+            found = set(), set()
+            for index in range(len(self.loaders)):
+                for buffer in self._load(index):
+                    try:
+                        packages, classes = package_roots(buffer, names.cls)
+                    except Exception:
+                        continue
+                    found[0].update(packages)
+                    found[1].update(classes)
+            held = self._named_roots = (names, found)
+        return held[1]
 
     def enums(self, dex_buf):
         """

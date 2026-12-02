@@ -319,6 +319,28 @@ class Constructions:
                 table.setdefault(class_idx, []).append((name_idx, proto_idx))
         return table.get(index, ())
 
+    def field_names(self, descriptor):
+        """The names of the fields the DEX knows of a class: those it
+        declares, for a class of the DEX. Empty for a class not known."""
+        table = self.__dict__.get('_fields')
+        if table is None:
+            table = self._fields = {}
+            offset, size = self.dex.header.fields
+            for class_idx, _, name_idx in struct.iter_unpack(
+                '<HHI', bytes(self.buf[offset : offset + size * 8])
+            ):
+                table.setdefault(class_idx, set()).add(name_idx)
+            self._field_names = {}
+        index = self._type_index(descriptor)
+        if index is None:
+            return ()
+        found = self._field_names.get(index)
+        if found is None:
+            found = self._field_names[index] = tuple(
+                self.dex.get_string(name) for name in table.get(index, ())
+            )
+        return found
+
     def outline(self, descriptor):
         """
         (superclass, interfaces, [(method name, descriptor, access flags)])

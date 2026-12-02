@@ -243,8 +243,12 @@ def java_name(name: str) -> str:
     return fixed
 
 
-def _java_class_name(name: str) -> str:
-    return '.'.join(java_name(part) for part in name.split('.'))
+def _java_class_name(name: str, own: bool = False) -> str:
+    """own: a class of the program (see class_name)."""
+    parts = name.split('.')
+    fixed = [java_name(part) for part in parts[:-1]]
+    fixed.append(class_name(parts[-1]) if own else java_name(parts[-1]))
+    return '.'.join(fixed)
 
 
 _types = {}
@@ -408,6 +412,60 @@ def resource_comment(value) -> str:
 constructions = None
 
 
+# What the first name of a qualified type name may be: the outermost
+# packages of the program and of the platform, and its classes without a
+# package. Java reads `l.Foo.bar()` as the field `l` where one is in
+# scope, and as the class `l` where the package has one (JLS 6.4.2), and
+# has no other way to write the package `l`. So what is called like one
+# is written with an underscore after it: a field, in whatever class, and
+# a class of the program, in whatever package.
+PLATFORM_ROOTS = frozenset(
+    ('java', 'javax', 'android', 'androidx', 'dalvik', 'kotlin', 'kotlinx',
+     'org', 'com', 'net', 'sun', 'libcore')
+)
+_roots = PLATFORM_ROOTS  # what a field must not be called
+_packages = PLATFORM_ROOTS  # what a class must not be called
+
+
+def set_package_roots(packages=None, classes=None) -> None:
+    """packages: the outermost packages of the program; classes: its
+    classes without a package (nothing: forget both)."""
+    global _roots, _packages
+    _packages = PLATFORM_ROOTS | frozenset(packages or ())
+    _roots = _packages | frozenset(classes or ())
+    _parents.clear()
+    _types.clear()
+
+
+def field_name(name: str) -> str:
+    """
+    What a field is written as: java_name, and an underscore after it
+    where it is called like an outermost package. By name only, as
+    java_name is: where the field is declared and where it is read agree.
+    """
+    fixed = java_name(name)
+    return fixed + '_' if fixed in _roots else fixed
+
+
+def class_name(name: str) -> str:
+    """What a class of the program is called (its own name, without the
+    package or the class it is in): as field_name."""
+    fixed = java_name(name)
+    return fixed + '_' if fixed in _packages else fixed
+
+
+# The names of the fields of a class, where something knows them
+# (Constructions.field_names): descriptor -> names, or None.
+_fields_of = None
+
+
+def set_field_lookup(fields_of) -> None:
+    global _fields_of
+    _fields_of = fields_of
+    _parents.clear()
+    _types.clear()
+
+
 def set_constructions(found) -> None:
     global constructions
     constructions = found
@@ -558,8 +616,10 @@ def member_name(atype: str) -> str:
     alias = class_alias(atype)
     if nested is None:
         shown = alias or atype
-        return java_name(shown[shown.rfind('/') + 1 : -1])
-    name = java_name(nested[1])
+        if '/' not in shown or shown.startswith(_PLATFORM):
+            return java_name(shown[shown.rfind('/') + 1 : -1])
+        return class_name(shown[shown.rfind('/') + 1 : -1])
+    name = class_name(nested[1])
     taken = set()
     outer = nested[0]
     while outer is not None:
@@ -569,6 +629,10 @@ def member_name(atype: str) -> str:
             break
         taken.add(member_name(outer))
         outer = parent[0]
+    if _fields_of is not None:
+        # `Outer.a` is the field `a` of Outer where it has one, and the
+        # member class `a` cannot be named then
+        taken.update(field_name(field) for field in _fields_of(nested[0]) or ())
     while name in taken:
         name += '_'
     return name
@@ -609,9 +673,12 @@ def _get_type(atype: str, size: int = None) -> str:
                 elif alias is not None:
                     # (called something else, and no class goes by the
                     # name of an outer one: the name as it is)
-                    res = _java_class_name(alias[1:-1].replace('/', '.'))
+                    res = _java_class_name(alias[1:-1].replace('/', '.'), True)
                 else:
-                    res = _java_class_name(atype[1:-1].replace('/', '.'))
+                    res = _java_class_name(
+                        atype[1:-1].replace('/', '.'),
+                        '/' in atype and not atype.startswith(_PLATFORM),
+                    )
             if '$' in res and atype.startswith(_PLATFORM):
                 # A nested class of the platform by its source name
                 # (Map.Entry). The binary name only works for classes

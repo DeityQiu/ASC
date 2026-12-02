@@ -797,7 +797,7 @@ class DvClass:
             )
         else:
             list_proto.append(
-                ('NAME_PROTOTYPE', '%s' % util.java_name(self.name), self.package)
+                ('NAME_PROTOTYPE', '%s' % util.member_name(self.thisclass), self.package)
             )
         if type_parameters:
             list_proto.append(('TYPE_PARAMETERS', type_parameters))
@@ -808,7 +808,7 @@ class DvClass:
                     'RECORD_COMPONENTS',
                     '(%s)'
                     % ', '.join(
-                        '%s %s' % (shown, util.java_name(name))
+                        '%s %s' % (shown, util.field_name(name))
                         for shown, name in record[0]
                     ),
                 )
@@ -854,7 +854,7 @@ class DvClass:
             def constant(name):
                 # (the token says which field it is: names.py)
                 found = [
-                    ('ENUM_CONSTANT', util.java_name(name), self.thisclass, name)
+                    ('ENUM_CONSTANT', util.field_name(name), self.thisclass, name)
                 ]
                 if rebuilt.get(name):
                     found.append(('ENUM_ARGUMENTS', '(%s)' % rebuilt[name]))
@@ -912,7 +912,7 @@ class DvClass:
             f_type = (
                 parse_field_signature(raw_signature) if raw_signature else None
             ) or util.get_type(descriptor)
-            name = util.java_name(field.get_name())
+            name = util.field_name(field.get_name())
             if name != field.get_name():
                 notes.append(field.get_name())
             tokens = []
@@ -1418,7 +1418,7 @@ class DvClass:
                 if short in moved:
                     # (its own field, not the interface's, which is not
                     # set yet)
-                    token = ('GET_STATIC', util.java_name(short)) + tuple(token[2:])
+                    token = ('GET_STATIC', util.field_name(short)) + tuple(token[2:])
             inner.append(token)
         holder = [
             ('NEWLINE', '\n'),

@@ -1543,6 +1543,96 @@ class EnumPlanTests(unittest.TestCase):
             self.assertNotIn(instructions[0], plan.skip)
 
 
+class ObscuredNameTests(unittest.TestCase):
+    """Java reads the first name of `l.Foo.bar()` as a variable where one
+    is in scope, then as a class, and as a package last (JLS 6.4.2), and
+    has no other way to write the package. An obfuscator calls a field
+    `l` and a package `l`, and a class `a` in a class with a field `a`:
+    the DEX names things by descriptor and does not mind."""
+
+    def test_a_field_or_class_called_like_an_outermost_package(self):
+        from dadguard.decompiler import util
+
+        util.set_package_roots({'l'}, {'Lone'})
+        try:
+            self.assertEqual(util.field_name('l'), 'l_')
+            self.assertEqual(util.field_name('com'), 'com_')
+            self.assertEqual(util.field_name('m'), 'm')
+            # (a class without a package is in the way of a field, and
+            # is not renamed for being called like itself)
+            self.assertEqual(util.field_name('Lone'), 'Lone_')
+            self.assertEqual(util.get_type('LLone;'), 'Lone')
+            # a class of the program: in whatever package, and as a member
+            self.assertEqual(util.get_type('Lx/y/l;'), 'x.y.l_')
+            self.assertEqual(util.get_type('Ll/Foo;'), 'l.Foo')
+            self.assertEqual(util.get_type('[Ll/l;'), 'l.l_[]')
+            self.assertEqual(util.get_type('Ljava/util/l;'), 'java.util.l')
+            util.set_class_lookup({'Lx/Outer;'}.__contains__)
+            self.assertEqual(util.get_type('Lx/Outer$l;'), 'x.Outer.l_')
+        finally:
+            util.set_class_lookup(None)
+            util.set_package_roots()
+        self.assertEqual(util.field_name('l'), 'l')
+        self.assertEqual(util.get_type('Lx/y/l;'), 'x.y.l')
+
+    def test_a_member_class_called_like_a_field_of_its_outer_class(self):
+        from dadguard.decompiler import util
+
+        util.set_class_lookup({'Lx/Outer;'}.__contains__)
+        util.set_field_lookup(
+            lambda descriptor: ('a', 'b') if descriptor == 'Lx/Outer;' else ()
+        )
+        try:
+            # `x.Outer.a.c` would be the field c of the field a
+            self.assertEqual(util.get_type('Lx/Outer$a;'), 'x.Outer.a_')
+            self.assertEqual(util.get_type('Lx/Outer$c;'), 'x.Outer.c')
+        finally:
+            util.set_class_lookup(None)
+            util.set_field_lookup(None)
+
+    def test_the_roots_and_the_fields_come_from_the_dex(self):
+        from droidasc.asc_client.apk.dex_reader import package_roots
+        from droidasc.asc_client.siblings import Siblings
+
+        plain = (CORPUS / 'corpus.dex').read_bytes()
+        renamed = (CORPUS / 'corpus_obfuscated.dex').read_bytes()
+        self.assertEqual(package_roots(plain)[1], set())
+        self.assertIn('corpus', package_roots(plain)[0])
+        self.assertIn('a', package_roots(renamed)[0])
+        # (over the DEX files of an app; by the names a mapping gives)
+        app = Siblings([lambda: [plain], lambda: [renamed]])
+        self.assertEqual(
+            app.roots()[0], package_roots(plain)[0] | package_roots(renamed)[0]
+        )
+
+        class Names:
+            @staticmethod
+            def cls(descriptor):
+                return 'Lmapped/X;' if descriptor.startswith('La/') else None
+
+        self.assertNotIn('a', package_roots(renamed, Names.cls)[0])
+        self.assertIn('mapped', app.roots(Names)[0])
+        handler = AscHandler()
+        self.assertEqual(
+            set(handler._constructions(plain).field_names('Lcorpus/Flow$Five;')),
+            {'a', 'b'},
+        )
+
+    def test_a_field_of_the_obfuscated_corpus_is_written_apart_from_its_package(self):
+        # (it has a package `a`, and fields called `a` in most classes)
+        dex = (CORPUS / 'corpus_obfuscated.dex').read_bytes()
+        handler = AscHandler()
+        source, references = handler.getclass_with_metadata(dex, 'Lcorpus/j;')
+        self.assertIn('/* a */ final int a_;', source)
+        self.assertIn('this.a_ = ', source)
+        self.assertIn('interface a_ {', source)  # (a member class, too)
+        # where the name is in the text is found by what is written
+        fields = [one for one in references if one[2] == 'field' and one[4] == 'a']
+        self.assertTrue(fields)
+        for start, end, *_rest in fields:
+            self.assertEqual(source[start:end], 'a_')
+
+
 class EnumBodyElsewhereTests(unittest.TestCase):
     """The body of an enum's constant is a class extending the enum. With
     the classes of an app shared out over several DEX files it is often

@@ -412,10 +412,19 @@ def _replace_last(value, old, new):
     return head + dot + new if tail == old or not dot else value
 
 
+_FIELD_TOKENS = (
+    "NAME_FIELD", "ENUM_CONSTANT", "GET_STATIC", "PUT_STATIC",
+    "NAME_CLASS_INSTANCE", "NAME_CLASS_ASSIGNMENT",
+)
+
+
 class _Pass:
-    def __init__(self, names, java_name):
+    def __init__(self, names, java_name, field_name=None):
         self.names = names
         self.java_name = java_name
+        # (a field is written otherwise where its name is that of an
+        # outermost package: util.field_name)
+        self.field_name = field_name or java_name
 
     def member(self, token):
         """(the DEX name, the other name) for a token that names a member."""
@@ -478,8 +487,8 @@ class _Pass:
                 continue
             old, new = self.member(token)
             if new and new != old:
-                shown = self.java_name(old)
-                value = _replace_last(token[1], shown, self.java_name(new))
+                fixed = self.field_name if token[0] in _FIELD_TOKENS else self.java_name
+                value = _replace_last(token[1], fixed(old), fixed(new))
                 token = (token[0], value) + tuple(token[2:])
             result.append(token)
         return result
@@ -519,8 +528,8 @@ class _Pass:
         return insert
 
 
-def apply(tree, names, root_descriptor, java_name):
+def apply(tree, names, root_descriptor, java_name, field_name=None):
     """The token stream of a class with member names and comments put in."""
     if not names or not (names.fields or names.methods or names.comments):
         return tree
-    return _Pass(names, java_name).tokens(tree, root_descriptor)
+    return _Pass(names, java_name, field_name).tokens(tree, root_descriptor)

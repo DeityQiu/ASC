@@ -186,3 +186,24 @@ def enum_classes(buf) -> dict:
     except (IndexError, struct.error):
         return {}
     return found
+
+
+def package_roots(buf, shown=None):
+    """
+    What the names of the classes of a DEX start with, as two sets: its
+    outermost packages (`com` of `Lcom/example/Main;`), and the classes
+    it has without a package (the outer one of a member class).
+    shown(descriptor): what a class goes by where that is another name
+    (a mapping file's), or None.
+    """
+    packages, classes = set(), set()
+    for name in list_dex_classes(buf):
+        if shown is not None:
+            name = shown(name) or name
+        cut = name.find("/")
+        if cut > 0:
+            packages.add(name[1:cut])
+        else:
+            cut = name.find("$")
+            classes.add(name[1 : cut if cut > 0 else -1])
+    return packages, classes

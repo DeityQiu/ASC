@@ -43,7 +43,7 @@ from dadguard.decompiler.instruction import (
 )
 from dadguard.decompiler import enums
 from dadguard.decompiler.regions import may_throw, never_throws
-from dadguard.decompiler.util import java_name
+from dadguard.decompiler.util import field_name, java_name
 from dadguard.decompiler.structure import (
     Basic,
     Block,
@@ -1582,7 +1582,7 @@ class EnumLabel:
         self.name = name
 
     def visit(self, visitor):
-        visitor.write(java_name(self.name), data="CASE_ENUM")
+        visitor.write(field_name(self.name), data="CASE_ENUM")
 
 
 class EnumOrdinal(IRForm):

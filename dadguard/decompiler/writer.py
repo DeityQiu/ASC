@@ -35,6 +35,7 @@ from dadguard.decompiler import enums, inline, util
 from dadguard.decompiler.opcode_ins import Op
 from dadguard.decompiler.util import (
     get_type,
+    field_name,
     java_name,
     java_char_literal,
     java_float_literal,
@@ -665,7 +666,7 @@ class Writer:
 
     def visit_put_static(self, cls, name, rhs):
         self.write_ind()
-        self.write('{}.{} = '.format(cls, java_name(name)), data="STATIC_PUT")
+        self.write('{}.{} = '.format(cls, field_name(name)), data="STATIC_PUT")
         rhs.visit(self)
         self.end_ins()
 
@@ -673,7 +674,7 @@ class Writer:
         self.write_ind_visit_end_ext(
             lhs,
             '.',
-            '%s' % java_name(name),
+            '%s' % field_name(name),
             ' = ',
             rhs,
             data=data,
@@ -1214,9 +1215,9 @@ class Writer:
 
     def visit_get_instance(self, arg, name, data=None):
         arg.visit(self)
-        self.write('.%s' % java_name(name))
+        self.write('.%s' % field_name(name))
         self.write_ext(('GET_INSTANCE', '.'))
-        self.write_ext(('NAME_CLASS_INSTANCE', '%s' % java_name(name), data))
+        self.write_ext(('NAME_CLASS_INSTANCE', '%s' % field_name(name), data))
 
     def visit_get_static(self, cls, name):
         if (
@@ -1228,7 +1229,7 @@ class Writer:
             # declare: what is left reading it (a second values() under
             # another name) gets a copy
             return self.write('%s.values()' % cls, data="GET_STATIC")
-        self.write('{}.{}'.format(cls, java_name(name)), data="GET_STATIC")
+        self.write('{}.{}'.format(cls, field_name(name)), data="GET_STATIC")
 
 
 def string(s):

@@ -178,6 +178,36 @@ class AscHandler:
                 cache[key] = None
         return cache[key]
 
+    def _package_roots(self, dex_buf):
+        """(the outermost packages of the app, its classes without a
+        package): of this DEX and, where `self.siblings` says which they
+        are, of the others."""
+        cache = self.__dict__.setdefault("_roots", {})
+        # (by the names the classes go by: a package a mapping file
+        # calls something else is not in the way under its DEX name)
+        names = getattr(self, "names", None)
+        if not (names and names.classes):
+            names = None
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]), id(names))
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.clear()
+            from droidasc.asc_client.apk.dex_reader import package_roots
+
+            found = set(), set()
+            try:
+                every = [package_roots(dex_buf, names.cls if names else None)]
+                app = getattr(self, "siblings", None)
+                if app is not None:
+                    every.append(app.roots(names))
+                for packages, classes in every:
+                    found[0].update(packages)
+                    found[1].update(classes)
+            except Exception:
+                pass
+            cache[key] = found
+        return cache[key]
+
     def _enum_bodies(self, dex_buf):
         """
         ({class: the enum it is a constant's body of}, {enum: those
@@ -370,7 +400,12 @@ class AscHandler:
         inline.named_in_signatures = named_in_signatures
         util.set_class_lookup(named)
         util.set_body_lookup(owners.get)
-        util.set_constructions(self._constructions(dex_buf))
+        constructions = self._constructions(dex_buf)
+        util.set_constructions(constructions)
+        util.set_package_roots(*self._package_roots(dex_buf))
+        util.set_field_lookup(
+            constructions.field_names if constructions is not None else None
+        )
         # (how resource ids are called, if whoever opened the APK said so)
         util.set_resource_names(getattr(self, "resource_names", None))
         # (what the enums of this DEX say is the same for every class of it)
@@ -397,7 +432,9 @@ class AscHandler:
             if tree is not None and names:
                 from droidasc.asc_client import names as names_module
 
-                tree = names_module.apply(tree, names, dalvik_class, util.java_name)
+                tree = names_module.apply(
+                    tree, names, dalvik_class, util.java_name, util.field_name
+                )
             outer = util.nested_parent(dalvik_class)
             if tree is not None and outer is not None:
                 # shown on its own, out of the class it is declared in
@@ -407,6 +444,8 @@ class AscHandler:
         finally:
             util.set_class_lookup(None)
             util.set_body_lookup(None)
+            util.set_package_roots(None)
+            util.set_field_lookup(None)
             util.set_resource_names(None)
             util.set_class_names(None)
             util.set_method_names(None)
