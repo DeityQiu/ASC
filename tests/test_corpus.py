@@ -1433,6 +1433,42 @@ class LiteralOverloadTests(unittest.TestCase):
             util.set_constructions(saved)
 
 
+class NarrowArgumentTests(unittest.TestCase):
+    """A char is an int to Dalvik, and a variable that held both is
+    declared an int. Handed to `append(char)` as it is, Java calls
+    `append(int)`: the number of the character, and no error."""
+
+    def call(self, written, taken):
+        from dadguard.decompiler import consttype, instruction as ir
+
+        value = ir.Variable(1)
+        value.type = written
+        node = ir.InvokeInstruction(
+            'java.lang.StringBuilder', 'append', ir.Variable(0),
+            'Ljava/lang/StringBuilder;', [taken], [value],
+            ('java/lang/StringBuilder', 'append', '(%s)Ljava/lang/StringBuilder;' % taken),
+        )
+        consttype._Typer._argument(node, 0, node.args[0], taken)
+        return node.var_map[node.args[0]]
+
+    def test_an_int_for_a_char_parameter_is_cast(self):
+        from dadguard.decompiler import consttype
+
+        for taken in ('C', 'B', 'S'):
+            found = self.call('I', taken)
+            self.assertIsInstance(found, consttype.Narrowed)
+            self.assertEqual(found.type, taken)
+        # (a short where a char is taken, too)
+        self.assertIsInstance(self.call('S', 'C'), consttype.Narrowed)
+
+    def test_what_is_of_the_type_already_is_left(self):
+        from dadguard.decompiler import consttype
+
+        self.assertNotIsInstance(self.call('C', 'C'), consttype.Narrowed)
+        self.assertNotIsInstance(self.call('I', 'I'), consttype.Narrowed)
+        self.assertNotIsInstance(self.call('C', 'I'), consttype.Narrowed)
+
+
 class ZeroTests(unittest.TestCase):
     """To Dalvik 0 and null are one constant. A compiler has it once and
     copies it; a copy of a register that can only be that constant is

@@ -1110,7 +1110,16 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        换了位置（变量成了 int 之后，把它传给 char/byte 参数的地方报错），都在原来就有错的文件里。
        Clash 285 → 285（1 个文件输出变化）。MT 输出变化 66 个文件。437 个测试通过，往返 4 个用例都过。
        没有单测（语料里 javac 不产生"同一个变量先 char 后 int"）。
-     - 还没做：int 变量传给 char/byte/short 参数、赋给这类字段时补窄化强转；float→int、double→long
+     - **上一条引入过一个静默语义错误，已修**：变量从 char 变成 int 之后，`sb.append(v)` 在 Java 里
+       调的是 `append(int)`，把字符打印成数字，编译不报错。ff7453d 改动到的 67 个文件里有 1 个文件
+       的 2 处是这样（当时汇报写"语义变化：无"，是错的）。`consttype._argument`：实参是 int
+       （或另一种窄类型）而方法取 char/byte/short 时，写成 `((char) v)`。这同时消掉了原有的
+       "int 传给 char/byte 参数"的编译错误。
+       MT 4,273 → 4,217，零错误的文件 23,231 → 23,249 / 24,626；新增 2 条（boolean 被窄化成
+       byte/short，在一个原来就有错的文件里）；Clash 285，输出 0 个文件变化。MT 输出变化 28 个文件。
+       439 个测试通过。往返测试里没有加用例：javac 在 int 传给 `append(char)` 之前一定会生成 `int-to-char`，
+       D8 编不出"char 和 int 共用变量后直接传给 char 参数"的形状；只有手写 IR 的单测。
+     - 还没做：int 变量赋给 char/byte/short 字段、数组元素时的窄化；float→int、double→long
        是另一种（同一寄存器先后装 float 和 int 的位模式），没看。
    - **接下来的队列**（监督会话转达用户要求：按此顺序持续做，不停下来等确认；每步汇报到
      `orca orchestration send --to <监督终端>`，终端句柄会变，找标题"Orca 会话任务规划"）：
@@ -1122,7 +1131,7 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
      约束不变：测试通过才提交（同一条命令里 `&&`）；只推 origin；ROADMAP 同提交；两个应用前后数字、
      往返测试、输出差异范围、语义变化单独说明。工具和基线在 `~/.cache/asc-tools`
      （`tools2/run.sh mt|clash <名>`、`tools2/cmp.py <前> <后>`、`tools2/overloads.py <apk>`；
-     当前基线目录 `work/mt11`、`work/cl11`）。
+     当前基线目录 `work/mt12`、`work/cl12`）。
      未验证/未覆盖的：改名的 `values()` 读数组那段逻辑；跨 DEX 补桩的端到端；无用写入各自成变量
      （需手写字节码）；静态初始化块分支接着往下执行的修复。
 6. 6B.6 ✅ catch 变量的作用域、Kotlin `use {}`、枚举 switch。

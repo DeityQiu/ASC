@@ -426,6 +426,21 @@ class _Typer:
                 )
         elif isinstance(child, Coerced) and child.type == 'I' and ptype in ('B', 'S'):
             node.var_map[key] = Narrowed(child, ptype)
+        elif ptype in ('B', 'S', 'C') and type(child) is not Constant and not isinstance(
+            child, (RawConstant, Narrowed)
+        ):
+            # An int where the method called takes a char (a byte, a
+            # short): to Dalvik they are one, and a variable that had
+            # both is declared the int. Java wants the cast, and where
+            # the method has an `int` twin, `append(char)` beside
+            # `append(int)`, calls that one without it: the character's
+            # number is appended, and nothing says so.
+            try:
+                actual = child.get_type()
+            except Exception:
+                actual = None
+            if actual == 'I' or (actual in ('B', 'S', 'C') and actual != ptype):
+                node.var_map[key] = Narrowed(child, ptype)
         elif ptype[:1] in ('L', '['):
             null = type(child) is RawConstant and child.cst == 'null'
             actual = None
