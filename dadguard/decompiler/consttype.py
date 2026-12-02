@@ -455,8 +455,25 @@ class _Typer:
                 if util._method_alias is not None:
                     shown = util.method_alias
                     name = shown('L%s;' % owner, name, node.triple[2])
+                # (the methods Java chooses among are those of the class
+                # the object is written as, which may be one below the
+                # class the call names and have a method more of the name)
+                start = 'L%s;' % owner
+                try:
+                    receiver = node.var_map.get(node.base)
+                    written = receiver.get_type() if receiver is not None else None
+                    if (
+                        isinstance(written, str)
+                        and written[:1] == 'L'
+                        and written != start
+                        and node.name != '<init>'
+                        and known.is_a(written, start) is True
+                    ):
+                        start = written
+                except Exception:
+                    pass
                 if known.overloaded(
-                    'L%s;' % owner, name, list(node.ptype), position, shown,
+                    start, name, list(node.ptype), position, shown,
                     not null, actual,
                 ):
                     node.var_map[key] = Coerced(child, ptype)
