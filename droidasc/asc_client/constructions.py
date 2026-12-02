@@ -390,14 +390,17 @@ class Constructions:
             )
         return found
 
-    def field_owner(self, start, name, kind=None):
+    def field_owner(self, start, name, kind=None, shown=None):
         """
         The class a field is found in, looking as Java and the VM do: in
         the class, then in what it extends, and so on. kind: the type the
         field has to have (the VM goes by name and type, Java by name
         alone: R8 puts classes together and leaves a class with a field
-        called like one of a class above it). None if there is none, or
-        the way up leaves the DEX before one is found.
+        called like one of a class above it). shown(class, name, type):
+        what a field is called where that is not its name in the DEX (a
+        mapping file's); `name` is then what the field looked for is
+        called. None if there is none, or the way up leaves the DEX
+        before one is found.
         """
         table = self.__dict__.setdefault('_declared', {})
         current, steps = start, 0
@@ -407,12 +410,16 @@ class Constructions:
                 return None
             fields = table.get(index)
             if fields is None:
-                fields = table[index] = {}
-                for field in self.dex.get_class(current).fields:
-                    if not getattr(field, 'is_static', False):
-                        fields.setdefault(field.name, set()).add(field.type.descriptor)
-            if name in fields and (kind is None or kind in fields[name]):
-                return current
+                fields = table[index] = [
+                    (field.name, field.type.descriptor)
+                    for field in self.dex.get_class(current).fields
+                    if not getattr(field, 'is_static', False)
+                ]
+            for called, has in fields:
+                if kind is not None and has != kind:
+                    continue
+                if (shown(current, called, has) if shown else called) == name:
+                    return current
             above = self.superclass[index]
             current = None if above == 0xFFFFFFFF else self.dex.get_type(above).descriptor
             steps += 1

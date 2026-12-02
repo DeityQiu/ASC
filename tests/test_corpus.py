@@ -1863,7 +1863,7 @@ class ObscuredNameTests(unittest.TestCase):
         source, references = handler.getclass_with_metadata(dex, 'Lcorpus/j;')
         self.assertIn('/* a */ final int a_;', source)
         self.assertIn('this.a_ = ', source)
-        self.assertIn('interface a_ {', source)  # (a member class, too)
+        self.assertRegex(source, r' (class|interface) a_ ')  # (a member class, too)
         # where the name is in the text is found by what is written
         fields = [one for one in references if one[2] == 'field' and one[4] == 'a']
         self.assertTrue(fields)

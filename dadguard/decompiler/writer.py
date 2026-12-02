@@ -1248,7 +1248,10 @@ class Writer:
                 return None
             kind = getattr(access, 'ftype', None) or getattr(access, 'atype', None)
             meant = known.field_owner(owner, access.name, kind)
-            found = known.field_owner(static, access.name)
+            # (hidden by what it is called in what is written: a mapping
+            # file may give two fields one name, or take one apart)
+            called = util.field_alias(meant, access.name, kind) if meant else None
+            found = known.field_owner(static, called, shown=util.field_alias)
         except Exception:
             return None
         if meant is None or found is None or meant == found:
