@@ -4960,6 +4960,52 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertEqual(v_num.type, 'I')
         self.assertEqual(v_eof.type, 'I')
 
+    def test_unary_expression_uses_instruction_result_type_and_coerces_boolean(self):
+        from dadguard.decompiler import consttype, dataflow
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            AssignExpression,
+            Param,
+            ReturnInstruction,
+            UnaryExpression,
+            Variable,
+        )
+
+        # neg-int on a short parameter produces 'I' (JLS 5.6.1 unary promotion), not 'S'
+        p_short = Param(1, 'S')
+        neg_s = UnaryExpression('-', p_short, 'I')
+        self.assertEqual(neg_s.get_type(), 'I')
+
+        # not-int reassigning a byte variable widens the variable to 'I'
+        v_b = Variable(2)
+        p_byte = Param(3, 'B')
+        ins0 = AssignExpression(v_b, p_byte)
+        ins1 = AssignExpression(v_b, UnaryExpression('~', v_b, 'I'))
+
+        class _Graph:
+            def __init__(self, instructions):
+                self.instructions = instructions
+
+            def get_ins_from_loc(self, loc):
+                return self.instructions[loc]
+
+        dataflow.retype_variables(_Graph([ins0, ins1]), [(v_b, [0, 1])])
+        self.assertEqual(v_b.type, 'I')
+
+        # neg-int on a boolean operand coerces boolean to (b ? 1 : 0)
+        p_bool = Param(4, 'Z')
+        neg_b = UnaryExpression('-', p_bool, 'I')
+        ret = ReturnInstruction(Variable(5))
+        ret.replace(5, neg_b)
+        g = Graph()
+        blk = StatementBlock('b', [ret])
+        g.add_node(blk)
+        g.entry = blk
+        g.rpo = [blk]
+        consttype.type_constants(g, 'I')
+        self.assertIsInstance(neg_b.var_map[neg_b.arg], consttype.Coerced)
+
 
 if __name__ == '__main__':
     unittest.main()

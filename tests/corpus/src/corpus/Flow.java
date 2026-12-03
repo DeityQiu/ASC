@@ -319,4 +319,12 @@ public class Flow {
         sb.append((char) ch);
         return sb.toString();
     }
+    public static int negShort(short s, byte[] arr) {
+        int ns = -s;
+        int nb = arr[0];
+        if (s != 0) {
+            nb = ~nb;
+        }
+        return (s == 1) ? (short) ns : (ns + nb);
+    }
 }

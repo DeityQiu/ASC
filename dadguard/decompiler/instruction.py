@@ -1308,7 +1308,7 @@ class UnaryExpression(IRForm):
         self.type = _type
 
     def get_type(self):
-        return self.var_map[self.arg].get_type()
+        return self.type
 
     def get_used_vars(self):
         return self.var_map[self.arg].get_used_vars()

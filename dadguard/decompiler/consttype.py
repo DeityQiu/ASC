@@ -46,6 +46,7 @@ from dadguard.decompiler.instruction import (
     IRForm,
     ThisParam,
     ThrowExpression,
+    UnaryExpression,
 )
 
 _INTS = ('I', 'B', 'S', 'C', 'J')
@@ -417,6 +418,8 @@ class _Typer:
         elif isinstance(node, CastExpression):
             # (int-to-byte and the like: of a number)
             self._child(node, node.arg, 'I' if node.op in _FROM_INT else None)
+        elif isinstance(node, UnaryExpression):
+            self._child(node, node.arg, node.type)
         else:
             self._generic(node)
 
