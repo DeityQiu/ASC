@@ -210,8 +210,6 @@ def info_for(dvclass, source_ext):
                 return None  # a method that failed to decompile, a static block
             if method.name == '<init>':
                 continue
-            if 'bridge' in method.access:
-                continue  # what the compiler adds again by itself
         else:
             return None  # a member class of its own, or anything unknown
         body.append((kind, _with_captures(tokens, descriptor, names)))

@@ -5347,6 +5347,48 @@ class HandlerOrderTests(unittest.TestCase):
         src = method(decompile('corpus.dex', 'Flow'), 'boundedPick')
         self.assertIn('((N) ', src)
 
+    def test_inline_anonymous_keeps_retained_bridge_when_class_signature_absent(self):
+        from unittest.mock import patch
+        from dadguard.decompiler import inline, util
+
+        body = method(decompile('corpus.dex', 'Control'), 'anonymous')
+        self.assertIn('new java.util.Comparator<String>() { // Control$1', body)
+        self.assertNotIn('compare(Object', body)
+
+        class _M:
+            def __init__(self, name, access):
+                self.name = name
+                self.access = access
+
+            def get_name(self):
+                return self.name
+
+            def get_descriptor(self):
+                return '()V'
+
+        class _Dv:
+            thisclass = 'La/Outer$1;'
+            access = ['final']
+            superclass = 'Ljava/lang/Object;'
+            interfaces = ['Ljava/util/Comparator;']
+            class_signature = None
+            fields = []
+            methods = [_M('<init>', ['public'])]
+
+        source_ext = [
+            ('METHOD', [('NAME_METHOD_PROTOTYPE', 'compare', _M('compare', ['public']))]),
+            ('METHOD', [('NAME_METHOD_PROTOTYPE', 'compare', _M('compare', ['public', 'bridge', 'synthetic']))]),
+        ]
+        with (
+            patch.object(util, 'nested_parent', side_effect=lambda t: ('La/Outer;', '1') if t == 'La/Outer$1;' else None),
+            patch.object(inline, '_constructor_shape', return_value=([], [])),
+            patch.object(inline, 'named_in_signatures', None),
+        ):
+            info = inline.info_for(_Dv(), source_ext)
+        self.assertIsNotNone(info)
+        self.assertEqual(len(info.body), 2)
+        self.assertIsNone(info.lambda_form)
+
 
 if __name__ == '__main__':
     unittest.main()
