@@ -1,0 +1,1683 @@
+#!/usr/bin/env python3
+"""Compare javac-emitted invoke* targets against original DEX invoke-* targets.
+
+    python tests/java_invoke_check.py app.apk --classpath android.jar [--dex all]
+
+java_semantic_stats.py stops after javac's FLOW phase. A decompiled file with
+zero javac errors can still silently shift semantics: calling a narrower or
+wider overload than the bytecode, dropping a side-effecting branch condition,
+or moving a throwing cast outside its try block.
+
+This script goes all the way through javac's GENERATE phase for every zero-error
+source file:
+1. Decompiles the DEX/APK and runs check_all (--should-stop=ifError=FLOW) to
+   find all zero-error .java files (or reuses an existing --reuse directory).
+2. Emits lightweight JVM .class header stubs from the DEX tables as fallback on
+   -classpath behind -Xprefer:source, so clean .java files compile to .class
+   bytecode without cascading errors or javac TransTypes crashes from failing
+   neighbor files.
+3. Parses every compiled .class method's invoke* and invokedynamic instructions
+   (expanding LambdaMetafactory lambdas, anonymous inner classes, and AscStatic
+   interface initialisers) and compares them method-by-method against the
+   original DEX method's invoke-* instructions.
+4. Separates expected compiler/decompiler sugar from genuine overload shifts
+   and missing/extra calls, printing raw mismatch counts and exact noise
+   breakdowns.
+"""
+import argparse
+import collections
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests.java_semantic_stats import (  # noqa: E402
+    ATTRIBUTED,
+    BATCH,
+    CRASH,
+    DECLARED,
+    ERROR,
+    NESTED,
+    check_all,
+    javac,
+)
+
+_H = struct.Struct('<H').unpack_from
+_I = struct.Struct('<I').unpack_from
+_DESC_CLASS_RE = re.compile(r'L([^;<]+);')
+
+BOX_TYPES = {
+    'java/lang/Boolean': ('Z', 'booleanValue'),
+    'java/lang/Byte': ('B', 'byteValue'),
+    'java/lang/Short': ('S', 'shortValue'),
+    'java/lang/Character': ('C', 'charValue'),
+    'java/lang/Integer': ('I', 'intValue'),
+    'java/lang/Long': ('J', 'longValue'),
+    'java/lang/Float': ('F', 'floatValue'),
+    'java/lang/Double': ('D', 'doubleValue'),
+}
+
+
+def split_params(desc: str):
+    """Return ((param_descriptors,), return_descriptor) for a method descriptor."""
+    params, pos = [], 1
+    while desc[pos] != ')':
+        start = pos
+        while desc[pos] == '[':
+            pos += 1
+        if desc[pos] == 'L':
+            pos = desc.index(';', pos)
+        pos += 1
+        params.append(desc[start:pos])
+    return tuple(params), desc[pos + 1 :]
+
+
+def is_boxing(owner: str, name: str, desc: str) -> bool:
+    info = BOX_TYPES.get(owner)
+    if not info:
+        return False
+    prim, unbox = info
+    return (name == 'valueOf' and desc == f'({prim})L{owner};') or (
+        name == unbox and desc == f'(){prim}'
+    )
+
+
+def is_string_builder(owner: str, name: str) -> bool:
+    return owner in ('java/lang/StringBuilder', 'java/lang/StringBuffer') and name in (
+        '<init>',
+        'append',
+        'toString',
+    )
+
+
+class _ConstantPool:
+    """Minimal JVM .class constant pool builder for header stubs."""
+
+    def __init__(self):
+        self.items = [None]
+        self.index_of = {}
+
+    def utf8(self, text: str) -> int:
+        key = ('u', text)
+        idx = self.index_of.get(key)
+        if idx is None:
+            raw = text.encode('utf-8', 'surrogatepass')
+            idx = len(self.items)
+            self.items.append(b'\x01' + struct.pack('>H', len(raw)) + raw)
+            self.index_of[key] = idx
+        return idx
+
+    def cls(self, internal_name: str) -> int:
+        key = ('c', internal_name)
+        idx = self.index_of.get(key)
+        if idx is None:
+            u_idx = self.utf8(internal_name)
+            idx = len(self.items)
+            self.items.append(b'\x07' + struct.pack('>H', u_idx))
+            self.index_of[key] = idx
+        return idx
+
+    def pack(self) -> bytes:
+        return struct.pack('>H', len(self.items)) + b''.join(self.items[1:])
+
+
+def parse_class_header(data: bytes):
+    """Fast constant-pool + class header parser returning (this, super, interfaces, methods)."""
+    if data[:4] != b'\xca\xfe\xba\xbe':
+        return None
+    pos = 8
+    cp_count = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    cp = [None] * cp_count
+    i = 1
+    while i < cp_count:
+        tag = data[pos]
+        pos += 1
+        if tag == 1:
+            ln = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            cp[i] = data[pos : pos + ln].decode('utf-8', 'replace')
+            pos += ln
+        elif tag in (7, 8, 16, 19, 20):
+            cp[i] = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+        elif tag in (9, 10, 11, 12, 17, 18):
+            pos += 4
+        elif tag in (3, 4):
+            pos += 4
+        elif tag in (5, 6):
+            pos += 8
+            i += 1
+        elif tag == 15:
+            pos += 3
+        else:
+            return None
+        i += 1
+    _, this_idx, sup_idx = struct.unpack_from('>HHH', data, pos)
+    pos += 6
+    this_cls = cp[cp[this_idx]]
+    sup_cls = cp[cp[sup_idx]] if sup_idx else None
+    icount = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    itfs = [cp[cp[struct.unpack_from('>H', data, pos + 2 * k)[0]]] for k in range(icount)]
+    pos += 2 * icount
+    fcount = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    for _ in range(fcount):
+        pos += 6
+        ac = struct.unpack_from('>H', data, pos)[0]
+        pos += 2
+        for _ in range(ac):
+            pos += 2
+            al = struct.unpack_from('>I', data, pos)[0]
+            pos += 4 + al
+    mcount = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    methods = []
+    for _ in range(mcount):
+        mflags, mname_idx, mdesc_idx, ac = struct.unpack_from('>HHHH', data, pos)
+        pos += 8
+        methods.append((cp[mname_idx], cp[mdesc_idx], mflags))
+        for _ in range(ac):
+            pos += 2
+            al = struct.unpack_from('>I', data, pos)[0]
+            pos += 4 + al
+    return this_cls, sup_cls, tuple(itfs), tuple(methods)
+
+
+def parse_class_file(data: bytes):
+    """Parse a JVM .class file into class metadata and per-method invoke* sequences."""
+    if data[:4] != b'\xca\xfe\xba\xbe':
+        return None
+    pos = 8
+    cp_count = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    cp = [None] * cp_count
+    i = 1
+    while i < cp_count:
+        tag = data[pos]
+        pos += 1
+        if tag == 1:
+            ln = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            cp[i] = ('utf8', data[pos : pos + ln].decode('utf-8', 'replace'))
+            pos += ln
+        elif tag in (7, 8, 16, 19, 20):
+            idx = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            cp[i] = (tag, idx)
+        elif tag in (9, 10, 11, 12, 17, 18):
+            a, b = struct.unpack_from('>HH', data, pos)
+            pos += 4
+            cp[i] = (tag, a, b)
+        elif tag in (3, 4):
+            pos += 4
+            cp[i] = (tag,)
+        elif tag in (5, 6):
+            pos += 8
+            cp[i] = (tag,)
+            i += 1
+        elif tag == 15:
+            rk, ri = struct.unpack_from('>BH', data, pos)
+            pos += 3
+            cp[i] = (15, rk, ri)
+        else:
+            raise ValueError(f'Unknown constant-pool tag {tag}')
+        i += 1
+
+    cflags, this_idx, sup_idx = struct.unpack_from('>HHH', data, pos)
+    pos += 6
+    this_cls = cp[cp[this_idx][1]][1]
+    sup_cls = cp[cp[sup_idx][1]][1] if sup_idx else None
+    icount = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    itfs = [cp[cp[struct.unpack_from('>H', data, pos + 2 * k)[0]][1]][1] for k in range(icount)]
+    pos += 2 * icount
+
+    fcount = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    for _ in range(fcount):
+        pos += 6
+        ac = struct.unpack_from('>H', data, pos)[0]
+        pos += 2
+        for _ in range(ac):
+            pos += 2
+            al = struct.unpack_from('>I', data, pos)[0]
+            pos += 4 + al
+
+    mcount = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    raw_methods = []
+    for _ in range(mcount):
+        mflags, mname_idx, mdesc_idx, ac = struct.unpack_from('>HHHH', data, pos)
+        pos += 8
+        mname = cp[mname_idx][1]
+        mdesc = cp[mdesc_idx][1]
+        code_bytes = None
+        for _ in range(ac):
+            aname_idx, al = struct.unpack_from('>HI', data, pos)
+            pos += 6
+            if cp[aname_idx][1] == 'Code':
+                code_len = struct.unpack_from('>I', data, pos + 4)[0]
+                code_bytes = data[pos + 8 : pos + 8 + code_len]
+            pos += al
+        raw_methods.append((mflags, mname, mdesc, code_bytes))
+
+    bsms = []
+    cls_ac = struct.unpack_from('>H', data, pos)[0]
+    pos += 2
+    for _ in range(cls_ac):
+        aname_idx, al = struct.unpack_from('>HI', data, pos)
+        pos += 6
+        if cp[aname_idx][1] == 'BootstrapMethods':
+            bpos = pos
+            nb = struct.unpack_from('>H', data, bpos)[0]
+            bpos += 2
+            for _ in range(nb):
+                mh_idx, n_args = struct.unpack_from('>HH', data, bpos)
+                bpos += 4
+                b_args = struct.unpack_from(f'>{n_args}H', data, bpos) if n_args else ()
+                bpos += 2 * n_args
+                bsms.append((mh_idx, b_args))
+        pos += al
+
+    def resolve_ref(ref_idx):
+        ref = cp[ref_idx]
+        owner = cp[cp[ref[1]][1]][1]
+        nt = cp[ref[2]]
+        return owner, cp[nt[1]][1], cp[nt[2]][1]
+
+    methods = {}
+    for mflags, mname, mdesc, code_bytes in raw_methods:
+        invokes = []
+        if code_bytes is not None:
+            pc = 0
+            n = len(code_bytes)
+            while pc < n:
+                op = code_bytes[pc]
+                if op in (0xB6, 0xB7, 0xB8, 0xB9):
+                    idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                    owner, name, desc = resolve_ref(idx)
+                    kind = {0xB6: 'virtual', 0xB7: 'special', 0xB8: 'static', 0xB9: 'interface'}[op]
+                    invokes.append((kind, owner, name, desc))
+                    pc += 5 if op == 0xB9 else 3
+                elif op == 0xBA:
+                    idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                    indy = cp[idx]
+                    bsm_idx, nt_idx = indy[1], indy[2]
+                    nt = cp[nt_idx]
+                    dyn_name, dyn_desc = cp[nt[1]][1], cp[nt[2]][1]
+                    if bsm_idx < len(bsms):
+                        mh_idx, b_args = bsms[bsm_idx]
+                        mh = cp[mh_idx]
+                        bsm_owner, bsm_name, _ = resolve_ref(mh[2])
+                        target = None
+                        if bsm_owner == 'java/lang/invoke/LambdaMetafactory' and len(b_args) >= 2:
+                            tmh = cp[b_args[1]]
+                            if tmh and tmh[0] == 15:
+                                target = (tmh[1],) + resolve_ref(tmh[2])
+                        invokes.append(('indy', bsm_owner, bsm_name, dyn_desc, dyn_name, target))
+                    pc += 5
+                elif op == 0xAA:
+                    pad = (4 - ((pc + 1) % 4)) % 4
+                    base = pc + 1 + pad
+                    low, high = struct.unpack_from('>ii', code_bytes, base + 4)
+                    pc = base + 12 + 4 * (high - low + 1)
+                elif op == 0xAB:
+                    pad = (4 - ((pc + 1) % 4)) % 4
+                    base = pc + 1 + pad
+                    npairs = struct.unpack_from('>i', code_bytes, base + 4)[0]
+                    pc = base + 8 + 8 * npairs
+                elif op == 0xC4:
+                    sub = code_bytes[pc + 1]
+                    pc += 6 if sub == 0x84 else 4
+                elif op in (
+                    0x10, 0x12, 0x15, 0x16, 0x17, 0x18, 0x19,
+                    0x36, 0x37, 0x38, 0x39, 0x3A, 0xA9, 0xBC,
+                ):
+                    pc += 2
+                elif op in (
+                    0x11, 0x13, 0x14, 0x84, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E,
+                    0x9F, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8,
+                    0xB2, 0xB3, 0xB4, 0xB5, 0xBB, 0xBD, 0xC0, 0xC1, 0xC6, 0xC7,
+                ):
+                    pc += 3
+                elif op == 0xC5:
+                    pc += 4
+                elif op in (0xC8, 0xC9):
+                    pc += 5
+                else:
+                    pc += 1
+        methods[(mname, mdesc)] = (mflags, invokes)
+    return {
+        'this': this_cls,
+        'super': sup_cls,
+        'interfaces': itfs,
+        'flags': cflags,
+        'methods': methods,
+    }
+
+
+def scan_dex_method_invokes(dex, method):
+    """Return [(kind, owner_internal, name, desc)] for a tinydex DexMethod."""
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    off = method._code_off
+    if off == 0:
+        return None
+    buf = dex.buf
+    insns_size = _I(buf, off + 12)[0]
+    start = off + 16
+    end = start + insns_size * 2
+    pos = start
+    invokes = []
+    while pos < end:
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            if kind == 1:
+                units = count * 2 + 4
+            elif kind == 2:
+                units = count * 4 + 2
+            else:
+                units = (_I(buf, pos + 4)[0] * count + 1) // 2 + 4
+            pos += units * 2
+            continue
+        if op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
+            midx = _H(buf, pos + 2)[0]
+            dm = dex.get_method(midx)
+            owner_desc = dm.cls.fullname
+            owner_int = owner_desc[1:-1] if owner_desc.startswith('L') else owner_desc
+            proto = dm.prototype
+            p_str = ''.join(p.descriptor for p in proto.parameters_type)
+            r_str = dex.get_type(proto.return_type_idx).descriptor
+            ikind = {
+                0x6E: 'virtual', 0x74: 'virtual',
+                0x6F: 'super',   0x75: 'super',
+                0x70: 'direct',  0x76: 'direct',
+                0x71: 'static',  0x77: 'static',
+                0x72: 'interface', 0x78: 'interface',
+            }[op]
+            invokes.append((ikind, owner_int, dm.name, f'({p_str}){r_str}'))
+            pos += 6
+            continue
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        pos += known.oplen * 2
+    return invokes
+
+
+def _read_dex_inputs(target: str, dex_arg: str):
+    """Return ([(entry_name, bytes)], siblings_or_None) for an APK or standalone DEX."""
+    path = Path(target)
+    if zipfile.is_zipfile(path):
+        from droidasc.asc_client import siblings
+
+        with zipfile.ZipFile(path) as zf:
+            if dex_arg == 'all':
+                entries = sorted(
+                    n for n in zf.namelist() if re.fullmatch(r'classes\d*\.dex', n)
+                )
+            else:
+                entries = [dex_arg]
+            bufs = [(entry, zf.read(entry)) for entry in entries]
+        app = siblings.of_apk(str(path)) if len(bufs) > 1 else None
+        return bufs, app
+    return [(path.name, path.read_bytes())], None
+
+
+def _decompile_entry(job):
+    target, entry, work = job
+    from droidasc.asc_client import siblings
+    from droidasc.asc_client.apk.dex_reader import list_dex_classes
+    from droidasc.asc_client.asc_handler import AscHandler
+
+    if zipfile.is_zipfile(target):
+        buf = zipfile.ZipFile(target).read(entry)
+        app = siblings.of_apk(target)
+    else:
+        buf = Path(target).read_bytes()
+        app = None
+    handler = AscHandler()
+    handler.siblings = app
+    files = []
+    for name in list_dex_classes(buf):
+        if handler.member_owner(buf, name) is not None:
+            continue
+        try:
+            source = handler.getclass(buf, name)
+        except Exception:
+            continue
+        source = NESTED.sub(lambda m: m.group(1).replace('$', '.'), source)
+        declared = DECLARED.search(source)
+        package = name[1:-1].rsplit('/', 1)[0] if '/' in name else ''
+        short = declared.group(1) if declared else name[1:-1].rsplit('/', 1)[-1]
+        out_path = Path(work) / 'src' / package / (short + '.java')
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.exists():
+            continue
+        out_path.write_text(source, encoding='utf-8')
+        files.append(str(out_path))
+    return files
+
+
+def _load_dex_model(target: str, dex_arg: str):
+    """Load DEX tables, naming maps, hierarchy, and thrown table for stubbing & comparison."""
+    from dadguard.decompiler import util
+    from droidasc.asc_client import siblings
+    from droidasc.asc_client.apk.dex_reader import enum_classes, list_dex_classes
+    from droidasc.asc_client.asc_handler import AscHandler
+    from droidasc.asc_client.constructions import Constructions
+    from droidasc.asc_core.findrefs.findrefs_manager import FindRefManager
+    from droidasc.asc_core.utils.tinydex import DEX
+
+    bufs, app = _read_dex_inputs(target, dex_arg)
+    all_defined = set()
+    parsed_dexes = []
+    above_enums = {}
+    for entry, buf in bufs:
+        all_defined.update(list_dex_classes(buf))
+        above_enums.update(enum_classes(buf))
+        dex = DEX.parse(memoryview(buf), 'dex')
+        cons = Constructions(dex, FindRefManager(dex))
+        cons.app = app
+        parsed_dexes.append((entry, buf, dex, cons))
+
+    owners = siblings.bodies(above_enums)
+    handler = AscHandler()
+    handler.siblings = app
+
+    util.set_class_lookup(lambda d: d in all_defined)
+    util.set_body_lookup(owners.get)
+    if parsed_dexes:
+        util.set_package_roots(*handler._package_roots(parsed_dexes[0][1]))
+
+    fields_by_cls = {}
+    cls_records = {}
+    supers_of = {}
+    for entry, buf, dex, cons in parsed_dexes:
+        for idx in range(len(dex.classes)):
+            cdef = dex.classes[idx]
+            desc = cdef.fullname
+            if desc in cls_records:
+                continue
+            cflags_raw = _I(dex.buf, cdef._class_def_off + 4)[0]
+            cls_records[desc] = (dex, cons, cdef, cflags_raw)
+            fields_by_cls[desc] = [f.name for f in cdef.fields]
+            sup = (
+                dex.get_type(cdef.superclass_idx).descriptor
+                if cdef.superclass_idx != 0xFFFFFFFF
+                else None
+            )
+            itfs = [dex.get_type(ti).descriptor for ti in cdef.interface_type_idxs]
+            supers_of[desc] = tuple(([sup] if sup else []) + itfs)
+    util.set_field_lookup(fields_by_cls.get)
+
+    bin_name_of = {}
+    dex_desc_of_bin = {}
+    nested_info = {}
+
+    def get_bin_name(desc: str) -> str:
+        res = bin_name_of.get(desc)
+        if res is not None:
+            return res
+        parent = util.nested_parent(desc)
+        if parent is not None and parent[0] in cls_records:
+            p_bin = get_bin_name(parent[0])
+            m_name = util.member_name(desc)
+            nested_info[desc] = (parent[0], m_name)
+            res = f'{p_bin}${m_name}'
+        else:
+            pkg = desc[1:-1].rsplit('/', 1)[0] + '/' if '/' in desc[1:-1] else ''
+            m_name = util.member_name(desc)
+            res = f'{pkg}{m_name}'
+        bin_name_of[desc] = res
+        dex_desc_of_bin[res] = desc
+        return res
+
+    for desc in cls_records:
+        get_bin_name(desc)
+
+    thrown_table = handler._thrown(parsed_dexes[0][1]) if parsed_dexes else None
+    return {
+        'parsed_dexes': parsed_dexes,
+        'all_defined': all_defined,
+        'owners': owners,
+        'fields_by_cls': fields_by_cls,
+        'cls_records': cls_records,
+        'supers_of': supers_of,
+        'bin_name_of': bin_name_of,
+        'dex_desc_of_bin': dex_desc_of_bin,
+        'nested_info': nested_info,
+        'thrown_table': thrown_table,
+        'handler': handler,
+    }
+
+
+def _reset_util_hooks():
+    from dadguard.decompiler import enums, util
+
+    util.set_class_lookup(None)
+    util.set_body_lookup(None)
+    util.set_field_lookup(None)
+    util.set_constructions(None)
+    util.set_package_roots(set(), set())
+    enums._tables.clear()
+
+
+def build_stubs(model: dict, stubs_dir: Path):
+    """Emit minimal JVM .class header stubs for all DEX classes into stubs_dir."""
+    from dadguard.decompiler import enums, util
+
+    shutil.rmtree(stubs_dir, ignore_errors=True)
+    stubs_dir.mkdir(parents=True, exist_ok=True)
+
+    cls_records = model['cls_records']
+    bin_name_of = model['bin_name_of']
+    nested_info = model['nested_info']
+    thrown_table = model['thrown_table']
+
+    children_of = {}
+    for desc, (p_desc, m_name) in nested_info.items():
+        children_of.setdefault(p_desc, []).append((desc, m_name))
+
+    def map_desc(d: str) -> str:
+        if 'L' not in d:
+            return d
+        return _DESC_CLASS_RE.sub(
+            lambda m: 'L' + bin_name_of[f'L{m.group(1)};'] + ';'
+            if f'L{m.group(1)};' in bin_name_of
+            else m.group(0),
+            d,
+        )
+
+    prev_dex = None
+    for desc, (dex, cons, cdef, cdef_flags) in cls_records.items():
+        if dex is not prev_dex:
+            prev_dex = dex
+            enums._tables.clear()
+        util.set_constructions(cons)
+
+        cp = _ConstantPool()
+        this_bin = bin_name_of[desc]
+        this_idx = cp.cls(this_bin)
+        sup_desc = (
+            dex.get_type(cdef.superclass_idx).descriptor
+            if cdef.superclass_idx != 0xFFFFFFFF
+            else None
+        )
+        sup_bin = map_desc(sup_desc)[1:-1] if sup_desc else 'java/lang/Object'
+        sup_idx = 0 if this_bin == 'java/lang/Object' else cp.cls(sup_bin)
+        itf_idxs = [
+            cp.cls(map_desc(dex.get_type(ti).descriptor)[1:-1])
+            for ti in cdef.interface_type_idxs
+        ]
+
+        cflags = cdef_flags & 0x661F
+        if not (cflags & 0x0200):
+            cflags |= 0x0020
+
+        f_bytes = []
+        seen_fields = set()
+        for f in cdef.fields:
+            fname = util.field_name(f.name)
+            fdesc = map_desc(f.type.descriptor)
+            if (fname, fdesc) in seen_fields:
+                continue
+            seen_fields.add((fname, fdesc))
+            fflags = f.access_flags & 0x40DF
+            if not (fflags & 0x4000):
+                fflags &= ~0x0010
+            f_bytes.append(struct.pack('>HHHH', fflags, cp.utf8(fname), cp.utf8(fdesc), 0))
+
+        m_bytes = []
+        seen_methods = set()
+        is_itf = bool(cdef_flags & 0x0200)
+        is_enum = bool(cdef_flags & 0x4000) and sup_desc == 'Ljava/lang/Enum;'
+
+        def add_method(
+            mname: str,
+            mdesc_raw: str,
+            mflags_raw: int,
+            orig_name: str = None,
+            is_dup_bridge: bool = False,
+        ):
+            if mname == '<clinit>':
+                return
+            mdesc = map_desc(mdesc_raw)
+            if (mname, mdesc) in seen_methods:
+                return
+            seen_methods.add((mname, mdesc))
+            mflags = mflags_raw & 0x0DFF
+            if is_dup_bridge:
+                mflags |= 0x1040
+            if mname == '<init>':
+                mflags &= ~(0x0400 | 0x0010 | 0x0008 | 0x0100 | 0x0020)
+            elif is_itf and not (mflags & 0x0008):
+                mflags |= 0x0400
+                mflags &= ~(0x0010 | 0x0100 | 0x0020)
+            else:
+                mflags &= ~0x0100
+                if not (mflags & 0x0002):
+                    mflags &= ~0x0010
+            m_attrs = []
+            if thrown_table is not None:
+                excs = thrown_table.of(desc, orig_name or mname, mdesc_raw)
+                if excs:
+                    ex_name_idx = cp.utf8('Exceptions')
+                    ex_cls_idxs = [cp.cls(map_desc(e)[1:-1]) for e in excs]
+                    ex_payload = struct.pack(
+                        f'>H{len(ex_cls_idxs)}H', len(ex_cls_idxs), *ex_cls_idxs
+                    )
+                    m_attrs.append(struct.pack('>HI', ex_name_idx, len(ex_payload)) + ex_payload)
+            m_bytes.append(
+                struct.pack('>HHHH', mflags, cp.utf8(mname), cp.utf8(mdesc), len(m_attrs))
+                + b''.join(m_attrs)
+            )
+
+        raw_methods = []
+        own_inits = set()
+        for m in cdef.methods:
+            proto = dex.get_prototype(m.proto_idx)
+            p_str = ''.join(p.descriptor for p in proto.parameters_type)
+            r_str = dex.get_type(proto.return_type_idx).descriptor
+            raw_desc = f'({p_str}){r_str}'
+            raw_methods.append((m.name, raw_desc, m.access_flags))
+            if m.name == '<init>':
+                own_inits.add(raw_desc)
+
+        static_twins, inst_twins = enums._twins_of(desc)
+        resolved_methods = []
+        param_groups = {}
+        for mname, raw_desc, mflags in raw_methods:
+            if mname == '<init>':
+                resolved_methods.append(('<init>', raw_desc, mflags, '<init>'))
+                continue
+            shown = util.java_name(mname)
+            if mflags & 0x8:
+                final_name = (
+                    static_twins.get((mname, raw_desc))
+                    or enums.static_name(desc, mname, raw_desc)
+                    or shown
+                )
+            else:
+                tw = inst_twins.get((mname, raw_desc)) or enums.inherited_instance_twin_name(
+                    desc, mname, raw_desc
+                )
+                final_name = tw or shown
+            resolved_methods.append((final_name, raw_desc, mflags, mname))
+            pkey = (final_name, raw_desc[: raw_desc.index(')') + 1], bool(mflags & 0x8))
+            param_groups.setdefault(pkey, []).append(
+                (raw_desc[raw_desc.index(')') + 1 :], raw_desc, mflags)
+            )
+
+        primary_desc_of = {}
+        for pkey, grp in param_groups.items():
+            if len(grp) == 1:
+                primary_desc_of[pkey] = grp[0][1]
+            else:
+                best = grp[0]
+                for cand in grp[1:]:
+                    r_best, _, fl_best = best
+                    r_cand, _, fl_cand = cand
+                    if cons is not None and cons.is_a(r_cand, r_best) is True and r_cand != r_best:
+                        best = cand
+                    elif r_cand == r_best and (fl_best & 0x0040) and not (fl_cand & 0x0040):
+                        best = cand
+                primary_desc_of[pkey] = best[1]
+
+        for final_name, raw_desc, mflags, orig_mname in resolved_methods:
+            if final_name == '<init>':
+                add_method('<init>', raw_desc, mflags)
+                if is_enum:
+                    params = enums._parameter_types(raw_desc)
+                    if len(params) >= 2 and params[0] == 'Ljava/lang/String;' and params[1] == 'I':
+                        add_method('<init>', f"({''.join(params[2:])})V", mflags)
+                continue
+            pkey = (final_name, raw_desc[: raw_desc.index(')') + 1], bool(mflags & 0x8))
+            is_dup_bridge = primary_desc_of.get(pkey) != raw_desc
+            add_method(final_name, raw_desc, mflags, orig_mname, is_dup_bridge=is_dup_bridge)
+
+        if is_enum:
+            add_method('values', f'()[{desc}', 0x0009)
+            add_method('valueOf', f'(Ljava/lang/String;){desc}', 0x0009)
+        elif not is_itf:
+            wanted = cons.missing(desc) if cons is not None else ()
+            for w_desc, _ in wanted:
+                add_method('<init>', w_desc.replace(' ', ''), 0x0001)
+            if not own_inits and not wanted:
+                cur = sup_desc
+                seen_sup = set()
+                added_sup = False
+                while cur and cur in cls_records and cur not in seen_sup:
+                    seen_sup.add(cur)
+                    sdx, _, scd, _ = cls_records[cur]
+                    sinits = [
+                        f"({''.join(p.descriptor for p in sdx.get_prototype(sm.proto_idx).parameters_type)})V"
+                        for sm in scd.methods
+                        if sm.name == '<init>'
+                    ]
+                    if sinits:
+                        for si in sinits:
+                            add_method('<init>', si, 0x0001)
+                        added_sup = True
+                        break
+                    cur = (
+                        sdx.get_type(scd.superclass_idx).descriptor
+                        if scd.superclass_idx != 0xFFFFFFFF
+                        else None
+                    )
+                if not added_sup:
+                    add_method('<init>', '()V', 0x0001)
+
+        cls_attrs = []
+        ic_entries = []
+        chain = []
+        cur_d = desc
+        while cur_d in nested_info:
+            p_d, m_n = nested_info[cur_d]
+            chain.append((cur_d, p_d, m_n))
+            cur_d = p_d
+        for c_d, p_d, m_n in reversed(chain):
+            ic_flags = (cls_records[c_d][3] & 0x661F) | 0x0008
+            ic_entries.append((bin_name_of[c_d], bin_name_of[p_d], m_n, ic_flags))
+        for c_d, m_n in children_of.get(desc, ()):
+            ic_flags = (cls_records[c_d][3] & 0x661F) | 0x0008
+            ic_entries.append((bin_name_of[c_d], this_bin, m_n, ic_flags))
+
+        if ic_entries:
+            ic_name_idx = cp.utf8('InnerClasses')
+            ic_body = [struct.pack('>H', len(ic_entries))]
+            for in_bin, out_bin, in_simple, ic_fl in ic_entries:
+                ic_body.append(
+                    struct.pack(
+                        '>HHHH',
+                        cp.cls(in_bin),
+                        cp.cls(out_bin),
+                        cp.utf8(in_simple),
+                        ic_fl,
+                    )
+                )
+            payload = b''.join(ic_body)
+            cls_attrs.append(struct.pack('>HI', ic_name_idx, len(payload)) + payload)
+
+        body = (
+            struct.pack('>HHH', cflags, this_idx, sup_idx)
+            + struct.pack('>H', len(itf_idxs))
+            + (struct.pack(f'>{len(itf_idxs)}H', *itf_idxs) if itf_idxs else b'')
+            + struct.pack('>H', len(f_bytes))
+            + b''.join(f_bytes)
+            + struct.pack('>H', len(m_bytes))
+            + b''.join(m_bytes)
+            + struct.pack('>H', len(cls_attrs))
+            + b''.join(cls_attrs)
+        )
+        cls_bytes = b'\xca\xfe\xba\xbe\x00\x00\x00\x34' + cp.pack() + body
+        out_path = stubs_dir / (this_bin + '.class')
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(cls_bytes)
+
+
+def compile_clean_sources(
+    compiler: str,
+    src_dir: Path,
+    clean_files: list,
+    stubs_dir: Path,
+    classpath: str,
+    out_dir: Path,
+    work_dir: Path,
+    jobs: int = 4,
+):
+    """Compile zero-error .java files to .class files in out_dir; return (compiled_top, missing_top)."""
+    csrc = work_dir / 'clean_src'
+    shutil.rmtree(csrc, ignore_errors=True)
+    csrc.mkdir(parents=True, exist_ok=True)
+    c_files = []
+    for p in clean_files:
+        rel = Path(p).relative_to(src_dir)
+        dst = csrc / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(p, dst)
+        c_files.append(str(dst))
+
+    shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not c_files:
+        return 0, []
+
+    cp_parts = [p for p in (classpath, str(stubs_dir)) if p]
+    full_cp = os.pathsep.join(cp_parts)
+    chunks = [c_files[i : i + 300] for i in range(0, len(c_files), 300)]
+
+    by_cls = {}
+    for p in c_files:
+        rel_c = Path(p).relative_to(csrc).with_suffix('')
+        by_cls['.'.join(rel_c.parts)] = p
+
+    def file_of(cname):
+        while cname and cname not in by_cls:
+            cname = cname.rpartition('.')[0]
+        return by_cls.get(cname)
+
+    def run_chunk(idx_chunk):
+        idx, ch = idx_chunk
+        rem = list(ch)
+        runs = 0
+        lst = work_dir / f'gen_files_{idx}.txt'
+        while rem and runs < 32:
+            runs += 1
+            lst.write_text('\n'.join(rem), encoding='utf-8')
+            r = subprocess.run(
+                [
+                    compiler,
+                    '-J-Duser.language=en',
+                    '-J-Xmx4g',
+                    '-J-Xss16m',
+                    '-proc:none',
+                    '-implicit:none',
+                    '-Xprefer:source',
+                    '-nowarn',
+                    '-encoding',
+                    'UTF-8',
+                    '-Xmaxerrs',
+                    '1000000',
+                    '--should-stop=ifError=GENERATE',
+                    '-XDdev',
+                    '-XDverboseCompilePolicy',
+                    '-cp',
+                    full_cp,
+                    '-sourcepath',
+                    str(csrc),
+                    '-d',
+                    str(out_dir),
+                    f'@{lst}',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            said = r.stderr.split(CRASH)[0]
+            done = {
+                f
+                for f in rem
+                if (out_dir / Path(f).relative_to(csrc).with_suffix('.class')).exists()
+            }
+            if len(done) == len(rem):
+                break
+            err_fs = {m.group(1) for m in ERROR.finditer(said)} & set(rem)
+            if CRASH in r.stderr or r.returncode > 1:
+                attrs = [file_of(n) for n in ATTRIBUTED.findall(said)]
+                attrs = [f for f in attrs if f in set(rem) - done]
+                if attrs:
+                    err_fs.add(attrs[-1])
+            if not err_fs and not done:
+                err_fs.add(rem[0])
+            rem = [f for f in rem if f not in done and f not in err_fs]
+        lst.unlink(missing_ok=True)
+
+    with ThreadPoolExecutor(max(1, min(jobs, len(chunks)))) as pool:
+        list(pool.map(run_chunk, enumerate(chunks)))
+
+    # Fallback against full `src_dir` for any clean file whose package shadowed java.lang in stubs
+    still = [
+        str(src_dir / Path(f).relative_to(csrc))
+        for f in c_files
+        if not (out_dir / Path(f).relative_to(csrc).with_suffix('.class')).exists()
+    ]
+    if still and len(still) <= 64:
+        lst = work_dir / 'gen_fallback.txt'
+        lst.write_text('\n'.join(still), encoding='utf-8')
+        subprocess.run(
+            [
+                compiler,
+                '-J-Duser.language=en',
+                '-J-Xmx3g',
+                '-proc:none',
+                '-implicit:none',
+                '-Xprefer:source',
+                '-nowarn',
+                '-encoding',
+                'UTF-8',
+                '--should-stop=ifError=GENERATE',
+                '-XDdev',
+                '-cp',
+                full_cp,
+                '-sourcepath',
+                str(src_dir),
+                '-d',
+                str(out_dir),
+                f'@{lst}',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        lst.unlink(missing_ok=True)
+
+    missing = [
+        str(Path(f).relative_to(csrc).with_suffix('.class'))
+        for f in c_files
+        if not (out_dir / Path(f).relative_to(csrc).with_suffix('.class')).exists()
+    ]
+    shutil.rmtree(csrc, ignore_errors=True)
+    return len(c_files) - len(missing), missing
+
+
+class _ClasspathLookup:
+    """Lazy .class header reader over --classpath jars for hierarchy & bridge resolution."""
+
+    def __init__(self, classpath: str):
+        self.jars = []
+        self.cache = {}
+        if classpath:
+            for part in classpath.split(os.pathsep):
+                p = Path(part)
+                if p.is_file() and zipfile.is_zipfile(p):
+                    self.jars.append(zipfile.ZipFile(p))
+
+    def get(self, desc: str):
+        if desc in self.cache:
+            return self.cache[desc]
+        if not (desc.startswith('L') and desc.endswith(';')):
+            self.cache[desc] = None
+            return None
+        entry = desc[1:-1] + '.class'
+        parsed = None
+        for zf in self.jars:
+            try:
+                data = zf.read(entry)
+            except KeyError:
+                continue
+            hdr = parse_class_header(data)
+            if hdr is not None:
+                _, sup, itfs, methods = hdr
+                sup_d = f'L{sup};' if sup else None
+                itf_ds = tuple(f'L{i};' for i in itfs)
+                parsed = (sup_d, itf_ds, methods)
+                break
+        self.cache[desc] = parsed
+        return parsed
+
+    def close(self):
+        for zf in self.jars:
+            zf.close()
+
+
+def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
+    """Compare all compiled .class files in out_dir against DEX methods in model."""
+    from dadguard.decompiler import enums, util
+    from droidasc.asc_client import platform_api
+
+    plat = platform_api.get()
+    cp_lookup = _ClasspathLookup(classpath)
+    cls_records = model['cls_records']
+    supers_of = dict(model['supers_of'])
+    bin_name_of = model['bin_name_of']
+    dex_desc_of_bin = model['dex_desc_of_bin']
+
+    def unmap_bin(bname: str) -> str:
+        d = dex_desc_of_bin.get(bname)
+        return d[1:-1] if d else bname
+
+    def unmap_desc(d: str) -> str:
+        if 'L' not in d:
+            return d
+        return _DESC_CLASS_RE.sub(
+            lambda m: dex_desc_of_bin.get(m.group(1), f'L{m.group(1)};'),
+            d,
+        )
+
+    compiled_classes = {}
+    for root, _, fs in os.walk(out_dir):
+        for f in fs:
+            if f.endswith('.class'):
+                parsed = parse_class_file((Path(root) / f).read_bytes())
+                if parsed is not None:
+                    compiled_classes[parsed['this']] = parsed
+
+    anon_compiled = {
+        bname: cinfo
+        for bname, cinfo in compiled_classes.items()
+        if bname not in dex_desc_of_bin
+    }
+    for bname, ac in anon_compiled.items():
+        supers_of[f'L{bname};'] = tuple(
+            ([f"L{ac['super']};"] if ac['super'] else [])
+            + [f'L{itf};' for itf in ac['interfaces']]
+        )
+
+    ancestors_cache = {}
+
+    def ancestors(desc: str) -> frozenset:
+        res = ancestors_cache.get(desc)
+        if res is not None:
+            return res
+        seen = {desc, 'Ljava/lang/Object;'}
+        q = [desc]
+        while q and len(seen) < 256:
+            cur = q.pop()
+            ab = supers_of.get(cur)
+            if ab is None:
+                pcls = plat.cls(cur)
+                if pcls is not None:
+                    ab = tuple(([pcls[1]] if pcls[1] else []) + list(pcls[2]))
+                else:
+                    cph = cp_lookup.get(cur)
+                    ab = tuple(([cph[0]] if cph[0] else []) + list(cph[1])) if cph else ()
+            for nxt in ab:
+                if nxt and nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        res = frozenset(seen)
+        ancestors_cache[desc] = res
+        return res
+
+    def is_sub_desc(sub_d: str, sup_d: str) -> bool:
+        if sub_d == sup_d or sup_d == 'Ljava/lang/Object;':
+            return True
+        if sub_d.startswith('[') and sup_d in ('Ljava/io/Serializable;', 'Ljava/lang/Cloneable;'):
+            return True
+        if sub_d.startswith('[') and sup_d.startswith('['):
+            return is_sub_desc(sub_d[1:], sup_d[1:])
+        if sub_d.startswith('L') and sup_d.startswith('L'):
+            return sup_d in ancestors(sub_d)
+        return False
+
+    def same_hierarchy(owner_a: str, owner_b: str) -> bool:
+        if owner_a == owner_b:
+            return True
+        da = owner_a if owner_a.startswith('[') else f'L{owner_a};'
+        db = owner_b if owner_b.startswith('[') else f'L{owner_b};'
+        return is_sub_desc(da, db) or is_sub_desc(db, da)
+
+    def same_return(ret_a: str, ret_b: str) -> bool:
+        return ret_a == ret_b or is_sub_desc(ret_a, ret_b) or is_sub_desc(ret_b, ret_a)
+
+    def is_generic_bridge_pair(do, dn, dd, co, cn, cd) -> bool:
+        if dn != cn or dn == '<init>' or not same_hierarchy(do, co):
+            return False
+        dp, dr = split_params(dd)
+        cp_, cr = split_params(cd)
+        if len(dp) != len(cp_):
+            return False
+        if not (all(is_sub_desc(c_t, d_t) for d_t, c_t in zip(dp, cp_)) and same_return(dr, cr)):
+            return False
+        sub_owner = f'L{co};' if is_sub_desc(f'L{co};', f'L{do};') else f'L{do};'
+        for anc in ancestors(sub_owner):
+            if anc in cls_records:
+                adx, _, acd, _ = cls_records[anc]
+                for am in acd.methods:
+                    if util.java_name(am.name) == cn and (am.access_flags & 0x0040):
+                        ap = tuple(
+                            p.descriptor for p in adx.get_prototype(am.proto_idx).parameters_type
+                        )
+                        if ap == dp:
+                            return True
+            else:
+                pms = plat.methods(anc)
+                if pms is not None:
+                    for pm_name, pm_params, _, pm_flags in pms:
+                        if pm_name == cn and 'b' in pm_flags and tuple(pm_params) == dp:
+                            return True
+                else:
+                    cph = cp_lookup.get(anc)
+                    if cph is not None:
+                        for cm_n, cm_d, cm_f in cph[2]:
+                            if cm_n == cn and (cm_f & 0x0040) and split_params(cm_d)[0] == dp:
+                                return True
+        return False
+
+    stats = collections.Counter()
+    noise = collections.Counter()
+    overload_shifts = []
+    missing_or_extra = []
+
+    try:
+        prev_dex = None
+        for bin_name, cinfo in sorted(compiled_classes.items()):
+            desc = dex_desc_of_bin.get(bin_name)
+            if desc is None or desc not in cls_records:
+                stats['anon_or_helper_classes'] += 1
+                continue
+            dex, cons, cdef, cdef_flags = cls_records[desc]
+            if dex is not prev_dex:
+                prev_dex = dex
+                enums._tables.clear()
+            util.set_constructions(cons)
+            stats['matched_classes'] += 1
+
+            sup_desc = (
+                dex.get_type(cdef.superclass_idx).descriptor
+                if cdef.superclass_idx != 0xFFFFFFFF
+                else None
+            )
+            is_enum = bool(cdef_flags & 0x4000) and sup_desc == 'Ljava/lang/Enum;'
+            static_twins, inst_twins = enums._twins_of(desc)
+
+            dex_methods_by_cls_key = {}
+            for m in cdef.methods:
+                if m._code_off == 0:
+                    continue
+                proto = dex.get_prototype(m.proto_idx)
+                p_str = ''.join(p.descriptor for p in proto.parameters_type)
+                r_str = dex.get_type(proto.return_type_idx).descriptor
+                raw_desc = f'({p_str}){r_str}'
+                mname = m.name
+                if mname in ('<init>', '<clinit>'):
+                    cls_mname = mname
+                else:
+                    shown = util.java_name(mname)
+                    if m.access_flags & 0x8:
+                        cls_mname = (
+                            static_twins.get((mname, raw_desc))
+                            or enums.static_name(desc, mname, raw_desc)
+                            or shown
+                        )
+                    else:
+                        cls_mname = (
+                            inst_twins.get((mname, raw_desc))
+                            or enums.inherited_instance_twin_name(desc, mname, raw_desc)
+                            or shown
+                        )
+                dex_methods_by_cls_key[(cls_mname, raw_desc)] = m
+                if is_enum and mname == '<init>':
+                    params = enums._parameter_types(raw_desc)
+                    stripped = [p for idx_p, p in enumerate(params) if idx_p not in (0, 1)]
+                    std_enum_desc = f"(Ljava/lang/String;I{''.join(stripped)})V"
+                    dex_methods_by_cls_key.setdefault(('<init>', std_enum_desc), m)
+
+            lambda_bodies = {
+                (mn, md): invs
+                for (mn, md), (mf, invs) in cinfo['methods'].items()
+                if mn.startswith('lambda$') and (mf & 0x1000)
+            }
+
+            for (cmname, cmdesc), (cmflags, raw_cinvs) in cinfo['methods'].items():
+                if cmflags & 0x1000:
+                    continue
+                unmapped_cmdesc = unmap_desc(cmdesc)
+                dm = dex_methods_by_cls_key.get((cmname, unmapped_cmdesc))
+                if dm is None:
+                    if cmname == '<init>' or (is_enum and cmname in ('values', 'valueOf')):
+                        stats['synthesized_methods_skipped'] += 1
+                    else:
+                        stats['unmatched_class_methods'] += 1
+                    continue
+                if is_enum and cmname == '<clinit>':
+                    stats['rebuilt_enum_clinit_skipped'] += 1
+                    continue
+
+                dinvs = scan_dex_method_invokes(dex, dm)
+                if dinvs is None:
+                    continue
+
+                stats['compared_methods'] += 1
+                stats['total_dex_invokes'] += len(dinvs)
+
+                cinvs = []
+
+                def expand_cinvs(inv_list, owner_bin, loc_lambdas, depth=0):
+                    for item in inv_list:
+                        if item[0] == 'indy':
+                            _, bsm_owner, _, _, _, target = item
+                            if bsm_owner == 'java/lang/invoke/StringConcatFactory':
+                                noise['string_concat'] += 1
+                            elif bsm_owner == 'java/lang/invoke/LambdaMetafactory' and target:
+                                _, towner, tname, tdesc = target
+                                if towner == owner_bin and (tname, tdesc) in loc_lambdas and depth < 4:
+                                    noise['lambda_desugar'] += 1
+                                    expand_cinvs(
+                                        loc_lambdas[(tname, tdesc)], owner_bin, loc_lambdas, depth + 1
+                                    )
+                                else:
+                                    cinvs.append(('methodref', unmap_bin(towner), tname, unmap_desc(tdesc)))
+                        else:
+                            kind, cowner, cname, cdesc = item
+                            if cname == 'asc_rethrow' or (
+                                cowner.endswith('$AscThrows') and cname == 'declared'
+                            ):
+                                noise['asc_helper'] += 1
+                                continue
+                            if cname == '<init>' and cowner in anon_compiled and depth < 4:
+                                acinfo = anon_compiled[cowner]
+                                alambdas = {
+                                    (amn, amd): ainvs
+                                    for (amn, amd), (amf, ainvs) in acinfo['methods'].items()
+                                    if amn.startswith('lambda$') and (amf & 0x1000)
+                                }
+                                for (amn, _), (amf, ainvs) in acinfo['methods'].items():
+                                    if amf & 0x1000:
+                                        continue
+                                    if amn == '<init>':
+                                        for sub in ainvs:
+                                            if sub[0] != 'indy' and not (
+                                                sub[2] == '<init>' and sub[1] in ('java/lang/Object', cowner)
+                                            ):
+                                                cinvs.append(
+                                                    (sub[0], unmap_bin(sub[1]), sub[2], unmap_desc(sub[3]))
+                                                )
+                                    else:
+                                        expand_cinvs(ainvs, cowner, alambdas, depth + 1)
+                                noise['anon_or_lambda_inline'] += 1
+                            else:
+                                cinvs.append((kind, unmap_bin(cowner), cname, unmap_desc(cdesc)))
+
+                expand_cinvs(raw_cinvs, bin_name, lambda_bodies)
+                asc_static_bin = f'{bin_name}$AscStatic'
+                if cmname == '<clinit>' and asc_static_bin in anon_compiled:
+                    as_info = anon_compiled[asc_static_bin]
+                    as_clinit = as_info['methods'].get(('<clinit>', '()V'))
+                    if as_clinit is not None:
+                        as_lambdas = {
+                            (amn, amd): ainvs
+                            for (amn, amd), (amf, ainvs) in as_info['methods'].items()
+                            if amn.startswith('lambda$') and (amf & 0x1000)
+                        }
+                        expand_cinvs(as_clinit[1], asc_static_bin, as_lambdas, 1)
+                        noise['asc_helper'] += 1
+                stats['total_javac_invokes'] += len(cinvs)
+
+                top_dex_prefix = desc[1:-1].split('$', 1)[0] + '$'
+                top_bin_prefix = bin_name.split('$', 1)[0] + '$'
+                expanded_dinvs = []
+
+                def expand_dinvs(d_list, depth=0):
+                    for dkind, downer, dname, ddesc in d_list:
+                        downer_desc = f'L{downer};'
+                        if (
+                            dname == '<init>'
+                            and downer.startswith(top_dex_prefix)
+                            and downer_desc in cls_records
+                            and bin_name_of.get(downer_desc) not in compiled_classes
+                            and depth < 4
+                        ):
+                            idex, _, icdef, _ = cls_records[downer_desc]
+                            for im in icdef.methods:
+                                if not im._code_off:
+                                    continue
+                                sub_invs = scan_dex_method_invokes(idex, im) or []
+                                if im.name == '<init>':
+                                    for sk, so, sn, sd in sub_invs:
+                                        if not (sn == '<init>' and so in ('java/lang/Object', downer)):
+                                            expanded_dinvs.append((sk, so, sn, sd))
+                                else:
+                                    expand_dinvs(sub_invs, depth + 1)
+                            noise['anon_or_lambda_inline'] += 1
+                        else:
+                            expanded_dinvs.append((dkind, downer, dname, ddesc))
+
+                expand_dinvs(dinvs)
+
+                raw_d = collections.Counter((o, n, d) for _, o, n, d in dinvs)
+                raw_c = collections.Counter((o, n, d) for item in raw_cinvs if item[0] != 'indy' for _, o, n, d in [item])
+                if raw_d != raw_c:
+                    stats['raw_diff_methods'] += 1
+
+                def norm_dname(dname):
+                    if dname in ('<init>', '<clinit>'):
+                        return dname
+                    jname = util.java_name(dname)
+                    if jname != dname:
+                        noise['identifier_escape'] += 1
+                    return jname
+
+                def norm_cname(owner_int, cname, cdesc):
+                    if cname in ('<init>', '<clinit>'):
+                        return cname
+                    odesc = f'L{owner_int};'
+                    for anc in ancestors(odesc):
+                        if anc not in cls_records:
+                            continue
+                        odex, _, ocdef, _ = cls_records[anc]
+                        for om in ocdef.methods:
+                            if util.java_name(om.name) == cname:
+                                op = odex.get_prototype(om.proto_idx)
+                                od = f"({''.join(p.descriptor for p in op.parameters_type)}){odex.get_type(op.return_type_idx).descriptor}"
+                                if od == cdesc:
+                                    return cname
+                    if '_' in cname:
+                        for anc in ancestors(odesc):
+                            if anc not in cls_records:
+                                continue
+                            odex, _, ocdef, _ = cls_records[anc]
+                            for om in ocdef.methods:
+                                jm = util.java_name(om.name)
+                                if cname != jm and cname.startswith(jm + '_'):
+                                    op = odex.get_prototype(om.proto_idx)
+                                    od = f"({''.join(p.descriptor for p in op.parameters_type)}){odex.get_type(op.return_type_idx).descriptor}"
+                                    if od == cdesc:
+                                        noise['bridge_or_twin_rename'] += 1
+                                        return jm
+                    return cname
+
+                d_counter = collections.Counter((o, norm_dname(n), d) for _, o, n, d in expanded_dinvs)
+                c_counter = collections.Counter((o, norm_cname(o, n, d), d) for _, o, n, d in cinvs)
+
+                if d_counter == c_counter:
+                    stats['exact_match_methods'] += 1
+                    continue
+
+                common = d_counter & c_counter
+                d_rem = list((d_counter - common).elements())
+                c_rem = list((c_counter - common).elements())
+
+                def same_call(call_a, call_b):
+                    oa, na, da = call_a
+                    ob, nb, db = call_b
+                    if na != nb:
+                        return False
+                    pa, ra = da[: da.index(')') + 1], da[da.index(')') + 1 :]
+                    pb, rb = db[: db.index(')') + 1], db[db.index(')') + 1 :]
+                    if pa != pb or not same_return(ra, rb):
+                        return False
+                    if same_hierarchy(oa, ob):
+                        return True
+                    # Anonymous sibling numbering swap (e.g. UMFrUtils$1 vs UMFrUtils$2)
+                    return oa.startswith(top_dex_prefix) and (
+                        ob.startswith(top_dex_prefix) or ob.startswith(top_bin_prefix)
+                    )
+
+                d_unmatched = []
+                for dcall in d_rem:
+                    matched_idx = None
+                    for idx_c, ccall in enumerate(c_rem):
+                        if same_call(dcall, ccall):
+                            matched_idx = idx_c
+                            break
+                    if matched_idx is not None:
+                        c_rem.pop(matched_idx)
+                        noise['receiver_hierarchy'] += 1
+                    else:
+                        d_unmatched.append(dcall)
+                d_rem = d_unmatched
+
+                d_unmatched2 = []
+                for dcall in d_rem:
+                    matched_idx = None
+                    for idx_c, ccall in enumerate(c_rem):
+                        if is_generic_bridge_pair(*dcall, *ccall):
+                            matched_idx = idx_c
+                            break
+                    if matched_idx is not None:
+                        c_rem.pop(matched_idx)
+                        noise['bridge_or_twin_rename'] += 1
+                    else:
+                        d_unmatched2.append(dcall)
+                d_rem = d_unmatched2
+
+                d_all = list(d_counter.keys())
+                c_all = list(c_counter.keys())
+                d_rem = [
+                    dc
+                    for dc in d_rem
+                    if not (
+                        any(same_call(dc, cc) or is_generic_bridge_pair(*dc, *cc) for cc in c_all)
+                        and (noise.update(['tail_or_finally_duplication']) or True)
+                    )
+                ]
+                c_rem = [
+                    cc
+                    for cc in c_rem
+                    if not (
+                        any(same_call(dc, cc) or is_generic_bridge_pair(*dc, *cc) for dc in d_all)
+                        and (noise.update(['tail_or_finally_duplication']) or True)
+                    )
+                ]
+
+                def filter_sugar(items, side):
+                    leftover = []
+                    for o, n, d in items:
+                        if is_boxing(o, n, d):
+                            noise['boxing'] += 1
+                        elif (o, n, d) in (
+                            ('java/lang/Long', 'compare', '(JJ)I'),
+                            ('java/lang/Float', 'compare', '(FF)I'),
+                            ('java/lang/Double', 'compare', '(DD)I'),
+                            ('java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'),
+                            ('java/lang/IllegalStateException', '<init>', '()V'),
+                        ) and side == 'javac':
+                            noise['asc_helper'] += 1
+                        elif is_string_builder(o, n):
+                            noise['string_concat'] += 1
+                        elif n in ('ordinal', 'values', 'clone') and (
+                            o == 'java/lang/Enum' or d.endswith(')I') or d.startswith('()[L') or n == 'clone'
+                        ):
+                            noise['enum_sugar'] += 1
+                        elif (o, n, d) in (
+                            ('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;'),
+                            ('java/lang/Object', 'getClass', '()Ljava/lang/Class;'),
+                        ):
+                            noise['javac_nullcheck'] += 1
+                        elif n in ('close', 'addSuppressed') or (
+                            n == 'closeFinally' and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V'
+                        ):
+                            noise['try_with_resources'] += 1
+                        elif (
+                            side == 'javac'
+                            and cmname == '<init>'
+                            and n == '<init>'
+                            and same_hierarchy(o, desc[1:-1])
+                            and not any(
+                                dn == '<init>' and same_hierarchy(do, desc[1:-1])
+                                for _, do, dn, _ in dinvs
+                            )
+                        ):
+                            noise['javac_implicit_super_init'] += 1
+                        elif (side == 'javac' and o in anon_compiled) or (
+                            side == 'dex'
+                            and o.startswith(top_dex_prefix)
+                            and f'L{o};' in cls_records
+                            and bin_name_of.get(f'L{o};') not in compiled_classes
+                        ):
+                            # Self-delegating bridge inside an inlined anonymous class
+                            noise['bridge_or_twin_rename'] += 1
+                        else:
+                            leftover.append((o, n, d))
+                    return leftover
+
+                d_left = filter_sugar(d_rem, 'dex')
+                c_left = filter_sugar(c_rem, 'javac')
+
+                if not d_left and not c_left:
+                    stats['sugar_equivalent_methods'] += 1
+                    continue
+
+                paired_d = set()
+                paired_c = set()
+                for i_d, (do, dn, dd) in enumerate(d_left):
+                    for i_c, (co, cn, cd) in enumerate(c_left):
+                        if i_c in paired_c:
+                            continue
+                        if dn == cn and same_hierarchy(do, co):
+                            paired_d.add(i_d)
+                            paired_c.add(i_c)
+                            dp = dd[: dd.index(')') + 1]
+                            cp_ = cd[: cd.index(')') + 1]
+                            if dp == cp_:
+                                noise['bridge_or_twin_rename'] += 1
+                            else:
+                                overload_shifts.append(
+                                    (bin_name, cmname, cmdesc, (do, dn, dd), (co, cn, cd))
+                                )
+                            break
+
+                rem_d = [x for idx, x in enumerate(d_left) if idx not in paired_d]
+                rem_c = [x for idx, x in enumerate(c_left) if idx not in paired_c]
+                if rem_d or rem_c:
+                    missing_or_extra.append((bin_name, cmname, cmdesc, rem_d, rem_c))
+    finally:
+        cp_lookup.close()
+
+    return {
+        'stats': stats,
+        'noise': noise,
+        'overload_shifts': overload_shifts,
+        'missing_or_extra': missing_or_extra,
+    }
+
+
+def run_invoke_check(
+    target: str,
+    classpath: str = None,
+    dex_arg: str = 'classes.dex',
+    work_dir: Path = None,
+    reuse_dir: Path = None,
+    jobs: int = 4,
+):
+    compiler = javac()
+    own_work = work_dir is None
+    work = Path(work_dir or tempfile.mkdtemp(prefix='asc-invoke-'))
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        if reuse_dir is not None:
+            reuse = Path(reuse_dir)
+            src_dir = reuse / 'src'
+            files = [
+                l.strip()
+                for l in (reuse / 'files.txt').read_text(encoding='utf-8').splitlines()
+                if l.strip()
+            ]
+            failing = {
+                m.group(1)
+                for m in ERROR.finditer((reuse / 'errors.txt').read_text(encoding='utf-8'))
+            }
+            clean_files = [f for f in files if f not in failing]
+        else:
+            shutil.rmtree(work / 'src', ignore_errors=True)
+            bufs, _ = _read_dex_inputs(target, dex_arg)
+            entries = [e for e, _ in bufs]
+            files = []
+            with ProcessPoolExecutor(max(1, min(len(entries), os.cpu_count() or 1))) as pool:
+                for written in pool.map(
+                    _decompile_entry, [(target, entry, str(work)) for entry in entries]
+                ):
+                    files.extend(written)
+            base = [
+                compiler,
+                '-J-Duser.language=en',
+                '-proc:none',
+                '-nowarn',
+                '-encoding',
+                'UTF-8',
+                '-Xmaxerrs',
+                '1000000',
+                '-d',
+                str(work / 'flow_out'),
+            ]
+            unparsed = set()
+            for start in range(0, len(files), BATCH):
+                res = subprocess.run(
+                    base
+                    + ['--should-stop=ifError=PARSE', '--should-stop=ifNoError=PARSE']
+                    + files[start : start + BATCH],
+                    capture_output=True,
+                    text=True,
+                )
+                unparsed.update(m.group(1) for m in ERROR.finditer(res.stderr))
+            parsed = [p for p in files if p not in unparsed]
+            cmd = base + ['-J-Xmx3g', '--should-stop=ifError=FLOW', '-XDdev', '-XDverboseCompilePolicy']
+            if classpath:
+                cmd += ['-cp', classpath]
+            report, gave_up, _ = check_all(cmd, parsed, work, jobs=jobs)
+            (work / 'errors.txt').write_text(report, encoding='utf-8')
+            shutil.rmtree(work / 'flow_out', ignore_errors=True)
+            failing = {m.group(1) for m in ERROR.finditer(report)} | set(gave_up)
+            clean_files = [p for p in parsed if p not in failing]
+            src_dir = work / 'src'
+
+        model = _load_dex_model(target, dex_arg)
+        try:
+            stubs_dir = work / 'stubs'
+            out_dir = work / 'classes'
+            build_stubs(model, stubs_dir)
+            compiled_top, missing_top = compile_clean_sources(
+                compiler, src_dir, clean_files, stubs_dir, classpath, out_dir, work, jobs=jobs
+            )
+            result = compare_invokes(model, out_dir, classpath=classpath)
+        finally:
+            _reset_util_hooks()
+
+        result['clean_files'] = len(clean_files)
+        result['compiled_top_files'] = compiled_top
+        result['missing_top_files'] = missing_top
+        return result
+    finally:
+        if own_work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('apk', help='APK or DEX file to check')
+    parser.add_argument('--classpath', help='jar(s) with Android framework / library classes')
+    parser.add_argument(
+        '--dex',
+        default='classes.dex',
+        help="the DEX entry in an APK, or 'all' for multidex APKs",
+    )
+    parser.add_argument('--top', type=int, default=30, help='max shifts/diffs to display')
+    parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--keep', help='directory to keep generated stubs and .class files in')
+    parser.add_argument(
+        '--reuse',
+        help='existing java_semantic_stats --keep directory (reuses src/, files.txt, errors.txt)',
+    )
+    args = parser.parse_args()
+
+    res = run_invoke_check(
+        args.apk,
+        classpath=args.classpath,
+        dex_arg=args.dex,
+        work_dir=Path(args.keep) if args.keep else None,
+        reuse_dir=Path(args.reuse) if args.reuse else None,
+        jobs=args.jobs,
+    )
+    st = res['stats']
+    print(
+        'clean_files=%d compiled_files=%d matched_classes=%d compared_methods=%d '
+        'dex_invokes=%d javac_invokes=%d'
+        % (
+            res['clean_files'],
+            res['compiled_top_files'],
+            st['matched_classes'],
+            st['compared_methods'],
+            st['total_dex_invokes'],
+            st['total_javac_invokes'],
+        )
+    )
+    print(
+        'raw_diff_methods=%d exact_after_norm=%d sugar_equivalent=%d '
+        'overload_shifts=%d missing_or_extra_methods=%d'
+        % (
+            st['raw_diff_methods'],
+            st['exact_match_methods'],
+            st['sugar_equivalent_methods'],
+            len(res['overload_shifts']),
+            len(res['missing_or_extra']),
+        )
+    )
+    if res['noise']:
+        print('noise_breakdown:')
+        for category, count in res['noise'].most_common():
+            print('  %8d  %s' % (count, category))
+    if res['overload_shifts']:
+        print('overload_shifts (%d):' % len(res['overload_shifts']))
+        for cls_n, m_n, m_d, d_call, c_call in res['overload_shifts'][: args.top]:
+            print('  %s.%s%s: dex=%s.%s%s -> javac=%s.%s%s' % ((cls_n, m_n, m_d) + d_call + c_call))
+    if res['missing_or_extra']:
+        print('missing_or_extra (%d):' % len(res['missing_or_extra']))
+        for cls_n, m_n, m_d, d_only, c_only in res['missing_or_extra'][: args.top]:
+            print('  %s.%s%s: dex_only=%s javac_only=%s' % (cls_n, m_n, m_d, d_only, c_only))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

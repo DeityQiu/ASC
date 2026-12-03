@@ -1227,9 +1227,19 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
      | 12. 其他零星语义错（枚举退化/修饰符/不可达语句等） | 325 | 62 | 7 | 5 | **主体不可修**：MT 平坦化枚举 `<clinit>` 退化后的 `enum classes may not be instantiated`（如 `l/_ۖ᩹᩺`）、加固壳 `native` 构造器修饰符、Kotlin `NoSuchFileException` 构造器转发顺序等。 |
      | **总计** | **2,555** | **826**（去重） | **141** | **58**（去重） | 两应用非混淆/非脱糖常规代码的可编译率已逼近理论上限（96.65% / 96.18%）。 |
 
+   - **常设全量字节码调用一致性检测器 `tests/java_invoke_check.py`**（用法：`python tests/java_invoke_check.py app.apk --classpath android.jar [--dex all] [--reuse DIR] [--keep DIR]`）：
+     - **机制**：在 `java_semantic_stats.py` 筛出零错误 `.java` 文件后，从 DEX 类表（含跨 DEX `Constructions` 合成构造器、`throws` 受检异常推断、孪生/桥接改名与 `InnerClasses` 属性）生成轻量 `.class` 头桩作为 `-Xprefer:source` 后的回退类路径，使零错误 `.java` 源码顺利跑完 `javac` `GENERATE` 阶段而不受破损邻接文件阻塞或触发 `TransTypes` 崩溃；随后逐方法提取编译产出的 `.class` `invoke*` / `invokedynamic` 目标序列（展开 `LambdaMetafactory` lambda、内联匿名内部类与接口 `AscStatic.<clinit>`），与原 DEX 同一方法的 `invoke-*` 目标序列逐一对齐比对。
+     - **修复前初始基线（`618bdd7`）**：
+       - **Clash**（零错文件 **1,460 / 1,460 [100%]** 全部产出 `.class`，对齐 **2,372** 类 / **11,615** 方法，DEX 调用 **58,642** vs `javac` 调用 **59,500**）：原始表面差异方法 **3,572** 个；归一化与已知糖等价后完全一致 **8,402 + 3,204 = 11,606 / 11,615（99.92%）**；噪声拆解为 `receiver_hierarchy` **7,778**、`tail_or_finally_duplication` **497**、`asc_helper` **249**、`identifier_escape` **109**、`anon_or_lambda_inline` **96**、`bridge_or_twin_rename` **54**、`javac_nullcheck` **46**、`lambda_desugar` **6**、`boxing` **6**、`try_with_resources` **5**；**`overload_shifts = 0`**，**`missing_or_extra_methods = 9`**（其中 **6** 个为真实静默删调用根因 `structure.py` 空分支合流丢弃带副作用条件，3 个为 `javac` 对 `static final boolean = true` / `0L >= 0L` 编译期常量的死分支裁剪）。
+       - **MT**（`--dex all`，零错文件 **23,779 / 23,800 [99.91%]** 产出 `.class` [余 21 个为 `org.simpleframework.xml.core.InstantiationException` 同包遮蔽 `java.lang` 待修]，对齐 **26,482** 类 / **136,413** 方法，DEX 调用 **769,323** vs `javac` 调用 **775,465**）：原始表面差异方法 **68,275** 个；归一化与已知糖等价后完全一致 **111,597 + 24,780 = 136,377 / 136,413（99.97%）**；噪声拆解为 `identifier_escape` **368,325**、`receiver_hierarchy` **61,943**、`tail_or_finally_duplication` **3,158**、`asc_helper` **1,244**、`enum_sugar` **984**、`anon_or_lambda_inline` **931**、`bridge_or_twin_rename` **727**、`javac_nullcheck` **256**、`lambda_desugar` **121**、`javac_implicit_super_init` **57**、`boxing` **3**、`try_with_resources` **1**；检出 **`overload_shifts = 22`** 与 **`missing_or_extra_methods = 14`**，共定位出 **4 类真实静默语义偏移根因**（待逐一独立提交修复）：
+         1. `structure.py` 在条件块两分支汇合到同一后继（`node.true is node.false`）时直接丢弃末尾条件表达式，导致含调用/异常副作用的条件（如 AIDL `Stub$Proxy` 中 `if (!mRemote.transact(...)) {}`、`System.currentTimeMillis()` 等，Clash 6 处 + MT 5 处）被静默删空；
+         2. `consttype.py` / `constructions.py` 对 `new Sub(...)`（DEX 实际调父类 `Super.<init>`）按 `Super` 而非 `Sub`（及其合成构造器）检查重载，导致实参为子类型时被 `Sub` 自身的更窄构造器截获（MT `new _ۛۚۡ` 20+1 处、`new _᩵ᩳ۫` 2+1 处）；
+         3. `opcode_ins.py` / `CastExpression` 丢失 Dalvik 基本类型转换指令（如 `float-to-double`）的源操作数类型，使 `0.75f`（`0x3f400000`）被当作整数打印成 `(double) 1061158912` 并触发分支反转（MT `l/_ۖ֨ܰ.putAll`、`l/_۬ܺܰ.putAll` 2 处）；
+         4. `CheckCastExpression.is_const()` 对参数返回 `True`，使 `register_propagation` 将受 `catch (ClassCastException)` 保护的强转跨异常边界移出 `try` 块并置空 `try {}`（MT `l/_֨֫ܰ.w`、`l/_ۙ᩶ۡ._ܿ` 2 处）。
+
    - **接下来的队列**（按监督指令更新）：
-     1. （已完成）引用有歧义、`incompatible types` 全部可修根因、`catch` 未抛受检异常、`throws` 受检异常传播、`5.3d`、内联匿名类桥方法及上述全局基线表。
-     2. **（当前最高优先级）常设全量语义检测器 `tests/java_invoke_check.py`**：对两应用全部零错误文件，将 `javac` 编出的 `.class` 中每个方法的 `invoke*` 目标 `(owner, name, descriptor)` 序列与原 DEX 同一方法的 `invoke` 目标序列逐一比对，剔除已知编译器/语法糖噪声（`asc_rethrow`、`StringBuilder`/`makeConcat`、装箱拆箱、枚举映射、孪生/桥接改名、lambda 脱糖、`try-with-resources` `close`/`addSuppressed`），量化原始差异与噪声占比，定位并逐类修复所有真实静默语义偏移，脚本入库并在本文件记录用法与结果。
+     1. （已完成）引用有歧义、`incompatible types` 全部可修根因、`catch` 未抛受检异常、`throws` 受检异常传播、`5.3d`、内联匿名类桥方法、全局基线表及常设检测器 `tests/java_invoke_check.py` 入库。
+     2. **（当前正在逐项修复）修复 `java_invoke_check.py` 定位出的全部真实静默语义偏移（每提交一类根因）**。
      3. 本文件其余未完成条目（P4 参数注解、`import` 简化与 `$`→`.`、静态初值与注解字符串搜索；6B.4 三元表达式；4 项未覆盖测试补齐）。
      未验证/未覆盖的：改名的 `values()` 读数组那段逻辑；跨 DEX 补桩的端到端；无用写入各自成变量
      （需手写字节码）；静态初始化块分支接着往下执行的修复。

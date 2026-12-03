@@ -195,6 +195,21 @@ files that parse with javac and groups the type checker's errors: the only
 measure of type errors on real code. `--keep DIR` leaves the sources and
 `errors.txt` behind for a closer look.
 
+A fourth script checks for silent semantic shifts in files that compile with
+zero javac errors:
+
+```sh
+python tests/java_invoke_check.py app.apk --classpath android.jar [--dex all]
+```
+
+It compiles every zero-error `.java` file through `javac`'s `GENERATE` phase
+(emitting header-only `.class` stubs from the DEX tables as fallback behind
+`-Xprefer:source` so broken neighbors cannot block bytecode generation) and
+compares each compiled method's `invoke*` / `invokedynamic` targets against the
+original DEX method's `invoke-*` targets, separating compiler/decompiler sugar
+from genuine overload shifts and dropped or extra calls.
+
+
 `decompile_stats.py` reports classes that raised, methods emitted with a
 `// ASC: decompile failed` marker and classes carrying a rebuild warning.
 `--dump` writes a per-class source digest, so the same command run in two
