@@ -4393,6 +4393,57 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].protected, [nodes['n']])
 
+    def test_undeclared_checked_catch_keeps_its_behaviour_and_compiles(self):
+        source = decompile('corpus.dex', 'Flow')
+        body = method(source, 'catchSneaky')
+        self.assertIn('AscThrows.<java.io.IOException>declared(); // ASC: keep catch', body)
+        self.assertIn('} catch (java.io.IOException ', body)
+        self.assertIn('static final class AscThrows {', source)
+
+        # Multi-catch (A | B) and subtype-before-supertype (EOFException then IOException):
+        # each unthrown checked clause gets its own declaration.
+        from dadguard.decompiler import structure, treewriter, util
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+
+        saved = util.constructions
+        util.set_constructions(AscHandler()._constructions((CORPUS / 'corpus.dex').read_bytes()))
+        try:
+            dummy_graph = Graph()
+            dummy_node = StatementBlock('n', [])
+            dummy_graph.add_node(dummy_node)
+            dummy_graph.entry = dummy_node
+
+            class DummyMethod:
+                name = 'f'
+                access = []
+                type = '()V'
+                lparams = []
+                var_to_name = {}
+
+            stmt = structure.Try(
+                [],
+                [
+                    structure.Catch(['Ljava/io/EOFException;'], None, []),
+                    structure.Catch(
+                        ['Ljava/io/IOException;', 'Ljava/lang/NoSuchMethodException;'],
+                        None,
+                        [],
+                    ),
+                ],
+            )
+            writer = treewriter.TreeWriter(dummy_graph, DummyMethod(), [stmt], set())
+            self.assertEqual(
+                writer._unthrown_checked(stmt),
+                [
+                    'Ljava/io/EOFException;',
+                    'Ljava/io/IOException;',
+                    'Ljava/lang/NoSuchMethodException;',
+                ],
+            )
+        finally:
+            util.set_constructions(saved)
+
 
 if __name__ == '__main__':
     unittest.main()

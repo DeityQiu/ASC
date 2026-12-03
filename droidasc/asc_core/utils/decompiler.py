@@ -608,10 +608,15 @@ def decompile_class_tree(rebuild, dalvik_class_fmt: str, members_of):
     if tree:
         from dadguard.decompiler import treewriter
 
-        if treewriter.RETHROW + "(" in source_of(tree):
+        text = source_of(tree)
+        helpers = []
+        if treewriter.RETHROW + "(" in text:
             # (once, in the outermost class: its member classes see it)
-            helper = ("ASC_HELPER", [("COMMENT", treewriter.RETHROW_SOURCE)])
-            tree = tree[:-1] + [helper] + tree[-1:]
+            helpers.append(("ASC_HELPER", [("COMMENT", treewriter.RETHROW_SOURCE)]))
+        if treewriter.THROWS_HELPER + ".<" in text and treewriter.THROWS_CALL in text:
+            helpers.append(("ASC_HELPER", [("COMMENT", treewriter.THROWS_SOURCE)]))
+        if helpers:
+            tree = tree[:-1] + helpers + tree[-1:]
     return tree
 
 

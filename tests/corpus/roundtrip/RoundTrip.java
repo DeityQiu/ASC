@@ -114,6 +114,10 @@ public class RoundTrip {
             try { o.append(',').append(Flow.closeQuietly(k)); }
             catch (Throwable e) { o.append(',').append(e.getClass().getSimpleName()); }
         }
+        for (int k : new int[]{5, -1, -2}) {
+            try { o.append(',').append(Flow.catchSneaky(k)); }
+            catch (Throwable e) { o.append(',').append(e.getClass().getSimpleName()).append(':').append(e.getMessage()); }
+        }
         return o.toString();
     }
 

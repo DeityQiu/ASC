@@ -242,4 +242,23 @@ public class Flow {
             return 2;
         }
     }
+    @SuppressWarnings("unchecked")
+    static <E extends Throwable> void sneakyThrow(Throwable t) throws E {
+        throw (E) t;
+    }
+    static int sneakyIo(int v) {
+        if (v == -1) sneakyThrow(new java.io.IOException("sneaky-io"));
+        if (v == -2) throw new IllegalArgumentException("plain-iae");
+        return v + 10;
+    }
+    static <E extends Throwable> int callAs(int v) throws E {
+        return sneakyIo(v);
+    }
+    public static String catchSneaky(int v) {
+        try {
+            return "ok:" + Flow.<java.io.IOException>callAs(v);
+        } catch (java.io.IOException e) {
+            return "caught:" + e.getMessage();
+        }
+    }
 }

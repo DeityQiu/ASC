@@ -627,3 +627,62 @@ class Constructions:
             self._descriptor(proto).replace(' ', '') == constructor.replace(' ', '')
             for proto in self.own.get(index, ())
         )
+
+    def declared_throws(self, owner, name, descriptor):
+        """The checked exception descriptors javac sees declared on the
+        method `(owner, name, descriptor)` resolves to; `('Ljava/lang/Throwable;',)`
+        when the hierarchy reaches an unknown class."""
+        from dadguard.decompiler import util
+        from droidasc.asc_client.platform_api import parameters
+
+        descriptor = descriptor.replace(' ', '')
+        key = (owner, name, descriptor)
+        cache = self.__dict__.setdefault('_declared_throws', {})
+        if key in cache:
+            return cache[key]
+        params = parameters(descriptor[: descriptor.index(')') + 1])
+        ret = descriptor[descriptor.index(')') + 1 :]
+        unknown, seen, queue, result = False, set(), [owner], None
+        while queue and len(seen) < 256:
+            current = queue.pop(0)
+            if current in seen:
+                continue
+            seen.add(current)
+            index = self._type_index(current)
+            if index is not None:
+                if any(
+                    m_name == name and m_params == params and (name == '<init>' or m_ret == ret)
+                    for m_name, m_params, m_ret in self._signatures(index)
+                ):
+                    result = tuple(util.thrown(current, name, descriptor))
+                    break
+            else:
+                listed = self.platform.methods(current)
+                if listed is not None:
+                    matched = [
+                        entry for entry in listed
+                        if entry[0] == name and tuple(entry[1]) == params
+                    ]
+                    if matched:
+                        if any('b' not in entry[3] for entry in matched):
+                            result = tuple(
+                                (self.platform.thrown(current) or {}).get((name, params), ())
+                            )
+                            break
+                else:
+                    abroad = self._abroad(current)
+                    if abroad is not None:
+                        if any(
+                            m_name == name and m_params == params and (name == '<init>' or m_ret == ret)
+                            for m_name, m_params, m_ret in abroad
+                        ):
+                            result = tuple(util.thrown(current, name, descriptor))
+                            break
+                    else:
+                        unknown = unknown or current != OBJECT
+                        continue
+            queue.extend(self.above(current) or ())
+        if result is None:
+            result = ('Ljava/lang/Throwable;',) if unknown else ()
+        cache[key] = result
+        return result
