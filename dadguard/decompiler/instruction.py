@@ -816,7 +816,7 @@ class CheckCastExpression(IRForm):
         self.clsdesc = descriptor
 
     def is_const(self):
-        return self.var_map[self.arg].is_const()
+        return False
 
     def get_used_vars(self):
         return self.var_map[self.arg].get_used_vars()

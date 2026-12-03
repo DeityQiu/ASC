@@ -4215,7 +4215,8 @@ class TreeStructureTests(unittest.TestCase):
 
     def test_search_loops(self):
         body = squeeze(control('sameItems'))
-        self.assertIn('} else { return false; } } return true; } return false; } return true; }', body)
+        self.assertIn('int[] v6_1 = ((int[]) p6);', body)
+        self.assertIn('} else { return false; } } return true; } } return false; } return true; }', body)
         self.assertNotIn('label_', body)
         # break out of the scan with the result, or fall out of it without
         body = squeeze(control('firstLong'))
@@ -5554,6 +5555,12 @@ class HandlerOrderTests(unittest.TestCase):
         g2.compute_rpo()
         tree2, _ = structure.build(g2)
         self.assertFalse(any(isinstance(s, structure.If) for s in tree2))
+
+    def test_guarded_check_cast_stays_inside_try_block(self):
+        body = flow('guardedCast')
+        try_idx = body.index('try {')
+        catch_idx = body.index('} catch (ClassCastException')
+        self.assertIn('(CharSequence)', body[try_idx:catch_idx])
 
 
 if __name__ == '__main__':

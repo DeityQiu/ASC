@@ -296,19 +296,19 @@ def register_propagation(graph, du, ud):
                     if not orig_ins.is_propagable():
                         continue
 
-                    if not orig_ins.get_rhs().is_const():
-                        # Something that can throw has to stay under the
-                        # handlers it was compiled with: moved past the end
-                        # of its try block it would no longer be caught.
-                        def_node = graph.get_node_from_loc(loc)
-                        if (
-                            def_node is not node
-                            and list(graph.catch_edges.get(def_node, ()))
-                            != list(graph.catch_edges.get(node, ()))
-                            and may_throw(orig_ins)
-                        ):
-                            continue
+                    # Something that can throw has to stay under the
+                    # handlers it was compiled with: moved past the end
+                    # of its try block it would no longer be caught.
+                    def_node = graph.get_node_from_loc(loc)
+                    if (
+                        def_node is not node
+                        and list(graph.catch_edges.get(def_node, ()))
+                        != list(graph.catch_edges.get(node, ()))
+                        and may_throw(orig_ins)
+                    ):
+                        continue
 
+                    if not orig_ins.get_rhs().is_const():
                         # We only try to propagate constants and definition
                         # points which are used at only one location.
                         if len(du[var, loc]) > 1:

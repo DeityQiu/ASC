@@ -361,4 +361,13 @@ public class Flow {
     public static <N extends Number> N boundedPick(Number n) {
         return n == null ? null : (N) n;
     }
+    public static String guardedCast(Object x) {
+        CharSequence cs;
+        try {
+            cs = (CharSequence) x;
+        } catch (ClassCastException e) {
+            throw new IllegalStateException("bad:" + x, e);
+        }
+        return cs == null ? "null" : ("ok:" + cs.length());
+    }
 }

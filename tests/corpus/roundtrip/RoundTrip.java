@@ -135,6 +135,10 @@ public class RoundTrip {
         o.append(',').append(Flow.charAsIntOverload("Az"));
         o.append(',').append(Flow.dualOverload("hi"));
         o.append(',').append(Flow.<Integer>boundedPick(77)).append(',').append(Flow.<Integer>boundedPick(null));
+        for (Object x : new Object[]{"hey", null, 42}) {
+            try { o.append(',').append(Flow.guardedCast(x)); }
+            catch (Throwable e) { o.append(',').append(e.getClass().getSimpleName()).append(':').append(e.getMessage()); }
+        }
         return o.toString();
     }
 
