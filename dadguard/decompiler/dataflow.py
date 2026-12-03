@@ -549,6 +549,9 @@ def _mark_weak_variables(graph, typed):
     sources = {}
     wider = set()  # variables given a constant that is neither 0 nor 1
     nonzero = set()  # ... a constant that is not 0
+    nonchar = set()  # ... outside 0..0xFFFF
+    nonbyte = set()  # ... outside -128..127
+    nonshort = set()  # ... outside -32768..32767
     for variable, defs in typed:
         feeders = []
         for loc in defs:
@@ -561,10 +564,18 @@ def _mark_weak_variables(graph, typed):
                 feeders = None
                 break
             if type(rhs) is Constant and rhs.type in ('I', 'J'):
-                if rhs.type == 'J' or rhs.cst2 not in (0, 1):
+                val = rhs.cst2
+                is_int = rhs.type == 'I' and isinstance(val, int) and not isinstance(val, bool)
+                if not is_int or val not in (0, 1):
                     wider.add(variable)
-                if rhs.type == 'J' or rhs.cst2 != 0:
+                if not is_int or val != 0:
                     nonzero.add(variable)
+                if not is_int or not (0 <= val <= 0xFFFF):
+                    nonchar.add(variable)
+                if not is_int or not (-128 <= val <= 127):
+                    nonbyte.add(variable)
+                if not is_int or not (-32768 <= val <= 32767):
+                    nonshort.add(variable)
                 continue
             if type(rhs) is Variable:
                 feeders.append(rhs)
@@ -585,18 +596,19 @@ def _mark_weak_variables(graph, typed):
     while changed:
         changed = False
         for variable, feeders in sources.items():
-            if variable not in wider and any(feeder in wider for feeder in feeders):
-                wider.add(variable)
-                changed = True
-            if variable not in nonzero and any(feeder in nonzero for feeder in feeders):
-                nonzero.add(variable)
-                changed = True
+            for bucket in (wider, nonzero, nonchar, nonbyte, nonshort):
+                if variable not in bucket and any(feeder in bucket for feeder in feeders):
+                    bucket.add(variable)
+                    changed = True
     for variable, _defs in typed:
         variable.weak = variable in sources
         # (0 and 1 and nothing else: false and true as well)
         variable.bits = variable.weak and variable not in wider
         # (0 and nothing else: where it is a reference, null)
         variable.zero = variable.weak and variable not in nonzero
+        variable.chars = variable.weak and variable not in nonchar
+        variable.bytes = variable.weak and variable not in nonbyte
+        variable.shorts = variable.weak and variable not in nonshort
 
 
 def retype_variables(graph, typed):
@@ -625,6 +637,7 @@ def retype_variables(graph, typed):
             changed = False
             for variable, defs in typed:
                 computed, constants, numbers = [], [], False
+                out_char = out_byte = out_short = False
                 # (its own type is what is asked: `v = v | call()` is a boolean
                 # if the call is, whatever v was taken for until now)
                 current, variable.type = variable.type, None
@@ -640,10 +653,18 @@ def retype_variables(graph, typed):
                         continue
                     if type(rhs) is Constant and rhs.type in ('I', 'J'):
                         constants.append(found)
-                        numbers = numbers or rhs.cst2 not in (0, 1)
+                        val = rhs.cst2
+                        is_int = rhs.type == 'I' and isinstance(val, int) and not isinstance(val, bool)
+                        numbers = numbers or not is_int or val not in (0, 1)
+                        out_char = out_char or not is_int or not (0 <= val <= 0xFFFF)
+                        out_byte = out_byte or not is_int or not (-128 <= val <= 127)
+                        out_short = out_short or not is_int or not (-32768 <= val <= 32767)
                     elif type(rhs) is Variable and getattr(rhs, 'weak', False) and found in ('I', 'J'):
                         constants.append(found)
                         numbers = numbers or not getattr(rhs, 'bits', False)
+                        out_char = out_char or not getattr(rhs, 'chars', True)
+                        out_byte = out_byte or not getattr(rhs, 'bytes', True)
+                        out_short = out_short or not getattr(rhs, 'shorts', True)
                     else:
                         computed.append(found)
                 variable.type = current
@@ -653,8 +674,11 @@ def retype_variables(graph, typed):
                     continue
                 references = [t for t in types if t[0] in 'L[']
                 new_type = (references or types)[0]
-                if not references and new_type in ('B', 'S', 'C') and any(
-                    t == 'I' or (t in ('B', 'S', 'C') and t != new_type) for t in types
+                if not references and new_type in ('B', 'S', 'C') and (
+                    (new_type == 'C' and out_char)
+                    or (new_type == 'B' and out_byte)
+                    or (new_type == 'S' and out_short)
+                    or any(t == 'I' or (t in ('B', 'S', 'C') and t != new_type) for t in types)
                 ):
                     # A char, a byte, a short are ints to Dalvik, and a
                     # register has one after the other. A variable given both

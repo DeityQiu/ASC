@@ -4903,6 +4903,63 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertNotIn('4633641066610819072L', src)
         self.assertNotIn('4632092954238910464L', src)
 
+    def test_out_of_range_constants_widen_narrow_vars_and_guard_weak_adoption(self):
+        from dadguard.decompiler import consttype, dataflow
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            AssignExpression,
+            ConditionalExpression,
+            Constant,
+            MoveExpression,
+            Param,
+            ReturnInstruction,
+            Variable,
+        )
+
+        # 1. char + Constant(-1) widens variable to 'I' (HttpUrl.java pattern)
+        v_ch = Variable(1)
+        p_char = Param(2, 'C')
+        ins0 = MoveExpression(v_ch, p_char, 'I')
+        ins1 = AssignExpression(v_ch, Constant(-1, 'I'))
+
+        # 2. weak variable assigned 2 must NOT adopt 'Z' when tested as boolean
+        v_num = Variable(3)
+        ins2 = AssignExpression(v_num, Constant(0, 'I'))
+        ins3 = AssignExpression(v_num, Constant(2, 'I'))
+
+        # 3. weak variable assigned -1 must NOT adopt 'C' when compared with a char
+        v_eof = Variable(4)
+        ins4 = AssignExpression(v_eof, Constant(-1, 'I'))
+
+        class _Graph:
+            def __init__(self, instructions):
+                self.instructions = instructions
+
+            def get_ins_from_loc(self, loc):
+                return self.instructions[loc]
+
+        g_defs = _Graph([ins0, ins1, ins2, ins3, ins4])
+        dataflow.retype_variables(
+            g_defs,
+            [(v_ch, [0, 1]), (v_num, [2, 3]), (v_eof, [4])],
+        )
+        self.assertEqual(v_ch.type, 'I')
+        self.assertFalse(v_num.bits)
+        self.assertFalse(v_eof.chars)
+
+        # Verify consttype._adopt rejects 'Z' for v_num and 'C' for v_eof
+        ret_bool = ReturnInstruction(v_num)
+        cmp_char = ConditionalExpression('==', p_char, v_eof)
+        g_ct = Graph()
+        blk = StatementBlock('b', [ins2, ins3, ins4, ret_bool, cmp_char])
+        g_ct.add_node(blk)
+        g_ct.entry = blk
+        g_ct.rpo = [blk]
+        consttype.type_constants(g_ct, 'Z')
+        self.assertEqual(v_num.type, 'I')
+        self.assertEqual(v_eof.type, 'I')
+
 
 if __name__ == '__main__':
     unittest.main()

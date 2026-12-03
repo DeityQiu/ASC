@@ -127,6 +127,7 @@ public class RoundTrip {
         }
         o.append(',').append(Flow.doubleSeed(1, 20.0)).append(',').append(Flow.doubleSeed(1, 55.0)).append(',').append(Flow.doubleSeed(0, 33.5));
         o.append(',').append(Flow.floatLoop(0, 2.5f)).append(',').append(Flow.floatLoop(4, 2.5f));
+        o.append(',').append(Flow.charOrEof("ab/c", 0)).append(',').append(Flow.charOrEof("ab/c", 2)).append(',').append(Flow.charOrEof("ab/c", 9));
         return o.toString();
     }
 

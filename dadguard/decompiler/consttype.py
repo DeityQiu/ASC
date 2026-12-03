@@ -252,7 +252,13 @@ class _Typer:
             and type(child) is Variable
             and getattr(child, 'weak', False)
             and child.type != expected
-            and (expected in ('Z', 'C', 'F', 'D') or expected[0] in 'L[')
+            and (
+                (expected == 'Z' and getattr(child, 'bits', True))
+                or (expected == 'C' and getattr(child, 'chars', True))
+                or (expected == 'F' and child.type == 'I')
+                or (expected == 'D' and child.type == 'J')
+                or (expected[0] in 'L[' and getattr(child, 'zero', True))
+            )
         ):
             child.type = expected
             child.weak = False

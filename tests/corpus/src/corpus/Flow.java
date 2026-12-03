@@ -309,4 +309,14 @@ public class Flow {
         }
         return cur;
     }
+    public static String charOrEof(String s, int idx) {
+        int eof = -1;
+        int ch = (idx < s.length()) ? s.charAt(idx) : eof;
+        if (ch == eof || ch == '/') {
+            return "end:" + ch;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append((char) ch);
+        return sb.toString();
+    }
 }
