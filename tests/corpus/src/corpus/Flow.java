@@ -226,4 +226,20 @@ public class Flow {
         closeFinally(r, null);
         return out;
     }
+    public static int closeQuietly(int kind) {
+        try {
+            if (kind == 1) throw new AssertionError("a");
+            if (kind == 2) throw new IllegalStateException("bio == null");
+            if (kind == 3) throw new IllegalStateException("other");
+            if (kind == 4) throw new Exception("e");
+            return 0;
+        } catch (AssertionError e) {
+            throw e;
+        } catch (RuntimeException e) {
+            if (!"bio == null".equals(e.getMessage())) throw e;
+            return 1;
+        } catch (Exception ignored) {
+            return 2;
+        }
+    }
 }

@@ -1121,6 +1121,11 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        D8 编不出"char 和 int 共用变量后直接传给 char 参数"的形状；只有手写 IR 的单测。
      - 还没做：int 变量赋给 char/byte/short 字段、数组元素时的窄化；float→int、double→long
        是另一种（同一寄存器先后装 float 和 int 的位模式），没看。
+   - **catch 了不会抛出的异常**（MT 758 条、Clash 47 条，细分）：
+     - 按具体成因分：(a) 同一个 `try` 按入口或重叠被拆成多段之后，每一段照搬全部 `catch` 子句，其中不抛该异常的段报错（MT 309 条、Clash 26 条）；(b) 单个或全部段里调用的方法不声明该受检异常——主要是调用链上游有不能声明的方法被 `throws` 求解拒绝（约 218 条），或具体类/Kotlin 协程恢复点本身不声明（MT 共 420 条、Clash 16 条）；(c) 字节码里本来就没有调用的空保护块（MT 13 条）；(d) 块里是 `throw asc_rethrow(...)`（MT 8 条）；(e) 内层 `catch (Throwable)` 被放到了受检 `catch` 里面，把异常全部截走（MT 8 条、Clash 5 条）。
+     - **先修 (e) 暴露出的静默语义错误：处理器尝试顺序与嵌套颠倒**。四处丢失了 VM 的处理器顺序（`graph.catch_edges`）：`graph.split_if_nodes` 和 `graph.simplify` 替换处理块首节点时把新节点追加到末尾（以条件判断开头的 `catch (RuntimeException)` 被排到 `catch (Exception)` 后面，MT 17 条、Clash 1 条"已捕获异常"由此而来）；`regions.mark_synchronized` 把锁标记追加到末尾；`structure._build` 对节点集相同的两个 `try` 只按受保护节点个数排内外层，不看尝试顺序；外层 `Throwable` 被拆成小段而内层没拆时，外层反而落进内层里面。Clash 的 `ClashManager`、`ClashService`、`TunService` 里 `catch (Throwable)` 都包在了 `catch (CancellationException / Exception)` 里面，编译零报错但运行时外层 `catch` 永远到不了。
+     - 修复：替换处理块保持原位置（中间隔着别的处理器时不合并两个处理块）；节点集相同的 `try` 按 VM 后试的在外、先试的在内排序；先试的区域若把已拆碎的后试区域包在里面则一并拆开。
+     - 结果：两应用的"已捕获异常"全部清零（MT 17 → 0，Clash 1 → 0）。Clash 285 → 283，零错误文件 1,413 / 1,518 不变（改动 7 个文件，无新变坏文件）；MT 4,217 → 4,231，零错误文件 23,249 → 23,254 / 24,626（净增 5 个零错误文件，0 个新变坏文件，改动 52 个文件；总数多 14 条是因为被颠倒的内层受检 `try` 拆进外层后多出了几段同类的"不会抛出"，归下一条一并处理）。语料新增 `Flow.closeQuietly` 并接入往返测试，另加手工图单测，441 个测试通过。
    - **接下来的队列**（监督会话转达用户要求：按此顺序持续做，不停下来等确认；每步汇报到
      `orca orchestration send --to <监督终端>`，终端句柄会变，找标题"Orca 会话任务规划"）：
      1. （已做）6efdc15 多出的"引用有歧义"。

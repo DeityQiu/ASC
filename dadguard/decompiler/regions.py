@@ -494,10 +494,18 @@ def mark_synchronized(graph):
             marker.sync_after = set(further)
             graph.add_node(marker)
             for node in sorted(region, key=graph.nodes.index):
-                graph.add_catch_edge(node, marker)
+                tried = graph.catch_edges[node]
+                positions = [tried.index(one) for one in chain if one in tried]
+                at = min(positions) if positions else len(tried)
+                if marker not in tried:
+                    tried.insert(at, marker)
+                    graph.reverse_catch_edges[marker].append(node)
+                    at += 1
                 for catcher in further:
-                    if catcher not in graph.catch_edges.get(node, ()):
-                        graph.add_catch_edge(node, catcher)
+                    if catcher not in tried:
+                        tried.insert(at, catcher)
+                        graph.reverse_catch_edges[catcher].append(node)
+                        at += 1
         for node in graph.nodes:
             if node in chain:
                 continue
@@ -803,6 +811,25 @@ def find_regions(graph, by_entry=False, whole=False):
     return _split_overlapping(graph, idoms, groups)
 
 
+def handler_order(graph, first, second):
+    """
+    Of two groups that protect a node in common, -1 if `first` is tried
+    after `second` (so `first` goes outside `second`), 1 if `first` is
+    tried before `second`, 0 if they share no protected node.
+    """
+    other = set(second.protected)
+    for node in first.protected:
+        if node not in other:
+            continue
+        tried = graph.catch_edges.get(node, ())
+        one, two = first.handlers[0], second.handlers[0]
+        if one in tried and two in tried:
+            first_at, second_at = tried.index(one), tried.index(two)
+            if first_at != second_at:
+                return -1 if first_at > second_at else 1
+    return 0
+
+
 def _overlap(first, second):
     shared = first.region & second.region
     return bool(shared) and not (
@@ -857,6 +884,26 @@ def _split_overlapping(graph, idoms, groups):
                     break
             if found:
                 break
+        if found is None:
+            for first in groups:
+                if any(hasattr(h, 'sync_enter') for h in first.handlers):
+                    continue
+                for second in groups:
+                    if (
+                        first is not second
+                        and second.region < first.region
+                        and handler_order(graph, first, second) == 1
+                    ):
+                        # `second` was cut into pieces and `first`, which the
+                        # VM tries before it, now spans more than one of them
+                        pieces = _pieces(graph, first.protected)
+                        if len(pieces) < 2:
+                            pieces = _entry_pieces(graph, first.protected)
+                        if len(pieces) > 1:
+                            found = (first, pieces)
+                            break
+                if found:
+                    break
         if found is None:
             break
         group, pieces = found

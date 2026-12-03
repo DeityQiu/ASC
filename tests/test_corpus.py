@@ -4285,5 +4285,67 @@ class ControlFlowTests(unittest.TestCase):
         self.assertIn('catch (Throwable v0_1)', body)
 
 
+class HandlerOrderTests(unittest.TestCase):
+    """The catch clauses of one try and the nesting of tries sharing nodes
+    stay in the order the VM tries their handlers."""
+
+    def test_a_handler_starting_with_a_test_keeps_its_place(self):
+        body = method(decompile('corpus.dex', 'Flow'), 'closeQuietly')
+        self.assertLess(body.index('catch (AssertionError '), body.index('catch (RuntimeException '))
+        self.assertLess(body.index('catch (RuntimeException '), body.index('catch (Exception '))
+
+    def test_two_split_tries_on_the_same_nodes_nest_as_the_vm_tries_them(self):
+        from dadguard.decompiler import structure
+        from dadguard.decompiler.basic_blocks import CondBlock, ReturnBlock, StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            InvokeInstruction, MoveExceptionExpression, Variable,
+        )
+
+        class Call(InvokeInstruction):
+            def __init__(self):
+                self.var_map = {}
+
+        graph = Graph()
+        nodes = {}
+        for name, kind in (
+            ('p', CondBlock), ('f', StatementBlock),
+            ('m', StatementBlock), ('n', StatementBlock),
+            ('i', StatementBlock), ('o', StatementBlock), ('x', ReturnBlock),
+        ):
+            nodes[name] = kind(name, [object() if kind is CondBlock else Call()])
+            graph.add_node(nodes[name])
+        for pos, name in enumerate(('i', 'o')):
+            nodes[name].in_catch = True
+            nodes[name].catch_type = 'Ljava/lang/Throwable;'
+            nodes[name].catch_types = ['Ljava/lang/Throwable;']
+            nodes[name].ins.insert(0, MoveExceptionExpression(Variable(pos + 1), 'Ljava/lang/Throwable;'))
+        for source, target in ('pm', 'pf', 'fn', 'mn', 'nx', 'ix', 'ox'):
+            graph.add_edge(nodes[source], nodes[target])
+        nodes['p'].true, nodes['p'].false = nodes['m'], nodes['f']
+        # `o` comes first in RPO (through `i -> o`? No: added first in reverse_catch_edges
+        # when `o` also protects `i`), while on `m` and `n` the VM tries `i` before `o`.
+        for name in ('m', 'n'):
+            graph.add_catch_edge(nodes[name], nodes['i'])
+            graph.add_catch_edge(nodes[name], nodes['o'])
+        graph.add_catch_edge(nodes['i'], nodes['o'])
+        graph.entry = nodes['p']
+        graph.compute_rpo()
+
+        saved = os.environ.get('ASC_SUGAR')
+        os.environ['ASC_SUGAR'] = '0'
+        try:
+            tree, _ = structure.build(graph)
+        finally:
+            if saved is None:
+                del os.environ['ASC_SUGAR']
+            else:
+                os.environ['ASC_SUGAR'] = saved
+        # An exception at m or n reaches `i` first; only one thrown inside `i` reaches `o`.
+        self.assertEqual(''.join(_run_tree(tree, [True], ('m',))), 'pmix')
+        self.assertEqual(''.join(_run_tree(tree, [False], ('n',))), 'pfnix')
+        self.assertEqual(''.join(_run_tree(tree, [True], ('m', 'i'))), 'pmiox')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -44,7 +44,7 @@ from dadguard.decompiler.instruction import (
     StaticExpression,
     ThisParam,
 )
-from dadguard.decompiler.regions import find_regions, never_throws
+from dadguard.decompiler.regions import find_regions, handler_order, never_throws
 
 # the translation recurses along the dominator tree
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 100000))
@@ -1077,16 +1077,41 @@ def _build(graph, regions, machines=True):
                 region.region <= other.region or other.region <= region.region
             ):
                 raise Unsupported(_overlap(region, other))
-    # outermost first; of two regions with the same nodes the one that
-    # protects more is the outer
+    # outermost first; of two regions with the same nodes the one the VM
+    # tries later goes outside (its handler is reached only after the inner
+    # one did not catch what was thrown)
     order = {node: position for position, node in enumerate(graph.rpo)}
     regions.sort(
         key=lambda region: (
             -len(region.region),
+            min((order.get(node, 0) for node in region.region), default=0),
             -len(region.protected),
             order.get(region.entry, 0),
         )
     )
+    start = 0
+    while start < len(regions):
+        end = start + 1
+        while end < len(regions) and regions[end].region == regions[start].region:
+            end += 1
+        if end - start > 1:
+            same = regions[start:end]
+            ordered = []
+            remaining = list(same)
+            while remaining:
+                for pos, candidate in enumerate(remaining):
+                    if not any(
+                        other is not candidate
+                        and handler_order(graph, other, candidate) == -1
+                        for other in remaining
+                    ):
+                        ordered.append(remaining.pop(pos))
+                        break
+                else:
+                    ordered.extend(remaining)
+                    break
+            regions[start:end] = ordered
+        start = end
     builder = _Builder(graph)
     builder.machines = machines
     nodes = {

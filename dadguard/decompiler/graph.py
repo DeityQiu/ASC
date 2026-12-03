@@ -89,6 +89,22 @@ class Graph:
         if e1 not in lpreds:
             lpreds.append(e1)
 
+    def replace_catch_edge(self, e1, old, new):
+        lsucs = self.catch_edges[e1]
+        if old not in lsucs:
+            self.add_catch_edge(e1, new)
+            return
+        pos = lsucs.index(old)
+        if new in lsucs:
+            lsucs.remove(old)
+        else:
+            lsucs[pos] = new
+            lpreds = self.reverse_catch_edges[new]
+            if e1 not in lpreds:
+                lpreds.append(e1)
+        if e1 in self.reverse_catch_edges.get(old, ()):
+            self.reverse_catch_edges[old].remove(e1)
+
     def remove_node(self, node):
         """
         Remove the node from the graph, removes also all connections.
@@ -271,7 +287,7 @@ def split_if_nodes(graph):
                     pred_node = node_map[pred]
                     # Verify that the link is not an exception link
                     if node not in graph.sucs(pred):
-                        graph.add_catch_edge(pred_node, pre_node)
+                        graph.replace_catch_edge(pred_node, node, pre_node)
                         continue
                     if pred is node:
                         pred_node = cond_node
@@ -353,6 +369,18 @@ def simplify(graph):
                         # also got to without an exception: it stays
                         # what is caught (split_shared_handlers)
                         continue
+                    if node in graph.reverse_catch_edges and any(
+                        suc in graph.catch_edges.get(pred, ())
+                        and abs(
+                            graph.catch_edges[pred].index(node)
+                            - graph.catch_edges[pred].index(suc)
+                        )
+                        > 1
+                        for pred in graph.reverse_catch_edges[node]
+                    ):
+                        # another handler stands between them: one clause
+                        # cannot sit both before and after it
+                        continue
                     node_map[node] = suc
                     if node in graph.reverse_catch_edges:
                         # suc takes over as the handler
@@ -364,7 +392,7 @@ def simplify(graph):
                     for pred in graph.all_preds(node):
                         pred.update_attribute_with(node_map)
                         if node not in graph.sucs(pred):
-                            graph.add_catch_edge(pred, suc)
+                            graph.replace_catch_edge(pred, node, suc)
                             continue
                         graph.add_edge(pred, suc)
                     redo = True

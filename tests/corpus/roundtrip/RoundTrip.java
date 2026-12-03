@@ -110,6 +110,10 @@ public class RoundTrip {
             catch (RuntimeException e) { o.append(e.getMessage()); }
         }
         o.append(log);
+        for (int k : new int[]{0, 1, 2, 3, 4}) {
+            try { o.append(',').append(Flow.closeQuietly(k)); }
+            catch (Throwable e) { o.append(',').append(e.getClass().getSimpleName()); }
+        }
         return o.toString();
     }
 
