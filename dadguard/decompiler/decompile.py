@@ -63,6 +63,7 @@ from dadguard.decompiler.signature import (
     parse_class_signature,
     parse_field_signature,
     parse_method_signature,
+    returns_type_variable,
 )
 from dadguard.decompiler import enums, inline, structure
 from dadguard.decompiler.regions import (
@@ -587,6 +588,9 @@ class DvClass:
             raw_signature = self.method_signatures.get(method_idx)
             dvmethod.generic = (
                 parse_method_signature(raw_signature) if raw_signature else None
+            )
+            dvmethod.returns_type_var = (
+                returns_type_variable(raw_signature) if raw_signature else False
             )
             # (what the DEX says, and what was worked out where it says
             # nothing: R8 takes the annotation out)

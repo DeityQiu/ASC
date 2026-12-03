@@ -357,4 +357,8 @@ public class Flow {
     public static int dualOverload(String s) {
         return pickDual((CharSequence) s) * 100 + pickDual((Comparable<?>) s);
     }
+    @SuppressWarnings("unchecked")
+    public static <N extends Number> N boundedPick(Number n) {
+        return n == null ? null : (N) n;
+    }
 }

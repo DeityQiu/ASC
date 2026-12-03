@@ -1014,9 +1014,15 @@ class Writer:
         variable = generic[2] if generic else None
         if (
             variable
-            and re.fullmatch(r'[A-Za-z_]\w*', variable)
+            and (
+                getattr(self.method, 'returns_type_var', False)
+                or (
+                    re.fullmatch(r'[A-Za-z_]\w*', variable)
+                    and self.method.type == 'Ljava/lang/Object;'
+                )
+            )
             and variable != get_type(self.method.type)
-            and self.method.type == 'Ljava/lang/Object;'
+            and self.method.type[:1] in ('L', '[')
             and not (isinstance(arg, Constant) and arg.cst2 in (0, 'null'))
         ):
             # The method returns a type variable (`<X> X pick(...)`), which

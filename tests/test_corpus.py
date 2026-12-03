@@ -5343,6 +5343,10 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertNotEqual(call.base, call.args[0])
         self.assertIs(call.var_map[call.base], self_var)
 
+    def test_bounded_type_variable_return_casts_erased_bound(self):
+        src = method(decompile('corpus.dex', 'Flow'), 'boundedPick')
+        self.assertIn('((N) ', src)
+
 
 if __name__ == '__main__':
     unittest.main()

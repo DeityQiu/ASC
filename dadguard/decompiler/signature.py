@@ -174,3 +174,24 @@ def parse_method_signature(text):
         return parameters, arguments, returned, thrown
 
     return _parse(text, production)
+
+
+def returns_type_variable(text):
+    """Whether the method signature's return type is a type variable ``TX;`` (or ``[...TX;``)."""
+
+    def production(parser):
+        parser.type_parameters()
+        parser.take('(')
+        while parser.peek() != ')':
+            parser.java_type()
+        parser.take(')')
+        while parser.peek() == '[':
+            parser.take()
+        is_type_var = parser.peek() == 'T'
+        parser.java_type()
+        while parser.peek() == '^':
+            parser.take('^')
+            parser.reference_type()
+        return is_type_var
+
+    return bool(_parse(text, production))

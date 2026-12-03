@@ -222,7 +222,7 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      这样它出现在任何位置都合法，包括作为调用的接收者。类体里用到 `this`、局部变量或多条语句的
      保持匿名类形式。`lambda$name$0` 这类合成方法在输出里改名为 `lambda_name_0`：javac 会给
      我们写出的 lambda 生成同名方法，不改名就会重复定义（回环测试发现的）。
-   - 5.3d 返回类型是类型变量的方法（`<X> X pick(...)`）里 `return` 补上 `(X)` 转换。
+   - 5.3d ✅ 返回类型是类型变量的方法（`<X> X pick(...)`、`<F extends Fragment> F getFragment()`）里 `return` 补上 `(X)` / `(F)` 转换（由 `signature.returns_type_variable` 精确识别 JVMS `TX;` / `[...TX;` 返回签名，不再局限于擦除类型为 `Object` 的无界类型变量）。
    - 回环测试覆盖语料库的全部三个类：`Control`、`Basics`、`Flow`。
    - 已知限制：别的类直接引用被内联的匿名类时（R8 的类合并会造成），引用处会找不到这个名字。
      内联处的注释（`{ // Outer$1`）给出了它在 DEX 里的名字。Clash 里有 14 处。
@@ -1189,6 +1189,10 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        - 成因：四处问题导致 MT 出现 130+ 条 `reference to ... is ambiguous` 及其级联类型报错：(1) `Constructions.overloaded` 此前仅在另一重载形参 `other[pos]` 严格窄于目标形参 `parameters[pos]`（`is_a(other[pos], parameters[pos]) is True`）时返回 `True`；当实参同时实现/继承两个互不兼容的超类型（如 `String` 同时实现 `CharSequence` 与 `Comparable`，或 `PopupHelper` 监听器同时实现 `AdapterView.OnItemClickListener` 与 `PopupWindow.OnDismissListener`）时，`is_a(parameters[pos], other[pos])` 与 `is_a(other[pos], parameters[pos])` 均为 `False`，`javac` 因两个重载无偏序更具体关系直接报 `reference to _ܿ is ambiguous`；(2) `Constructions.is_a` 未实现数组子类型规则（JLS 4.10.3）；(3) `consttype.py` 在 `InvokeInstruction` 上先跑 `_argument` 后跑 `_child(node, node.base, owner)`，首轮未完成接收者定型，且 `_Typer._apart` 未把 `node.base` 放进初始 `seen` 集合，导致 `this._ܿ(this)` / `v._ܿ(v)` 给实参包强转时连同接收者槽位一并篡改；(4) 多参调用判定重载时未校验其余位置实参是否对候选重载适用，给大量多参 `null` / `Object` 实参套了多余强转。
        - 修复：`Constructions.is_a` 补齐数组协变及 `Cloneable`/`Serializable` 子类型判定；`Constructions.overloaded` 接收全参数静态类型列表过滤其他位置不适用的重载，并在 `is_a(actual, other[pos]) is True` 且 `is_a(parameters[pos], other[pos]) is False`（含不兼容双接口/超类）时补目标形参强转；`consttype.py` 先定型 `node.base`、再统一 `_child` 后执行 `_argument`，并在 `_Typer._apart` 用 `seen = {node.base}` 隔离接收者与实参槽位。
        - 结果：**MT 消除 136 条报错（其中 130 条 `reference to ... is ambiguous` 占全库歧义错误的 95.6%，另消 3 条级联一元 `-boolean` 与 2 条 `incompatible types`），新增报错为 0**！MT 总错误 **2,711 → 2,575**（净减 **136** 条），零错误文件 **23,746 → 23,789 / 24,626**（**净增 43 个零错误文件，0 新变坏**）；全库改动 647 个文件（全量程序分类核查：597 个文件仅消去多参调用上多余的 `((Object) null)` / `((int) byte)` 冗余强转且 0 新增报错，50 个文件补上如 `_ܿ(((OnItemClickListener) v1_0))` / `_ܿ(((OnDismissListener) v1_0))` 的精确接口消歧强转）；Clash 总错误 **143 → 143**（零错误文件 **1,459 / 1,518**，改动 10 个文件全部为冗余 `null`/`Object` 强转简化，全量逐行核查；`overloads.py` 复测 0 静默偏移）。语料新增 `Flow.dualOverload` 接入往返测试，另加单测，459 个测试通过。
+     - **有界泛型类型变量返回强转补全（完成 5.3d：`<F extends Bound> F`）**：
+       - 成因：`writer.py:visit_return` 此前判断 `self.method.type == 'Ljava/lang/Object;'` 才对类型变量返回补 `(X)` 强转；当类型变量带有非 `Object` 上界（如 Clash `FragmentContainerView.getFragment()` 的 `<F extends Fragment> F`，擦除描述符为 `Landroidx/fragment/app/Fragment;`）时，漏掉了 `((F) ...)` 强转而报 `Fragment cannot be converted to F`。
+       - 修复：`signature.py` 新增 `returns_type_variable` 解析方法泛型签名返回位置是否为 `TX;`（或 `[...TX;`），`decompile.py` 记录 `dvmethod.returns_type_var`，`writer.py` 对所有返回类型变量且非字面量 `null` 的 `return` 补 `((F) ...)` 强转。
+       - 结果：Clash 总错误 **143 → 141**（`FragmentContainerView.java` 2 条 `incompatible types` 清零，零错误文件 **1,459 → 1,460 / 1,518**，0 新变坏，全库仅改动这 **1** 个文件）；MT 0 变化（2,575 条不变）。语料新增 `Flow.boundedPick` 接入往返测试，另加单测，460 个测试通过。
    - **接下来的队列**（监督会话转达用户要求：按此顺序持续做，不停下来等确认；每步汇报到
      `orca orchestration send --to <监督终端>`，终端句柄会变，找标题"Orca 会话任务规划"）：
      1. （已做）6efdc15 多出的"引用有歧义"。
