@@ -46,9 +46,9 @@ from tests.java_semantic_stats import (  # noqa: E402
     CRASH,
     DECLARED,
     ERROR,
-    NESTED,
     check_all,
     javac,
+    rewrite_nested,
 )
 
 _H = struct.Struct('<H').unpack_from
@@ -461,7 +461,7 @@ def _decompile_entry(job):
             source = handler.getclass(buf, name)
         except Exception:
             continue
-        source = NESTED.sub(lambda m: m.group(1).replace('$', '.'), source)
+        source = rewrite_nested(source)
         declared = DECLARED.search(source)
         package = name[1:-1].rsplit('/', 1)[0] if '/' in name else ''
         short = declared.group(1) if declared else name[1:-1].rsplit('/', 1)[-1]

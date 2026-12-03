@@ -23,6 +23,7 @@ from java_const_check import (  # noqa: E402
     parse_class_consts,
     run_const_check,
 )
+from java_semantic_stats import rewrite_nested  # noqa: E402
 from test_roundtrip import JAVAC, _works  # noqa: E402
 
 CORPUS_DEX = TESTS_DIR / 'corpus' / 'corpus.dex'
@@ -206,6 +207,17 @@ class ConstCheckTests(unittest.TestCase):
         u16 = decode_mutf8_units(raw)
         units = struct.unpack(f'>{len(u16) // 2}H', u16)
         self.assertEqual(units, (0x0061, 0x0000, 0xD800, 0xD83D, 0xDE00, 0x007A))
+
+    def test_rewrite_nested_preserves_string_char_and_comment_literals(self):
+        src = (
+            'Class<?> c = Class.forName("android.view.View$AttachInfo");\n'
+            'int x = android.os.Build$VERSION.SDK_INT;\n'
+            'String q = "escaped \\"java.util.Map$Entry\\" stay";\n'
+        )
+        out = rewrite_nested(src)
+        self.assertIn('"android.view.View$AttachInfo"', out)
+        self.assertIn('"escaped \\"java.util.Map$Entry\\" stay"', out)
+        self.assertIn('android.os.Build.VERSION.SDK_INT', out)
 
     def test_parse_class_consts_extracts_exact_bit_patterns_and_concat(self):
         with tempfile.TemporaryDirectory() as tmp:

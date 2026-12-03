@@ -258,7 +258,9 @@ non-default `tableswitch`/`lookupswitch` keys, and `StringConcatFactory`
 bootstrap recipes). `float` and `double` constants are compared by exact 32/64-bit
 IEEE-754 bit pattern (preserving `-0.0f`/`-0.0` and catching 1-ULP drift), and
 MUTF-8 strings are compared as lossless UTF-16 code units (preserving `\u0000`
-and lone surrogates `0xD800..0xDFFF`).
+and lone surrogates `0xD800..0xDFFF`). Both Clash (`11,615` methods, `1`
+`ConstantValue` field) and MT (`--dex all`, `137,271` methods, `4,396`
+`ConstantValue` fields) achieve `field_const_shifts = 0` and `const_shifts = 0`.
 
 
 `decompile_stats.py` reports classes that raised, methods emitted with a

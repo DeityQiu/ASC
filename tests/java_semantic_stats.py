@@ -40,8 +40,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 ERROR = re.compile(r'^(\S+\.java):\d+: error: (.*)$', re.M)
-NESTED = re.compile(r'(?<![\w.$])((?:android|java|javax|dalvik)\.[\w.]*[A-Z]\w*(?:\$[A-Z]\w*)+)(?![\w$])')
+NESTED = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/'
+    r'|(?<![\w.$])((?:android|java|javax|dalvik)\.[\w.]*[A-Z]\w*(?:\$[A-Z]\w*)+)(?![\w$])'
+)
 BATCH = 400
+
+
+def rewrite_nested(source: str) -> str:
+    """Rewrite platform binary '$' names to '.' outside string/char literals and comments."""
+    return NESTED.sub(lambda m: m.group(1).replace('$', '.') if m.group(1) else m.group(0), source)
 
 
 def javac():
@@ -196,7 +204,7 @@ def _decompile(job):
             source = handler.getclass(buf, name)
         except Exception:
             continue
-        source = NESTED.sub(lambda match: match.group(1).replace('$', '.'), source)
+        source = rewrite_nested(source)
         # (the file is called what the class is in the source: a name
         # Java does not take is written as another, util.java_name)
         declared = DECLARED.search(source)
