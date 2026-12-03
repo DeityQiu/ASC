@@ -66,6 +66,11 @@ _PRIM_CODES = {
     'float': 'F',
     'double': 'D',
 }
+_PRIM_SUB = {
+    'B': ('S', 'I', 'J', 'F', 'D'),
+    'S': ('I', 'J', 'F', 'D'),
+    'C': ('I', 'J', 'F', 'D'),
+}
 _FROM_INT = ('(byte)', '(char)', '(short)')
 
 
@@ -560,6 +565,42 @@ class _Typer:
                 actual = None
             if actual == 'I' or (actual in ('B', 'S', 'C') and actual != ptype):
                 node.var_map[key] = Narrowed(child, ptype)
+        elif (
+            ptype in ('S', 'I')
+            and type(child) is not Constant
+            and not isinstance(child, (RawConstant, Narrowed, Coerced))
+        ):
+            try:
+                actual = child.get_type()
+            except Exception:
+                actual = None
+            if isinstance(actual, str) and ptype in _PRIM_SUB.get(actual, ()):
+                known = util.constructions
+                owner = getattr(node, 'triple', (None,))[0]
+                if known is not None and isinstance(owner, str) and owner[:1] != '[':
+                    name, shown = node.name, None
+                    if util._method_alias is not None:
+                        shown = util.method_alias
+                        name = shown('L%s;' % owner, name, node.triple[2])
+                    start = 'L%s;' % owner
+                    try:
+                        receiver = node.var_map.get(node.base)
+                        written = receiver.get_type() if receiver is not None else None
+                        if (
+                            isinstance(written, str)
+                            and written[:1] == 'L'
+                            and written != start
+                            and node.name != '<init>'
+                            and known.is_a(written, start) is True
+                        ):
+                            start = written
+                    except Exception:
+                        pass
+                    if known.overloaded(
+                        start, name, list(node.ptype), position, shown,
+                        True, actual,
+                    ):
+                        node.var_map[key] = Narrowed(child, ptype)
         elif ptype[:1] in ('L', '['):
             null = type(child) is RawConstant and child.cst == 'null'
             actual = None

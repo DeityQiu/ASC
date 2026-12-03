@@ -1438,15 +1438,15 @@ class NarrowArgumentTests(unittest.TestCase):
     declared an int. Handed to `append(char)` as it is, Java calls
     `append(int)`: the number of the character, and no error."""
 
-    def call(self, written, taken):
+    def call(self, written, taken, name='append', ret='Ljava/lang/StringBuilder;'):
         from dadguard.decompiler import consttype, instruction as ir
 
         value = ir.Variable(1)
         value.type = written
         node = ir.InvokeInstruction(
-            'java.lang.StringBuilder', 'append', ir.Variable(0),
-            'Ljava/lang/StringBuilder;', [taken], [value],
-            ('java/lang/StringBuilder', 'append', '(%s)Ljava/lang/StringBuilder;' % taken),
+            'java.lang.StringBuilder', name, ir.Variable(0),
+            ret, [taken], [value],
+            ('java/lang/StringBuilder', name, '(%s)%s' % (taken, ret)),
         )
         consttype._Typer._argument(node, 0, node.args[0], taken)
         return node.var_map[node.args[0]]
@@ -1466,7 +1466,7 @@ class NarrowArgumentTests(unittest.TestCase):
 
         self.assertNotIsInstance(self.call('C', 'C'), consttype.Narrowed)
         self.assertNotIsInstance(self.call('I', 'I'), consttype.Narrowed)
-        self.assertNotIsInstance(self.call('C', 'I'), consttype.Narrowed)
+        self.assertNotIsInstance(self.call('C', 'I', 'setLength', 'V'), consttype.Narrowed)
 
 
 class ZeroTests(unittest.TestCase):
@@ -5274,6 +5274,10 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertEqual(outer.type, 'Ljava/lang/Throwable;')
         self.assertIsInstance(outer.value, consttype.Coerced)
         self.assertEqual(outer.value.type, 'Ljava/lang/Object;')
+
+    def test_primitive_widening_overload_casts_char_to_int(self):
+        src = method(decompile('corpus.dex', 'Flow'), 'charAsIntOverload')
+        self.assertIn('(int) ', src)
 
 
 if __name__ == '__main__':

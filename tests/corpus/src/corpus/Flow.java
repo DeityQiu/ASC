@@ -346,4 +346,10 @@ public class Flow {
         }
         return ((res instanceof byte[]) ? ((byte[]) res).length : -1) + x;
     }
+    public static String charAsIntOverload(String s) {
+        StringBuilder sb = new StringBuilder();
+        char c = s.charAt(0);
+        sb.append((int) c).append(':').append(c);
+        return sb.toString();
+    }
 }

@@ -582,11 +582,21 @@ class Constructions:
                     called = shown(current, called, '(%s)%s' % (''.join(other), returned))
                 if called != name:
                     continue
-                if (
-                    len(other) != len(parameters)
-                    or other[position] == parameters[position]
-                    or other[position][0] not in 'L['
-                ):
+                if len(other) != len(parameters) or other[position] == parameters[position]:
+                    continue
+                if parameters[position][0] not in 'L[':
+                    widens = {'B': 'SIJFD', 'S': 'IJFD', 'C': 'IJFD'}
+                    if (
+                        actual is not None
+                        and (
+                            other[position] == actual
+                            or other[position] in widens.get(actual, '')
+                        )
+                        and parameters[position] in widens.get(other[position], '')
+                    ):
+                        return True
+                    continue
+                if other[position][0] not in 'L[':
                     continue
                 if actual is None or (
                     self.is_a(actual, other[position]) is True
