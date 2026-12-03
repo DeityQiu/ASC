@@ -600,6 +600,196 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(res['sugar_rule_methods']['receiver_hierarchy'], 1)
             self.assertEqual(res['sugar_rule_methods']['virtual_override_chain'], 1)
 
+    def test_no_arg_this_delegation_preserved_and_shift_caught(self):
+        import hashlib
+        import struct
+        import zlib
+        from dex_fixture import uleb
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Build a minimal DEX with p/Box:
+        #   public final int tag;
+        #   public Box() { super(); this.tag = 7; }
+        #   public Box(String s) { this(); }
+        raw_strings = [
+            b'<init>',
+            b'I',
+            b'Ljava/lang/Object;',
+            b'Ljava/lang/String;',
+            b'Lp/Box;',
+            b'V',
+            b'VL',
+            b'tag',
+        ]
+        strings = sorted(raw_strings)
+        sidx = {s: i for i, s in enumerate(strings)}
+        type_descs = sorted(
+            [b'I', b'Ljava/lang/Object;', b'Ljava/lang/String;', b'Lp/Box;', b'V'],
+            key=lambda d: sidx[d],
+        )
+        tidx = {d: i for i, d in enumerate(type_descs)}
+        proto_specs = sorted(
+            [(b'V', b'V', ()), (b'VL', b'V', (b'Ljava/lang/String;',))],
+            key=lambda p: (tidx[p[1]], tuple(tidx[x] for x in p[2])),
+        )
+        pidx = {(p[1], p[2]): i for i, p in enumerate(proto_specs)}
+        field_specs = [(b'Lp/Box;', b'I', b'tag')]
+        method_specs = sorted(
+            [
+                (b'Ljava/lang/Object;', b'<init>', (b'V', ())),
+                (b'Lp/Box;', b'<init>', (b'V', ())),
+                (b'Lp/Box;', b'<init>', (b'V', (b'Ljava/lang/String;',))),
+            ],
+            key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[m[2]]),
+        )
+        midx = {m: i for i, m in enumerate(method_specs)}
+
+        buf = bytearray(112)
+        sections = [(0, 1, 0)]
+
+        def section(kind, size, data, align=4):
+            buf.extend(b'\0' * (-len(buf) % align))
+            off = len(buf)
+            sections.append((kind, size, off))
+            buf.extend(data)
+            return off
+
+        string_ids = section(1, len(strings), bytes(4 * len(strings)))
+        type_ids = section(2, len(type_descs), b''.join(struct.pack('<I', sidx[d]) for d in type_descs))
+        proto_ids = section(3, len(proto_specs), bytes(12 * len(proto_specs)))
+        field_ids = section(4, 1, struct.pack('<HHI', tidx[b'Lp/Box;'], tidx[b'I'], sidx[b'tag']))
+        method_ids = section(
+            5,
+            len(method_specs),
+            b''.join(struct.pack('<HHI', tidx[c], pidx[pr], sidx[n]) for c, n, pr in method_specs),
+        )
+        class_defs = section(6, 1, bytes(32))
+        data_off = len(buf)
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        tl_off = len(buf)
+        sections.append((0x1001, 1, tl_off))
+        buf.extend(struct.pack('<IH', 1, tidx[b'Ljava/lang/String;']))
+        for i, (sh, rt, ps) in enumerate(proto_specs):
+            struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[rt], tl_off if ps else 0)
+
+        sdata = b''.join(uleb(len(s)) + s + b'\0' for s in strings)
+        soff = section(0x2002, len(strings), sdata, align=1)
+        for i, s in enumerate(strings):
+            struct.pack_into('<I', buf, string_ids + 4 * i, soff)
+            soff += len(uleb(len(s))) + len(s) + 1
+
+        # Box(): regs=2, ins=1 (v1=this), outs=1:
+        #   invoke-direct {v1}, Object.<init>()V ; const/4 v0, 7 ; iput v0, v1, Box.tag ; return-void
+        ins_init0 = (
+            struct.pack('<HHH', 0x1070, midx[(b'Ljava/lang/Object;', b'<init>', (b'V', ()))], 0x0001)
+            + b'\x12\x70'
+            + struct.pack('<BBH', 0x59, 0x10, 0)
+            + b'\x0e\x00'
+        )
+        # Box(String): regs=2, ins=2 (v0=this, v1=s), outs=1:
+        #   invoke-direct {v0}, Box.<init>()V ; return-void
+        ins_init1 = (
+            struct.pack('<HHH', 0x1070, midx[(b'Lp/Box;', b'<init>', (b'V', ()))], 0x0000)
+            + b'\x0e\x00'
+        )
+        buf.extend(b'\0' * (-len(buf) % 4))
+        c0_off = len(buf)
+        buf.extend(struct.pack('<HHHHII', 2, 1, 1, 0, 0, len(ins_init0) // 2) + ins_init0)
+        buf.extend(b'\0' * (-len(buf) % 4))
+        c1_off = len(buf)
+        buf.extend(struct.pack('<HHHHII', 2, 2, 1, 0, 0, len(ins_init1) // 2) + ins_init1)
+        sections.append((0x2001, 2, c0_off))
+
+        d_methods = sorted(
+            [
+                (midx[(b'Lp/Box;', b'<init>', (b'V', ()))], c0_off),
+                (midx[(b'Lp/Box;', b'<init>', (b'V', (b'Ljava/lang/String;',)))], c1_off),
+            ]
+        )
+        cd_bytes = bytearray(uleb(0) + uleb(1) + uleb(2) + uleb(0))
+        cd_bytes.extend(uleb(0) + uleb(0x0011))  # public final int tag
+        prev_m = 0
+        for m_id, co in d_methods:
+            cd_bytes.extend(uleb(m_id - prev_m) + uleb(0x10001) + uleb(co))
+            prev_m = m_id
+        cd_off = section(0x2000, 1, bytes(cd_bytes), align=1)
+        struct.pack_into(
+            '<IIIIIIII',
+            buf,
+            class_defs,
+            tidx[b'Lp/Box;'],
+            0x0001,
+            tidx[b'Ljava/lang/Object;'],
+            0,
+            0xFFFFFFFF,
+            0,
+            cd_off,
+            0,
+        )
+        buf.extend(b'\0' * (-len(buf) % 4))
+        map_off = len(buf)
+        sections.append((0x1000, 1, map_off))
+        buf.extend(struct.pack('<I', len(sections)))
+        for kind, count, offset in sorted(sections, key=lambda x: x[2]):
+            buf.extend(struct.pack('<HHII', kind, 0, count, offset))
+        buf[:8] = b'dex\n035\0'
+        struct.pack_into('<IIIIII', buf, 32, len(buf), 112, 0x12345678, 0, 0, map_off)
+        struct.pack_into(
+            '<IIIIIIIIIIIIII',
+            buf,
+            56,
+            len(strings),
+            string_ids,
+            len(type_descs),
+            type_ids,
+            len(proto_specs),
+            proto_ids,
+            1,
+            field_ids,
+            len(method_specs),
+            method_ids,
+            1,
+            class_defs,
+            len(buf) - data_off,
+            data_off,
+        )
+        buf[12:32] = hashlib.sha1(buf[32:]).digest()
+        struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+        dex_bytes = bytes(buf)
+
+        # 1) Decompiler emits `this();` so `final int tag` compiles cleanly and matches DEX:
+        box_src = AscHandler().getclass(dex_bytes, 'Lp/Box;')
+        self.assertIn('this();', box_src)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_path = t / 'classes.dex'
+            dex_path.write_bytes(dex_bytes)
+            ok = run_invoke_check(str(dex_path), jobs=1)
+            self.assertEqual(ok['compiled_top_files'], 1)
+            self.assertEqual(ok['overload_shifts'], [])
+
+            # 2) Mutated Java class omitting `this()` (calling `super()` instead) is flagged:
+            (t / 'src' / 'p').mkdir(parents=True)
+            cls_out = t / 'cls_out'
+            cls_out.mkdir()
+            (t / 'src' / 'p' / 'Box.java').write_text(
+                'package p;\n'
+                'public class Box {\n'
+                '    public int tag;\n'
+                '    public Box() { this.tag = 7; }\n'
+                '    public Box(String s) {}\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(cls_out), str(t / 'src' / 'p' / 'Box.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                bad = compare_invokes(model, cls_out)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(len(bad['overload_shifts']), 1)
+            self.assertEqual(bad['overload_shifts'][0][2], '(Ljava/lang/String;)V')
 
 
 if __name__ == '__main__':

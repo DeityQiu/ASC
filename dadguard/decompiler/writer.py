@@ -731,7 +731,11 @@ class Writer:
     def visit_invoke(self, name, base, ptype, rtype, args, invokeInstr):
         if isinstance(base, ThisParam):
             if name == '<init>':
-                if self.constructor and len(args) == 0:
+                if (
+                    self.constructor
+                    and len(args) == 0
+                    and (invokeInstr is None or base.type[1:-1] != invokeInstr.triple[0])
+                ):
                     self.skip = True
                     return
                 if getattr(self.method, 'enum_rebuilt', False):

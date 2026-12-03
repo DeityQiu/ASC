@@ -1642,10 +1642,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     if na == '<init>':
                         if ka != 'init' or kb != 'init':
                             return None
-                        if oa == ob:
-                            return 'receiver_hierarchy'
-                        ob_desc = f'L{ob};'
                         oa_desc = f'L{oa};'
+                        ob_desc = dex_desc_of_bin.get(ob) or f'L{ob};'
+                        if oa_desc == ob_desc:
+                            return 'receiver_hierarchy'
                         if is_sub_desc(ob_desc, oa_desc):
                             if (
                                 (ob_desc in dex_init_descs and da not in dex_init_descs[ob_desc])
@@ -1655,6 +1655,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 return 'receiver_hierarchy'
                             return 'r8_constructor_inline'
                         if cmname == '<init>' and is_sub_desc(desc, oa_desc) and is_sub_desc(desc, ob_desc):
+                            if (oa_desc == desc) != (ob_desc == desc):
+                                return None
                             return 'receiver_hierarchy'
                         return 'receiver_hierarchy' if _anon_sibling_swap(oa, ob) else None
                     # Static vs non-static never match
