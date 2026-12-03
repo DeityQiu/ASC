@@ -54,6 +54,9 @@ from tests.java_semantic_stats import (  # noqa: E402
 _H = struct.Struct('<H').unpack_from
 _I = struct.Struct('<I').unpack_from
 _DESC_CLASS_RE = re.compile(r'L([^;<]+);')
+_TWIN_SUFFIX_RE = re.compile(r'(?:bridge|static|\d+)(?:_(?:bridge|static|\d+))*')
+_ANON_DEX_RE = re.compile(r'\$\d+$')
+_ANON_BIN_RE = re.compile(r'\$_?\d+$')
 
 BOX_TYPES = {
     'java/lang/Boolean': ('Z', 'booleanValue'),
@@ -572,6 +575,7 @@ def _reset_util_hooks():
     util.set_field_lookup(None)
     util.set_constructions(None)
     util.set_package_roots(set(), set())
+    util.set_current_scope(None)
     enums._tables.clear()
 
 
@@ -1050,9 +1054,21 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     }
     for bname, ac in anon_compiled.items():
         supers_of[f'L{bname};'] = tuple(
-            ([f"L{ac['super']};"] if ac['super'] else [])
-            + [f'L{itf};' for itf in ac['interfaces']]
+            ([f"L{unmap_bin(ac['super'])};"] if ac['super'] else [])
+            + [f'L{unmap_bin(itf)};' for itf in ac['interfaces']]
         )
+
+    enum_descs = {
+        d for d, (_, _, _, flags) in cls_records.items() if (flags & 0x4000)
+    }
+    dex_init_descs = {}
+    for d, (dx, _, cd, _) in cls_records.items():
+        inits = set()
+        for m in cd.methods:
+            if m.name == '<init>':
+                pr = dx.get_prototype(m.proto_idx)
+                inits.add(f"({''.join(p.descriptor for p in pr.parameters_type)})V")
+        dex_init_descs[d] = inits
 
     ancestors_cache = {}
 
@@ -1101,6 +1117,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     def same_return(ret_a: str, ret_b: str) -> bool:
         return ret_a == ret_b or is_sub_desc(ret_a, ret_b) or is_sub_desc(ret_b, ret_a)
 
+    def is_enum_owner(owner_int: str) -> bool:
+        d = f'L{owner_int};'
+        return d in enum_descs or owner_int == 'java/lang/Enum' or 'Ljava/lang/Enum;' in ancestors(d)
+
     def is_generic_bridge_pair(do, dn, dd, co, cn, cd) -> bool:
         if dn != cn or dn == '<init>' or not same_hierarchy(do, co):
             return False
@@ -1137,6 +1157,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
     stats = collections.Counter()
     noise = collections.Counter()
+    noise_methods = collections.Counter()
+    sugar_rule_methods = collections.Counter()
     overload_shifts = []
     missing_or_extra = []
 
@@ -1222,18 +1244,23 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 stats['compared_methods'] += 1
                 stats['total_dex_invokes'] += len(dinvs)
 
+                m_noise = collections.Counter()
+                m_sugar = collections.Counter()
+                had_indy_concat = False
                 cinvs = []
 
                 def expand_cinvs(inv_list, owner_bin, loc_lambdas, depth=0):
+                    nonlocal had_indy_concat
                     for item in inv_list:
                         if item[0] == 'indy':
                             _, bsm_owner, _, _, _, target = item
                             if bsm_owner == 'java/lang/invoke/StringConcatFactory':
-                                noise['string_concat'] += 1
+                                m_noise['string_concat'] += 1
+                                had_indy_concat = True
                             elif bsm_owner == 'java/lang/invoke/LambdaMetafactory' and target:
                                 _, towner, tname, tdesc = target
                                 if towner == owner_bin and (tname, tdesc) in loc_lambdas and depth < 4:
-                                    noise['lambda_desugar'] += 1
+                                    m_noise['lambda_desugar'] += 1
                                     expand_cinvs(
                                         loc_lambdas[(tname, tdesc)], owner_bin, loc_lambdas, depth + 1
                                     )
@@ -1244,7 +1271,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             if cname == 'asc_rethrow' or (
                                 cowner.endswith('$AscThrows') and cname == 'declared'
                             ):
-                                noise['asc_helper'] += 1
+                                m_noise['asc_helper'] += 1
                                 continue
                             if cname == '<init>' and cowner in anon_compiled and depth < 4:
                                 acinfo = anon_compiled[cowner]
@@ -1266,7 +1293,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                                 )
                                     else:
                                         expand_cinvs(ainvs, cowner, alambdas, depth + 1)
-                                noise['anon_or_lambda_inline'] += 1
+                                m_noise['anon_or_lambda_inline'] += 1
                             else:
                                 cinvs.append((kind, unmap_bin(cowner), cname, unmap_desc(cdesc)))
 
@@ -1282,7 +1309,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             if amn.startswith('lambda$') and (amf & 0x1000)
                         }
                         expand_cinvs(as_clinit[1], asc_static_bin, as_lambdas, 1)
-                        noise['asc_helper'] += 1
+                        m_noise['asc_helper'] += 1
                 stats['total_javac_invokes'] += len(cinvs)
 
                 top_dex_prefix = desc[1:-1].split('$', 1)[0] + '$'
@@ -1310,7 +1337,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                             expanded_dinvs.append((sk, so, sn, sd))
                                 else:
                                     expand_dinvs(sub_invs, depth + 1)
-                            noise['anon_or_lambda_inline'] += 1
+                            m_noise['anon_or_lambda_inline'] += 1
                         else:
                             expanded_dinvs.append((dkind, downer, dname, ddesc))
 
@@ -1326,7 +1353,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         return dname
                     jname = util.java_name(dname)
                     if jname != dname:
-                        noise['identifier_escape'] += 1
+                        m_noise['identifier_escape'] += 1
                     return jname
 
                 def norm_cname(owner_int, cname, cdesc):
@@ -1350,11 +1377,20 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             odex, _, ocdef, _ = cls_records[anc]
                             for om in ocdef.methods:
                                 jm = util.java_name(om.name)
-                                if cname != jm and cname.startswith(jm + '_'):
+                                if cname != jm and (
+                                    (
+                                        cname.startswith(jm + '_')
+                                        and _TWIN_SUFFIX_RE.fullmatch(cname[len(jm) + 1 :])
+                                    )
+                                    or (
+                                        om.name.startswith('lambda$')
+                                        and cname == util.java_name(om.name.replace('$', '_'))
+                                    )
+                                ):
                                     op = odex.get_prototype(om.proto_idx)
                                     od = f"({''.join(p.descriptor for p in op.parameters_type)}){odex.get_type(op.return_type_idx).descriptor}"
                                     if od == cdesc:
-                                        noise['bridge_or_twin_rename'] += 1
+                                        m_noise['bridge_or_twin_rename'] += 1
                                         return jm
                     return cname
 
@@ -1363,55 +1399,96 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                 if d_counter == c_counter:
                     stats['exact_match_methods'] += 1
+                    noise.update(m_noise)
+                    for k in m_noise:
+                        noise_methods[k] += 1
                     continue
 
                 common = d_counter & c_counter
                 d_rem = list((d_counter - common).elements())
                 c_rem = list((c_counter - common).elements())
 
+                def _anon_sibling_swap(oa, ob):
+                    if not (
+                        oa.startswith(top_dex_prefix)
+                        and _ANON_DEX_RE.search(oa)
+                        and (ob.startswith(top_dex_prefix) or ob.startswith(top_bin_prefix))
+                        and _ANON_BIN_RE.search(ob)
+                    ):
+                        return False
+                    da_desc = f'L{oa};'
+                    db_desc = dex_desc_of_bin.get(ob) or f'L{ob};'
+                    return supers_of.get(da_desc) is not None and supers_of.get(da_desc) == supers_of.get(db_desc)
+
                 def same_call(call_a, call_b):
                     oa, na, da = call_a
                     ob, nb, db = call_b
                     if na != nb:
-                        return False
+                        return None
                     pa, ra = da[: da.index(')') + 1], da[da.index(')') + 1 :]
                     pb, rb = db[: db.index(')') + 1], db[db.index(')') + 1 :]
                     if pa != pb or not same_return(ra, rb):
-                        return False
+                        return None
+                    if na == '<init>':
+                        if oa == ob:
+                            return 'receiver_hierarchy'
+                        ob_desc = f'L{ob};'
+                        oa_desc = f'L{oa};'
+                        if is_sub_desc(ob_desc, oa_desc):
+                            if (
+                                (ob_desc in dex_init_descs and da not in dex_init_descs[ob_desc])
+                                or ob in anon_compiled
+                            ):
+                                return 'receiver_hierarchy'
+                            return 'r8_constructor_inline'
+                        if cmname == '<init>' and is_sub_desc(desc, oa_desc) and is_sub_desc(desc, ob_desc):
+                            return 'receiver_hierarchy'
+                        return 'receiver_hierarchy' if _anon_sibling_swap(oa, ob) else None
                     if same_hierarchy(oa, ob):
-                        return True
-                    # Anonymous sibling numbering swap (e.g. UMFrUtils$1 vs UMFrUtils$2)
-                    return oa.startswith(top_dex_prefix) and (
-                        ob.startswith(top_dex_prefix) or ob.startswith(top_bin_prefix)
-                    )
+                        return 'receiver_hierarchy'
+                    return 'receiver_hierarchy' if _anon_sibling_swap(oa, ob) else None
 
-                d_unmatched = []
-                for dcall in d_rem:
-                    matched_idx = None
-                    for idx_c, ccall in enumerate(c_rem):
-                        if same_call(dcall, ccall):
-                            matched_idx = idx_c
-                            break
-                    if matched_idx is not None:
-                        c_rem.pop(matched_idx)
-                        noise['receiver_hierarchy'] += 1
-                    else:
-                        d_unmatched.append(dcall)
-                d_rem = d_unmatched
+                def pair_edge_kind(dcall, ccall):
+                    k = same_call(dcall, ccall)
+                    if k is not None:
+                        return k
+                    return 'bridge_or_twin_rename' if is_generic_bridge_pair(*dcall, *ccall) else None
 
-                d_unmatched2 = []
+                # Maximum bipartite matching (Kuhn's augmenting-path DFS) so a broad
+                # supertype call (`View.setVisibility`) never starves a narrower call
+                # (`ImageView.setVisibility`) from matching its subclass receiver.
+                adj = []
                 for dcall in d_rem:
-                    matched_idx = None
+                    edges = []
                     for idx_c, ccall in enumerate(c_rem):
-                        if is_generic_bridge_pair(*dcall, *ccall):
-                            matched_idx = idx_c
-                            break
-                    if matched_idx is not None:
-                        c_rem.pop(matched_idx)
-                        noise['bridge_or_twin_rename'] += 1
-                    else:
-                        d_unmatched2.append(dcall)
-                d_rem = d_unmatched2
+                        ek = pair_edge_kind(dcall, ccall)
+                        if ek is not None:
+                            edges.append((idx_c, ek))
+                    adj.append(edges)
+                match_c = [-1] * len(c_rem)
+                match_kind = [None] * len(c_rem)
+
+                def _augment(u, visited):
+                    for v, ek in adj[u]:
+                        if visited[v]:
+                            continue
+                        visited[v] = True
+                        if match_c[v] == -1 or _augment(match_c[v], visited):
+                            match_c[v] = u
+                            match_kind[v] = ek
+                            return True
+                    return False
+
+                matched_d = set()
+                for u in range(len(d_rem)):
+                    if _augment(u, [False] * len(c_rem)):
+                        pass
+                for v, u in enumerate(match_c):
+                    if u != -1:
+                        matched_d.add(u)
+                        m_sugar[match_kind[v]] += 1
+                d_rem = [dc for idx_d, dc in enumerate(d_rem) if idx_d not in matched_d]
+                c_rem = [cc for idx_c, cc in enumerate(c_rem) if match_c[idx_c] == -1]
 
                 d_all = list(d_counter.keys())
                 c_all = list(c_counter.keys())
@@ -1419,24 +1496,41 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     dc
                     for dc in d_rem
                     if not (
-                        any(same_call(dc, cc) or is_generic_bridge_pair(*dc, *cc) for cc in c_all)
-                        and (noise.update(['tail_or_finally_duplication']) or True)
+                        any(pair_edge_kind(dc, cc) is not None for cc in c_all)
+                        and (m_sugar.update(['tail_or_finally_duplication']) or True)
                     )
                 ]
                 c_rem = [
                     cc
                     for cc in c_rem
                     if not (
-                        any(same_call(dc, cc) or is_generic_bridge_pair(*dc, *cc) for dc in d_all)
-                        and (noise.update(['tail_or_finally_duplication']) or True)
+                        any(pair_edge_kind(dc, cc) is not None for dc in d_all)
+                        and (m_sugar.update(['tail_or_finally_duplication']) or True)
                     )
                 ]
+
+                has_sb_d = any(is_string_builder(o, n) for o, n, _ in d_all)
+                has_sb_c = had_indy_concat or any(is_string_builder(o, n) for o, n, _ in c_all)
+                has_close_d = any(
+                    (n == 'close' and d == '()V') or n == 'closeFinally' for _, n, d in d_all
+                )
+                has_close_c = any(n == 'close' and d == '()V' for _, n, d in c_all)
+
+                def _is_synth_inner_bridge(owner_int: str, m_name: str) -> bool:
+                    odesc = f'L{owner_int};'
+                    if odesc not in cls_records:
+                        return False
+                    _, _, icd, _ = cls_records[odesc]
+                    return any(
+                        util.java_name(im.name) == m_name and (im.access_flags & 0x1040)
+                        for im in icd.methods
+                    )
 
                 def filter_sugar(items, side):
                     leftover = []
                     for o, n, d in items:
                         if is_boxing(o, n, d):
-                            noise['boxing'] += 1
+                            m_sugar['boxing'] += 1
                         elif (o, n, d) in (
                             ('java/lang/Long', 'compare', '(JJ)I'),
                             ('java/lang/Float', 'compare', '(FF)I'),
@@ -1444,22 +1538,32 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             ('java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'),
                             ('java/lang/IllegalStateException', '<init>', '()V'),
                         ) and side == 'javac':
-                            noise['asc_helper'] += 1
-                        elif is_string_builder(o, n):
-                            noise['string_concat'] += 1
-                        elif n in ('ordinal', 'values', 'clone') and (
-                            o == 'java/lang/Enum' or d.endswith(')I') or d.startswith('()[L') or n == 'clone'
+                            m_sugar['asc_helper'] += 1
+                        elif is_string_builder(o, n) and (
+                            has_sb_c if side == 'dex' else has_sb_d
                         ):
-                            noise['enum_sugar'] += 1
+                            m_sugar['string_concat'] += 1
+                        elif (
+                            (n == 'ordinal' and d == '()I' and is_enum_owner(o))
+                            or (n == 'values' and d == f'()[L{o};' and is_enum_owner(o))
+                            or (n == 'clone' and d == '()Ljava/lang/Object;' and o.startswith('[L'))
+                        ):
+                            m_sugar['enum_sugar'] += 1
                         elif (o, n, d) in (
                             ('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;'),
                             ('java/lang/Object', 'getClass', '()Ljava/lang/Class;'),
                         ):
-                            noise['javac_nullcheck'] += 1
-                        elif n in ('close', 'addSuppressed') or (
-                            n == 'closeFinally' and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V'
+                            m_sugar['javac_nullcheck'] += 1
+                        elif (
+                            (o, n, d) == ('java/lang/Throwable', 'addSuppressed', '(Ljava/lang/Throwable;)V')
+                            or (n == 'closeFinally' and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V')
+                            or (
+                                n == 'close'
+                                and d == '()V'
+                                and (has_close_c if side == 'dex' else has_close_d)
+                            )
                         ):
-                            noise['try_with_resources'] += 1
+                            m_sugar['try_with_resources'] += 1
                         elif (
                             side == 'javac'
                             and cmname == '<init>'
@@ -1470,15 +1574,21 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 for _, do, dn, _ in dinvs
                             )
                         ):
-                            noise['javac_implicit_super_init'] += 1
-                        elif (side == 'javac' and o in anon_compiled) or (
+                            m_sugar['javac_implicit_super_init'] += 1
+                        elif (
+                            side == 'javac'
+                            and o in anon_compiled
+                            and any(
+                                amn == n and (amf & 0x1040)
+                                for (amn, _), (amf, _) in anon_compiled[o]['methods'].items()
+                            )
+                        ) or (
                             side == 'dex'
                             and o.startswith(top_dex_prefix)
-                            and f'L{o};' in cls_records
                             and bin_name_of.get(f'L{o};') not in compiled_classes
+                            and _is_synth_inner_bridge(o, n)
                         ):
-                            # Self-delegating bridge inside an inlined anonymous class
-                            noise['bridge_or_twin_rename'] += 1
+                            m_sugar['bridge_or_twin_rename'] += 1
                         else:
                             leftover.append((o, n, d))
                     return leftover
@@ -1486,8 +1596,15 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 d_left = filter_sugar(d_rem, 'dex')
                 c_left = filter_sugar(c_rem, 'javac')
 
+                combined = m_noise + m_sugar
+                noise.update(combined)
+                for k in combined:
+                    noise_methods[k] += 1
+
                 if not d_left and not c_left:
                     stats['sugar_equivalent_methods'] += 1
+                    for rname in sorted(m_sugar.keys()) or sorted(m_noise.keys()):
+                        sugar_rule_methods[rname] += 1
                     continue
 
                 paired_d = set()
@@ -1499,14 +1616,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if dn == cn and same_hierarchy(do, co):
                             paired_d.add(i_d)
                             paired_c.add(i_c)
-                            dp = dd[: dd.index(')') + 1]
-                            cp_ = cd[: cd.index(')') + 1]
-                            if dp == cp_:
-                                noise['bridge_or_twin_rename'] += 1
-                            else:
-                                overload_shifts.append(
-                                    (bin_name, cmname, cmdesc, (do, dn, dd), (co, cn, cd))
-                                )
+                            overload_shifts.append(
+                                (bin_name, cmname, cmdesc, (do, dn, dd), (co, cn, cd))
+                            )
                             break
 
                 rem_d = [x for idx, x in enumerate(d_left) if idx not in paired_d]
@@ -1519,6 +1631,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     return {
         'stats': stats,
         'noise': noise,
+        'noise_methods': noise_methods,
+        'sugar_rule_methods': sugar_rule_methods,
         'overload_shifts': overload_shifts,
         'missing_or_extra': missing_or_extra,
     }
@@ -1530,13 +1644,24 @@ def run_invoke_check(
     dex_arg: str = 'classes.dex',
     work_dir: Path = None,
     reuse_dir: Path = None,
+    reuse_classes_dir: Path = None,
     jobs: int = 4,
 ):
     compiler = javac()
-    own_work = work_dir is None
+    own_work = work_dir is None and reuse_classes_dir is None
     work = Path(work_dir or tempfile.mkdtemp(prefix='asc-invoke-'))
     work.mkdir(parents=True, exist_ok=True)
     try:
+        if reuse_classes_dir is not None:
+            model = _load_dex_model(target, dex_arg)
+            try:
+                result = compare_invokes(model, Path(reuse_classes_dir), classpath=classpath)
+            finally:
+                _reset_util_hooks()
+            result['clean_files'] = 0
+            result['compiled_top_files'] = 0
+            result['missing_top_files'] = []
+            return result
         if reuse_dir is not None:
             reuse = Path(reuse_dir)
             src_dir = reuse / 'src'
@@ -1630,6 +1755,10 @@ def main():
         '--reuse',
         help='existing java_semantic_stats --keep directory (reuses src/, files.txt, errors.txt)',
     )
+    parser.add_argument(
+        '--reuse-classes',
+        help='existing compiled .class directory (skips decompilation and javac)',
+    )
     args = parser.parse_args()
 
     res = run_invoke_check(
@@ -1638,6 +1767,7 @@ def main():
         dex_arg=args.dex,
         work_dir=Path(args.keep) if args.keep else None,
         reuse_dir=Path(args.reuse) if args.reuse else None,
+        reuse_classes_dir=Path(args.reuse_classes) if args.reuse_classes else None,
         jobs=args.jobs,
     )
     st = res['stats']
@@ -1665,9 +1795,21 @@ def main():
         )
     )
     if res['noise']:
-        print('noise_breakdown:')
-        for category, count in res['noise'].most_common():
-            print('  %8d  %s' % (count, category))
+        print('noise_breakdown (sugar_methods / all_methods / call_sites):')
+        all_cats = sorted(
+            res['noise'].keys(),
+            key=lambda c: (-res['sugar_rule_methods'][c], -res['noise_methods'][c], -res['noise'][c]),
+        )
+        for category in all_cats:
+            print(
+                '  %8d / %8d / %8d  %s'
+                % (
+                    res['sugar_rule_methods'][category],
+                    res['noise_methods'][category],
+                    res['noise'][category],
+                    category,
+                )
+            )
     if res['overload_shifts']:
         print('overload_shifts (%d):' % len(res['overload_shifts']))
         for cls_n, m_n, m_d, d_call, c_call in res['overload_shifts'][: args.top]:

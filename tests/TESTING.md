@@ -206,8 +206,39 @@ It compiles every zero-error `.java` file through `javac`'s `GENERATE` phase
 (emitting header-only `.class` stubs from the DEX tables as fallback behind
 `-Xprefer:source` so broken neighbors cannot block bytecode generation) and
 compares each compiled method's `invoke*` / `invokedynamic` targets against the
-original DEX method's `invoke-*` targets, separating compiler/decompiler sugar
-from genuine overload shifts and dropped or extra calls.
+original DEX method's `invoke-*` targets, using augmenting-path bipartite
+matching and separating verified compiler/decompiler sugar from genuine overload
+shifts and dropped or extra calls (`--reuse` reuses an existing
+`java_semantic_stats --keep` directory; `--reuse-classes` re-runs the bytecode
+comparison directly on a compiled `.class` tree).
+
+Each noise/sugar rule is constrained so real shifts cannot be swallowed, and the
+script prints `(sugar_methods / all_methods / call_sites)` per rule (`sugar_methods`
+is the number of methods placed in the `sugar_equivalent` bucket by that rule;
+`all_methods` includes methods that already matched identically after pre-counter
+expansion/escaping). Validated hit counts on Clash (`1,460` clean files, `11,615`
+compared methods: `8,405` exact + `3,207` sugar-equivalent, `0` overload shifts,
+`3` constant-dead-branch diffs) and MT (`--dex all`, `23,813` clean files,
+`137,271` compared methods: `112,395` exact + `24,869` sugar-equivalent, `0`
+overload shifts, `7` attributed constant/dead-code/JNDI diffs), audited via a
+stratified random sample of **67 methods** across all 10 `sugar_equivalent` rules:
+
+| Rule | Exact scope / tightening guard | Clash (`sugar` / `all` / `sites`) | MT (`sugar` / `all` / `sites`) | Stratified audit |
+|---|---|---|---|---|
+| `receiver_hierarchy` | Virtual/interface/static Methodref owner differs along verified inheritance chain (`View` vs `TextView`), or `<init>` targets a `Constructions.missing` forwarding ctor / inlined anonymous `$N` / `super(...)`; reverse `new Super()` for `new Sub()` is rejected; paired via Kuhn maximum bipartite matching | `3,070 / 3,072 / 7,739` | `23,281 / 23,282 / 61,684` | 8/8 verified |
+| `tail_or_finally_duplication` | Multiplicity difference of a call already matched on the other side (`javac` duplicating `finally` on exit paths, or `structure.py` copying a shared exit tail across branches); never matches a call absent from the other side | `222 / 223 / 489` | `1,306 / 1,309 / 3,125` | 8/8 verified |
+| `enum_sugar` | `ordinal()I` / `values()[LE;` on `ACC_ENUM` types, and `[LE;.clone()Object` inside enum array copies (arbitrary `.clone()` calls are excluded) | `0 / 0 / 0` | `491 / 491 / 984` | 7/7 verified |
+| `r8_constructor_inline` | `new Sub(P)` (`/* by the constructor of Super: that of Sub is not run */`) where R8 inlined `Sub.<init>(P)` at the call site and invoked ancestor `Super.<init>(P)` with identical parameters | `43 / 43 / 43` | `247 / 247 / 388` | 8/8 verified |
+| `javac_nullcheck` | `Objects.requireNonNull(Object)` vs `Object.getClass()` emitted by `javac`/D8 for method-reference and inner-class receiver null checks | `32 / 32 / 46` | `224 / 224 / 256` | 8/8 verified |
+| `asc_helper` | `asc_rethrow`, `AscThrows.declared`, `AscStatic.<clinit>`, `Long`/`Float`/`Double.compare` for Dalvik `cmp*` instructions, `Array.getLength`, and `dispatch` default `IllegalStateException()` | `51 / 154 / 249` | `121 / 815 / 1,244` | 8/8 verified |
+| `bridge_or_twin_rename` | `ACC_BRIDGE` (`0x0040`) erased-signature pairs, synthetic inner bridges (`0x1040`), `lambda$`->`lambda_`, and strict ASC twin suffixes (`_(?:bridge\|static\|\d+)+` only) | `3 / 46 / 54` | `63 / 424 / 728` | 7/7 verified |
+| `javac_implicit_super_init` | Implicit no-arg `super()` emitted by `javac` in `<init>` when R8 stripped a no-op superclass `<init>()V` call from DEX | `0 / 0 / 0` | `57 / 57 / 57` | 7/7 verified |
+| `boxing` | Box/unbox `T.valueOf(prim)` and `primValue()` on the 8 `java.lang` wrapper classes | `2 / 2 / 6` | `2 / 2 / 3` | 4/4 verified |
+| `try_with_resources` | `Throwable.addSuppressed(Throwable)`, Kotlin `closeFinally(Closeable,Throwable)`, and `close()V` only when `close`/`closeFinally` is also present on the other side | `1 / 1 / 5` | `1 / 1 / 1` | 2/2 verified |
+| `identifier_escape` | Deterministic `util.java_name` escaping of non-Java or keyword method names (`_ۙ`, `switch_`) prior to multiset comparison | `0 / 51 / 109` | `0 / 44,361 / 368,338` | exact match |
+| `anon_or_lambda_inline` | Symmetric expansion of inlined anonymous/synthetic-lambda classes (`inline.py`) into the enclosing method prior to multiset comparison | `0 / 35 / 96` | `0 / 356 / 931` | exact match |
+| `lambda_desugar` | Expansion of `LambdaMetafactory` `invokedynamic` targets to `javac`'s local `ACC_SYNTHETIC` `lambda$*` body | `0 / 6 / 6` | `0 / 99 / 121` | exact match |
+| `string_concat` | `StringConcatFactory` `invokedynamic` vs `StringBuilder.<init>`/`append`/`toString` only when string concatenation is present on the other side | `0 / 0 / 0` | `0 / 0 / 0` | exact/guarded |
 
 
 `decompile_stats.py` reports classes that raised, methods emitted with a
