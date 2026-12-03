@@ -15,10 +15,35 @@ def _decode_mutf8_fallback(raw : bytes) -> str:
         return (
             raw.decode('utf-8', errors='surrogatepass')
             .encode('utf-16-le', errors='surrogatepass')
-            .decode('utf-16-le', errors='replace')
+            .decode('utf-16-le', errors='surrogatepass')
         )
     except (UnicodeDecodeError, UnicodeEncodeError):
-        return raw.decode('utf-8', errors='replace')
+        out = bytearray()
+        i = 0
+        n = len(raw)
+        while i < n:
+            b0 = raw[i]
+            if b0 < 0x80:
+                out.extend((b0, 0))
+                i += 1
+            elif 0xC2 <= b0 <= 0xDF and i + 1 < n and (raw[i + 1] & 0xC0) == 0x80:
+                unit = ((b0 & 0x1F) << 6) | (raw[i + 1] & 0x3F)
+                out.extend((unit & 0xFF, unit >> 8))
+                i += 2
+            elif (
+                (b0 & 0xF0) == 0xE0
+                and i + 2 < n
+                and (raw[i + 1] & 0xC0) == 0x80
+                and (raw[i + 2] & 0xC0) == 0x80
+                and not (b0 == 0xE0 and raw[i + 1] < 0xA0)
+            ):
+                unit = ((b0 & 0x0F) << 12) | ((raw[i + 1] & 0x3F) << 6) | (raw[i + 2] & 0x3F)
+                out.extend((unit & 0xFF, unit >> 8))
+                i += 3
+            else:
+                out.extend(b'\xfd\xff')
+                i += 1
+        return bytes(out).decode('utf-16-le', errors='surrogatepass')
 
 
 class DEXHeader:

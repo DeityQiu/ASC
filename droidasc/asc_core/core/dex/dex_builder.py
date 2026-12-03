@@ -42,7 +42,7 @@ class DexBuilder:
             # MUTF-8 length
             s_bytes = encode_modified_utf8(s)
             # 20260930: use utf-16-le length for string data. Follow-up to MG1937/ASC/issues/33.
-            self.out.extend(write_uleb128(len(s.encode('utf-16-le')) // 2))
+            self.out.extend(write_uleb128(len(s.encode('utf-16-le', 'surrogatepass')) // 2))
             self.out.extend(s_bytes)
             self.out.append(0)
             

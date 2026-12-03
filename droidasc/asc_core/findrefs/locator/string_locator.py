@@ -52,7 +52,7 @@ class StringLocator(BaseLocator):
         # as a surrogate pair (CESU-8) that a UTF-8 pattern can never match. The two
         # encodings agree below the BMP, so only such a pattern pays for the encoder
         # and an ordinary search stays on the plain UTF-8 path.
-        if any(ord(ch) > 0xFFFF for ch in string):
+        if any(ch == '\x00' or 0xD800 <= ord(ch) <= 0xDFFF or ord(ch) > 0xFFFF for ch in string):
             from mutf8 import encode_modified_utf8
             return encode_modified_utf8(string)
         return string.encode('utf-8')

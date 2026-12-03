@@ -26,7 +26,7 @@ def _uleb128(value):
 
 def _encode_mutf8(text):
     out = bytearray()
-    utf16 = text.encode("utf-16-be")
+    utf16 = text.encode("utf-16-be", "surrogatepass")
     for offset in range(0, len(utf16), 2):
         unit = int.from_bytes(utf16[offset:offset + 2], "big")
         if unit == 0:
@@ -46,7 +46,7 @@ def _encode_mutf8(text):
 
 def _make_class_dex(names):
     encoded = [_encode_mutf8(name) for name in names]
-    units = [len(name.encode("utf-16-le")) // 2 for name in names]
+    units = [len(name.encode("utf-16-le", "surrogatepass")) // 2 for name in names]
     buf = bytearray(0x70)
 
     string_ids_off = len(buf)
@@ -119,6 +119,11 @@ class Mutf8StringTests(unittest.TestCase):
             _decode_mutf8_fallback(b"\xed\xa0\xbd\xed\xb8\x80"),
             "\U0001f600",
         )
+        # Lone UTF-16 surrogates (e.g. packed JFlex/Unicode lookup tables) must
+        # survive MUTF-8 decoding and DEX rebuilding without turning into U+FFFD.
+        self.assertEqual(_decode_mutf8_fallback(b"x\xed\xa0\x80y"), "x\ud800y")
+        self.assertEqual(_decode_mutf8_fallback(b"x\xed\xbf\xbfy"), "x\udfffy")
+        self.assertEqual(_decode_mutf8_fallback(b"x\xed\xa0\x80\xffy"), "x\ud800\ufffdy")
 
     def test_malformed_mutf8_uses_replacement_character(self):
         self.assertEqual(_decode_mutf8_fallback(b"a\xffb"), "a\ufffdb")
@@ -139,6 +144,15 @@ class Mutf8StringTests(unittest.TestCase):
         self.assertIn(b"\xed\xa0\xbd\xed\xb8\x80", data)
         self.assertNotIn(b"\xf0\x9f\x98\x80", data)
         dex = DEX.parse(data, "rebuilt.dex")
+        self.assertIn(name, [dex.get_string(i) for i in range(len(dex.strings))])
+
+    def test_rebuilt_dex_preserves_lone_surrogates_in_strings(self):
+        name = "Lexample/\ud800;"
+        data = DexManager(_make_class_dex([name])).extract_and_rebuild(name)
+
+        self.assertIn(b"\xed\xa0\x80", data)
+        self.assertNotIn(b"\xef\xbf\xbd", data)
+        dex = DEX.parse(data, "lone-surrogate.dex")
         self.assertIn(name, [dex.get_string(i) for i in range(len(dex.strings))])
 
     def test_unterminated_string_is_rejected(self):
