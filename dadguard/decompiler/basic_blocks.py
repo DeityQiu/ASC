@@ -159,16 +159,23 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
     if opcode == 0x22:  # new-instance
         register = ir.get_lhs()
         _reroot(lins, vmap, uninit, aliases, deferred, register)
-        aliases.pop(register, None)
+        _drop_alias(vmap, aliases, deferred, register)
         uninit.add(register)
         deferred[('new', register)] = ir
         return
     if 0x07 <= opcode <= 0x09:  # move-object*
+        cur_lhs = aliases.get(ir.lhs, ir.lhs if ir.lhs in uninit else None)
+        cur_rhs = aliases.get(ir.rhs, ir.rhs if ir.rhs in uninit else None)
+        if cur_lhs is not None and cur_lhs == cur_rhs:
+            lins.pop()
+            return
         _reroot(lins, vmap, uninit, aliases, deferred, ir.lhs)
         source = aliases.get(ir.rhs, ir.rhs)
         uninit.discard(ir.lhs)
-        aliases.pop(ir.lhs, None)
+        _drop_alias(vmap, aliases, deferred, ir.lhs)
         if source in uninit and ir.lhs != source:
+            if ir.rhs != source and source in vmap:
+                ir.replace_var(ir.rhs, vmap[source])
             aliases[ir.lhs] = source
             deferred.setdefault(source, []).append(lins.pop())
         return
@@ -206,10 +213,39 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
         written = ir.get_lhs()
     except Exception:
         written = None
-    if written is not None:
-        _reroot(lins, vmap, uninit, aliases, deferred, written)
-        uninit.discard(written)
-        aliases.pop(written, None)
+    if isinstance(written, int):
+        lhs_var = getattr(ir, 'var_map', {}).get(written)
+        wide = getattr(ir, 'kind', None) == 'J' or (
+            lhs_var is not None and lhs_var.get_type() in ('J', 'D')
+        )
+        for reg in (written, written + 1) if wide else (written,):
+            _reroot(lins, vmap, uninit, aliases, deferred, reg)
+            uninit.discard(reg)
+            _drop_alias(vmap, aliases, deferred, reg)
+
+
+def _drop_alias(vmap, aliases, deferred, register):
+    """
+    A copy register is overwritten before the constructor runs: it no longer
+    holds the unconstructed object, so do not re-assign it after `<init>`.
+    """
+    root = aliases.pop(register, None)
+    if root is None:
+        return
+    moves = deferred.get(root)
+    if not moves:
+        return
+    kept = []
+    for move in moves:
+        if move.lhs == register:
+            continue
+        if move.rhs == register and root in vmap:
+            move.replace_var(register, vmap[root])
+        kept.append(move)
+    if kept:
+        deferred[root] = kept
+    else:
+        deferred.pop(root, None)
 
 
 def _is_this(variable, call) -> bool:

@@ -5072,6 +5072,90 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertIsInstance(coerced, consttype.Coerced)
         self.assertEqual(coerced.type, 'I')
 
+    def test_track_uninitialized_drops_overwritten_alias_copy(self):
+        from dadguard.decompiler.basic_blocks import _track_uninitialized
+        from dadguard.decompiler.instruction import (
+            AssignExpression,
+            Constant,
+            InvokeDirectInstruction,
+            MoveExpression,
+            NewInstance,
+            Param,
+            Variable,
+        )
+
+        vmap = {
+            0: Variable(0),
+            1: Variable(1),
+            2: Variable(2),
+            3: Variable(3),
+            4: Param(4, 'Ljava/lang/String;'),
+            5: Param(5, 'Landroid/widget/TextView;'),
+        }
+        lins, uninit, aliases, deferred = [], set(), {}, {}
+
+        def step(opcode, ir):
+            lins.append(ir)
+            _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred)
+
+        # new-instance v1, StringBuilder; move-object v0, v1; move-object v2, v1
+        step(0x22, AssignExpression(vmap[1], NewInstance('Ljava/lang/StringBuilder;')))
+        step(0x07, MoveExpression(vmap[0], vmap[1], 'L'))
+        step(0x07, MoveExpression(vmap[2], vmap[1], 'L'))
+        # move-object v1, v4 -> reroots NewInstance onto v0
+        step(0x07, MoveExpression(vmap[1], vmap[4], 'L'))
+        # move-object v3, v2 -> copies uninitialized ref via alias v2
+        step(0x07, MoveExpression(vmap[3], vmap[2], 'L'))
+        # move-object v2, v5 -> overwrites v2 with TextView before <init>!
+        step(0x07, MoveExpression(vmap[2], vmap[5], 'L'))
+        # invoke-direct {v0, v1}, StringBuilder-><init>(String)V
+        init_call = InvokeDirectInstruction(
+            'Ljava/lang/StringBuilder;',
+            '<init>',
+            vmap[0],
+            'V',
+            ['Ljava/lang/String;'],
+            [vmap[1]],
+            ('java/lang/StringBuilder', '<init>', '(Ljava/lang/String;)V'),
+        )
+        step(0x70, AssignExpression(vmap[0], init_call))
+
+        moves_after = [
+            (ins.lhs, ins.rhs)
+            for ins in lins[lins.index(lins[-2]) :]
+            if isinstance(ins, MoveExpression)
+        ]
+        # Only v3 = v0 follows <init>; stale v2 = v0 was dropped so v2 keeps v5
+        self.assertEqual(moves_after, [(3, 0)])
+        v2_writes = [
+            ins.rhs for ins in lins if isinstance(ins, MoveExpression) and ins.lhs == 2
+        ]
+        self.assertEqual(v2_writes, [5])
+
+        # Also verify a 64-bit write to (v1, v2) drops an alias sitting in v2
+        lins2, uninit2, aliases2, deferred2 = [], set(), {}, {}
+        lins2.append(AssignExpression(vmap[0], NewInstance('Ljava/lang/Object;')))
+        _track_uninitialized(0x22, lins2, vmap, uninit2, aliases2, deferred2)
+        lins2.append(MoveExpression(vmap[2], vmap[0], 'L'))
+        _track_uninitialized(0x07, lins2, vmap, uninit2, aliases2, deferred2)
+        vmap[1].set_type('J')
+        lins2.append(AssignExpression(vmap[1], Constant(0, 'J')))
+        _track_uninitialized(0x16, lins2, vmap, uninit2, aliases2, deferred2)
+        obj_init = InvokeDirectInstruction(
+            'Ljava/lang/Object;',
+            '<init>',
+            vmap[0],
+            'V',
+            [],
+            [],
+            ('java/lang/Object', '<init>', '()V'),
+        )
+        lins2.append(AssignExpression(vmap[0], obj_init))
+        _track_uninitialized(0x70, lins2, vmap, uninit2, aliases2, deferred2)
+        self.assertEqual(
+            [ins for ins in lins2 if isinstance(ins, MoveExpression)], []
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
