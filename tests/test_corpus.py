@@ -5562,6 +5562,41 @@ class HandlerOrderTests(unittest.TestCase):
         catch_idx = body.index('} catch (ClassCastException')
         self.assertIn('(CharSequence)', body[try_idx:catch_idx])
 
+    def test_java_lang_types_are_qualified_when_shadowed_in_package_or_scope(self):
+        from dadguard.decompiler import signature, util
+
+        defined = {
+            'Lorg/bouncycastle/util/Iterable;',
+            'Lorg/simpleframework/xml/core/InstantiationException;',
+            'Lorg/simpleframework/xml/core/PrimitiveFactory;',
+        }
+        old_lookup = util._class_exists
+        old_scope = (util._current_pkg, util._local_names)
+        try:
+            util.set_class_lookup(defined.__contains__)
+            util.set_current_scope('org/bouncycastle/util', ('Iterable',))
+            self.assertEqual(util.get_type('Ljava/lang/Iterable;'), 'java.lang.Iterable')
+            self.assertEqual(util.get_type('Ljava/lang/String;'), 'String')
+            parsed = signature.parse_class_signature(
+                '<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/lang/Iterable<TT;>;'
+            )
+            self.assertEqual(parsed, ('<T>', ['Object', 'java.lang.Iterable<T>']))
+
+            util.set_current_scope('org/simpleframework/xml/core', ('PrimitiveFactory',))
+            self.assertEqual(
+                util.get_type('Ljava/lang/InstantiationException;'),
+                'java.lang.InstantiationException',
+            )
+            self.assertEqual(util.get_type('Ljava/lang/IllegalAccessException;'), 'IllegalAccessException')
+
+            # Member class shadowing java.lang.Thread inside Outer
+            util.set_current_scope('pkg', ('Outer', 'Thread'))
+            self.assertEqual(util.get_type('Ljava/lang/Thread;'), 'java.lang.Thread')
+            self.assertEqual(util.get_type('Ljava/lang/Thread$State;'), 'java.lang.Thread.State')
+        finally:
+            util.set_class_lookup(old_lookup)
+            util.set_current_scope(*old_scope)
+
 
 if __name__ == '__main__':
     unittest.main()

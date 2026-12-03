@@ -66,7 +66,7 @@ class _Parser:
                 if self.peek() == ':':
                     continue  # no class bound, interface bounds follow
                 bounds.append(self.reference_type())
-            bounds = [bound for bound in bounds if bound != 'Object']
+            bounds = [bound for bound in bounds if bound not in ('Object', 'java.lang.Object')]
             if bounds:
                 name += ' extends ' + ' & '.join(bounds)
             parameters.append(name)

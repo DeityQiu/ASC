@@ -508,6 +508,28 @@ def set_class_lookup(exists) -> None:
 
 
 _parents = {}
+_current_pkg = None
+_local_names = frozenset()
+
+
+def set_current_scope(package: str = None, local_names=None) -> None:
+    """Set the current compilation unit's slash-separated package ('' for
+    default package, None to disable) and declared class/member simple names."""
+    global _current_pkg, _local_names
+    _current_pkg = package
+    _local_names = frozenset(local_names or ())
+    _types.clear()
+
+
+def _shadows_java_lang(head: str) -> bool:
+    if head in _local_names:
+        return True
+    if _current_pkg is not None and _class_exists is not None:
+        cand = ('L%s/%s;' % (_current_pkg, head)) if _current_pkg else ('L%s;' % head)
+        found = _class_shown_as(cand)
+        if found is not None and nested_parent(found) is None:
+            return True
+    return False
 
 # The enum a class is the body of a constant of, where only what it extends
 # says so (dex_reader.enum_bodies): descriptor -> descriptor or None.
@@ -675,11 +697,14 @@ def _get_type(atype: str, size: int = None) -> str:
     if res is None:
         if atype[0] == 'L':
             if atype.startswith('Ljava/lang/') and '/' not in atype[11:]:
-                # Only classes directly in java.lang are implicitly imported.
+                # Only classes directly in java.lang are implicitly imported,
+                # unless shadowed by a class in the compilation unit or package.
                 # (This used str.lstrip, which strips characters rather than a
                 # prefix: java.lang.reflect.Array became reflect.Array and
                 # java.lang.annotation.Annotation became otation.Annotation.)
-                res = atype[11:-1]
+                short = atype[11:-1]
+                head = short.split('$', 1)[0]
+                res = ('java.lang.' + short) if _shadows_java_lang(head) else short
             else:
                 alias = class_alias(atype)
                 nested = (

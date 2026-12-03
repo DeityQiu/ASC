@@ -449,9 +449,18 @@ def _decompile_class(dex_bytes: bytearray, dalvik_class_fmt: str):
     if not target_class:
         return None
 
-    c = decompile.DvClass(target_class, dx)
-    c.process()
-    return c
+    own_scope = dadguard_util._current_pkg is None
+    if own_scope:
+        shown = dadguard_util.shown_descriptor(dalvik_class_fmt)
+        pkg = shown[1 : shown.rfind('/')] if '/' in shown else ''
+        dadguard_util.set_current_scope(pkg, (dadguard_util.member_name(dalvik_class_fmt),))
+    try:
+        c = decompile.DvClass(target_class, dx)
+        c.process()
+        return c
+    finally:
+        if own_scope:
+            dadguard_util.set_current_scope(None)
 
 
 def _dalvik_class_name(name : str) -> str:
@@ -608,20 +617,44 @@ def decompile_class_tree(rebuild, dalvik_class_fmt: str, members_of):
     rebuild(descriptor) gives the single-class DEX bytes of a class;
     members_of(descriptor) the descriptors of its direct member classes.
     """
-    tree, _ = _class_tree(rebuild, dalvik_class_fmt, members_of)
-    if tree:
-        from dadguard.decompiler import treewriter
+    root = dalvik_class_fmt
+    local_names = {dadguard_util.member_name(dalvik_class_fmt)}
+    while True:
+        parent = dadguard_util.nested_parent(root)
+        if parent is None:
+            break
+        root = parent[0]
+        local_names.add(dadguard_util.member_name(root))
+    stack = list(members_of(dalvik_class_fmt))
+    seen_members = set(stack)
+    while stack:
+        cur = stack.pop()
+        local_names.add(dadguard_util.member_name(cur))
+        for sub in members_of(cur):
+            if sub not in seen_members:
+                seen_members.add(sub)
+                stack.append(sub)
+    shown_root = dadguard_util.shown_descriptor(root)
+    pkg = shown_root[1 : shown_root.rfind('/')] if '/' in shown_root else ''
+    prev_scope = (dadguard_util._current_pkg, dadguard_util._local_names)
+    dadguard_util.set_current_scope(pkg, local_names)
+    try:
+        tree, _ = _class_tree(rebuild, dalvik_class_fmt, members_of)
+        if tree:
+            from dadguard.decompiler import treewriter
 
-        text = source_of(tree)
-        helpers = []
-        if treewriter.RETHROW + "(" in text:
-            # (once, in the outermost class: its member classes see it)
-            helpers.append(("ASC_HELPER", [("COMMENT", treewriter.RETHROW_SOURCE)]))
-        if treewriter.THROWS_HELPER + ".<" in text and treewriter.THROWS_CALL in text:
-            helpers.append(("ASC_HELPER", [("COMMENT", treewriter.THROWS_SOURCE)]))
-        if helpers:
-            tree = tree[:-1] + helpers + tree[-1:]
-    return tree
+            text = source_of(tree)
+            helpers = []
+            if treewriter.RETHROW + "(" in text:
+                # (once, in the outermost class: its member classes see it)
+                helpers.append(("ASC_HELPER", [("COMMENT", treewriter.rethrow_source())]))
+            if treewriter.THROWS_HELPER + ".<" in text and treewriter.THROWS_CALL in text:
+                helpers.append(("ASC_HELPER", [("COMMENT", treewriter.throws_source())]))
+            if helpers:
+                tree = tree[:-1] + helpers + tree[-1:]
+        return tree
+    finally:
+        dadguard_util.set_current_scope(*prev_scope)
 
 
 def _class_tree(rebuild, dalvik_class_fmt: str, members_of):

@@ -50,6 +50,35 @@ THROWS_SOURCE = (
 )
 
 
+def rethrow_source() -> str:
+    thr = get_type(THROWABLE)
+    re = get_type('Ljava/lang/RuntimeException;')
+    sw = get_type('Ljava/lang/SuppressWarnings;')
+    return (
+        '\n'
+        '    // ASC: not in the DEX. Throws t as it is: the bytecode rethrows an\n'
+        '    // exception held in a variable, which javac accepts for a catch\n'
+        '    // parameter only.\n'
+        '    @%s("unchecked")\n'
+        '    private static <T extends %s> %s %s(%s t) throws T\n'
+        '    {\n'
+        '        throw (T) t;\n'
+        '    }\n' % (sw, thr, re, RETHROW, thr)
+    )
+
+
+def throws_source() -> str:
+    thr = get_type(THROWABLE)
+    return (
+        '\n'
+        '    // ASC: not in the DEX. Lets javac accept a catch of T where the\n'
+        '    // bytecode throws T without a `throws` clause.\n'
+        '    static final class %s {\n'
+        '        static <T extends %s> void declared() throws T {}\n'
+        '    }\n' % (THROWS_HELPER, thr)
+    )
+
+
 def _normal(cond):
     """Push negations down to the tests: (leaf, negated) at the leaves."""
     kind = cond[0]
@@ -368,7 +397,7 @@ class TreeWriter(Writer):
             self._active_catches.pop()
         self.caught_names += 1
         name = 'caught%d' % self.caught_names
-        self.line('} catch (Throwable %s) {' % name, "CATCH")
+        self.line('} catch (%s %s) {' % (get_type(THROWABLE), name), "CATCH")
         self.inc_ind()
         rethrow = True
         for types, exception, target, dispatch in statement.routes:
