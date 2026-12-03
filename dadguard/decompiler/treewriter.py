@@ -144,9 +144,10 @@ class TreeWriter(Writer):
         if not catches:
             return {}
         uses, _ = _counts(_forms(self.tree))
-        types, inside = {}, {}
+        types, inside, vars_of = {}, {}, {}
         for catch in catches:
             key = catch.exception.ref
+            vars_of[key] = catch.exception.var_map.get(key)
             types.setdefault(key, []).append(catch.types)
             own, _ = _counts(_forms(catch.body))
             _, body_defs = _counts(
@@ -155,13 +156,28 @@ class TreeWriter(Writer):
             inside[key] = inside.get(key, 0) + own[key]
             if body_defs[key]:
                 self.reassigned_catch_vars.add(key)
+        known = util.constructions
         escaping = {}
         for key, found in types.items():
-            if len(found) == 1 and uses[key] == inside[key] and not every:
+            var = vars_of.get(key)
+            ref_types = getattr(var, 'ref_types', ()) if var is not None else ()
+            is_obj = bool(ref_types) and any(
+                t[:1] != 'L'
+                or (known is not None and known.is_a(t, THROWABLE) is not True)
+                for t in ref_types
+            )
+            if (
+                len(found) == 1
+                and uses[key] == inside[key]
+                and not every
+                and not is_obj
+            ):
                 self.catch_clause_types[key] = found[0]
                 continue
             first = found[0]
-            if len(first) == 1 and first[0] and all(each == first for each in found):
+            if is_obj:
+                escaping[key] = 'Ljava/lang/Object;'
+            elif len(first) == 1 and first[0] and all(each == first for each in found):
                 escaping[key] = first[0]
             else:
                 escaping[key] = 'Ljava/lang/Throwable;'
@@ -215,11 +231,19 @@ class TreeWriter(Writer):
         # (and the parameter of every catch clause that is written as
         # one: declared up here like the rest, it cannot be declared by
         # the clause again)
+        known = util.constructions
         self.escaping = dict(self._escaping_catch_variables(every=True))
-        self.escaping.update({
-            key: types.pop() if len(types) == 1 else THROWABLE
-            for key, types in bound.items()
-        })
+        for key, types in bound.items():
+            var = found.get(key)
+            ref_types = getattr(var, 'ref_types', ()) if var is not None else ()
+            if ref_types and any(
+                t[:1] != 'L'
+                or (known is not None and known.is_a(t, THROWABLE) is not True)
+                for t in ref_types
+            ):
+                self.escaping[key] = 'Ljava/lang/Object;'
+            else:
+                self.escaping[key] = types.pop() if len(types) == 1 else THROWABLE
         for key, descriptor in self.escaping.items():
             if key in found:
                 found[key].set_type(descriptor)
@@ -364,7 +388,7 @@ class TreeWriter(Writer):
                 self.write_ind()
                 variable.visit(self)
                 declared = self.escaping.get(exception.ref, THROWABLE)
-                cast = '' if declared == THROWABLE else '(%s) ' % get_type(declared)
+                cast = '' if declared in (THROWABLE, 'Ljava/lang/Object;') else '(%s) ' % get_type(declared)
                 self.write(' = %s%s' % (cast, name), data="NAME_VARIABLE")
                 self.end_ins()
             self.line('%s = %d;' % (dispatch.variable, target), "DISPATCH_NEXT")

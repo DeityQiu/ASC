@@ -5156,6 +5156,11 @@ class HandlerOrderTests(unittest.TestCase):
             [ins for ins in lins2 if isinstance(ins, MoveExpression)], []
         )
 
+    def test_escaped_catch_variable_keeps_object_type_when_mixed_with_array(self):
+        src = method(decompile('corpus.dex', 'Flow'), 'catchOrBytes')
+        self.assertIn('Object ', src)
+        self.assertIn('catch (NegativeArraySizeException caught', src)
+
 
 if __name__ == '__main__':
     unittest.main()

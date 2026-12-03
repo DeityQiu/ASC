@@ -1170,6 +1170,10 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        - 成因：核查 `l/_۫᩶ܺ.java` 的 10 条 `incompatible types: _ۙ᩶ܺ cannot be converted to AutoCompleteTextView / View` 时，发现并非跨 DEX 类型判断问题，而是 `basic_blocks._track_uninitialized` 的寄存器覆写缺陷：当 `new-instance v1` 在 `<init>` 前经 `move-object v14, v1; move-object v17, v14` 中转后，`v14` 又在 `<init>` 之前被 `move-object v14, v16`（`AutoCompleteTextView`）覆写时，旧代码只执行了 `aliases.pop(14, None)`，未把 `deferred[root]` 里挂起的 `v14 = v0` 一并移除（也未把链式拷贝 `v17 = v14` 的源寄存器改回 `root`）。`<init>` 执行后挂起的陈旧赋值 `v14 = v0` 被追加在 `<init>` 后面，导致前面的真实赋值 `v14 = v16` 被 DCE 当死代码删掉，后续所有对 `v14` 的访问都被篡改成新建对象 `l._ۙ᩶ܺ`（若两类型碰巧兼容则会形成静默语义篡改）。
        - 修复：新增 `_drop_alias` 在别名寄存器被 `new-instance`、`move-object` 或任意单字/双字寄存器写入（`isinstance(written, int)`，64 位写覆盖 `(w, w+1)`）覆写时同步剔除 `deferred[root]` 中 `lhs == reg` 的陈旧拷贝并将链式拷贝的 `rhs` 改写为 `root`，同时过滤同一未初始化对象在自身与别名间的冗余搬运。
        - 结果：MT `l/_۫᩶ܺ.java` 10 条报错全部清零（`v14_1` 恢复为真实 `AutoCompleteTextView`），总错误 2,750 → 2,740（净减 10 条），零错误文件 23,736 → 23,737 / 24,626（0 新变坏，共改动 9 个文件：1 个 `err→clean`、5 个纯下标重排、3 个无副作用局部拷贝，逐一全量核查）；Clash 144 条不变（仅 `ProfileManager.java` 1 处纯下标重排）。新增单测，454 个测试通过。
+     - **逃逸 `catch` 变量混装非 `Throwable` 引用（如 `byte[]`）时保留 `Object` 类型**：
+       - 成因：当寄存器在 `try` 路径装非异常对象（如 `l/_᩷֡ܿ.java` 的 `byte[]`）、在 `catch` 路径装捕获的异常并汇合到后续代码时，`dataflow.retype_variables` 已正确将其合并为 `Object`（`vague = True`），但 `TreeWriter`（`_escaping_catch_variables` / `_declare_everything` / `write_Try`）随后把所有逃逸异常变量无条件重设为 `Throwable` 或具体异常类型，导致 `try` 内的 `v1_1 = byte[]` 报 `byte[] cannot be converted to Throwable`。
+       - 修复：`retype_variables` 记录多引用合并变量的 `ref_types`，`TreeWriter` 仅在全部来源均为 `Throwable` 子类时收窄为 `Throwable`/具体异常类型，含非 `Throwable` 引用（如数组或普通类）时保持 `Object`（纯多异常合并变量仍保持 `Throwable`，零额外扰动）。
+       - 结果：Clash 0 变化（144 条不变）；MT 总错误 2,740 → 2,738（净减 2 条，0 新增报错），零错误文件 23,737 → 23,738 / 24,626（全库仅改动 `l/_᩷֡ܿ.java` 1 个文件、1 行声明并直接清零，`clean→clean` 为 0）。语料新增 `Flow.catchOrBytes` 接入往返测试，另加单测，455 个测试通过。
    - **接下来的队列**（监督会话转达用户要求：按此顺序持续做，不停下来等确认；每步汇报到
      `orca orchestration send --to <监督终端>`，终端句柄会变，找标题"Orca 会话任务规划"）：
      1. （已做）6efdc15 多出的"引用有歧义"。

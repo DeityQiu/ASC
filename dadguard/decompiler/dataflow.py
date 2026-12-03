@@ -699,6 +699,7 @@ def retype_variables(graph, typed):
                 # (consttype.Coerced).
                 variable.vague = len(set(references)) > 1
                 if variable.vague:
+                    variable.ref_types = tuple(dict.fromkeys(references))
                     new_type = 'Ljava/lang/Object;'
                 if new_type != variable.type:
                     variable.type = new_type

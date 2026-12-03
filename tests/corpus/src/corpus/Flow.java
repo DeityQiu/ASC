@@ -337,4 +337,13 @@ public class Flow {
     public static long boolToWide(boolean flag, long base) {
         return (base - (long) (flag ? 1 : 0)) + (long) ((double) (flag ? 1 : 0) * 2.0);
     }
+    public static int catchOrBytes(int x) {
+        Object res;
+        try {
+            res = new byte[x];
+        } catch (NegativeArraySizeException e) {
+            res = e;
+        }
+        return ((res instanceof byte[]) ? ((byte[]) res).length : -1) + x;
+    }
 }

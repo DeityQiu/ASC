@@ -131,6 +131,7 @@ public class RoundTrip {
         o.append(',').append(Flow.negShort(Short.MIN_VALUE, new byte[]{5})).append(',').append(Flow.negShort((short) 1, new byte[]{5})).append(',').append(Flow.negShort((short) 0, new byte[]{-3}));
         o.append(',').append(Flow.narrowStores(true, 300)).append(',').append(Flow.narrowStores(false, 300));
         o.append(',').append(Flow.boolToWide(true, 10L)).append(',').append(Flow.boolToWide(false, 10L));
+        o.append(',').append(Flow.catchOrBytes(7)).append(',').append(Flow.catchOrBytes(-3));
         return o.toString();
     }
 
