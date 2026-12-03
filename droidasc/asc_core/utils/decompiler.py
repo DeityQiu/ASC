@@ -129,6 +129,24 @@ def _annotation_items(cm, annotations_off):
     return ret
 
 
+def _parameter_annotations(cm, ref_list_off):
+    """Per-parameter [Java annotation text] from an annotation_set_ref_list."""
+    if ref_list_off == 0:
+        return []
+    ref_list = cm.get_annotation_set_ref_list(ref_list_off)
+    if ref_list is None:
+        return []
+    ret = []
+    for ref_item in ref_list.get_list():
+        annos = []
+        for annotation in _annotation_items(cm, ref_item.get_annotations_off()):
+            type_descriptor = cm.get_type(annotation.get_type_idx())
+            if not _is_system_annotation(type_descriptor):
+                annos.append(_format_encoded_annotation(annotation))
+        ret.append(annos)
+    return ret
+
+
 def _element(annotation, name):
     cm = annotation.CM
     for element in annotation.get_elements():
@@ -199,7 +217,7 @@ def _class_annotation_data(dvclass):
             directory = dvclass.CM.get_annotations_directory_item(annotations_off)
     cm = dvclass.CM
     if directory is None:
-        return _MemberAnnotations(cm, 0), {}, {}
+        return _MemberAnnotations(cm, 0), {}, {}, {}
     fields = {
         item.get_field_idx(): _MemberAnnotations(cm, item.get_annotations_off())
         for item in directory.get_field_annotations()
@@ -208,10 +226,16 @@ def _class_annotation_data(dvclass):
         item.get_method_idx(): _MemberAnnotations(cm, item.get_annotations_off())
         for item in directory.get_method_annotations()
     }
+    parameters = {}
+    for item in directory.get_parameter_annotations():
+        parsed = _parameter_annotations(cm, item.get_annotations_off())
+        if any(parsed):
+            parameters[item.get_method_idx()] = parsed
     return (
         _MemberAnnotations(cm, directory.get_class_annotations_off()),
         fields,
         methods,
+        parameters,
     )
 
 # We Monkey Patch DvClass.__init__ to use our fast parser and avoid redundant allocations
@@ -240,10 +264,15 @@ def patched_dvclass_init(self, dvclass, vma):
     self.superclass = dvclass.get_superclassname()
     self.thisclass = raw_name
     try:
-        of_class, of_fields, of_methods = _class_annotation_data(dvclass)
+        of_class, of_fields, of_methods, of_parameters = _class_annotation_data(dvclass)
     except Exception:
         # annotations only refine the output; never lose the class over them
-        of_class, of_fields, of_methods = _MemberAnnotations(dvclass.CM, 0), {}, {}
+        of_class, of_fields, of_methods, of_parameters = (
+            _MemberAnnotations(dvclass.CM, 0),
+            {},
+            {},
+            {},
+        )
     self.class_signature = of_class.signature
     # {(name, descriptor): [parameter names]} from @kotlin.Metadata
     self.parameter_names = {}
@@ -276,6 +305,7 @@ def patched_dvclass_init(self, dvclass, vma):
     self._asc_method_annotations = {
         idx: data.source for idx, data in of_methods.items() if data.source
     }
+    self.parameter_annotations = of_parameters
 
 decompile.DvClass.__init__ = patched_dvclass_init
 

@@ -171,12 +171,12 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 | 泛型 ✅ | 解析 `dalvik.annotation.Signature`（`dadguard/decompiler/signature.py`）：类的类型参数、父类和接口的类型实参、字段类型、方法的类型参数、参数和返回类型。签名与描述符的参数个数不一致时（枚举构造器、内部类）退回擦除后的类型 |
 | `throws` ✅ | 来自 `dalvik.annotation.Throws` 或泛型签名 |
 | 类注解、字段注解 ✅ | 与方法注解一样按 Java 字面量输出 |
+| 参数注解 ✅ | 解析 `annotations_directory_item` 的 `parameter_annotations`（`annotation_set_ref_list`），过滤 `dalvik.annotation.*` 后按形参逐一输出（含 `varargs`、抽象/接口方法；重建枚举构造器剥离 `(name, ordinal)` 与成员内部类构造器前导 `this$0` 时自动对齐形参下标），同步保持 CLI 与 GUI 元数据 token 流一致 |
 | 注解元素默认值 ✅ | `int[] nums() default {};`，来自 `AnnotationDefault` |
 | 编译器注解不再原样打印 ✅ | `dalvik.annotation.*` 只作为数据使用 |
 
 未完成：
 
-- 参数注解。
 - import 简化，`$` 内部类名转成 `.`（需要 `InnerClass` 信息判断哪些 `$` 是嵌套关系）。
 - 搜索范围扩展到静态初值和注解里的字符串。
 

@@ -665,6 +665,60 @@ class ClassMetadataTests(unittest.TestCase):
             with self.subTest(declaration=declaration):
                 self.assertIn(declaration, source)
 
+    def test_parameter_annotations(self):
+        from dadguard.decompiler import decompile as dad
+
+        dex_bytes = (CORPUS / 'corpus.dex').read_bytes()
+        handler = AscHandler()
+        plain = handler.getclass(dex_bytes, 'Lcorpus/Flow;')
+        meta_src, refs = handler.getclass_with_metadata(dex_bytes, 'Lcorpus/Flow;')
+        self.assertEqual(meta_src, plain)
+        expected_sig = (
+            'public static String paramAnnotated('
+            '@corpus.Basics.Rt(l=9L, s="first") @Deprecated String p1, '
+            'int p2, '
+            '@corpus.Basics.Rt(s="last") java.util.List<String> p3, '
+            '@corpus.Basics.Rt(s="va") int... p4)'
+        )
+        self.assertIn(expected_sig, plain)
+        sig_pos = meta_src.index(expected_sig)
+        str_pos = meta_src.index('String p1', sig_pos)
+        self.assertTrue(
+            any(
+                start == str_pos and end == str_pos + len('String') and cls_desc == 'Ljava/lang/String;'
+                for start, end, kind, cls_desc, *_ in refs
+                if kind == 'class'
+            )
+        )
+        # Non-static inner-class constructor leaves synthetic outer this$0
+        # unannotated and aligns javac's parameter annotation onto int.
+        self.assertIn(
+            'TaggedInner(corpus.Flow p2, @corpus.Basics.Rt(s="innerParam") int p3)',
+            plain,
+        )
+        # Rebuilt enum constructor strips (String name, int ordinal) and aligns
+        # parameter annotations whether the DEX table stores source-only (javac)
+        # or full-descriptor (kotlinc) parameter slots.
+        from droidasc.asc_core.utils.decompiler import _decompile_class
+
+        for fake_annos in (
+            [['@Deprecated'], ['@SuppressWarnings(value="x")']],
+            [[], [], ['@Deprecated'], ['@SuppressWarnings(value="x")']],
+        ):
+            cls = _decompile_class(dex_bytes, 'Lcorpus/Control$Level;')
+            init_idx = next(
+                m.method.get_method_idx()
+                for m in cls.methods
+                if isinstance(m, dad.DvMethod) and m.name == '<init>'
+            )
+            cls.parameter_annotations = {init_idx: fake_annos}
+            cls.methods = [m.method if isinstance(m, dad.DvMethod) else m for m in cls.methods]
+            cls.process()
+            self.assertIn(
+                'private Control$Level(@Deprecated int p3, @SuppressWarnings(value="x") String p4)',
+                cls.get_source(),
+            )
+
     def test_compiler_annotations_are_not_printed(self):
         for class_name in FailureVisibilityTests.CLASSES:
             source = decompile('corpus.dex', class_name)

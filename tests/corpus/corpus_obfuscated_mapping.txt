@@ -373,81 +373,79 @@ corpus.Flow -> corpus.j:
     1:39:java.lang.String nulls():83:83 -> U
     0:0:java.lang.String only(java.lang.String) -> V
     0:33:int packed(int):0:0 -> W
-    0:2:java.lang.String pick(java.lang.Integer):80:80 -> X
-    0:2:java.lang.String pick(java.lang.String):79:79 -> Y
-    0:6:int pickDual(java.lang.CharSequence):355:355 -> Z
+    0:44:java.lang.String paramAnnotated(java.lang.String,int,java.util.List,int[]):388:388 -> X
+    0:2:java.lang.String pick(java.lang.Integer):80:80 -> Y
+    0:2:java.lang.String pick(java.lang.String):79:79 -> Z
     0:4:int $r8$lambda$Nc7k-YKyhepF4ICsf8OFBkvtAYY(int):0:0 -> a
       # {"id":"com.android.tools.r8.synthesized"}
-    0:10:int pickDual(java.lang.Comparable):356:356 -> a0
+    0:6:int pickDual(java.lang.CharSequence):355:355 -> a0
     2:15:int again(java.util.concurrent.BlockingQueue,java.lang.StringBuilder):103:103 -> b
-    0:11:corpus.Flow$Five plainer(int):71:71 -> b0
-      # {"id":"com.android.tools.r8.residualsignature","signature":"(I)Lcorpus/j$f;"}
+    0:10:int pickDual(java.lang.Comparable):356:356 -> b0
     0:11:boolean anyTrue(boolean[]):99:99 -> c
-    1:5:java.lang.Object poly(java.lang.invoke.MethodHandle,java.lang.String):27:27 -> c0
-    6:13:java.lang.Object poly(java.lang.invoke.MethodHandle,java.lang.String):28:28 -> c0
+    0:11:corpus.Flow$Five plainer(int):71:71 -> c0
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(I)Lcorpus/j$f;"}
     0:8:long boolToWide(boolean,long):0:0 -> d
-    2:18:int resources(java.lang.StringBuilder,int):156:156 -> d0
-    19:24:int resources(java.lang.StringBuilder,int):159:159 -> d0
-    25:35:int resources(java.lang.StringBuilder,int):162:162 -> d0
-    36:46:int resources(java.lang.StringBuilder,int):158:158 -> d0
-    47:52:int resources(java.lang.StringBuilder,int):159:159 -> d0
-    53:57:int resources(java.lang.StringBuilder,int):162:162 -> d0
-    58:77:int resources(java.lang.StringBuilder,int):156:156 -> d0
-    78:88:int resources(java.lang.StringBuilder,int):160:160 -> d0
-    89:97:int resources(java.lang.StringBuilder,int):162:162 -> d0
+    1:5:java.lang.Object poly(java.lang.invoke.MethodHandle,java.lang.String):27:27 -> d0
+    6:13:java.lang.Object poly(java.lang.invoke.MethodHandle,java.lang.String):28:28 -> d0
     0:6:boolean bools(boolean,boolean):0:0 -> e
-    0:8:int rethrowSwapped(int):282:282 -> e0
-    9:15:int rethrowSwapped(int):285:285 -> e0
-    16:16:int rethrowSwapped(int):287:287 -> e0
+    2:18:int resources(java.lang.StringBuilder,int):156:156 -> e0
+    19:24:int resources(java.lang.StringBuilder,int):159:159 -> e0
+    25:35:int resources(java.lang.StringBuilder,int):162:162 -> e0
+    36:46:int resources(java.lang.StringBuilder,int):158:158 -> e0
+    47:52:int resources(java.lang.StringBuilder,int):159:159 -> e0
+    53:57:int resources(java.lang.StringBuilder,int):162:162 -> e0
+    58:77:int resources(java.lang.StringBuilder,int):156:156 -> e0
+    78:88:int resources(java.lang.StringBuilder,int):160:160 -> e0
+    89:97:int resources(java.lang.StringBuilder,int):162:162 -> e0
     0:3:java.lang.Number boundedPick(java.lang.Number):0:0 -> f
-    0:5:int seek(int):0:0 -> f0
+    0:8:int rethrowSwapped(int):282:282 -> f0
+    9:15:int rethrowSwapped(int):285:285 -> f0
+    16:16:int rethrowSwapped(int):287:287 -> f0
     0:4:int callAs(int):255:255 -> g
-    3:18:int sneakyIo(int):250:250 -> g0
-    19:26:int sneakyIo(int):251:251 -> g0
+    0:5:int seek(int):0:0 -> g0
     4:5:int catchCondCall(int[],int,int):267:267 -> h
     6:14:int catchCondCall(int[],int,int):268:268 -> h
     15:20:int catchCondCall(int[],int,int):272:272 -> h
     21:23:int catchCondCall(int[],int,int):277:277 -> h
     24:28:int catchCondCall(int[],int,int):275:275 -> h
-    0:0:void sneakyThrow(java.lang.Throwable):247:247 -> h0
+    3:18:int sneakyIo(int):250:250 -> h0
+    19:26:int sneakyIo(int):251:251 -> h0
     0:3:int catchOrBytes(int):343:343 -> i
     4:14:int catchOrBytes(int):347:347 -> i
-    25:33:java.lang.String sparse(int):17:17 -> i0
-    34:45:java.lang.String sparse(int):16:16 -> i0
+    0:0:void sneakyThrow(java.lang.Throwable):247:247 -> i0
     0:24:java.lang.String catchSneaky(int):259:259 -> j
     25:48:java.lang.String catchSneaky(int):261:261 -> j
-    0:68:java.lang.String strsw(java.lang.String):21:21 -> j0
-    69:71:java.lang.String strsw(java.lang.String):23:23 -> j0
-    72:74:java.lang.String strsw(java.lang.String):22:22 -> j0
-    75:77:java.lang.String strsw(java.lang.String):23:23 -> j0
-    78:83:java.lang.String strsw(java.lang.String):22:22 -> j0
-    84:87:java.lang.String strsw(java.lang.String):23:23 -> j0
+    25:33:java.lang.String sparse(int):17:17 -> j0
+    34:45:java.lang.String sparse(int):16:16 -> j0
     0:5:java.lang.String charAsIntOverload(java.lang.String):350:350 -> k
     6:9:java.lang.String charAsIntOverload(java.lang.String):351:351 -> k
     10:22:java.lang.String charAsIntOverload(java.lang.String):352:352 -> k
     23:27:java.lang.String charAsIntOverload(java.lang.String):353:353 -> k
-    1:6:java.lang.String strsw2(java.lang.String,int):185:185 -> k0
-    7:74:java.lang.String strsw2(java.lang.String,int):186:186 -> k0
-    75:94:java.lang.String strsw2(java.lang.String,int):191:191 -> k0
-    95:114:java.lang.String strsw2(java.lang.String,int):190:190 -> k0
-    115:133:java.lang.String strsw2(java.lang.String,int):188:188 -> k0
-    134:153:java.lang.String strsw2(java.lang.String,int):189:189 -> k0
-    154:177:java.lang.String strsw2(java.lang.String,int):187:187 -> k0
+    0:68:java.lang.String strsw(java.lang.String):21:21 -> k0
+    69:71:java.lang.String strsw(java.lang.String):23:23 -> k0
+    72:74:java.lang.String strsw(java.lang.String):22:22 -> k0
+    75:77:java.lang.String strsw(java.lang.String):23:23 -> k0
+    78:83:java.lang.String strsw(java.lang.String):22:22 -> k0
+    84:87:java.lang.String strsw(java.lang.String):23:23 -> k0
     0:19:java.lang.String charOrEof(java.lang.String,int):314:314 -> l
     20:25:java.lang.String charOrEof(java.lang.String,int):318:318 -> l
     26:28:java.lang.String charOrEof(java.lang.String,int):319:319 -> l
     29:33:java.lang.String charOrEof(java.lang.String,int):320:320 -> l
     34:53:java.lang.String charOrEof(java.lang.String,int):316:316 -> l
-    0:6:int useLike(java.lang.StringBuilder,int):222:222 -> l0
-    7:11:int useLike(java.lang.StringBuilder,int):224:224 -> l0
-    12:16:int useLike(java.lang.StringBuilder,int):226:226 -> l0
-    17:22:int useLike(java.lang.StringBuilder,int):225:225 -> l0
+    1:6:java.lang.String strsw2(java.lang.String,int):185:185 -> l0
+    7:74:java.lang.String strsw2(java.lang.String,int):186:186 -> l0
+    75:94:java.lang.String strsw2(java.lang.String,int):191:191 -> l0
+    95:114:java.lang.String strsw2(java.lang.String,int):190:190 -> l0
+    115:133:java.lang.String strsw2(java.lang.String,int):188:188 -> l0
+    134:153:java.lang.String strsw2(java.lang.String,int):189:189 -> l0
+    154:177:java.lang.String strsw2(java.lang.String,int):187:187 -> l0
     1:16:char chars(java.lang.String):145:145 -> m
-    1:6:int whileTry(java.util.Iterator):38:38 -> m0
-    7:26:int whileTry(java.util.Iterator):39:39 -> m0
+    0:7:int taggedCheck(int):380:380 -> m0
     2:14:void closeFinally(java.lang.AutoCloseable,java.lang.Throwable):218:218 -> n
-    0:11:corpus.Flow$Five wider(int):72:72 -> n0
-      # {"id":"com.android.tools.r8.residualsignature","signature":"(I)Lcorpus/j$f;"}
+    0:6:int useLike(java.lang.StringBuilder,int):222:222 -> n0
+    7:11:int useLike(java.lang.StringBuilder,int):224:224 -> n0
+    12:16:int useLike(java.lang.StringBuilder,int):226:226 -> n0
+    17:22:int useLike(java.lang.StringBuilder,int):225:225 -> n0
     0:15:int closeQuietly(int):231:231 -> o
     16:27:int closeQuietly(int):234:234 -> o
     28:35:int closeQuietly(int):233:233 -> o
@@ -455,7 +453,11 @@ corpus.Flow -> corpus.j:
     42:50:int closeQuietly(int):231:231 -> o
     51:62:int closeQuietly(int):239:239 -> o
     63:63:int closeQuietly(int):237:237 -> o
+    1:6:int whileTry(java.util.Iterator):38:38 -> o0
+    7:26:int whileTry(java.util.Iterator):39:39 -> o0
     0:6:int cmpValue(long,long):143:143 -> p
+    0:11:corpus.Flow$Five wider(int):72:72 -> p0
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(I)Lcorpus/j$f;"}
     0:33:java.lang.String computed():51:51 -> q
     0:3:int counted(boolean,boolean,int[]):100:100 -> r
     0:35:java.lang.String dir(corpus.Flow$Dir):207:207 -> s
@@ -631,9 +633,16 @@ corpus.Flow$Shape -> corpus.j$v:
     int sides() -> d
 corpus.Flow$Sided -> corpus.j$w:
     java.lang.String side() -> a
-corpus.Flow$Wide -> corpus.j$x:
+corpus.Flow$TaggedInner -> corpus.j$x:
+    int v -> a
+    corpus.Flow this$0 -> b
+      # {"id":"com.android.tools.r8.residualsignature","signature":"Lcorpus/j;"}
+    0:5:void <init>(corpus.Flow,int):375:375 -> <init>
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(Lcorpus/j;I)V"}
+    6:13:void <init>(corpus.Flow,int):376:376 -> <init>
+corpus.Flow$Wide -> corpus.j$y:
     0:3:void <init>(int,int,int,int,int,int):127:127 -> <init>
-corpus.Flow$Wider -> corpus.j$y:
+corpus.Flow$Wider -> corpus.j$z:
     int sum -> c
     1:1:void <init>(int,int,int,int,int):65:65 -> <init>
     2:2:void <init>(int,int,int,int,int,int):66:66 -> <init>

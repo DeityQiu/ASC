@@ -253,6 +253,8 @@ def _lambda_form(body):
     if prototype is None or prototype[1] in ('toString', 'equals', 'hashCode'):
         return None
     start, end = kinds.index('METHOD_START'), kinds.index('METHOD_END')
+    if 'ASC_ANNOTATIONS' in kinds or 'ANNOTATION' in kinds[:start]:
+        return None
     parameters = [token[1] for token in tokens[:start] if token[0] == 'NAME_ARG']
     statements, current = [], []
     for token in tokens[start + 1 : end]:

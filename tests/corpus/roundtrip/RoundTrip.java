@@ -139,6 +139,12 @@ public class RoundTrip {
             try { o.append(',').append(Flow.guardedCast(x)); }
             catch (Throwable e) { o.append(',').append(e.getClass().getSimpleName()).append(':').append(e.getMessage()); }
         }
+        o.append(',').append(f.taggedCheck(5));
+        o.append(',').append(Flow.paramAnnotated("hi", 7, Arrays.asList("p", "q"), 10, 20));
+        java.lang.annotation.Annotation[][] pa = Flow.class
+            .getMethod("paramAnnotated", String.class, int.class, java.util.List.class, int[].class)
+            .getParameterAnnotations();
+        o.append(',').append(pa[0].length).append(pa[1].length).append(pa[2].length).append(pa[3].length);
         return o.toString();
     }
 

@@ -370,4 +370,21 @@ public class Flow {
         }
         return cs == null ? "null" : ("ok:" + cs.length());
     }
+    class TaggedInner {
+        final int v;
+        TaggedInner(@Basics.Rt(s = "innerParam") int v) {
+            this.v = v + packed(0);
+        }
+    }
+    public int taggedCheck(int v) {
+        return new TaggedInner(v).v;
+    }
+    public static String paramAnnotated(
+        @Basics.Rt(s = "first", l = 9L) @Deprecated String a,
+        int plain,
+        @Basics.Rt(s = "last") List<String> tail,
+        @Basics.Rt(s = "va") int... more
+    ) {
+        return a + ":" + plain + ":" + tail.size() + ":" + more.length;
+    }
 }

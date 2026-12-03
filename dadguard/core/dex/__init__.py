@@ -8041,6 +8041,11 @@ class ClassManager:
             if i.get_off() == off:
                 return i
 
+    def get_annotation_set_ref_list(self, off: int) -> AnnotationSetRefList:
+        for i in self.__manage_item[TypeMapItem.ANNOTATION_SET_REF_LIST]:
+            if i.get_off() == off:
+                return i
+
     def get_annotation_off_item(self, off: int) -> AnnotationOffItem:
         for i in self.__manage_item[TypeMapItem.ANNOTATION_OFF_ITEM]:
             if i.get_off() == off:

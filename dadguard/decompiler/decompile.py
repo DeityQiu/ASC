@@ -523,6 +523,7 @@ class DvClass:
     field_annotations = {}  # field_idx -> [Java text]
     method_signatures = {}  # method_idx -> raw Signature string
     method_throws = {}  # method_idx -> [type descriptor]
+    parameter_annotations = {}  # method_idx -> [[Java text]]
     annotation_defaults = {}  # element name -> Java text of its default
 
     def get_methods(self) -> list[dex.EncodedMethod]:
@@ -612,6 +613,9 @@ class DvClass:
                 dvmethod.declared_throws = tuple(declared)
             dvmethod.annotation_default = self.annotation_defaults.get(
                 method.get_name()
+            )
+            dvmethod.parameter_annotations = self.parameter_annotations.get(
+                method_idx
             )
             dvmethod.declared_name = self._declared_names().get(method_idx)
             # what the parameters are called, where something says so

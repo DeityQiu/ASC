@@ -388,13 +388,28 @@ class Writer:
         if 'static' not in access:
             params = params[1:]
         params_type = self.method.params_type
+        raw_param_annos = getattr(self.method, 'parameter_annotations', None)
         if self.constructor and getattr(self.method, 'enum_rebuilt', False):
             # (name, ordinal): added by the compiler, see enums.py
             extras = self.method.enum_info[1].get(
                 enums.key(self.method.method.get_descriptor()), ()
             )
+            if raw_param_annos and len(raw_param_annos) == len(params_type):
+                raw_param_annos = enums.without(raw_param_annos, extras)
             params = enums.without(params, extras)
             params_type = enums.without(params_type, extras)
+        param_annos = None
+        if raw_param_annos:
+            if len(raw_param_annos) == len(params_type):
+                param_annos = raw_param_annos
+            elif self.constructor and len(raw_param_annos) < len(params_type):
+                nested = util.nested_parent(self.method.cls_name)
+                if (
+                    nested is not None
+                    and len(params_type) - len(raw_param_annos) == 1
+                    and params_type[0] == nested[0]
+                ):
+                    param_annos = [[]] + list(raw_param_annos)
         proto = ''
         self.write_ext(('PARENTHESIS_START', '('))
         self.param_names = self._parameter_names(params)
@@ -407,20 +422,29 @@ class Writer:
                 java_types = list(generic[1])
             if 'varargs' in access and java_types[-1].endswith('[]'):
                 java_types[-1] = java_types[-1][:-2] + '...'
+            annos_per_param = param_annos or ([()] * len(params))
             proto = ', '.join(
                 [
-                    '{} {}'.format(java_type, self.param_name(param))
-                    for java_type, param in zip(java_types, params)
+                    '{}{} {}'.format(
+                        ''.join('%s ' % a for a in annos),
+                        java_type,
+                        self.param_name(param),
+                    )
+                    for annos, java_type, param in zip(
+                        annos_per_param, java_types, params
+                    )
                 ]
             )
             first = True
-            for p_type, java_type, param in zip(
-                params_type, java_types, params
+            for annos, p_type, java_type, param in zip(
+                annos_per_param, params_type, java_types, params
             ):
                 if not first:
                     self.write_ext(('COMMA', ', '))
                 else:
                     first = False
+                for anno in annos:
+                    self.write_ext(('ANNOTATION', '%s ' % anno))
                 self.write_ext(('ARG_TYPE', '%s' % java_type, p_type))
                 self.write_ext(('SPACE', ' '))
                 self.write_ext(
