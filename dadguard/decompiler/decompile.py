@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from dadguard.core.analysis.analysis import Analysis, MethodAnalysis
     from dadguard.core.dex import EncodedField
 
+import math
 import os
 import struct
 import sys
@@ -269,6 +270,21 @@ def field_initializer(field: EncodedField) -> Union[str, None]:
     if descriptor == 'J':
         return '%dL' % value
     return str(value)
+
+
+def _is_default_field_init(field: EncodedField) -> bool:
+    """Whether static_values_off holds nothing beyond the JVM default zero/false/null."""
+    init_value = field.get_init_value()
+    if init_value is None or init_value.value is None:
+        return True
+    val = init_value.value
+    if isinstance(val, bool):
+        return val is False
+    if isinstance(val, int):
+        return val == 0
+    if isinstance(val, float):
+        return val == 0.0 and not math.copysign(1.0, val) < 0
+    return False
 
 
 def _flatten_tokens(tokens, parts: list) -> None:
@@ -980,6 +996,13 @@ class DvClass:
             tokens.append(('SPACE', ' '))
             tokens.append(('NAME_FIELD', '%s' % name, f_type, field))
             value = field_initializer(field)
+            if (
+                value is not None
+                and ('final' in access or 'interface' in self.access)
+                and _is_default_field_init(field)
+                and field.get_name() not in self._final_doubts()[1]
+            ):
+                value = None
             if value is not None:
                 tokens.append(('FIELD_VALUE', ' = %s' % value))
             tokens.append(('FIELD_END', ';\n'))
@@ -1838,6 +1861,15 @@ class DvClass:
                         doubted.add(field)
             if not initialiser:
                 unassigned.update(static)
+            else:
+                for field in self.fields:
+                    fname = field.get_name()
+                    if (
+                        fname in static
+                        and fname not in unassigned
+                        and not _is_default_field_init(field)
+                    ):
+                        doubted.add(fname)
             # (a constructor that is not in the DEX and is written all the
             # same assigns nothing: _missing_constructors)
             known = util.constructions
@@ -1880,7 +1912,7 @@ class DvClass:
         """
         code = encoded.get_code()
         this = code.get_registers_size() - code.get_ins_size()
-        places, jumps, switches, offset = {}, [], [], 0
+        places, reads, jumps, switches, offset = {}, {}, [], [], 0
         found = {}
         for ins in encoded.get_instructions():
             opcode = ins.get_op_value()
@@ -1888,6 +1920,10 @@ class DvClass:
                 cls, _, field = ins.cm.get_field(ins.CCCC)
                 if cls == self.thisclass and ins.B == this:
                     places.setdefault(field, []).append(offset)
+            elif not constructor and 0x60 <= opcode <= 0x66:
+                cls, _, field = ins.cm.get_field(ins.BBBB)
+                if cls == self.thisclass:
+                    reads.setdefault(field, []).append(offset)
             elif not constructor and 0x67 <= opcode <= 0x6D:
                 cls, _, field = ins.cm.get_field(ins.BBBB)
                 if cls == self.thisclass:
@@ -1927,6 +1963,8 @@ class DvClass:
                         source < at < target or target <= at <= source
                         for source, target in jumps
                     )
+                    # or read before it is assigned in <clinit>
+                    or any(r < at for r in reads.get(field, ()))
                 )
             found[field] = 1 if plain else 2
         return found

@@ -1261,6 +1261,72 @@ class DefaultValueTests(unittest.TestCase):
         self.assertIn('int SET = 0;', source)
         self.assertIn('String NONE = null;', source)
 
+    def test_static_final_primitive_assigned_in_clinit_drops_dex_zero_padding(self):
+        from dadguard.decompiler import decompile as dad
+
+        class _Init:
+            def __init__(self, value):
+                self.value = value
+
+        class _Field:
+            def __init__(self, idx, name, desc, flags, init_val):
+                self._idx, self._name, self._desc, self._flags, self._init = (
+                    idx, name, desc, flags, init_val
+                )
+
+            def get_field_idx(self):
+                return self._idx
+
+            def get_name(self):
+                return self._name
+
+            def get_descriptor(self):
+                return self._desc
+
+            def get_access_flags(self):
+                return self._flags
+
+            def get_init_value(self):
+                return _Init(self._init) if self._init is not None else None
+
+        self.assertTrue(dad._is_default_field_init(_Field(0, 'g', 'I', 0x19, 0)))
+        self.assertTrue(dad._is_default_field_init(_Field(1, 'z', 'Z', 0x19, False)))
+        self.assertTrue(dad._is_default_field_init(_Field(2, 'f', 'F', 0x19, 0.0)))
+        self.assertFalse(dad._is_default_field_init(_Field(3, 'nz', 'F', 0x19, -0.0)))
+        self.assertFalse(dad._is_default_field_init(_Field(4, 'k', 'I', 0x19, 5)))
+
+        cls = dad.DvClass.__new__(dad.DvClass)
+        cls.inner = False
+        cls.package = 'p'
+        cls.name = 'C'
+        cls.thisclass = 'Lp/C;'
+        cls.superclass = 'Ljava/lang/Object;'
+        cls.interfaces = []
+        cls.access = ['public']
+        cls.class_signature = None
+        cls.class_annotations = ()
+        cls.field_signatures = {}
+        cls.field_annotations = {}
+        cls.failures = {}
+        # `cores` has DEX 0-padding because `serialVersionUID` follows with a value,
+        # and `<clinit>` assigns `cores` once; `preset` has non-default 5 AND `<clinit>`
+        # reassigns it so `final` is demoted to `/* final */`.
+        cls.fields = [
+            _Field(0, 'cores', 'I', 0x19, 0),
+            _Field(1, 'preset', 'I', 0x19, 5),
+            _Field(2, 'serialVersionUID', 'J', 0x19, 99),
+        ]
+        cls.methods = []
+        cls._reassigned_fields = set()
+        cls._doubted_fields = ({'preset'}, {'serialVersionUID'})
+        parts = []
+        for _, sec in cls.get_source_ext():
+            dad._flatten_tokens(sec, parts)
+        text = ''.join(parts)
+        self.assertIn('    public static final int cores;\n', text)
+        self.assertIn('    /* final */ public static int preset = 5;\n', text)
+        self.assertIn('    public static final long serialVersionUID = 99L;\n', text)
+
     def test_an_interface_initialiser_that_sets_no_field(self):
         # (R8's stand-ins for classes that are not there: all they do is throw)
         from dadguard.decompiler import decompile
