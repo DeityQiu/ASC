@@ -379,9 +379,6 @@ class _Typer:
                 self._narrow(node, node.arg, self.return_type)
         elif isinstance(node, InvokeInstruction):
             self._apart(node)
-            for position, (key, ptype) in enumerate(zip(node.args, node.ptype)):
-                self._child(node, key, ptype)
-                self._argument(node, position, key, ptype)
             owner = None
             if node.name != '<init>' and isinstance(node.triple[0], str):
                 # (get_triple()[0] is get_class_name()[1:-1]: a class without
@@ -397,6 +394,10 @@ class _Typer:
                 elif owner and owner[0] != '[':
                     owner = 'L%s;' % owner
             self._child(node, node.base, owner)
+            for key, ptype in zip(node.args, node.ptype):
+                self._child(node, key, ptype)
+            for position, (key, ptype) in enumerate(zip(node.args, node.ptype)):
+                self._argument(node, position, key, ptype)
         elif isinstance(node, StaticInstruction):
             self._child(node, node.rhs, node.ftype)
             self._narrow(node, node.rhs, node.ftype)
@@ -535,6 +536,22 @@ class _Typer:
             node.var_map[key] = Narrowed(child, expected)
 
     @staticmethod
+    def _call_actuals(node):
+        out = []
+        for k in node.args:
+            c = node.var_map.get(k)
+            if c is None:
+                out.append(None)
+            elif type(c) is RawConstant and c.cst == 'null':
+                out.append('null')
+            else:
+                try:
+                    out.append(c.get_type())
+                except Exception:
+                    out.append(None)
+        return out
+
+    @staticmethod
     def _argument(node, position, key, ptype):
         """What Java needs written with an argument, and Dalvik does not."""
         child = node.var_map.get(key)
@@ -592,9 +609,14 @@ class _Typer:
                             start = written
                     except Exception:
                         pass
+                    extra = (
+                        (_Typer._call_actuals(node),)
+                        if getattr(known, '_takes_actuals', False)
+                        else ()
+                    )
                     if known.overloaded(
                         start, name, list(node.ptype), position, shown,
-                        True, actual,
+                        True, actual, *extra,
                     ):
                         node.var_map[key] = Narrowed(child, ptype)
         elif ptype[:1] in ('L', '['):
@@ -643,9 +665,14 @@ class _Typer:
                         start = written
                 except Exception:
                     pass
+                extra = (
+                    (_Typer._call_actuals(node),)
+                    if getattr(known, '_takes_actuals', False)
+                    else ()
+                )
                 if known.overloaded(
                     start, name, list(node.ptype), position, shown,
-                    not null, actual,
+                    not null, actual, *extra,
                 ):
                     node.var_map[key] = Coerced(child, ptype)
 
@@ -659,7 +686,7 @@ class _Typer:
         """
         import copy
 
-        seen = set()
+        seen = {node.base} if getattr(node, 'base', None) is not None else set()
         for position, key in enumerate(node.args):
             if key not in seen:
                 seen.add(key)

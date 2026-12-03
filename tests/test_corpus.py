@@ -5326,6 +5326,23 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertIsInstance(thr.var_map[thr.ref], ir.Constant)
         self.assertNotIn((0, 4), ud)
 
+    def test_incomparable_reference_overloads_cast_argument(self):
+        from dadguard.decompiler import consttype, instruction as ir
+
+        src = method(decompile('corpus.dex', 'Flow'), 'dualOverload')
+        self.assertIn('(CharSequence)', src)
+        self.assertIn('(Comparable)', src)
+        # Receiver and argument sharing one register (`this.m(this)`) must not
+        # share one var_map slot when `_apart` separates call operands.
+        self_var = ir.ThisParam(0, 'La/Sub;')
+        call = ir.InvokeInstruction(
+            'a.Base', 'm', self_var, 'V', ['La/Iface;'], [self_var],
+            ('a/Base', 'm', '(La/Iface;)V'),
+        )
+        consttype._Typer._apart(call)
+        self.assertNotEqual(call.base, call.args[0])
+        self.assertIs(call.var_map[call.base], self_var)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -133,6 +133,7 @@ public class RoundTrip {
         o.append(',').append(Flow.boolToWide(true, 10L)).append(',').append(Flow.boolToWide(false, 10L));
         o.append(',').append(Flow.catchOrBytes(7)).append(',').append(Flow.catchOrBytes(-3));
         o.append(',').append(Flow.charAsIntOverload("Az"));
+        o.append(',').append(Flow.dualOverload("hi"));
         return o.toString();
     }
 

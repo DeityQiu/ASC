@@ -319,8 +319,19 @@ class Constructions:
         or None where that is not known (a class neither the DEX nor the
         platform file has is in the way).
         """
-        if descriptor == wanted or wanted == OBJECT:
+        if descriptor == wanted or (wanted == OBJECT and descriptor[:1] in 'L['):
             return True
+        if descriptor[:1] == '[' or wanted[:1] == '[':
+            d, w = descriptor, wanted
+            while d[:1] == '[' and w[:1] == '[':
+                d, w = d[1:], w[1:]
+            if d == w or (w == OBJECT and d[:1] in 'L['):
+                return True
+            if d[:1] == '[':
+                return w in ('Ljava/lang/Cloneable;', 'Ljava/io/Serializable;')
+            if w[:1] == '[' or d[:1] != 'L' or w[:1] != 'L':
+                return False
+            descriptor, wanted = d, w
         cache = self.__dict__.setdefault('_related', {})
         key = (descriptor, wanted)
         if key not in cache:
@@ -521,8 +532,47 @@ class Constructions:
             self._twins[index] = found
         return (name, tuple(parameters)) in found
 
+    _takes_actuals = True
+
+    def _other_applicable(self, other, parameters, position, actuals):
+        if actuals is None or len(actuals) != len(other):
+            return True
+        widens = {
+            'B': 'SIJFD', 'S': 'IJFD', 'C': 'IJFD',
+            'I': 'JFD', 'J': 'FD', 'F': 'D',
+        }
+        unbox = (
+            'Ljava/lang/Boolean;', 'Ljava/lang/Byte;', 'Ljava/lang/Short;',
+            'Ljava/lang/Character;', 'Ljava/lang/Integer;', 'Ljava/lang/Long;',
+            'Ljava/lang/Float;', 'Ljava/lang/Double;',
+        )
+        for k, (ak, qk, pk) in enumerate(zip(actuals, other, parameters)):
+            if k == position or qk == pk or ak is None:
+                continue
+            if ak == 'null':
+                if qk[0] not in 'L[':
+                    return False
+            elif qk[0] in 'L[':
+                if ak[0] in 'L[':
+                    if ak != qk and self.is_a(ak, qk) is False:
+                        return False
+                elif (
+                    qk[0] == '['
+                    or self.defines(qk)
+                    or (self.app is not None and self.app.cls(qk) is not None)
+                ):
+                    return False
+            else:
+                if ak[0] in 'L[':
+                    if ak not in unbox:
+                        return False
+                elif ak != qk and qk not in widens.get(ak, ''):
+                    return False
+        return True
+
     def overloaded(
-        self, owner, name, parameters, position, shown=None, sure=False, actual=None
+        self, owner, name, parameters, position,
+        shown=None, sure=False, actual=None, actuals=None,
     ):
         """
         Whether an argument at `position` could be meant for another
@@ -584,6 +634,8 @@ class Constructions:
                     continue
                 if len(other) != len(parameters) or other[position] == parameters[position]:
                     continue
+                if not self._other_applicable(other, parameters, position, actuals):
+                    continue
                 if parameters[position][0] not in 'L[':
                     widens = {'B': 'SIJFD', 'S': 'IJFD', 'C': 'IJFD'}
                     if (
@@ -600,7 +652,10 @@ class Constructions:
                     continue
                 if actual is None or (
                     self.is_a(actual, other[position]) is True
-                    and self.is_a(other[position], parameters[position]) is True
+                    and (
+                        self.is_a(other[position], parameters[position]) is True
+                        or self.is_a(parameters[position], other[position]) is False
+                    )
                 ):
                     return True
             if name != '<init>':

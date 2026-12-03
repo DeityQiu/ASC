@@ -352,4 +352,9 @@ public class Flow {
         sb.append((int) c).append(':').append(c);
         return sb.toString();
     }
+    public static int pickDual(CharSequence c) { return c.length() + 10; }
+    public static int pickDual(Comparable<?> c) { return c.toString().length() + 20; }
+    public static int dualOverload(String s) {
+        return pickDual((CharSequence) s) * 100 + pickDual((Comparable<?>) s);
+    }
 }
