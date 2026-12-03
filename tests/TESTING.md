@@ -241,6 +241,26 @@ stratified random sample of **67 methods** across all 10 `sugar_equivalent` rule
 | `string_concat` | `StringConcatFactory` `invokedynamic` vs `StringBuilder.<init>`/`append`/`toString` only when string concatenation is present on the other side | `0 / 0 / 0` | `0 / 0 / 0` | exact/guarded |
 
 
+`java_const_check.py` complements `java_invoke_check.py` by verifying per-class
+`ConstantValue` attributes and per-method numeric/string constants across every
+zero-error `.java` file compiled to `.class` bytecode:
+
+```sh
+python tests/java_const_check.py app.apk --classpath android.jar [--dex all]
+```
+
+It extracts DEX `static_values_off` entries and method constants (`const*`,
+`const-wide*`, `const-string*`, `fill-array-data`, `*-int/lit16`, `*-int/lit8`,
+`packed-switch`/`sparse-switch`) and compares them against `.class`
+`ConstantValue` attributes and method bytecode (`aconst_null`,
+`iconst_*`/`lconst_*`/`fconst_*`/`dconst_*`, `bipush`/`sipush`, `ldc*`, `iinc`,
+non-default `tableswitch`/`lookupswitch` keys, and `StringConcatFactory`
+bootstrap recipes). `float` and `double` constants are compared by exact 32/64-bit
+IEEE-754 bit pattern (preserving `-0.0f`/`-0.0` and catching 1-ULP drift), and
+MUTF-8 strings are compared as lossless UTF-16 code units (preserving `\u0000`
+and lone surrogates `0xD800..0xDFFF`).
+
+
 `decompile_stats.py` reports classes that raised, methods emitted with a
 `// ASC: decompile failed` marker and classes carrying a rebuild warning.
 `--dump` writes a per-class source digest, so the same command run in two
