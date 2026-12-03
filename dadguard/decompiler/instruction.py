@@ -779,6 +779,9 @@ class SwitchExpression(IRForm):
         self.branch = branch
         self.var_map[src.v] = src
 
+    def has_side_effect(self):
+        return self.var_map[self.src].has_side_effect()
+
     def get_used_vars(self):
         return self.var_map[self.src].get_used_vars()
 
@@ -817,6 +820,16 @@ class CheckCastExpression(IRForm):
 
     def is_const(self):
         return False
+
+    def has_side_effect(self):
+        arg = self.var_map.get(self.arg)
+        if arg is not None and (
+            (isinstance(arg, Constant) and arg.cst2 == 0)
+            or (isinstance(arg, RawConstant) and arg.cst == 'null')
+            or getattr(arg, 'zero', False)
+        ):
+            return False
+        return True
 
     def get_used_vars(self):
         return self.var_map[self.arg].get_used_vars()
@@ -860,6 +873,10 @@ class ArrayLoadExpression(ArrayExpression):
         self.idx = index.v
         self.var_map.update([(arg.v, arg), (index.v, index)])
         self.type = _type
+
+    def has_side_effect(self):
+        v_m = self.var_map
+        return v_m[self.array].has_side_effect() or v_m[self.idx].has_side_effect()
 
     def get_used_vars(self):
         v_m = self.var_map
@@ -918,6 +935,9 @@ class ArrayLengthExpression(ArrayExpression):
     def get_type(self):
         return 'I'
 
+    def has_side_effect(self):
+        return self.var_map[self.array].has_side_effect()
+
     def get_used_vars(self):
         return self.var_map[self.array].get_used_vars()
 
@@ -955,6 +975,9 @@ class NewArrayExpression(ArrayExpression):
     def is_propagable(self):
         return False
 
+    def has_side_effect(self):
+        return self.var_map[self.size].has_side_effect()
+
     def get_used_vars(self):
         return self.var_map[self.size].get_used_vars()
 
@@ -991,6 +1014,9 @@ class FilledArrayExpression(ArrayExpression):
         for arg in args:
             self.var_map[arg.v] = arg
             self.args.append(arg.v)
+
+    def has_side_effect(self):
+        return any(self.var_map[arg].has_side_effect() for arg in self.args)
 
     def get_used_vars(self):
         lused_vars = []
@@ -1049,6 +1075,9 @@ class FillArrayExpression(ArrayExpression):
 
     def is_propagable(self):
         return False
+
+    def has_side_effect(self):
+        return True
 
     def get_rhs(self):
         return self.reg
@@ -1310,6 +1339,9 @@ class UnaryExpression(IRForm):
     def get_type(self):
         return self.type
 
+    def has_side_effect(self):
+        return self.var_map[self.arg].has_side_effect()
+
     def get_used_vars(self):
         return self.var_map[self.arg].get_used_vars()
 
@@ -1383,6 +1415,10 @@ class ConditionalExpression(IRForm):
     def is_cond(self):
         return True
 
+    def has_side_effect(self):
+        v_m = self.var_map
+        return v_m[self.arg1].has_side_effect() or v_m[self.arg2].has_side_effect()
+
     def get_used_vars(self):
         v_m = self.var_map
         lused_vars = v_m[self.arg1].get_used_vars()
@@ -1447,6 +1483,9 @@ class ConditionalZExpression(IRForm):
     def is_cond(self):
         return True
 
+    def has_side_effect(self):
+        return self.var_map[self.arg].has_side_effect()
+
     def get_used_vars(self):
         return self.var_map[self.arg].get_used_vars()
 
@@ -1490,6 +1529,9 @@ class InstanceExpression(IRForm):
 
     def get_type(self):
         return self.ftype
+
+    def has_side_effect(self):
+        return self.var_map[self.arg].has_side_effect()
 
     def get_used_vars(self):
         return self.var_map[self.arg].get_used_vars()

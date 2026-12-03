@@ -366,6 +366,101 @@ class FieldTypeCheckTests(unittest.TestCase):
             self.assertEqual(res['field_missing_or_extra'], [])
             self.assertEqual(res['type_missing_or_extra'], [])
 
+    def test_decompiler_preserves_unread_check_cast_and_cast_call_order(self):
+        from dadguard.decompiler.consttype import type_constants
+        from dadguard.decompiler.instruction import (
+            AssignExpression,
+            CastExpression,
+            CheckCastExpression,
+            ConditionalExpression,
+            ConditionalZExpression,
+            Constant,
+            FillArrayExpression,
+            InvokeInstruction,
+            SwitchExpression,
+            Variable,
+        )
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # 1) End-to-end DEX -> ASC -> javac -> java_field_type_check on probe DEX:
+        #    mCastShift has an unread `check-cast p1, Ljava/lang/String;` that must
+        #    survive dead_code_elimination because p1 may be non-null at runtime.
+        with tempfile.TemporaryDirectory() as tmp:
+            dex_path = Path(tmp) / 'classes.dex'
+            dex_bytes = _build_field_type_probe_dex()
+            dex_path.write_bytes(dex_bytes)
+            sub_src = AscHandler().getclass(dex_bytes, 'Lp/Sub;')
+            self.assertIn('(String) p1', sub_src)
+            res = run_field_type_check(str(dex_path), jobs=1)
+            self.assertEqual(res['field_shifts'], [])
+            self.assertEqual(res['type_shifts'], [])
+            self.assertEqual(res['type_missing_or_extra'], [])
+
+        # 2) Null check-cast (`(String) 0`) has no side effect and types 0 as `null`:
+        zero_cst = Constant(0, 'I', 0)
+        null_cast = CheckCastExpression(zero_cst, 'String', 'Ljava/lang/String;')
+        self.assertFalse(null_cast.has_side_effect())
+        lhs = Variable(1)
+        lhs.type = 'Ljava/lang/String;'
+        assign = AssignExpression(lhs, null_cast)
+
+        class _SingleNodeGraph:
+            entry = None
+
+            def __init__(self, ins):
+                class _N:
+                    def get_ins(self_inner):
+                        return [ins]
+
+                self.entry = _N()
+                self.rpo = [self.entry]
+
+        type_constants(_SingleNodeGraph(assign), 'V')
+        self.assertEqual(null_cast.var_map[null_cast.arg].cst, 'null')
+
+        # 3) Compound wrappers forward child side effects so register_propagation
+        #    cannot reorder wrapped calls across intervening side effects:
+        recv = Variable(2)
+        recv.type = 'Ljava/util/Map;'
+        key = Variable(3)
+        key.type = 'Ljava/lang/Object;'
+        call = InvokeInstruction(
+            'java/util/Map',
+            'remove',
+            recv,
+            'Ljava/lang/Object;',
+            ['Ljava/lang/Object;'],
+            [key],
+            ('java/util/Map', 'remove', '(Ljava/lang/Object;)Ljava/lang/Object;'),
+        )
+        tmp_obj = Variable(4)
+        tmp_obj.type = 'Ljava/lang/Object;'
+        cast_call = CheckCastExpression(tmp_obj, 'Integer', 'Ljava/lang/Integer;')
+        cast_call.replace(tmp_obj.v, call)
+        self.assertTrue(cast_call.has_side_effect())
+
+        tmp_int = Variable(5)
+        tmp_int.type = 'I'
+        int_call = InvokeInstruction(
+            'p/Sub', 'step', recv, 'I', [], [], ('p/Sub', 'step', '()I')
+        )
+        prim_cast = CastExpression('(long)', 'J', tmp_int)
+        prim_cast.replace(tmp_int.v, int_call)
+        self.assertTrue(prim_cast.has_side_effect())
+
+        cond = ConditionalExpression('==', tmp_int, Constant(1, 'I', 1))
+        cond.replace(tmp_int.v, int_call)
+        self.assertTrue(cond.has_side_effect())
+
+        condz = ConditionalZExpression('==', tmp_int)
+        condz.replace(tmp_int.v, int_call)
+        self.assertTrue(condz.has_side_effect())
+
+        sw = SwitchExpression(tmp_int, {})
+        sw.replace(tmp_int.v, int_call)
+        self.assertTrue(sw.has_side_effect())
+        self.assertTrue(FillArrayExpression(recv, None).has_side_effect())
+
 
 if __name__ == '__main__':
     unittest.main()

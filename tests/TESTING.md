@@ -279,7 +279,8 @@ exact resolved declaring class (`rd == rc`, rejecting subclass field hiding wher
 `this.x` binds to `Sub.x` instead of `((Super) this).x`), while also aligning
 `new-instance`, `new-array`/`filled-new-array`, `check-cast`, `instance-of`, and
 `const-class` against `new`, `newarray`/`anewarray`/`multianewarray`, `checkcast`,
-`instanceof`, and `ldc Class` / `Wrapper.TYPE`.
+`instanceof`, and `ldc Class` / `Wrapper.TYPE`. Both Clash (`11,555` methods) and
+MT (`--dex all`, `136,119` methods) achieve `field_shifts = 0` and `type_shifts = 0`.
 
 
 `decompile_stats.py` reports classes that raised, methods emitted with a

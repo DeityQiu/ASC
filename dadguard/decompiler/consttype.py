@@ -474,7 +474,7 @@ class _Typer:
             if _apart(type1, type2, True) or _apart(type2, type1, True):
                 node.var_map[node.arg1] = Coerced(node.var_map[node.arg1], _OBJECT)
         elif isinstance(node, CheckCastExpression):
-            self._generic(node)
+            self._child(node, node.arg, _OBJECT)
             if _apart(self._type_of(node, node.arg), node.clsdesc):
                 node.var_map[node.arg] = Coerced(node.var_map[node.arg], _OBJECT)
         elif isinstance(node, InstanceExpression):
