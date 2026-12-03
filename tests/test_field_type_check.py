@@ -1,0 +1,371 @@
+"""Unit tests for tests/java_field_type_check.py."""
+import hashlib
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
+
+from dex_fixture import uleb  # noqa: E402
+from tests.java_field_type_check import (  # noqa: E402
+    compare_fields_and_types,
+    parse_class_fields_and_types,
+    run_field_type_check,
+)
+from tests.java_invoke_check import _load_dex_model, _reset_util_hooks  # noqa: E402
+
+CORPUS_DEX = ROOT / 'tests' / 'corpus' / 'corpus.dex'
+JAVAC = shutil.which('javac')
+
+
+def _works(tool) -> bool:
+    if not tool:
+        return False
+    try:
+        return subprocess.run([tool, '-version'], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def _build_field_type_probe_dex() -> bytes:
+    """Build a DEX with p/Super and p/Sub probing field hiding, direction, static, and type ops."""
+    raw_strings = [
+        b'I',
+        b'Ljava/lang/CharSequence;',
+        b'Ljava/lang/Integer;',
+        b'Ljava/lang/Number;',
+        b'Ljava/lang/Object;',
+        b'Ljava/lang/String;',
+        b'Lp/Sub;',
+        b'Lp/Super;',
+        b'V',
+        b'VL',
+        b'hidden',
+        b'inherited',
+        b'mCastShift',
+        b'mClassShift',
+        b'mDirShift',
+        b'mHiddenShift',
+        b'mInheritedOk',
+        b'mInstOfShift',
+        b'sField',
+    ]
+    strings = sorted(set(raw_strings))
+    sidx = {s: i for i, s in enumerate(strings)}
+    type_descs = sorted(
+        [
+            b'I',
+            b'Ljava/lang/CharSequence;',
+            b'Ljava/lang/Integer;',
+            b'Ljava/lang/Number;',
+            b'Ljava/lang/Object;',
+            b'Ljava/lang/String;',
+            b'Lp/Sub;',
+            b'Lp/Super;',
+            b'V',
+        ],
+        key=lambda d: sidx[d],
+    )
+    tidx = {d: i for i, d in enumerate(type_descs)}
+    proto_specs = sorted(
+        [(b'I', b'I', ()), (b'V', b'V', ()), (b'VL', b'I', (b'Ljava/lang/Object;',))],
+        key=lambda p: (tidx[p[1]], tuple(tidx[x] for x in p[2])),
+    )
+    pidx = {(p[1], p[2]): i for i, p in enumerate(proto_specs)}
+    p_int = (b'I', ())
+    p_void = (b'V', ())
+    p_obj_int = (b'I', (b'Ljava/lang/Object;',))
+
+    field_specs = sorted(
+        [
+            (b'Lp/Super;', b'I', b'hidden'),
+            (b'Lp/Super;', b'I', b'inherited'),
+            (b'Lp/Sub;', b'I', b'hidden'),
+            (b'Lp/Sub;', b'I', b'sField'),
+        ],
+        key=lambda f: (tidx[f[0]], sidx[f[2]], tidx[f[1]]),
+    )
+    fidx = {f: i for i, f in enumerate(field_specs)}
+
+    method_specs = sorted(
+        [
+            (b'Lp/Sub;', b'mCastShift', p_obj_int),
+            (b'Lp/Sub;', b'mClassShift', p_int),
+            (b'Lp/Sub;', b'mDirShift', p_void),
+            (b'Lp/Sub;', b'mHiddenShift', p_int),
+            (b'Lp/Sub;', b'mInheritedOk', p_int),
+            (b'Lp/Sub;', b'mInstOfShift', p_obj_int),
+        ],
+        key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[m[2]]),
+    )
+    midx = {m: i for i, m in enumerate(method_specs)}
+
+    buf = bytearray(112)
+    sections = [(0, 1, 0)]
+
+    def section(kind, size, data, align=4):
+        buf.extend(b'\0' * (-len(buf) % align))
+        off = len(buf)
+        sections.append((kind, size, off))
+        buf.extend(data)
+        return off
+
+    string_ids = section(1, len(strings), bytes(4 * len(strings)))
+    type_ids = section(2, len(type_descs), b''.join(struct.pack('<I', sidx[d]) for d in type_descs))
+    proto_ids = section(3, len(proto_specs), bytes(12 * len(proto_specs)))
+    field_ids = section(
+        4,
+        len(field_specs),
+        b''.join(struct.pack('<HHI', tidx[c], tidx[ft], sidx[fn]) for c, ft, fn in field_specs),
+    )
+    _ = field_ids
+    method_ids = section(
+        5,
+        len(method_specs),
+        b''.join(struct.pack('<HHI', tidx[c], pidx[pr], sidx[n]) for c, n, pr in method_specs),
+    )
+    _ = method_ids
+    class_defs = section(6, 2, bytes(64))
+    data_off = len(buf)
+
+    buf.extend(b'\0' * (-len(buf) % 4))
+    tl_off = len(buf)
+    sections.append((0x1001, 1, tl_off))
+    buf.extend(struct.pack('<IH', 1, tidx[b'Ljava/lang/Object;']))
+    for i, (sh, rt, ps) in enumerate(proto_specs):
+        struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[rt], tl_off if ps else 0)
+
+    sdata = b''.join(uleb(len(s)) + s + b'\0' for s in strings)
+    soff = section(0x2002, len(strings), sdata, align=1)
+    for i, s in enumerate(strings):
+        struct.pack_into('<I', buf, string_ids + 4 * i, soff)
+        soff += len(uleb(len(s))) + len(s) + 1
+
+    # DEX method bodies on Lp/Sub;:
+    # - mHiddenShift(): iget v0, p0, Lp/Super;->hidden:I ; return v0
+    # - mInheritedOk(): iget v0, p0, Lp/Super;->inherited:I ; return v0
+    # - mDirShift():    iget v0, p0, Lp/Super;->inherited:I ; return-void
+    # - mInstOfShift(Object p1): instance-of v0, p1, Ljava/lang/String; ; return v0
+    # - mClassShift():  const-class v0, Ljava/lang/String; ; const/4 v0, 0 ; return v0
+    # - mCastShift(Object p1): check-cast p1, Ljava/lang/String; ; const/4 v0, 0 ; return v0
+    bodies = {
+        b'mHiddenShift': (
+            2, 1, 0,
+            struct.pack('<BBH', 0x52, 0x10, fidx[(b'Lp/Super;', b'I', b'hidden')]) + b'\x0f\x00',
+        ),
+        b'mInheritedOk': (
+            2, 1, 0,
+            struct.pack('<BBH', 0x52, 0x10, fidx[(b'Lp/Super;', b'I', b'inherited')]) + b'\x0f\x00',
+        ),
+        b'mDirShift': (
+            2, 1, 0,
+            struct.pack('<BBH', 0x52, 0x10, fidx[(b'Lp/Super;', b'I', b'inherited')]) + b'\x0e\x00',
+        ),
+        b'mInstOfShift': (
+            2, 2, 0,
+            struct.pack('<BBH', 0x20, 0x10, tidx[b'Ljava/lang/String;']) + b'\x0f\x00',
+        ),
+        b'mClassShift': (
+            2, 1, 0,
+            struct.pack('<BBH', 0x1C, 0x00, tidx[b'Ljava/lang/String;']) + b'\x12\x00\x0f\x00',
+        ),
+        b'mCastShift': (
+            2, 2, 0,
+            struct.pack('<BBH', 0x1F, 0x01, tidx[b'Ljava/lang/String;']) + b'\x12\x00\x0f\x00',
+        ),
+    }
+
+    buf.extend(b'\0' * (-len(buf) % 4))
+    first_code = len(buf)
+    code_offs = {}
+    for _, n, _ in method_specs:
+        buf.extend(b'\0' * (-len(buf) % 4))
+        code_offs[n] = len(buf)
+        regs, ins_sz, outs_sz, insns = bodies[n]
+        buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, 0, 0, len(insns) // 2) + insns)
+    sections.append((0x2001, len(method_specs), first_code))
+
+    cdefs_order = [
+        (b'Lp/Super;', b'Ljava/lang/Object;'),
+        (b'Lp/Sub;', b'Lp/Super;'),
+    ]
+    first_cd = None
+    for idx_cd, (cdesc, sdesc) in enumerate(cdefs_order):
+        s_fields = sorted(
+            fidx[(c, ft, fn)] for c, ft, fn in field_specs if c == cdesc and fn == b'sField'
+        )
+        i_fields = sorted(
+            fidx[(c, ft, fn)] for c, ft, fn in field_specs if c == cdesc and fn != b'sField'
+        )
+        v_methods = sorted(
+            (midx[(c, n, pr)], n) for c, n, pr in method_specs if c == cdesc
+        )
+        cd_bytes = bytearray(
+            uleb(len(s_fields)) + uleb(len(i_fields)) + uleb(0) + uleb(len(v_methods))
+        )
+        prev_f = 0
+        for f_id in s_fields:
+            cd_bytes.extend(uleb(f_id - prev_f) + uleb(0x0009))
+            prev_f = f_id
+        prev_f = 0
+        for f_id in i_fields:
+            cd_bytes.extend(uleb(f_id - prev_f) + uleb(0x0001))
+            prev_f = f_id
+        prev_m = 0
+        for m_id, n in v_methods:
+            cd_bytes.extend(uleb(m_id - prev_m) + uleb(0x0001) + uleb(code_offs[n]))
+            prev_m = m_id
+        cd_off = len(buf)
+        if first_cd is None:
+            first_cd = cd_off
+        buf.extend(cd_bytes)
+        struct.pack_into(
+            '<IIIIIIII',
+            buf,
+            class_defs + 32 * idx_cd,
+            tidx[cdesc],
+            0x0001,
+            tidx[sdesc],
+            0,
+            0xFFFFFFFF,
+            0,
+            cd_off,
+            0,
+        )
+    sections.append((0x2000, 2, first_cd))
+
+    buf.extend(b'\0' * (-len(buf) % 4))
+    map_off = len(buf)
+    sections.append((0x1000, 1, map_off))
+    buf.extend(struct.pack('<I', len(sections)))
+    for kind, count, offset in sorted(sections, key=lambda x: x[2]):
+        buf.extend(struct.pack('<HHII', kind, 0, count, offset))
+    buf[:8] = b'dex\n035\0'
+    struct.pack_into('<IIIIII', buf, 32, len(buf), 112, 0x12345678, 0, 0, map_off)
+    struct.pack_into(
+        '<IIIIIIIIIIIIII',
+        buf,
+        56,
+        len(strings),
+        string_ids,
+        len(type_descs),
+        type_ids,
+        len(proto_specs),
+        proto_ids,
+        len(field_specs),
+        field_ids,
+        len(method_specs),
+        method_ids,
+        2,
+        class_defs,
+        len(buf) - data_off,
+        data_off,
+    )
+    buf[12:32] = hashlib.sha1(buf[32:]).digest()
+    struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+    return bytes(buf)
+
+
+@unittest.skipUnless(_works(JAVAC), 'needs a JDK')
+class FieldTypeCheckTests(unittest.TestCase):
+    def test_parse_class_fields_and_types_extracts_ops_and_prim_class(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'Sample.java'
+            src.write_text(
+                'public class Sample {\n'
+                '    public int x;\n'
+                '    public Object run(Object o) {\n'
+                '        if (o instanceof String) {\n'
+                '            this.x = ((String) o).length();\n'
+                '            return new int[]{this.x, int.class.hashCode(), String.class.hashCode()};\n'
+                '        }\n'
+                '        return new Object();\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', tmp, str(src)], check=True)
+            parsed = parse_class_fields_and_types((Path(tmp) / 'Sample.class').read_bytes())
+            self.assertEqual(parsed['this'], 'Sample')
+            _, fops, tops, _ = parsed['methods'][('run', '(Ljava/lang/Object;)Ljava/lang/Object;')]
+            self.assertIn(('iput', 'Sample', 'x', 'I'), fops)
+            self.assertIn(('iget', 'Sample', 'x', 'I'), fops)
+            self.assertIn(('sget', 'java/lang/Integer', 'TYPE', 'Ljava/lang/Class;'), fops)
+            self.assertIn(('instance_of', 'Ljava/lang/String;'), tops)
+            self.assertIn(('check_cast', 'Ljava/lang/String;'), tops)
+            self.assertIn(('new_array', '[I'), tops)
+            self.assertIn(('const_class', 'Ljava/lang/String;'), tops)
+            self.assertIn(('new', 'Ljava/lang/Object;'), tops)
+
+    def test_corpus_dex_has_zero_field_and_type_shifts(self):
+        res = run_field_type_check(str(CORPUS_DEX), jobs=2)
+        self.assertGreater(res['stats']['compared_methods'], 50)
+        self.assertEqual(res['field_shifts'], [])
+        self.assertEqual(res['field_missing_or_extra'], [])
+        self.assertEqual(res['type_shifts'], [])
+        self.assertEqual(res['type_missing_or_extra'], [])
+
+    def test_verifier_catches_field_hiding_direction_and_type_shifts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_path = t / 'classes.dex'
+            dex_path.write_bytes(_build_field_type_probe_dex())
+            (t / 'src' / 'p').mkdir(parents=True)
+            cls_out = t / 'cls_out'
+            cls_out.mkdir()
+            (t / 'src' / 'p' / 'Super.java').write_text(
+                'package p;\n'
+                'public class Super {\n'
+                '    public int hidden;\n'
+                '    public int inherited;\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            # Mutated Java version:
+            # - mHiddenShift: reads this.hidden (Sub.hidden!) instead of ((Super) this).hidden
+            # - mInheritedOk: reads this.inherited (resolves to Super.inherited -> valid sugar!)
+            # - mDirShift: writes this.inherited = 0 (iput) instead of reading (iget)
+            # - mInstOfShift: instanceof CharSequence instead of instanceof String
+            # - mClassShift: Integer.class.hashCode() instead of String.class
+            # - mCastShift: ((Integer) o) instead of ((String) o)
+            (t / 'src' / 'p' / 'Sub.java').write_text(
+                'package p;\n'
+                'public class Sub extends Super {\n'
+                '    public int hidden;\n'
+                '    public static int sField;\n'
+                '    public int mHiddenShift() { return this.hidden; }\n'
+                '    public int mInheritedOk() { return this.inherited; }\n'
+                '    public void mDirShift() { this.inherited = 0; }\n'
+                '    public int mInstOfShift(Object o) { return (o instanceof CharSequence) ? 1 : 0; }\n'
+                '    public int mClassShift() { Class<?> c = Integer.class; return c == null ? 1 : 0; }\n'
+                '    public int mCastShift(Object o) { Integer x = (Integer) o; return x == null ? 0 : 0; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                [JAVAC, '-d', str(cls_out), str(t / 'src' / 'p' / 'Super.java'), str(t / 'src' / 'p' / 'Sub.java')],
+                check=True,
+            )
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                res = compare_fields_and_types(model, cls_out)
+            finally:
+                _reset_util_hooks()
+            f_shifts = {m_name for _, m_name, _, _, _ in res['field_shifts']}
+            t_shifts = {m_name for _, m_name, _, _, _ in res['type_shifts']}
+            self.assertEqual(f_shifts, {'mHiddenShift', 'mDirShift'})
+            self.assertEqual(t_shifts, {'mInstOfShift', 'mClassShift', 'mCastShift'})
+            self.assertEqual(res['field_sugar']['receiver_hierarchy'], 1)
+            self.assertEqual(res['field_missing_or_extra'], [])
+            self.assertEqual(res['type_missing_or_extra'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()

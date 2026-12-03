@@ -265,6 +265,23 @@ and lone surrogates `0xD800..0xDFFF`). Both Clash (`11,615` methods, `1`
 `ConstantValue` fields) achieve `field_const_shifts = 0` and `const_shifts = 0`.
 
 
+`java_field_type_check.py` extends the same per-method DEX vs `.class` alignment
+to field accesses and type instructions:
+
+```sh
+python tests/java_field_type_check.py app.apk --classpath android.jar [--dex all]
+```
+
+It resolves every `iget*`/`iput*`/`sget*`/`sput*` vs `getfield`/`putfield`/
+`getstatic`/`putstatic` pair per JVMS §5.4.3.2 along `class -> superinterfaces ->
+superclass` and requires identical read/write direction, static/instance kind, and
+exact resolved declaring class (`rd == rc`, rejecting subclass field hiding where
+`this.x` binds to `Sub.x` instead of `((Super) this).x`), while also aligning
+`new-instance`, `new-array`/`filled-new-array`, `check-cast`, `instance-of`, and
+`const-class` against `new`, `newarray`/`anewarray`/`multianewarray`, `checkcast`,
+`instanceof`, and `ldc Class` / `Wrapper.TYPE`.
+
+
 `decompile_stats.py` reports classes that raised, methods emitted with a
 `// ASC: decompile failed` marker and classes carrying a rebuild warning.
 `--dump` writes a per-class source digest, so the same command run in two
