@@ -64,7 +64,10 @@ from dadguard.decompiler.signature import (
     parse_method_signature,
 )
 from dadguard.decompiler import enums, inline, structure
-from dadguard.decompiler.regions import drop_self_protection
+from dadguard.decompiler.regions import (
+    drop_self_protection,
+    drop_unreachable_catches,
+)
 from dadguard.decompiler.writer import Writer, string as java_string
 from dadguard.decompiler.treewriter import TreeWriter
 from dadguard.util import readFile
@@ -197,6 +200,7 @@ class DvMethod:
         self.tree_refused = None
         idoms = graph.immediate_dominators()
         drop_self_protection(graph, idoms)
+        drop_unreachable_catches(graph)
         try:
             if (
                 os.environ.get('ASC_STRUCTURE') == 'dispatch'

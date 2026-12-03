@@ -4346,6 +4346,53 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertEqual(''.join(_run_tree(tree, [False], ('n',))), 'pfnix')
         self.assertEqual(''.join(_run_tree(tree, [True], ('m', 'i'))), 'pmiox')
 
+    def test_checked_catch_dropped_only_where_nothing_calls_or_throws(self):
+        from dadguard.decompiler import regions, util
+        from dadguard.decompiler.basic_blocks import CondBlock, ReturnBlock, StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            ArrayLoadExpression, InvokeInstruction, MoveExceptionExpression, Variable,
+        )
+
+        class Call(InvokeInstruction):
+            def __init__(self):
+                self.var_map = {}
+
+        graph = Graph()
+        arr = ArrayLoadExpression(Variable(1), Variable(2), '[I')
+        nodes = {
+            'p': CondBlock('p', [object()]),
+            'f': StatementBlock('f', [Call()]),
+            'm': StatementBlock('m', [arr]),       # no invoke, no throw
+            'n': StatementBlock('n', [Call()]),    # has an invoke (undeclared or not: kept)
+            'h': StatementBlock('h', [MoveExceptionExpression(Variable(3), 'Ljava/io/IOException;')]),
+            'x': ReturnBlock('x', []),
+        }
+        for node in nodes.values():
+            graph.add_node(node)
+        nodes['h'].in_catch = True
+        nodes['h'].catch_type = 'Ljava/io/IOException;'
+        nodes['h'].catch_types = ['Ljava/io/IOException;']
+        for source, target in ('pm', 'pf', 'fn', 'mn', 'nx', 'hx'):
+            graph.add_edge(nodes[source], nodes[target])
+        nodes['p'].true, nodes['p'].false = nodes['m'], nodes['f']
+        graph.add_catch_edge(nodes['m'], nodes['h'])
+        graph.add_catch_edge(nodes['n'], nodes['h'])
+        graph.entry = nodes['p']
+        graph.compute_rpo()
+
+        saved = util.constructions
+        util.set_constructions(AscHandler()._constructions((CORPUS / 'corpus.dex').read_bytes()))
+        try:
+            regions.drop_unreachable_catches(graph)
+            found = regions.find_regions(graph)
+        finally:
+            util.set_constructions(saved)
+        # Piece `m` has only an array load and loses the IOException catch;
+        # piece `n` has a call, so its IOException catch is kept.
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].protected, [nodes['n']])
+
 
 if __name__ == '__main__':
     unittest.main()

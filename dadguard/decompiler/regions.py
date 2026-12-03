@@ -19,6 +19,7 @@ vertex of the graph it builds the statement tree from:
   without nesting are told apart or split.
 """
 
+from dadguard.decompiler import util
 from dadguard.decompiler.basic_blocks import StatementBlock
 from dadguard.decompiler.instruction import (
     ArrayLengthExpression,
@@ -33,6 +34,7 @@ from dadguard.decompiler.instruction import (
     Constant,
     FillArrayExpression,
     FilledArrayExpression,
+    IRForm,
     InstanceExpression,
     InstanceInstruction,
     InvokeInstruction,
@@ -124,8 +126,10 @@ def never_throws(ins):
     if isinstance(ins, AssignExpression):
         return never_throws(ins.rhs)
     if isinstance(ins, BinaryExpression):
-        if ins.op in ('/', '%'):
-            return False
+        if ins.op in ('/', '%') and ins.type not in ('F', 'D'):
+            divisor = (getattr(ins, 'var_map', None) or {}).get(ins.arg2)
+            if not (type(divisor) is Constant and divisor.cst2 not in (0, None)):
+                return False
     elif isinstance(ins, MoveExpression):
         if isinstance(ins, MoveResultExpression):
             return False
@@ -598,16 +602,159 @@ def _remove_unreachable(graph):
         graph.compute_rpo()
 
 
+def _checked_only(exception):
+    """Whether `exception` is a known checked exception other than
+    Throwable and Exception (the ones javac refuses to catch unless the try
+    body can throw them)."""
+    if not exception or exception in ('Ljava/lang/Throwable;', 'Ljava/lang/Exception;'):
+        return False
+    known = util.constructions
+    if known is None:
+        return False
+    return (
+        known.is_a(exception, 'Ljava/lang/Throwable;') is True
+        and known.is_a(exception, 'Ljava/lang/RuntimeException;') is False
+        and known.is_a(exception, 'Ljava/lang/Error;') is False
+    )
+
+
+def _node_has_call_or_throw(node):
+    """Whether `node` has any invoke or throw instruction. Without one,
+    the remaining bytecode instructions can raise only VM RuntimeExceptions
+    or Errors, never a checked exception."""
+    seen = set()
+
+    def walk(form):
+        if not isinstance(form, IRForm) or id(form) in seen:
+            return False
+        seen.add(id(form))
+        if isinstance(form, AssignExpression):
+            if walk(form.rhs):
+                return True
+        elif isinstance(form, (InvokeInstruction, ThrowExpression)):
+            return True
+        for child in (getattr(form, 'var_map', None) or {}).values():
+            if child is not form and walk(child):
+                return True
+        return False
+
+    try:
+        return any(walk(ins) for ins in node.get_ins())
+    except Exception:
+        return True
+
+
+def _reaches_handler(graph, node, handler, exception):
+    """Whether `exception` raised in `node` can reach `handler` without an
+    earlier handler on `node` catching it first."""
+    known = util.constructions
+    if known is None or not _node_has_call_or_throw(node):
+        return known is None
+    tried = graph.catch_edges.get(node, ())
+    for earlier in tried:
+        if earlier is handler:
+            break
+        if hasattr(earlier, 'sync_enter'):
+            continue
+        types = earlier.catch_types or ([earlier.catch_type] if earlier.catch_type else [])
+        if any(
+            known.is_a(exception, caught or 'Ljava/lang/Throwable;') is True
+            for caught in types
+        ):
+            return False
+    return True
+
+
+def drop_unreachable_catches(graph):
+    """Remove checked exception types from handlers where nothing they
+    protect can throw that exception at runtime, and drop handlers left
+    catching nothing."""
+    if util.constructions is None:
+        return
+    changed = False
+    for handler in list(graph.reverse_catch_edges):
+        if hasattr(handler, 'sync_enter'):
+            continue
+        protected = list(graph.reverse_catch_edges.get(handler, ()))
+        if not protected:
+            continue
+        types = list(handler.catch_types) or ([handler.catch_type] if handler.catch_type else [])
+        if not types:
+            continue
+        kept = [
+            one
+            for one in types
+            if not _checked_only(one)
+            or any(_reaches_handler(graph, node, handler, one) for node in protected)
+        ]
+        if kept == types:
+            continue
+        if kept:
+            handler.catch_types = kept
+            handler.catch_type = kept[0]
+        else:
+            for node in protected:
+                if handler in graph.catch_edges.get(node, ()):
+                    graph.catch_edges[node].remove(handler)
+            del graph.reverse_catch_edges[handler]
+            changed = True
+    if changed:
+        _remove_unreachable(graph)
+
+
 class _Group:
     """The catch clauses sharing one protected region."""
 
-    def __init__(self, protected, handlers):
+    def __init__(self, protected, handlers, catch_types=None):
         self.protected = protected
         self.handlers = handlers
+        self.catch_types = dict(catch_types or {})
         # covers code that may throw and that it does not protect
         self.wide = False
         self.entry = None
         self.region = None
+
+    def types_of(self, handler):
+        if handler in self.catch_types:
+            return list(self.catch_types[handler])
+        return list(handler.catch_types) or [handler.catch_type]
+
+
+def _split_group(graph, idoms, group, pieces):
+    """Cut `group` into `pieces`, leaving out on each piece the checked
+    catch types that nothing in that piece can throw."""
+    parts = []
+    for piece in pieces:
+        part = _Group(piece, list(group.handlers), group.catch_types)
+        _close_region(graph, idoms, part)
+        parts.append(part)
+    if util.constructions is None:
+        return parts
+    for part in parts:
+        for handler in list(part.handlers):
+            if hasattr(handler, 'sync_enter'):
+                continue
+            types = part.types_of(handler)
+            kept = [
+                one
+                for one in types
+                if not _checked_only(one)
+                or any(_reaches_handler(graph, node, handler, one) for node in part.protected)
+            ]
+            if kept:
+                part.catch_types[handler] = kept
+            else:
+                part.handlers.remove(handler)
+    for position, handler in enumerate(group.handlers):
+        if hasattr(handler, 'sync_enter'):
+            continue
+        if not any(handler in part.handlers for part in parts):
+            # keep at least one edge to a live handler so it is not left
+            # unreachable in the surrounding level
+            first = parts[0]
+            first.handlers.insert(min(position, len(first.handlers)), handler)
+            first.catch_types[handler] = group.types_of(handler)
+    return [part for part in parts if part.handlers]
 
 
 def _close_region(graph, idoms, group, blocked=frozenset()):
@@ -767,6 +914,7 @@ def find_regions(graph, by_entry=False, whole=False):
     idoms = graph.immediate_dominators()
     groups = list(by_region.values())
     if by_entry:
+        to_split = []
         cut = []
         for group in groups:
             if any(hasattr(h, 'sync_enter') for h in group.handlers):
@@ -776,7 +924,7 @@ def find_regions(graph, by_entry=False, whole=False):
             if len(pieces) < 2:
                 cut.append(group)
                 continue
-            cut.extend(_Group(piece, list(group.handlers)) for piece in pieces)
+            to_split.append((group, pieces))
         groups = cut
     for group in groups:
         # the clauses in the order the VM tries them
@@ -789,7 +937,17 @@ def find_regions(graph, by_entry=False, whole=False):
         )
     for group in groups:
         _close_region(graph, idoms, group)
-    if not by_entry:
+    if by_entry:
+        for group, pieces in to_split:
+            first = group.protected[0]
+            clause_order = graph.catch_edges.get(first, [])
+            group.handlers.sort(
+                key=lambda handler: clause_order.index(handler)
+                if handler in clause_order
+                else len(clause_order)
+            )
+            groups.extend(_split_group(graph, idoms, group, pieces))
+    else:
         # a try that would be for more than it protects: in pieces
         exact = []
         for group in groups:
@@ -802,10 +960,7 @@ def find_regions(graph, by_entry=False, whole=False):
             if not pieces or len(pieces) < 2:
                 exact.append(group)
                 continue
-            for piece in pieces:
-                part = _Group(piece, list(group.handlers))
-                _close_region(graph, idoms, part)
-                exact.append(part)
+            exact.extend(_split_group(graph, idoms, group, pieces))
         groups = exact
     _separate(graph, idoms, groups)
     return _split_overlapping(graph, idoms, groups)
@@ -908,10 +1063,7 @@ def _split_overlapping(graph, idoms, groups):
             break
         group, pieces = found
         groups.remove(group)
-        for piece in pieces:
-            part = _Group(piece, list(group.handlers))
-            _close_region(graph, idoms, part)
-            groups.append(part)
+        groups.extend(_split_group(graph, idoms, group, pieces))
         _separate(graph, idoms, groups)
     return groups
 

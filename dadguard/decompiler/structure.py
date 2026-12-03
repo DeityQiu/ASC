@@ -350,6 +350,12 @@ def _takes_exception(handler):
     )
 
 
+def _types_of(region, handler):
+    if hasattr(region, 'types_of'):
+        return region.types_of(handler)
+    return list(handler.catch_types) or [handler.catch_type]
+
+
 def _kind(region):
     if any(hasattr(handler, 'sync_enter') for handler in region.handlers):
         return 'a synchronized block'
@@ -963,7 +969,7 @@ class _Level:
                 # by a jump out.
                 if not _takes_exception(handler):
                     # nothing to bind: the clause is the jump out to it
-                    types = list(handler.catch_types) or [handler.catch_type]
+                    types = _types_of(region, handler)
                     clauses.append(
                         Catch(types, None, self.branch(vertex, handler, context))
                     )
@@ -977,7 +983,7 @@ class _Level:
                 code = [Basic(handler, list(instructions))]
                 for target in self.graph.sucs(handler)[:1]:
                     code.extend(self.branch(vertex, target, context))
-                types = list(handler.catch_types) or [handler.catch_type]
+                types = _types_of(region, handler)
                 clauses.append(Catch(types, instructions[0], code))
                 continue
             where = self.redirect.get((vertex, handler)) or self.vertex(handler)
@@ -995,7 +1001,7 @@ class _Level:
                 builder.caught.add(exception)
             # (a handler that ignores the exception can be any code: the
             # catch block is then just the jump to it)
-            types = list(handler.catch_types) or [handler.catch_type]
+            types = _types_of(region, handler)
             clauses.append(
                 Catch(types, exception, self.branch(vertex, handler, context))
             )
