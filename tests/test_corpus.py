@@ -4493,6 +4493,44 @@ class HandlerOrderTests(unittest.TestCase):
         finally:
             util.set_constructions(saved)
 
+    def test_single_operand_replace_ignores_unrelated_variables(self):
+        from dadguard.decompiler.instruction import (
+            ArrayLengthExpression,
+            BinaryExpression,
+            CheckCastExpression,
+            InstanceExpression,
+            NewArrayExpression,
+            Param,
+            ThisParam,
+            Variable,
+        )
+
+        # `this.field + p22.length` when `v0` inside `v0.field` is replaced by `this`:
+        # `p22.length` must remain `p22.length`, not `this.length`.
+        v0 = Variable(0)
+        p22 = Param(22, '[B')
+        field_read = InstanceExpression(v0, 'Lpkg/C;', 'I', 'field')
+        v1 = Variable(1)
+        arr_len = ArrayLengthExpression(p22)
+        v2 = Variable(2)
+        expr = BinaryExpression('+', v1, v2, 'I')
+        expr.replace(1, field_read)
+        expr.replace(2, arr_len)
+        expr.replace(0, ThisParam(99, 'Lpkg/C;'))
+        self.assertEqual(arr_len.array, 22)
+        self.assertIs(arr_len.var_map[22], p22)
+
+        # Same check for CheckCastExpression and NewArrayExpression on local Variables.
+        local_obj = Variable(5)
+        cast_expr = CheckCastExpression(local_obj, 'String', 'Ljava/lang/String;')
+        cast_expr.replace(0, Variable(7))
+        self.assertEqual(cast_expr.arg, 5)
+
+        local_size = Variable(6)
+        new_arr = NewArrayExpression(local_size, '[B')
+        new_arr.replace(0, Variable(8))
+        self.assertEqual(new_arr.size, 6)
+
 
 if __name__ == '__main__':
     unittest.main()

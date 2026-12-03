@@ -309,7 +309,7 @@ class MoveExpression(IRForm):
         rhs = v_m[self.rhs]
         if not (rhs.is_const() or rhs.is_ident()):
             rhs.replace(old, new)
-        else:
+        elif self.rhs == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.rhs = new.value()
@@ -452,7 +452,7 @@ class StaticInstruction(IRForm):
         rhs = v_m[self.rhs]
         if not (rhs.is_const() or rhs.is_ident()):
             rhs.replace(old, new)
-        else:
+        elif self.rhs == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.rhs = new.value()
@@ -741,15 +741,16 @@ class ReturnInstruction(IRForm):
 
     def replace(self, old, new):
         v_m = self.var_map
-        arg = v_m[self.arg]
-        if not (arg.is_const() or arg.is_ident()):
-            arg.replace(old, new)
-        else:
-            if new.is_ident():
-                v_m[new.value()] = new
-                self.arg = new.value()
-            else:
-                v_m[old] = new
+        if self.arg is not None:
+            arg = v_m[self.arg]
+            if not (arg.is_const() or arg.is_ident()):
+                arg.replace(old, new)
+            elif self.arg == old:
+                if new.is_ident():
+                    v_m[new.value()] = new
+                    self.arg = new.value()
+                else:
+                    v_m[old] = new
 
     def __str__(self):
         if self.arg is not None:
@@ -794,7 +795,7 @@ class SwitchExpression(IRForm):
         src = v_m[self.src]
         if not (src.is_const() or src.is_ident()):
             src.replace(old, new)
-        else:
+        elif self.src == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.src = new.value()
@@ -832,15 +833,16 @@ class CheckCastExpression(IRForm):
 
     def replace(self, old, new):
         v_m = self.var_map
-        arg = v_m[self.arg]
-        if not (arg.is_const() or arg.is_ident()):
-            arg.replace(old, new)
-        else:
-            if new.is_ident():
-                v_m[new.value()] = new
-                self.arg = new.value()
-            else:
-                v_m[old] = new
+        if self.arg is not None:
+            arg = v_m[self.arg]
+            if not (arg.is_const() or arg.is_ident()):
+                arg.replace(old, new)
+            elif self.arg == old:
+                if new.is_ident():
+                    v_m[new.value()] = new
+                    self.arg = new.value()
+                else:
+                    v_m[old] = new
 
     def __str__(self):
         return 'CAST({}) {}'.format(self.type, self.var_map[self.arg])
@@ -932,7 +934,7 @@ class ArrayLengthExpression(ArrayExpression):
         array = v_m[self.array]
         if not (array.is_const() or array.is_ident()):
             array.replace(old, new)
-        else:
+        elif self.array == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.array = new.value()
@@ -969,7 +971,7 @@ class NewArrayExpression(ArrayExpression):
         size = v_m[self.size]
         if not (size.is_const() or size.is_ident()):
             size.replace(old, new)
-        else:
+        elif self.size == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.size = new.value()
@@ -1061,7 +1063,7 @@ class FillArrayExpression(ArrayExpression):
         reg = v_m[self.reg]
         if not (reg.is_const() or reg.is_ident()):
             reg.replace(old, new)
-        else:
+        elif self.reg == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.reg = new.value()
@@ -1097,7 +1099,7 @@ class RefExpression(IRForm):
         ref = v_m[self.ref]
         if not (ref.is_const() or ref.is_ident()):
             ref.replace(old, new)
-        else:
+        elif self.ref == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.ref = new.value()
@@ -1324,7 +1326,7 @@ class UnaryExpression(IRForm):
         arg = v_m[self.arg]
         if not (arg.is_const() or arg.is_ident()):
             arg.replace(old, new)
-        elif old in v_m:
+        elif self.arg == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.arg = new.value()
@@ -1463,7 +1465,7 @@ class ConditionalZExpression(IRForm):
         arg = v_m[self.arg]
         if not (arg.is_const() or arg.is_ident()):
             arg.replace(old, new)
-        elif old in v_m:
+        elif self.arg == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.arg = new.value()
@@ -1506,7 +1508,7 @@ class InstanceExpression(IRForm):
         arg = v_m[self.arg]
         if not (arg.is_const() or arg.is_ident()):
             arg.replace(old, new)
-        elif old in v_m:
+        elif self.arg == old:
             if new.is_ident():
                 v_m[new.value()] = new
                 self.arg = new.value()
