@@ -327,4 +327,11 @@ public class Flow {
         }
         return (s == 1) ? (short) ns : (ns + nb);
     }
+    public static int narrowStores(boolean flag, int seed) {
+        byte[] out = new byte[2];
+        out[0] = (byte) (flag ? 1 : 0);
+        int v = flag ? seed : 16;
+        out[1] = (byte) v;
+        return out[0] * 100 + out[1];
+    }
 }

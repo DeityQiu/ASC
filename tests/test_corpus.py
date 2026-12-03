@@ -5006,6 +5006,45 @@ class HandlerOrderTests(unittest.TestCase):
         consttype.type_constants(g, 'I')
         self.assertIsInstance(neg_b.var_map[neg_b.arg], consttype.Coerced)
 
+    def test_narrowing_casts_on_array_field_and_return_stores(self):
+        from dadguard.decompiler import consttype
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            ArrayStoreInstruction,
+            InstanceInstruction,
+            Param,
+            ReturnInstruction,
+        )
+
+        p_arr = Param(1, '[B')
+        p_idx = Param(2, 'I')
+        p_flag = Param(3, 'Z')
+        p_int = Param(4, 'I')
+        p_obj = Param(5, 'Lpkg/C;')
+
+        # 1. aput-byte with boolean: ((byte) ((p3) ? 1 : 0))
+        astore = ArrayStoreInstruction(p_flag, p_arr, p_idx, 'B')
+        # 2. iput-short with int: ((short) p4)
+        iput = InstanceInstruction(p_int, p_obj, 'Lpkg/C;', 'S', 'nk')
+        # 3. return char with int: ((char) p4)
+        ret = ReturnInstruction(p_int)
+
+        g = Graph()
+        blk = StatementBlock('b', [astore, iput, ret])
+        g.add_node(blk)
+        g.entry = blk
+        g.rpo = [blk]
+        consttype.type_constants(g, 'C')
+
+        self.assertIsInstance(astore.var_map[astore.rhs], consttype.Narrowed)
+        self.assertEqual(astore.var_map[astore.rhs].type, 'B')
+        self.assertIsInstance(astore.var_map[astore.rhs].value, consttype.Coerced)
+        self.assertIsInstance(iput.var_map[iput.rhs], consttype.Narrowed)
+        self.assertEqual(iput.var_map[iput.rhs].type, 'S')
+        self.assertIsInstance(ret.var_map[ret.arg], consttype.Narrowed)
+        self.assertEqual(ret.var_map[ret.arg].type, 'C')
+
 
 if __name__ == '__main__':
     unittest.main()

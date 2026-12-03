@@ -208,6 +208,8 @@ class _Typer:
         child = node.var_map.get(key)
         if child is None:
             return
+        if type(child) is Narrowed:
+            child = node.var_map[key] = child.value
         if type(child) is Coerced and child.type in ('I', 'Z'):
             # (of an earlier round: a variable may be another type by now)
             child = node.var_map[key] = child.value
@@ -319,6 +321,7 @@ class _Typer:
         elif isinstance(node, ReturnInstruction):
             if node.arg is not None:
                 self._child(node, node.arg, self.return_type)
+                self._narrow(node, node.arg, self.return_type)
         elif isinstance(node, InvokeInstruction):
             self._apart(node)
             for position, (key, ptype) in enumerate(zip(node.args, node.ptype)):
@@ -333,15 +336,17 @@ class _Typer:
             self._child(node, node.base, owner)
         elif isinstance(node, StaticInstruction):
             self._child(node, node.rhs, node.ftype)
+            self._narrow(node, node.rhs, node.ftype)
         elif isinstance(node, InstanceInstruction):
             self._child(node, node.rhs, node.atype)
+            self._narrow(node, node.rhs, node.atype)
             self._child(node, node.lhs, node.clsdesc)
         elif isinstance(node, ArrayStoreInstruction):
             array_type = self._type_of(node, node.array)
             element = None
             if isinstance(array_type, str) and array_type.startswith('['):
                 element = array_type[1:]
-            elif node.type in ('Z', 'C'):
+            elif node.type in ('Z', 'B', 'S', 'C'):
                 element = node.type
             if node.index == node.rhs:
                 # (one register for both: an operand each, as for a call)
@@ -353,6 +358,7 @@ class _Typer:
                     copy.copy(child) if isinstance(child, Constant) else child
                 )
             self._child(node, node.rhs, element)
+            self._narrow(node, node.rhs, element)
             self._child(node, node.index, 'I')
             self._child(node, node.array, None)
             if array_type == _OBJECT:
@@ -363,6 +369,7 @@ class _Typer:
             element = node.type[1:] if node.type.startswith('[') else None
             for key in node.args:
                 self._child(node, key, element)
+                self._narrow(node, key, element)
         elif isinstance(node, BinaryExpression):
             operand = node.type if node.type in ('F', 'D', 'J') else None
             operand1 = operand2 = operand
@@ -422,6 +429,40 @@ class _Typer:
             self._child(node, node.arg, node.type)
         else:
             self._generic(node)
+
+    @staticmethod
+    def _narrow(node, key, expected):
+        """
+        Narrow an int (or another narrow primitive / boolean-as-int) where the
+        Dalvik store or return instruction itself truncates to byte/short/char.
+        """
+        if expected not in ('B', 'S', 'C'):
+            return
+        child = node.var_map.get(key)
+        if child is None or isinstance(child, (RawConstant, Narrowed)):
+            return
+        if type(child) is Constant and child.type == 'I':
+            val = child.cst2
+            if isinstance(val, int) and not isinstance(val, bool):
+                fits = (
+                    (-128 <= val <= 127) if expected == 'B'
+                    else (-32768 <= val <= 32767) if expected == 'S'
+                    else (0 <= val <= 0xFFFF)
+                )
+                if not fits:
+                    node.var_map[key] = RawConstant(
+                        '((%s) %d)' % (util.get_type(expected), val), expected
+                    )
+            return
+        if type(child) is Coerced and child.type == 'I':
+            node.var_map[key] = Narrowed(child, expected)
+            return
+        try:
+            actual = child.get_type()
+        except Exception:
+            return
+        if actual == 'I' or (actual in ('B', 'S', 'C') and actual != expected):
+            node.var_map[key] = Narrowed(child, expected)
 
     @staticmethod
     def _argument(node, position, key, ptype):
