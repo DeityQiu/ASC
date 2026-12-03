@@ -419,6 +419,8 @@ class AscHandler:
                 # (of another DEX of the app: what names it there is not
                 # looked at, so it keeps its name)
                 return True
+            if app is not None and app.cls(descriptor) is not None:
+                return True
             try:
                 type_idx = _find_type_idx(dex_buf, descriptor.encode("utf-8"))
             except Exception:

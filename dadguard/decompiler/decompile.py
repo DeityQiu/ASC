@@ -549,6 +549,8 @@ class DvClass:
                 encoded.get_method_idx(): shown
                 for encoded, shown in enums.twin_names(every)
             }
+            supers = [self.superclass] if self.superclass else []
+            supers.extend(self.interfaces or ())
             for encoded in every:
                 # (a static method under the name of an inherited one)
                 if encoded.get_access_flags() & 0x8:
@@ -557,6 +559,14 @@ class DvClass:
                     )
                     if shown:
                         names.setdefault(encoded.get_method_idx(), shown)
+                elif supers and not (encoded.get_access_flags() & 0x1040):
+                    for above in supers:
+                        shown = enums.instance_twin_name(
+                            above, encoded.get_name(), encoded.get_descriptor()
+                        )
+                        if shown:
+                            names[encoded.get_method_idx()] = shown
+                            break
         return names
 
     def process_method(self, num: int) -> None:

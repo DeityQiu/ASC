@@ -795,6 +795,21 @@ class Writer:
                     )
                     or shown
                 )
+            elif name != '<init>':
+                receiver = (
+                    getattr(self.method, 'cls_name', None)
+                    if isinstance(base, BaseClass)
+                    else (base.get_type() if base is not None else None)
+                )
+                shown = (
+                    enums.instance_twin_name(
+                        'L%s;' % invokeInstr.triple[0],
+                        name,
+                        invokeInstr.triple[2],
+                        receiver,
+                    )
+                    or shown
+                )
             if own_static:
                 self.write(shown)
             else:
@@ -1031,6 +1046,11 @@ class Writer:
         self.write(']', data="ALOAD_END")
 
     def visit_alength(self, array):
+        if array.get_type() == 'Ljava/lang/Object;':
+            self.write('java.lang.reflect.Array.getLength(', data="ARRAY_LENGTH")
+            array.visit(self)
+            self.write(')', data="ARRAY_LENGTH")
+            return
         array.visit(self)
         self.write('.length', data="ARRAY_LENGTH")
 

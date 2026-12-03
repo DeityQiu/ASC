@@ -4531,6 +4531,109 @@ class HandlerOrderTests(unittest.TestCase):
         new_arr.replace(0, Variable(8))
         self.assertEqual(new_arr.size, 6)
 
+    def test_symbol_resolution_fixes_twins_alength_annotation_and_escaping_catch(self):
+        from dadguard.decompiler import enums, structure, treewriter, util
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            ArrayLengthExpression,
+            MoveExceptionExpression,
+            ReturnInstruction,
+            Variable,
+        )
+        from droidasc.asc_core.utils.decompiler import _format_annotation_type
+
+        # 1. Primitive/void/array descriptors in annotation .class values
+        self.assertEqual(_format_annotation_type('V'), 'void')
+        self.assertEqual(_format_annotation_type('I'), 'int')
+        self.assertEqual(_format_annotation_type('[I'), 'int[]')
+
+        # 2. array-length on a merged Object variable uses Array.getLength(...)
+        dummy_graph = Graph()
+        dummy_node = StatementBlock('n', [])
+        dummy_graph.add_node(dummy_node)
+        dummy_graph.entry = dummy_node
+
+        class DummyMethod:
+            name = 'f'
+            access = []
+            type = '()I'
+            lparams = []
+            var_to_name = {}
+            declared_throws = ()
+
+        obj_var = Variable(1)
+        obj_var.name = '1'
+        obj_var.declared = True
+        obj_var.set_type('Ljava/lang/Object;')
+        ret_ins = ReturnInstruction(Variable(2))
+        ret_ins.replace(2, ArrayLengthExpression(obj_var))
+        w = treewriter.TreeWriter(dummy_graph, DummyMethod(), [structure.Basic(dummy_node, [ret_ins])], set())
+        w._write_body()
+        self.assertIn('java.lang.reflect.Array.getLength(v1)', ''.join(w.buffer))
+
+        # 3. Incompatible instance return-type twins get suffixed; covariant bridges do not
+        class MockConstructions:
+            def outline(self, desc):
+                if desc == 'Lpkg/MergedList;':
+                    return ('Ljava/lang/Object;', (), (
+                        ('get', '(I)Ljava/lang/String;', 0x1),
+                        ('get', '(I)Ljava/lang/Integer;', 0x1),
+                        ('clone', '()Lpkg/MergedList;', 0x1),
+                        ('clone', '()Ljava/lang/Object;', 0x1),  # R8-stripped bridge
+                    ))
+                if desc == 'Lpkg/SubList;':
+                    return ('Lpkg/MergedList;', (), ())
+                return None
+
+            def above(self, desc):
+                out = self.outline(desc)
+                return [out[0]] if out and out[0] else []
+
+            def is_a(self, one, other):
+                if one == other or other == 'Ljava/lang/Object;':
+                    return True
+                if (one, other) == ('Lpkg/SubList;', 'Lpkg/MergedList;'):
+                    return True
+                return False
+
+        saved_c = util.constructions
+        saved_loader, saved_tables = enums.load_class, enums._tables
+        util.set_constructions(MockConstructions())
+        enums.set_class_loader(None, {})
+        try:
+            self.assertIsNone(
+                enums.instance_twin_name('Lpkg/SubList;', 'get', '(I)Ljava/lang/String;', 'Lpkg/SubList;')
+            )
+            self.assertEqual(
+                enums.instance_twin_name('Lpkg/SubList;', 'get', '(I)Ljava/lang/Integer;', 'Lpkg/SubList;'),
+                'get_2',
+            )
+            # Covariant clone() -> Object must stay None even without ACC_BRIDGE
+            self.assertIsNone(
+                enums.instance_twin_name('Lpkg/MergedList;', 'clone', '()Ljava/lang/Object;', 'Lpkg/MergedList;')
+            )
+        finally:
+            util.set_constructions(saved_c)
+            enums.set_class_loader(saved_loader, saved_tables)
+
+        # 4. Escaping catch variable shared across two sibling catch clauses lifts before try
+        shared = Variable(9)
+        shared.name = '0_9'
+        me1 = MoveExceptionExpression(shared, 'Ljava/io/EOFException;')
+        me2 = MoveExceptionExpression(shared, 'Ljava/net/SocketException;')
+        try_stmt = structure.Try(
+            [],
+            [
+                structure.Catch(['Ljava/io/EOFException;'], me1, [structure.Basic(dummy_node, [ReturnInstruction(None)])]),
+                structure.Catch(['Ljava/net/SocketException;'], me2, [structure.Basic(dummy_node, [ReturnInstruction(None)])]),
+            ],
+        )
+        w2 = treewriter.TreeWriter(dummy_graph, DummyMethod(), [try_stmt], {me1, me2})
+        w2._write_body()
+        out2 = ''.join(w2.buffer)
+        self.assertLess(out2.index('Throwable v0_9;'), out2.index('try {'))
+
 
 if __name__ == '__main__':
     unittest.main()

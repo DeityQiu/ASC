@@ -939,15 +939,18 @@ class TreeWriter(Writer):
                     ' unused%d' % self.unused_catch_vars, data="NAME_VARIABLE"
                 )
             self.write(') {\n', data="CATCH_START")
+            self.compound_ids += 1
+            self.compounds.append(
+                [self.compound_ids, None, None, None, [], 'branch']
+            )
+            self.inc_ind()
             if escaped is not None:
                 # v = caught; declared where all its uses can see it
-                self.inc_ind()
                 escaped.set_type(self.escaping[catch.exception.ref])
                 self.write_ind()
                 escaped.visit(self)
                 self.write(' = %s' % name, data="NAME_VARIABLE")
                 self.end_ins()
-                self.dec_ind()
             had_precise, prev_precise = False, None
             if (
                 catch.exception is not None
@@ -961,7 +964,7 @@ class TreeWriter(Writer):
                     inner_all, catch.types, earlier
                 )
             try:
-                self.block(catch.body)
+                self.body(catch.body)
             finally:
                 if (
                     catch.exception is not None
@@ -972,6 +975,8 @@ class TreeWriter(Writer):
                         self._precise_catch[ref_key] = prev_precise
                     else:
                         self._precise_catch.pop(ref_key, None)
+                self.dec_ind()
+                self.compounds.pop()
             earlier.extend(one or THROWABLE for one in catch.types)
             self.write('%s}' % self.space(), data="CATCH_END")
         if statement.final is not None:

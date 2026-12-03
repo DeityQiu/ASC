@@ -44,7 +44,11 @@ def _fast_parse_class_info(raw_name):
 def _format_annotation_type(raw_name):
     # The qualified name, as for every other type: there are no imports, so
     # `RetentionPolicy.CLASS` or `@Keep` alone would not resolve.
-    if not (raw_name.startswith('L') and raw_name.endswith(';')):
+    if not (
+        raw_name in dadguard_util.TYPE_DESCRIPTOR
+        or raw_name.startswith('[')
+        or (raw_name.startswith('L') and raw_name.endswith(';'))
+    ):
         raw_name = 'L%s;' % raw_name.replace('.', '/')
     return dadguard_util.get_type(raw_name)
 

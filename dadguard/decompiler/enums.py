@@ -1023,30 +1023,135 @@ def twin_names(methods):
     return found
 
 
+class _OutlineMethod:
+    __slots__ = ('_name', '_descriptor', '_flags')
+
+    def __init__(self, name, descriptor, flags):
+        self._name = name
+        self._descriptor = descriptor
+        self._flags = flags
+
+    def get_name(self):
+        return self._name
+
+    def get_descriptor(self):
+        return self._descriptor
+
+    def get_access_flags(self):
+        return self._flags
+
+
+def _twins_of(owner):
+    """({(name, key(desc)): shown} for static twins, same for incompatible
+    non-bridge instance twins) of `owner`."""
+    table = _tables.get(('twins2', owner))
+    if table is not None:
+        return table
+    found = outline(owner)
+    if found is None:
+        table = ({}, {})
+        _tables[('twins2', owner)] = table
+        return table
+    entries = [_OutlineMethod(m[0], m[1], m[2]) for m in found[2]]
+    groups, static_map, instance_map = {}, {}, {}
+    for encoded in entries:
+        descriptor = encoded.get_descriptor()
+        groups.setdefault(
+            (encoded.get_name(), descriptor[: descriptor.index(')') + 1]), []
+        ).append(encoded)
+    known = util.constructions
+    for (m_name, _), twins in groups.items():
+        if len(twins) < 2 or m_name.startswith('<'):
+            continue
+        twins.sort(key=lambda encoded: (
+            bool(encoded.get_access_flags() & 0x8),
+            bool(encoded.get_access_flags() & 0x1040),
+        ))
+        narrowest = _narrowest(twins)
+        if narrowest is not None:
+            twins.remove(narrowest)
+            twins.insert(0, narrowest)
+        kept_ret = key(twins[0].get_descriptor()).rsplit(')', 1)[1]
+        for position, encoded in enumerate(twins[1:], 2):
+            flags = encoded.get_access_flags()
+            shown = '%s_%s' % (
+                util.java_name(m_name),
+                'bridge' if (flags & 0x1040) and position == 2 else position,
+            )
+            desc_key = (m_name, key(encoded.get_descriptor()))
+            if flags & 0x8:
+                static_map[desc_key] = shown
+            elif not (flags & 0x1040):
+                ret = desc_key[1].rsplit(')', 1)[1]
+                if kept_ret == ret:
+                    continue
+                if kept_ret[:1] in 'L[' and ret[:1] in 'L[':
+                    if known is not None and known.is_a(kept_ret, ret) is False:
+                        instance_map[desc_key] = shown
+                else:
+                    instance_map[desc_key] = shown
+    table = (static_map, instance_map)
+    _tables[('twins2', owner)] = table
+    return table
+
+
 def twin_name(owner, name, descriptor):
     """
-    What a static method of another class of the DEX is declared as, where
-    that is not its name (twin_names): D8 and R8 make classes of static
-    methods `m` that differ in nothing but what they return, and a call
-    written `m(...)` would be of the first of them. None for its own name.
+    What a static method of another class of the DEX (or sibling DEX) is
+    declared as, where that is not its name (twin_names): D8 and R8 make
+    classes of static methods `m` that differ in nothing but what they
+    return, and a call written `m(...)` would be of the first of them.
+    None for its own name.
     """
-    known = util.constructions
-    if known is None or load_class is None:
+    if util.constructions is None and load_class is None:
         return None
     try:
-        if not known.twins(owner, name, util.get_params_type(descriptor)):
-            return None
-        table = _tables.get(('twins', owner))
-        if table is None:
-            loaded = load_class(owner)
-            table = _tables[('twins', owner)] = {
-                (encoded.get_name(), key(encoded.get_descriptor())): shown
-                for encoded, shown in twin_names(
-                    loaded.get_methods() if loaded is not None else ()
-                )
-                if encoded.get_access_flags() & 0x8
-            }
-        return table.get((name, key(descriptor)))
+        return _twins_of(owner)[0].get((name, key(descriptor)))
+    except Exception:
+        return None
+
+
+def instance_twin_name(owner, name, descriptor, receiver_type=None):
+    """
+    What a non-bridge instance method `(name, descriptor)` is declared as
+    when R8 merged unrelated methods with the same parameters and
+    incompatible return types into `owner` or a supertype of `owner`.
+    Covariant-return bridge pairs are never renamed here.
+    """
+    known = util.constructions
+    if known is None and load_class is None:
+        return None
+    try:
+        desc_key = (name, key(descriptor))
+        seen, queue = set(), [owner]
+        while queue and len(seen) < 256:
+            current = queue.pop(0)
+            if not current or current in seen:
+                continue
+            seen.add(current)
+            found = outline(current)
+            if found is not None:
+                for m_name, m_desc, m_flags in found[2]:
+                    if m_name == name and key(m_desc) == desc_key[1]:
+                        if m_flags & 0x1048:
+                            return None
+                        break
+                shown = _twins_of(current)[1].get(desc_key)
+                if shown is not None:
+                    if (
+                        receiver_type is None
+                        or known is None
+                        or known.is_a(receiver_type, current) is True
+                    ):
+                        return shown
+                    return None
+            if known is not None:
+                queue.extend(known.above(current) or ())
+            elif found is not None:
+                if found[0]:
+                    queue.append(found[0])
+                queue.extend(found[1])
+        return None
     except Exception:
         return None
 
