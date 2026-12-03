@@ -1197,17 +1197,40 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        - 成因：当匿名类的泛型签名 `dalvik.annotation.Signature` 被 R8 剥离时（如 `new Comparator()`、`new Property(Float.class, ...)`、`new IPredicate()`），`DvClass._bridge_forwarder` 已专门判断 `class_signature is None` 并在 `source_ext` 中保留了实现裸接口/裸父类所需的桥方法（如 `compare(Object, Object)`、`get(Object)`/`set(Object, Object)`、`apply(Object)`）。但 `inline.py:info_for` 第 213 行又无条件执行了 `if 'bridge' in method.access: continue`，把 `DvClass` 刻意留下的桥方法二次丢弃——导致单方法裸接口匿名类被 `_lambda_form` 错转成裸 lambda（如 `ColorResourcesTableCreator`、`ToolbarUtils`、`MessageListener` 中 `(Comparator) (arg1, arg2) -> ...`，`arg1` 被推断为 `Object` 报 `Object cannot be converted to ColorResource` 或 `cannot find symbol`），多方法匿名类则漏掉抽象方法实现报 `<anonymous ...> is not abstract and does not override abstract method ...`。
        - 修复：移除 `inline.py:info_for` 里重复且过宽的 `if 'bridge' in method.access: continue`，统一交由 `DvClass._bridge_forwarder` 决定桥方法去留（有泛型签名的匿名类桥方法本就未进入 `source_ext`，不受影响）。
        - 结果：Clash 0 变化（总错误 **141**、零错误文件 **1,460 / 1,518** 不变）；**MT 总错误 2,575 → 2,555（净减 20 条：消除全部 15 条 `<anonymous ...> does not override abstract method`、2 条 `ColorResourcesTableCreator` 类型不兼容、3 条 `ToolbarUtils`/`MessageListener` 裸 lambda `cannot find symbol`，0 真实新增报错），零错误文件 23,789 → 23,800 / 24,626（净增 11 个零错误文件，0 新变坏）**；全库仅改动 **15** 个文件（Material 组件库与 MBassy 匿名类，15 个文件全部逐行全量核查）。新增单测，461 个测试通过。
-   - **接下来的队列**（监督会话转达用户要求：按此顺序持续做，不停下来等确认；每步汇报到
-     `orca orchestration send --to <监督终端>`，终端句柄会变，找标题"Orca 会话任务规划"）：
-     1. （已做）6efdc15 多出的"引用有歧义"。
-     2. 类型不匹配里分布更广的成因：4 个平坦化文件之外的 int→引用、Object→int（约 108）、
-        有损转换（约 120）。那 4 个平坦化文件（约 415 条）已止损，不再投入。
-     3. MT 其余类别：catch 了不会抛出的异常（约 760）、受检异常没声明（约 420）、找不到符号（约 285）。
-     4. 本文件里其余未完成条目。某一类只剩本质上编不过的（脱糖库等）就记下并换下一类。
-     约束不变：测试通过才提交（同一条命令里 `&&`）；只推 origin；ROADMAP 同提交；两个应用前后数字、
-     往返测试、输出差异范围、语义变化单独说明。工具和基线在 `~/.cache/asc-tools`
-     （`tools2/run.sh mt|clash <名>`、`tools2/cmp.py <前> <后>`、`tools2/overloads.py <apk>`；
-     当前基线目录 `work/mt12`、`work/cl12`）。
+   - **MT 剩余 `incompatible types` 互斥全量拆解与止损结论**（`0df2ddf` 基线：共 **652** 条 / **62** 个文件；两应用的 `float→int`、`double→long`、`int→char/byte/short`、`int→boolean`、`boolean→long`、`void→boolean` 已全部清零）：
+
+     | 子项 | 错误数 | 文件数 | 根因与不可修 / 止损说明 |
+     |---|---:|---:|---|
+     | A. 4 个超大型控制流平坦化文件（`l/_ۛۖܳ`、`l/_ܰᩳ᩺`、`l/_ۢۛܺ`、`l/_ۤ۟ܳ`） | 452 | 4 | 混淆器将数千基本块压进单循环大 `switch` 状态机并跨分支复用同一批寄存器同时装 `int` 状态字与任意对象引用；非去混淆器范畴，已明确止损。 |
+     | B. 其余控制流平坦化 / 状态机混淆类 | 136 | 22 | 同类平坦化/字符串表解密状态机（含 `asc_state` 或加密 `short[]` 分发），同一寄存器跨状态块混装基本类型与引用类型，Java 静态单类型变量无法表达。 |
+     | C. 方法形参寄存器跨类型重赋值（`pN = ...`） | 34 | 23 | 字节码将方法入参寄存器 `pN` 在后半段直接覆写为不兼容类型（如入参为接口/父类，后半段赋子类或基本类型）；Java 方法签名形参类型固定不可更改，且在存在对原形参的汇合读取时无法无损拆分。 |
+     | D. JDK 8+/NIO 脱糖桥接与标准库类型分裂 | 7 | 3 | `l/_۬ۖܰ`（2）、`l/_᩸۟ܰ`（4）、`l/_ۘܽܰ`（1）：APK 内置脱糖库将 `java.nio.file.LinkOption`/`StandardCopyOption`/`Path` 与 `l.*` 脱糖接口互转，针对标准 JDK `java.base` 编译时 `final` 枚举未实现脱糖接口，按不隐藏运行期 `ClassCastException` 原则诚实保留编译错。 |
+     | E. 跨 `try`/`catch`（`DE[node]`）及循环路径混装基本类型与引用 | 16 | 7 | `l/_᩻ܽۡ`（9）、`i.java`（1）、`MayoSigner`（1）等：`try` 内抛异常前对同一寄存器写入 `int`/`boolean`/`double`，与 `try` 前或 `catch` 路径的 `Cursor`/`StringBuilder`/`byte[]` 在异常边汇合；Java 无统一承载基本类型与引用的局部类型（拆成装箱 `Object` 会改变算术/拆箱语义）。 |
+     | F. R8 跨接口返回类型遮蔽 / 形参收窄 / 平台擦除泛型集合 | 7 | 3 | `l/_ܶۤᩳ`（5：子接口 `l._ۙۨᩳ` 声明同名无参方法返回无关类型遮蔽父接口 `l._ۡۨᩳ._ۢ()`）、`l/_᩹᩸ᩳ`（1：R8 收窄形参类型）、`l/_᩷᩹ۘ`（1：`AccessibilityRecord.getText()` 泛型 `List<CharSequence>.add` 接收擦除 `Object`）。 |
+     | **合计** | **652** | **62**（去重） | 常规可修根因已全部收口，剩余 90.2%（588/652）集中在平坦化混淆状态机。 |
+
+   - **MT 与 Clash 全局剩余 `javac` 语义错误基线表**（`0df2ddf` 基线；自起始基线 `0259039` 起：MT 总错误 **4,217 → 2,555** [-39.4%]、零错文件 **23,249 → 23,800 / 24,626 [96.65%]**；Clash 总错误 **285 → 141** [-50.5%]、零错文件 **1,413 → 1,460 / 1,518 [96.18%]**，另有 1 个文件 `ConfigurationModule.java` 因复杂泛型推断被 `javac` 主动跳过）：
+
+     | 类别 | MT 错误数 | MT 文件数 | Clash 错误数 | Clash 文件数 | 可修性判定与根因说明 |
+     |---|---:|---:|---:|---:|---|
+     | 1. `java.base` 模块包冲突（`package exists in another module`） | 52 | 52 | 0 | 0 | **不可修（环境限制）**：APK 自带脱糖 `java.io.*` / `java.nio.file.*` / `java.util.function.*` 类，JDK 9+ 模块系统禁止非补丁源码声明 `java.base` 同名包。 |
+     | 2. `catch` 未声明抛出的受检异常（`never thrown in try`） | 10 | 2 | 0 | 0 | **已收口（758→10）**：仅剩 `l/_֨۬ۡ`（9）与 `l/_ۤۙ֨`（1）两个超大型平坦化文件内空/纯运算分支残留异常表。 |
+     | 3. 类型不兼容（`incompatible types`） | 652 | 62 | 6 | 5 | **已收口**：MT 见上表（90.2% 为平坦化）；Clash 6 条为 R8 合成 lambda 类合并（1）、擦除集合返回赋给 `ArrayList`（2）、Kotlin 协程异常/上下文擦除收窄（3）。 |
+     | 4. 受检异常未声明或捕获（`unreported exception`） | 175 | 103 | 87 | 31 | **不可修（语言规则限制，MT 415→175）**：均为重写平台/接口未声明该受检异常的方法（Java 禁止子类型 `throws` 超出父方法签名），字节码利用 JVM 不校验受检异常直接抛出（Kotlin/R8 内联常见）；刻意不用运行期包装伪造异常栈。 |
+     | 5. 找不到符号或外部包（`cannot find symbol / package does not exist`） | 286 | 93 | 23 | 5 | **不可修（APK 裁剪/可选依赖）**：编译期可选库被 R8 剥离但死分支仍保留引用（如 Clash 的 `org.conscrypt`、`org.bouncycastle.jsse`；MT 的 `androidx.window.sidecar`、厂商 SDK 及 R8 合并后对已内联匿名类名的跨类引用）。 |
+     | 6. 继承/重写/桥方法与脱糖接口签名冲突（`override / abstract / clashes`） | 526 | 331 | 3 | 2 | **主体不可修（脱糖分裂）**：MT 约 85% 为集合/流类同时接入 JDK `Collection`/`Iterable`（要求返回 `java.util.Spliterator`/`Stream`）与内置脱糖接口（返回 `l._ܶ᩸ܰ`/`l._ܿۗܰ`）造成的返回类型冲突；Clash 3 条为 Kotlin 序列化/协程接口默认方法与 R8 裁剪冲突。 |
+     | 7. 方法或构造器实参不匹配（`cannot be applied / no suitable`） | 174 | 57 | 4 | 4 | **主体不可修**：R8 跨类合并构造器缺失无参 `super()`（如 Clash 的 `HorizontalScrollView`/`ViewPager`/`ResourcesWrapper` 4 条；MT 的混淆子类及退化枚举构造器）。 |
+     | 8. 运算符/解引用/数组下标操作数类型错（`bad operand / dereference / array`） | 94 | 36 | 0 | 0 | **主体为平坦化**：集中于 `l/_֨۬ۡ` 等平坦化状态机的 `Object` 算术/数组访问，以及少量 R8 死分支 `null.close()` / `Object` 数组读取。 |
+     | 9. 静态上下文引用实例成员/`super`（`non-static ... from static context`） | 40 | 22 | 9 | 8 | **不可修（R8 方法静态化/脱糖默认方法）**：R8 将含 `invokespecial Super.m(this)` 的桥接/辅助方法改为 `static`（如 Clash `ComponentActivity`/`CardView`/`ActionBarContextView`），Java 语法禁止静态方法内写 `super.m()`。 |
+     | 10. `final` 字段定值分析失败（`final variable / not initialized`） | 215 | 68 | 0 | 0 | **主体为平坦化/混淆构造流**：平坦化构造器或 `<clinit>` 经复杂分支/辅助方法赋值静态 `final` 字段，超出 `javac` 确定性赋值（JLS Ch.16）可证明范围。 |
+     | 11. 重载引用歧义（`reference to ... is ambiguous`） | 6 | 6 | 2 | 2 | **已收口（MT 136→6）**：剩余 6+2 条均为 Android SDK 泛型返回方法（如 `<T extends View> T findViewById`、`<T extends Parcelable> T getParcelable/readParcelable`）直接作为重载实参且字节码擦除了目标类型实参，或 `android-all.jar` 隐藏 OEM 重载（`setRemoteInputHistory(null)`）。 |
+     | 12. 其他零星语义错（枚举退化/修饰符/不可达语句等） | 325 | 62 | 7 | 5 | **主体不可修**：MT 平坦化枚举 `<clinit>` 退化后的 `enum classes may not be instantiated`（如 `l/_ۖ᩹᩺`）、加固壳 `native` 构造器修饰符、Kotlin `NoSuchFileException` 构造器转发顺序等。 |
+     | **总计** | **2,555** | **826**（去重） | **141** | **58**（去重） | 两应用非混淆/非脱糖常规代码的可编译率已逼近理论上限（96.65% / 96.18%）。 |
+
+   - **接下来的队列**（按监督指令更新）：
+     1. （已完成）引用有歧义、`incompatible types` 全部可修根因、`catch` 未抛受检异常、`throws` 受检异常传播、`5.3d`、内联匿名类桥方法及上述全局基线表。
+     2. **（当前最高优先级）常设全量语义检测器 `tests/java_invoke_check.py`**：对两应用全部零错误文件，将 `javac` 编出的 `.class` 中每个方法的 `invoke*` 目标 `(owner, name, descriptor)` 序列与原 DEX 同一方法的 `invoke` 目标序列逐一比对，剔除已知编译器/语法糖噪声（`asc_rethrow`、`StringBuilder`/`makeConcat`、装箱拆箱、枚举映射、孪生/桥接改名、lambda 脱糖、`try-with-resources` `close`/`addSuppressed`），量化原始差异与噪声占比，定位并逐类修复所有真实静默语义偏移，脚本入库并在本文件记录用法与结果。
+     3. 本文件其余未完成条目（P4 参数注解、`import` 简化与 `$`→`.`、静态初值与注解字符串搜索；6B.4 三元表达式；4 项未覆盖测试补齐）。
      未验证/未覆盖的：改名的 `values()` 读数组那段逻辑；跨 DEX 补桩的端到端；无用写入各自成变量
      （需手写字节码）；静态初始化块分支接着往下执行的修复。
 6. 6B.6 ✅ catch 变量的作用域、Kotlin `use {}`、枚举 switch。
