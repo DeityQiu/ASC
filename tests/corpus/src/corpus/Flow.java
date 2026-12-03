@@ -261,4 +261,19 @@ public class Flow {
             return "caught:" + e.getMessage();
         }
     }
+    public static int catchCondCall(int[] state, int v, int target) {
+        try {
+            if (v != 0) {
+                state[0] = 1;
+                if (sneakyIo(v) == target) {
+                    return 100;
+                }
+            } else {
+                state[0] = sneakyIo(0);
+            }
+        } catch (RuntimeException e) {
+            return state[0] + 50;
+        }
+        return state[0];
+    }
 }

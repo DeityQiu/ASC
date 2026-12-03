@@ -4444,6 +4444,14 @@ class HandlerOrderTests(unittest.TestCase):
         finally:
             util.set_constructions(saved)
 
+    def test_throwing_condition_stays_inside_try_after_split_if_nodes(self):
+        body = squeeze(flow('catchCondCall'))
+        self.assertIn('if (corpus.Flow.sneakyIo(p3) == p4)', body)
+        self.assertLess(
+            body.index('if (corpus.Flow.sneakyIo(p3) == p4)'),
+            body.index('} catch (RuntimeException '),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

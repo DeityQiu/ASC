@@ -26,6 +26,7 @@ from dadguard.decompiler.instruction import MoveExceptionExpression, Variable
 from dadguard.decompiler.regions import (
     drop_needless_protection,
     mark_synchronized,
+    never_throws,
 )
 
 
@@ -300,10 +301,13 @@ def split_if_nodes(graph):
                 for suc in graph.sucs(node):
                     graph.add_edge(cond_node, node_map[suc])
 
-                # We link all the exceptions to the pre node instead of the
-                # condition node, which should not trigger any of them.
+                # Keep exception edges on the condition node too when an
+                # expression that may throw was propagated into `last_ins`.
+                cond_throws = not never_throws(last_ins)
                 for suc in graph.catch_edges.get(node, []):
                     graph.add_catch_edge(pre_node, node_map[suc])
+                    if cond_throws:
+                        graph.add_catch_edge(cond_node, node_map[suc])
 
                 if node is graph.entry:
                     graph.entry = pre_node
@@ -402,7 +406,7 @@ def simplify(graph):
                 elif (
                     suc.type.is_stmt
                     and len(graph.all_preds(suc)) == 1
-                    and set(graph.catch_edges.get(suc, [])) == set(catches)
+                    and list(graph.catch_edges.get(suc, [])) == list(catches)
                     and not ((node is suc) or (suc is graph.entry))
                     and graph.sucs(suc)
                 ):

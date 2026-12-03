@@ -294,8 +294,8 @@ def register_propagation(graph, du, ud):
                         def_node = graph.get_node_from_loc(loc)
                         if (
                             def_node is not node
-                            and set(graph.catch_edges.get(def_node, ()))
-                            != set(graph.catch_edges.get(node, ()))
+                            and list(graph.catch_edges.get(def_node, ()))
+                            != list(graph.catch_edges.get(node, ()))
                             and may_throw(orig_ins)
                         ):
                             continue
