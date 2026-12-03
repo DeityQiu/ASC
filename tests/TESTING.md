@@ -219,15 +219,17 @@ is the number of methods placed in the `sugar_equivalent` bucket by that rule;
 expansion/escaping). Validated hit counts on Clash (`1,460` clean files, `11,615`
 compared methods: `8,405` exact + `3,207` sugar-equivalent, `0` overload shifts,
 `3` constant-dead-branch diffs) and MT (`--dex all`, `23,813` clean files,
-`137,271` compared methods: `112,395` exact + `24,869` sugar-equivalent, `0`
-overload shifts, `7` attributed constant/dead-code/JNDI diffs), audited via a
-stratified random sample of **67 methods** across all 10 `sugar_equivalent` rules:
+`137,271` compared methods: `112,383` exact + `24,881` sugar-equivalent, `0`
+overload shifts, `7` attributed constant/dead-code/JNDI diffs), audited via
+mechanical JVMS §5.4.3.3/§5.4.3.4 method resolution plus a stratified random
+sample across all `sugar_equivalent` rules:
 
-| Rule | Exact scope / tightening guard | Clash (`sugar` / `all` / `sites`) | MT (`sugar` / `all` / `sites`) | Stratified audit |
+| Rule | Exact scope / tightening guard | Clash (`sugar` / `all` / `sites`) | MT (`sugar` / `all` / `sites`) | Verification |
 |---|---|---|---|---|
-| `receiver_hierarchy` | Virtual/interface/static Methodref owner differs along verified inheritance chain (`View` vs `TextView`), or `<init>` targets a `Constructions.missing` forwarding ctor / inlined anonymous `$N` / `super(...)`; reverse `new Super()` for `new Sub()` is rejected; paired via Kuhn maximum bipartite matching | `3,070 / 3,072 / 7,739` | `23,281 / 23,282 / 61,684` | 8/8 verified |
-| `tail_or_finally_duplication` | Multiplicity difference of a call already matched on the other side (`javac` duplicating `finally` on exit paths, or `structure.py` copying a shared exit tail across branches); never matches a call absent from the other side | `222 / 223 / 489` | `1,306 / 1,309 / 3,125` | 8/8 verified |
-| `enum_sugar` | `ordinal()I` / `values()[LE;` on `ACC_ENUM` types, and `[LE;.clone()Object` inside enum array copies (arbitrary `.clone()` calls are excluded) | `0 / 0 / 0` | `491 / 491 / 984` | 7/7 verified |
+| `receiver_hierarchy` | Call owners resolve to the **exact same declaration** (`rd == rc`) per JVMS §5.4.3.3/§5.4.3.4 along `class -> superclass -> superinterfaces` (rejecting `static` method hiding, `super.m()` <-> virtual `this.m()` / `((Super) this).m()`, and cross-package `private`/package-private non-overrides), or `<init>` targets a `Constructions.missing` forwarding ctor / inlined anonymous `$N` / `super(...)`; reverse `new Super()` for `new Sub()` is rejected | `2,730 / 2,732 / 6,789` | `21,644 / 21,645 / 56,201` | mechanical JVMS + 8/8 |
+| `virtual_override_chain` | Both sides are virtual/interface calls (`invoke-virtual`/`invoke-interface` vs `invokevirtual`/`invokeinterface`) along `same_hierarchy` whose resolved declarations differ (`rd != rc`) via a valid JLS §8.4.8 non-`static`, non-`private`, package-accessible override (e.g. `Collection.size()` vs `ArrayList.size()`) | `506 / 507 / 950` | `2,667 / 2,667 / 5,573` | mechanical JLS §8.4.8 |
+| `tail_or_finally_duplication` | Multiplicity difference of a call already matched on the other side (`javac` duplicating `finally` on exit paths, or `structure.py` copying a shared exit tail across branches); never matches a call absent from the other side | `222 / 223 / 489` | `1,305 / 1,308 / 3,123` | 8/8 verified |
+| `enum_sugar` | `ordinal()I` / `values()[LE;` on `ACC_ENUM` types, and `[LE;.clone()Object` inside enum array copies (arbitrary `.clone()` calls are excluded) | `0 / 0 / 0` | `492 / 492 / 986` | 7/7 verified |
 | `r8_constructor_inline` | `new Sub(P)` (`/* by the constructor of Super: that of Sub is not run */`) where R8 inlined `Sub.<init>(P)` at the call site and invoked ancestor `Super.<init>(P)` with identical parameters | `43 / 43 / 43` | `247 / 247 / 388` | 8/8 verified |
 | `javac_nullcheck` | `Objects.requireNonNull(Object)` vs `Object.getClass()` emitted by `javac`/D8 for method-reference and inner-class receiver null checks | `32 / 32 / 46` | `224 / 224 / 256` | 8/8 verified |
 | `asc_helper` | `asc_rethrow`, `AscThrows.declared`, `AscStatic.<clinit>`, `Long`/`Float`/`Double.compare` for Dalvik `cmp*` instructions, `Array.getLength`, and `dispatch` default `IllegalStateException()` | `51 / 154 / 249` | `121 / 815 / 1,244` | 8/8 verified |

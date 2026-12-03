@@ -1027,18 +1027,6 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     bin_name_of = model['bin_name_of']
     dex_desc_of_bin = model['dex_desc_of_bin']
 
-    def unmap_bin(bname: str) -> str:
-        d = dex_desc_of_bin.get(bname)
-        return d[1:-1] if d else bname
-
-    def unmap_desc(d: str) -> str:
-        if 'L' not in d:
-            return d
-        return _DESC_CLASS_RE.sub(
-            lambda m: dex_desc_of_bin.get(m.group(1), f'L{m.group(1)};'),
-            d,
-        )
-
     compiled_classes = {}
     for root, _, fs in os.walk(out_dir):
         for f in fs:
@@ -1052,8 +1040,25 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
         for bname, cinfo in compiled_classes.items()
         if bname not in dex_desc_of_bin
     }
+
+    def unmap_bin(bname: str) -> str:
+        d = dex_desc_of_bin.get(bname)
+        if d is not None:
+            return d[1:-1]
+        if bname in anon_compiled:
+            return f'@anon:{bname}'
+        return bname
+
+    def unmap_desc(d: str) -> str:
+        if 'L' not in d:
+            return d
+        return _DESC_CLASS_RE.sub(
+            lambda m: f'L{unmap_bin(m.group(1))};',
+            d,
+        )
+
     for bname, ac in anon_compiled.items():
-        supers_of[f'L{bname};'] = tuple(
+        supers_of[f'L@anon:{bname};'] = tuple(
             ([f"L{unmap_bin(ac['super'])};"] if ac['super'] else [])
             + [f'L{unmap_bin(itf)};' for itf in ac['interfaces']]
         )
@@ -1071,6 +1076,80 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
         dex_init_descs[d] = inits
 
     ancestors_cache = {}
+    decl_cache = {}
+    resolve_cache = {}
+
+    def pkg_of(d_str: str) -> str:
+        inner = d_str[1:-1] if d_str.startswith('L') and d_str.endswith(';') else d_str
+        if inner.startswith('@anon:'):
+            inner = inner[6:]
+        return inner.rsplit('/', 1)[0] if '/' in inner else ''
+
+    def get_hierarchy(cur: str):
+        if cur.startswith('['):
+            return 'Ljava/lang/Object;', ('Ljava/lang/Cloneable;', 'Ljava/io/Serializable;')
+        if cur.startswith('L@anon:') and cur.endswith(';'):
+            ac = anon_compiled[cur[7:-1]]
+            sup = f"L{unmap_bin(ac['super'])};" if ac['super'] else None
+            itfs = tuple(f"L{unmap_bin(i)};" for i in ac['interfaces'])
+            return sup, itfs
+        if cur in cls_records:
+            dx, _, cd, _ = cls_records[cur]
+            sup = (
+                dx.get_type(cd.superclass_idx).descriptor
+                if cd.superclass_idx != 0xFFFFFFFF
+                else None
+            )
+            itfs = tuple(dx.get_type(ti).descriptor for ti in cd.interface_type_idxs)
+            return sup, itfs
+        cph = cp_lookup.get(cur)
+        if cph is not None:
+            return cph[0], cph[1]
+        pcls = plat.cls(cur)
+        if pcls is not None:
+            return pcls[1], tuple(pcls[2])
+        return None, ()
+
+    def get_declared_methods(cur: str):
+        res = decl_cache.get(cur)
+        if res is not None:
+            return res
+        out = []
+        if cur.startswith('['):
+            out.append(('clone', (), 'Ljava/lang/Object;', 0x0001))
+        elif cur.startswith('L@anon:') and cur.endswith(';'):
+            ac = anon_compiled[cur[7:-1]]
+            for (mn, md), (mf, _) in ac['methods'].items():
+                ps, rt = split_params(unmap_desc(md))
+                out.append((mn, ps, rt, mf))
+        elif cur in cls_records:
+            dx, _, cd, _ = cls_records[cur]
+            for m in cd.methods:
+                pr = dx.get_prototype(m.proto_idx)
+                ps = tuple(p.descriptor for p in pr.parameters_type)
+                rt = dx.get_type(pr.return_type_idx).descriptor
+                jn = m.name if m.name in ('<init>', '<clinit>') else util.java_name(m.name)
+                out.append((jn, ps, rt, m.access_flags))
+        else:
+            cph = cp_lookup.get(cur)
+            if cph is not None:
+                for cm_n, cm_d, cm_f in cph[2]:
+                    ps, rt = split_params(cm_d)
+                    out.append((cm_n, ps, rt, cm_f))
+            else:
+                pms = plat.methods(cur)
+                if pms is not None:
+                    for pm_n, pm_ps, pm_rt, pm_fl in pms:
+                        fl = 0x0001
+                        if 's' in pm_fl:
+                            fl |= 0x0008
+                        if 'a' in pm_fl:
+                            fl |= 0x0400
+                        if 'b' in pm_fl:
+                            fl |= 0x0040
+                        out.append((pm_n, tuple(pm_ps), pm_rt, fl))
+        decl_cache[cur] = out
+        return out
 
     def ancestors(desc: str) -> frozenset:
         res = ancestors_cache.get(desc)
@@ -1080,15 +1159,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
         q = [desc]
         while q and len(seen) < 256:
             cur = q.pop()
-            ab = supers_of.get(cur)
-            if ab is None:
-                pcls = plat.cls(cur)
-                if pcls is not None:
-                    ab = tuple(([pcls[1]] if pcls[1] else []) + list(pcls[2]))
-                else:
-                    cph = cp_lookup.get(cur)
-                    ab = tuple(([cph[0]] if cph[0] else []) + list(cph[1])) if cph else ()
-            for nxt in ab:
+            sup, itfs = get_hierarchy(cur)
+            for nxt in ([sup] if sup else []) + list(itfs):
                 if nxt and nxt not in seen:
                     seen.add(nxt)
                     q.append(nxt)
@@ -1116,6 +1188,72 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
     def same_return(ret_a: str, ret_b: str) -> bool:
         return ret_a == ret_b or is_sub_desc(ret_a, ret_b) or is_sub_desc(ret_b, ret_a)
+
+    def resolve_jvm_method(owner_int: str, name: str, desc_m: str, want_static: bool = None):
+        """Resolve (owner, name, desc) per JVMS 5.4.3.3/5.4.3.4 to (declaring_desc, flags)."""
+        key = (owner_int, name, desc_m, want_static)
+        if key in resolve_cache:
+            return resolve_cache[key]
+        start_d = owner_int if owner_int.startswith('[') else f'L{owner_int};'
+        params, ret = split_params(desc_m)
+        start_pkg = pkg_of(start_d)
+
+        cur = start_d
+        visited = set()
+        while cur and cur not in visited:
+            visited.add(cur)
+            cands = []
+            for mn, ps, rt, fl in get_declared_methods(cur):
+                if mn != name or ps != params or not same_return(rt, ret):
+                    continue
+                if cur != start_d and (fl & 0x0002):
+                    continue
+                if cur != start_d and not (fl & 0x0005) and pkg_of(cur) != start_pkg:
+                    continue
+                if want_static is not None and bool(fl & 0x0008) != want_static:
+                    continue
+                cands.append((0 if rt == ret else 1, 0 if not (fl & 0x0040) else 1, fl))
+            if cands:
+                cands.sort()
+                res = (cur, cands[0][2])
+                resolve_cache[key] = res
+                return res
+            sup, _ = get_hierarchy(cur)
+            cur = sup
+
+        q = [start_d]
+        seen_i = {start_d}
+        itf_hits = []
+        while q:
+            c = q.pop(0)
+            sup, itfs = get_hierarchy(c)
+            for nxt in ([sup] if sup else []) + list(itfs):
+                if nxt and nxt not in seen_i:
+                    seen_i.add(nxt)
+                    q.append(nxt)
+                    for mn, ps, rt, fl in get_declared_methods(nxt):
+                        if mn == name and ps == params and same_return(rt, ret):
+                            if fl & 0x0002:
+                                continue
+                            if (fl & 0x0008) and nxt != start_d:
+                                continue
+                            if want_static is not None and bool(fl & 0x0008) != want_static:
+                                continue
+                            itf_hits.append((nxt, fl))
+        if itf_hits:
+            for ih_d, ih_fl in itf_hits:
+                if not any(
+                    other_d != ih_d and is_sub_desc(other_d, ih_d) for other_d, _ in itf_hits
+                ):
+                    res = (ih_d, ih_fl)
+                    resolve_cache[key] = res
+                    return res
+            res = itf_hits[0]
+            resolve_cache[key] = res
+            return res
+
+        resolve_cache[key] = None
+        return None
 
     def is_enum_owner(owner_int: str) -> bool:
         d = f'L{owner_int};'
@@ -1258,14 +1396,21 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 m_noise['string_concat'] += 1
                                 had_indy_concat = True
                             elif bsm_owner == 'java/lang/invoke/LambdaMetafactory' and target:
-                                _, towner, tname, tdesc = target
+                                rk, towner, tname, tdesc = target
                                 if towner == owner_bin and (tname, tdesc) in loc_lambdas and depth < 4:
                                     m_noise['lambda_desugar'] += 1
                                     expand_cinvs(
                                         loc_lambdas[(tname, tdesc)], owner_bin, loc_lambdas, depth + 1
                                     )
                                 else:
-                                    cinvs.append(('methodref', unmap_bin(towner), tname, unmap_desc(tdesc)))
+                                    mk = {
+                                        5: 'virtual',
+                                        6: 'static',
+                                        7: 'special',
+                                        8: 'special',
+                                        9: 'interface',
+                                    }.get(rk, 'virtual')
+                                    cinvs.append((mk, unmap_bin(towner), tname, unmap_desc(tdesc)))
                         else:
                             kind, cowner, cname, cdesc = item
                             if cname == 'asc_rethrow' or (
@@ -1394,8 +1539,41 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                         return jm
                     return cname
 
-                d_counter = collections.Counter((o, norm_dname(n), d) for _, o, n, d in expanded_dinvs)
-                c_counter = collections.Counter((o, norm_cname(o, n, d), d) for _, o, n, d in cinvs)
+                def canon_dkind(dk: str, dn: str) -> str:
+                    if dn == '<init>':
+                        return 'init'
+                    if dk == 'static':
+                        return 'static'
+                    if dk == 'super':
+                        return 'super'
+                    if dk == 'direct':
+                        return 'private'
+                    return 'virt'
+
+                def canon_ckind(ck: str, co: str, cn: str, cd: str) -> str:
+                    if cn == '<init>':
+                        return 'init'
+                    if ck == 'static':
+                        return 'static'
+                    if ck == 'special':
+                        rm = resolve_jvm_method(co, cn, cd, False)
+                        if (rm is not None and (rm[1] & 0x0002)) or (rm is None and co == desc[1:-1]):
+                            return 'private'
+                        return 'super'
+                    # JEP 181 nestmates: javac compiles private instance calls to invokevirtual
+                    rm = resolve_jvm_method(co, cn, cd, False)
+                    if rm is not None and rm[0] == f'L{co};' and (rm[1] & 0x0002):
+                        return 'private'
+                    return 'virt'
+
+                d_counter = collections.Counter(
+                    (canon_dkind(k, n), o, norm_dname(n), d) for k, o, n, d in expanded_dinvs
+                )
+                c_counter = collections.Counter(
+                    (canon_ckind(k, o, nn, d), o, nn, d)
+                    for k, o, n, d in cinvs
+                    for nn in (norm_cname(o, n, d),)
+                )
 
                 if d_counter == c_counter:
                     stats['exact_match_methods'] += 1
@@ -1409,6 +1587,19 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 c_rem = list((c_counter - common).elements())
 
                 def _anon_sibling_swap(oa, ob):
+                    if ob.startswith('@anon:'):
+                        raw_ob = ob[6:]
+                        if raw_ob.startswith(top_bin_prefix) and _ANON_BIN_RE.search(raw_ob):
+                            da_desc = f'L{oa};'
+                            db_desc = f'L{ob};'
+                            if (
+                                (oa.startswith(top_dex_prefix) and _ANON_DEX_RE.search(oa))
+                                or model['owners'].get(da_desc) == desc
+                            ):
+                                return (
+                                    supers_of.get(da_desc) is not None
+                                    and supers_of.get(da_desc) == supers_of.get(db_desc)
+                                )
                     if not (
                         oa.startswith(top_dex_prefix)
                         and _ANON_DEX_RE.search(oa)
@@ -1420,9 +1611,28 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     db_desc = dex_desc_of_bin.get(ob) or f'L{ob};'
                     return supers_of.get(da_desc) is not None and supers_of.get(da_desc) == supers_of.get(db_desc)
 
+                def _valid_virtual_override(oa: str, ob: str, rd, rc) -> bool:
+                    d1, f1 = rd
+                    d2, f2 = rc
+                    if (f1 & 0x000A) or (f2 & 0x000A):
+                        return False
+                    if is_sub_desc(d1, d2):
+                        return bool(f2 & 0x0005) or pkg_of(d1) == pkg_of(d2)
+                    if is_sub_desc(d2, d1):
+                        return bool(f1 & 0x0005) or pkg_of(d1) == pkg_of(d2)
+                    # JLS 8.4.8.4: subtype inherits concrete/abstract method satisfying interface
+                    da_d = oa if oa.startswith('[') else f'L{oa};'
+                    db_d = ob if ob.startswith('[') else f'L{ob};'
+                    sub_owner = db_d if is_sub_desc(db_d, da_d) else da_d
+                    if is_sub_desc(sub_owner, d1) and is_sub_desc(sub_owner, d2):
+                        ok1 = bool(f1 & 0x0005) or pkg_of(sub_owner) == pkg_of(d1)
+                        ok2 = bool(f2 & 0x0005) or pkg_of(sub_owner) == pkg_of(d2)
+                        return ok1 and ok2
+                    return False
+
                 def same_call(call_a, call_b):
-                    oa, na, da = call_a
-                    ob, nb, db = call_b
+                    ka, oa, na, da = call_a
+                    kb, ob, nb, db = call_b
                     if na != nb:
                         return None
                     pa, ra = da[: da.index(')') + 1], da[da.index(')') + 1 :]
@@ -1430,6 +1640,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     if pa != pb or not same_return(ra, rb):
                         return None
                     if na == '<init>':
+                        if ka != 'init' or kb != 'init':
+                            return None
                         if oa == ob:
                             return 'receiver_hierarchy'
                         ob_desc = f'L{ob};'
@@ -1437,6 +1649,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if is_sub_desc(ob_desc, oa_desc):
                             if (
                                 (ob_desc in dex_init_descs and da not in dex_init_descs[ob_desc])
+                                or ob.startswith('@anon:')
                                 or ob in anon_compiled
                             ):
                                 return 'receiver_hierarchy'
@@ -1444,27 +1657,76 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if cmname == '<init>' and is_sub_desc(desc, oa_desc) and is_sub_desc(desc, ob_desc):
                             return 'receiver_hierarchy'
                         return 'receiver_hierarchy' if _anon_sibling_swap(oa, ob) else None
-                    if same_hierarchy(oa, ob):
+                    # Static vs non-static never match
+                    if (ka == 'static') != (kb == 'static'):
+                        return None
+                    if ka == 'static':
+                        if oa == ob:
+                            return 'receiver_hierarchy'
+                        if not same_hierarchy(oa, ob):
+                            return None
+                        rd = resolve_jvm_method(oa, na, da, True)
+                        rc = resolve_jvm_method(ob, nb, db, True)
+                        if rd is not None and rc is not None and rd[0] == rc[0]:
+                            return 'receiver_hierarchy'
+                        return None
+                    # Non-virtual (super / private): require exact same resolved declaration!
+                    if (ka == 'super') != (kb == 'super'):
+                        return None
+                    if ka == 'super':
+                        if not (oa == ob or same_hierarchy(oa, ob)):
+                            return None
+                        rd = resolve_jvm_method(oa, na, da, False)
+                        rc = resolve_jvm_method(ob, nb, db, False)
+                        if rd is not None and rc is not None and rd[0] == rc[0]:
+                            return 'receiver_hierarchy'
+                        return None
+                    if ka == 'private' or kb == 'private':
+                        if ka == 'private' and kb == 'private' and _anon_sibling_swap(oa, ob):
+                            return 'receiver_hierarchy'
+                        if oa != ob:
+                            return None
+                        rd = resolve_jvm_method(oa, na, da, False)
+                        rc = resolve_jvm_method(ob, nb, db, False)
+                        if rd is not None and rc is not None and rd[0] == rc[0]:
+                            return 'receiver_hierarchy'
+                        return None
+                    # Both are virtual/interface:
+                    if oa == ob or _anon_sibling_swap(oa, ob):
                         return 'receiver_hierarchy'
-                    return 'receiver_hierarchy' if _anon_sibling_swap(oa, ob) else None
+                    if not same_hierarchy(oa, ob):
+                        return None
+                    rd = resolve_jvm_method(oa, na, da, False)
+                    rc = resolve_jvm_method(ob, nb, db, False)
+                    if rd is None or rc is None:
+                        return None
+                    if rd[0] == rc[0]:
+                        return 'receiver_hierarchy'
+                    if _valid_virtual_override(oa, ob, rd, rc):
+                        return 'virtual_override_chain'
+                    return None
 
                 def pair_edge_kind(dcall, ccall):
                     k = same_call(dcall, ccall)
                     if k is not None:
                         return k
-                    return 'bridge_or_twin_rename' if is_generic_bridge_pair(*dcall, *ccall) else None
+                    if dcall[0] == 'virt' and ccall[0] == 'virt':
+                        if is_generic_bridge_pair(dcall[1], dcall[2], dcall[3], ccall[1], ccall[2], ccall[3]):
+                            return 'bridge_or_twin_rename'
+                    return None
 
-                # Maximum bipartite matching (Kuhn's augmenting-path DFS) so a broad
-                # supertype call (`View.setVisibility`) never starves a narrower call
-                # (`ImageView.setVisibility`) from matching its subclass receiver.
+                # Maximum bipartite matching (Kuhn's augmenting-path DFS) with exact
+                # declaration matches prioritized ahead of override-chain edges.
+                _edge_prio = {'receiver_hierarchy': 0, 'r8_constructor_inline': 1, 'virtual_override_chain': 2, 'bridge_or_twin_rename': 3}
                 adj = []
                 for dcall in d_rem:
                     edges = []
                     for idx_c, ccall in enumerate(c_rem):
                         ek = pair_edge_kind(dcall, ccall)
                         if ek is not None:
-                            edges.append((idx_c, ek))
-                    adj.append(edges)
+                            edges.append((_edge_prio.get(ek, 9), idx_c, ek))
+                    edges.sort()
+                    adj.append([(idx_c, ek) for _, idx_c, ek in edges])
                 match_c = [-1] * len(c_rem)
                 match_kind = [None] * len(c_rem)
 
@@ -1509,12 +1771,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     )
                 ]
 
-                has_sb_d = any(is_string_builder(o, n) for o, n, _ in d_all)
-                has_sb_c = had_indy_concat or any(is_string_builder(o, n) for o, n, _ in c_all)
+                has_sb_d = any(is_string_builder(o, n) for _, o, n, _ in d_all)
+                has_sb_c = had_indy_concat or any(is_string_builder(o, n) for _, o, n, _ in c_all)
                 has_close_d = any(
-                    (n == 'close' and d == '()V') or n == 'closeFinally' for _, n, d in d_all
+                    (n == 'close' and d == '()V') or n == 'closeFinally' for _, _, n, d in d_all
                 )
-                has_close_c = any(n == 'close' and d == '()V' for _, n, d in c_all)
+                has_close_c = any(n == 'close' and d == '()V' for _, _, n, d in c_all)
 
                 def _is_synth_inner_bridge(owner_int: str, m_name: str) -> bool:
                     odesc = f'L{owner_int};'
@@ -1528,7 +1790,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                 def filter_sugar(items, side):
                     leftover = []
-                    for o, n, d in items:
+                    for _k, o, n, d in items:
                         if is_boxing(o, n, d):
                             m_sugar['boxing'] += 1
                         elif (o, n, d) in (
@@ -1577,10 +1839,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             m_sugar['javac_implicit_super_init'] += 1
                         elif (
                             side == 'javac'
-                            and o in anon_compiled
+                            and ((o.startswith('@anon:') and o[6:] in anon_compiled) or o in anon_compiled)
                             and any(
                                 amn == n and (amf & 0x1040)
-                                for (amn, _), (amf, _) in anon_compiled[o]['methods'].items()
+                                for (amn, _), (amf, _) in anon_compiled[
+                                    o[6:] if o.startswith('@anon:') else o
+                                ]['methods'].items()
                             )
                         ) or (
                             side == 'dex'

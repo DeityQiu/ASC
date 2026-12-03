@@ -334,6 +334,272 @@ class InvokeCheckTests(unittest.TestCase):
             }
             self.assertEqual(flagged, {'m1', 'm2', 'm3', 'm4'})
 
+    def test_mechanical_method_resolution_rejects_static_hiding_and_super_shifts(self):
+        import hashlib
+        import struct
+        import zlib
+        from dex_fixture import uleb
+
+        raw_strings = [
+            b'Lp1/Super;',
+            b'Lp2/Sub;',
+            b'Ljava/lang/Object;',
+            b'V',
+            b'VL',
+            b'pkgOnly',
+            b'sHidden',
+            b'sInherited',
+            b'testPkgNonOverride',
+            b'testStaticHidden',
+            b'testStaticInherited',
+            b'testSuperToCastSuper',
+            b'testSuperToThis',
+            b'testVirtualOverride',
+            b'vOverridden',
+        ]
+        strings = sorted(set(raw_strings))
+        sidx = {s: i for i, s in enumerate(strings)}
+        type_descs = sorted(
+            [b'Lp1/Super;', b'Lp2/Sub;', b'Ljava/lang/Object;', b'V'],
+            key=lambda d: sidx[d],
+        )
+        tidx = {d: i for i, d in enumerate(type_descs)}
+        proto_specs = sorted(
+            [(b'V', b'V', ()), (b'VL', b'V', (b'Lp1/Super;',))],
+            key=lambda p: (tidx[p[1]], tuple(tidx[x] for x in p[2])),
+        )
+        pidx = {(p[1], p[2]): i for i, p in enumerate(proto_specs)}
+        p_void = (b'V', ())
+        p_sup = (b'V', (b'Lp1/Super;',))
+
+        method_specs = sorted(
+            [
+                (b'Lp1/Super;', b'pkgOnly', p_void),
+                (b'Lp1/Super;', b'sHidden', p_void),
+                (b'Lp1/Super;', b'sInherited', p_void),
+                (b'Lp1/Super;', b'vOverridden', p_void),
+                (b'Lp2/Sub;', b'pkgOnly', p_void),
+                (b'Lp2/Sub;', b'sHidden', p_void),
+                (b'Lp2/Sub;', b'testPkgNonOverride', p_sup),
+                (b'Lp2/Sub;', b'testStaticHidden', p_void),
+                (b'Lp2/Sub;', b'testStaticInherited', p_void),
+                (b'Lp2/Sub;', b'testSuperToCastSuper', p_void),
+                (b'Lp2/Sub;', b'testSuperToThis', p_void),
+                (b'Lp2/Sub;', b'testVirtualOverride', p_sup),
+                (b'Lp2/Sub;', b'vOverridden', p_void),
+            ],
+            key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[m[2]]),
+        )
+        midx = {(m[0], m[1], m[2]): i for i, m in enumerate(method_specs)}
+
+        buf = bytearray(112)
+        sections = [(0, 1, 0)]
+
+        def section(kind, size, data, align=4):
+            buf.extend(b'\0' * (-len(buf) % align))
+            off = len(buf)
+            sections.append((kind, size, off))
+            buf.extend(data)
+            return off
+
+        string_ids = section(1, len(strings), bytes(4 * len(strings)))
+        type_ids = section(2, len(type_descs), b''.join(struct.pack('<I', sidx[d]) for d in type_descs))
+        proto_ids = section(3, len(proto_specs), bytes(12 * len(proto_specs)))
+        method_ids = section(
+            5,
+            len(method_specs),
+            b''.join(struct.pack('<HHI', tidx[c], pidx[pr], sidx[n]) for c, n, pr in method_specs),
+        )
+        class_defs = section(6, 2, bytes(64))
+        data_off = len(buf)
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        tl_off = len(buf)
+        sections.append((0x1001, 1, tl_off))
+        buf.extend(struct.pack('<IH', 1, tidx[b'Lp1/Super;']))
+        for i, (sh, rt, ps) in enumerate(proto_specs):
+            struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[rt], tl_off if ps else 0)
+
+        sdata = b''.join(uleb(len(s)) + s + b'\0' for s in strings)
+        soff = section(0x2002, len(strings), sdata, align=1)
+        for i, s in enumerate(strings):
+            struct.pack_into('<I', buf, string_ids + 4 * i, soff)
+            soff += len(uleb(len(s))) + len(s) + 1
+
+        def call0(op, m_key):
+            return struct.pack('<BBHH', op, 0, midx[m_key], 0) + b'\x0e\x00'
+
+        def call1(op, reg, m_key):
+            return struct.pack('<BBHH', op, 0x10, midx[m_key], reg) + b'\x0e\x00'
+
+        code_specs = {
+            (b'Lp1/Super;', b'sHidden'): (0, 0, 0, b'\x0e\x00', 0x0009, True),
+            (b'Lp1/Super;', b'sInherited'): (0, 0, 0, b'\x0e\x00', 0x0009, True),
+            (b'Lp1/Super;', b'pkgOnly'): (1, 1, 0, b'\x0e\x00', 0x0000, False),
+            (b'Lp1/Super;', b'vOverridden'): (1, 1, 0, b'\x0e\x00', 0x0001, False),
+            (b'Lp2/Sub;', b'sHidden'): (0, 0, 0, b'\x0e\x00', 0x0009, True),
+            (b'Lp2/Sub;', b'pkgOnly'): (1, 1, 0, b'\x0e\x00', 0x0001, False),
+            (b'Lp2/Sub;', b'vOverridden'): (1, 1, 0, b'\x0e\x00', 0x0001, False),
+            (b'Lp2/Sub;', b'testStaticHidden'): (
+                1, 1, 0, call0(0x71, (b'Lp1/Super;', b'sHidden', p_void)), 0x0001, False
+            ),
+            (b'Lp2/Sub;', b'testStaticInherited'): (
+                1, 1, 0, call0(0x71, (b'Lp1/Super;', b'sInherited', p_void)), 0x0001, False
+            ),
+            (b'Lp2/Sub;', b'testSuperToCastSuper'): (
+                1, 1, 1, call1(0x6F, 0, (b'Lp1/Super;', b'vOverridden', p_void)), 0x0001, False
+            ),
+            (b'Lp2/Sub;', b'testSuperToThis'): (
+                1, 1, 1, call1(0x6F, 0, (b'Lp1/Super;', b'vOverridden', p_void)), 0x0001, False
+            ),
+            (b'Lp2/Sub;', b'testPkgNonOverride'): (
+                2, 2, 1, call1(0x6E, 1, (b'Lp1/Super;', b'pkgOnly', p_void)), 0x0001, False
+            ),
+            (b'Lp2/Sub;', b'testVirtualOverride'): (
+                2, 2, 1, call1(0x6E, 1, (b'Lp1/Super;', b'vOverridden', p_void)), 0x0001, False
+            ),
+        }
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        first_code = len(buf)
+        code_offs = {}
+        for k, (regs, ins_sz, outs_sz, insns, _, _) in code_specs.items():
+            buf.extend(b'\0' * (-len(buf) % 4))
+            code_offs[k] = len(buf)
+            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, 0, 0, len(insns) // 2) + insns)
+        sections.append((0x2001, len(code_specs), first_code))
+
+        cdefs_order = [
+            (b'Lp1/Super;', b'Ljava/lang/Object;'),
+            (b'Lp2/Sub;', b'Lp1/Super;'),
+        ]
+        first_cd = None
+        for idx_cd, (cdesc, sdesc) in enumerate(cdefs_order):
+            directs = sorted(
+                (midx[(c, n, pr)], n)
+                for c, n, pr in method_specs
+                if c == cdesc and code_specs[(c, n)][5]
+            )
+            virts = sorted(
+                (midx[(c, n, pr)], n)
+                for c, n, pr in method_specs
+                if c == cdesc and not code_specs[(c, n)][5]
+            )
+            cd_bytes = bytearray(uleb(0) + uleb(0) + uleb(len(directs)) + uleb(len(virts)))
+            prev_m = 0
+            for m_id, n in directs:
+                cd_bytes.extend(uleb(m_id - prev_m) + uleb(code_specs[(cdesc, n)][4]) + uleb(code_offs[(cdesc, n)]))
+                prev_m = m_id
+            prev_m = 0
+            for m_id, n in virts:
+                cd_bytes.extend(uleb(m_id - prev_m) + uleb(code_specs[(cdesc, n)][4]) + uleb(code_offs[(cdesc, n)]))
+                prev_m = m_id
+            cd_off = len(buf)
+            if first_cd is None:
+                first_cd = cd_off
+            buf.extend(cd_bytes)
+            struct.pack_into(
+                '<IIIIIIII',
+                buf,
+                class_defs + 32 * idx_cd,
+                tidx[cdesc],
+                0x0001,
+                tidx[sdesc],
+                0,
+                0xFFFFFFFF,
+                0,
+                cd_off,
+                0,
+            )
+        sections.append((0x2000, 2, first_cd))
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        map_off = len(buf)
+        sections.append((0x1000, 1, map_off))
+        buf.extend(struct.pack('<I', len(sections)))
+        for kind, count, offset in sorted(sections, key=lambda x: x[2]):
+            buf.extend(struct.pack('<HHII', kind, 0, count, offset))
+        buf[:8] = b'dex\n035\0'
+        struct.pack_into('<IIIIII', buf, 32, len(buf), 112, 0x12345678, 0, 0, map_off)
+        struct.pack_into(
+            '<IIIIIIIIIIIIII',
+            buf,
+            56,
+            len(strings),
+            string_ids,
+            len(type_descs),
+            type_ids,
+            len(proto_specs),
+            proto_ids,
+            0,
+            0,
+            len(method_specs),
+            method_ids,
+            2,
+            class_defs,
+            len(buf) - data_off,
+            data_off,
+        )
+        buf[12:32] = hashlib.sha1(buf[32:]).digest()
+        struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_path = t / 'classes.dex'
+            dex_path.write_bytes(bytes(buf))
+            (t / 'src' / 'p1').mkdir(parents=True)
+            (t / 'src' / 'p2').mkdir(parents=True)
+            cls_out = t / 'cls_out'
+            cls_out.mkdir()
+            (t / 'src' / 'p1' / 'Super.java').write_text(
+                'package p1;\n'
+                'public class Super {\n'
+                '    public static void sHidden() {}\n'
+                '    public static void sInherited() {}\n'
+                '    public void vOverridden() {}\n'
+                '    void pkgOnly() {}\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (t / 'src' / 'p2' / 'Sub.java').write_text(
+                'package p2;\n'
+                'public class Sub extends p1.Super {\n'
+                '    public static void sHidden() {}\n'
+                '    @Override public void vOverridden() {}\n'
+                '    public void pkgOnly() {}\n'
+                '    public void testStaticHidden() { Sub.sHidden(); }\n'
+                '    public void testStaticInherited() { Sub.sInherited(); }\n'
+                '    public void testSuperToCastSuper() { ((p1.Super) this).vOverridden(); }\n'
+                '    public void testSuperToThis() { this.vOverridden(); }\n'
+                '    public void testPkgNonOverride(p1.Super x) { ((Sub) x).pkgOnly(); }\n'
+                '    public void testVirtualOverride(p1.Super x) { ((Sub) x).vOverridden(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                [
+                    JAVAC,
+                    '-d',
+                    str(cls_out),
+                    str(t / 'src' / 'p1' / 'Super.java'),
+                    str(t / 'src' / 'p2' / 'Sub.java'),
+                ],
+                check=True,
+            )
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                res = compare_invokes(model, cls_out)
+            finally:
+                _reset_util_hooks()
+            shifts = {m_name for _, m_name, _, _, _ in res['overload_shifts']}
+            self.assertEqual(
+                shifts,
+                {'testStaticHidden', 'testSuperToCastSuper', 'testSuperToThis', 'testPkgNonOverride'},
+            )
+            self.assertEqual(res['missing_or_extra'], [])
+            self.assertEqual(res['sugar_rule_methods']['receiver_hierarchy'], 1)
+            self.assertEqual(res['sugar_rule_methods']['virtual_override_chain'], 1)
+
 
 
 if __name__ == '__main__':
