@@ -301,8 +301,6 @@ class _Typer:
             # (a number where Java wants a boolean: 0 is false to Dalvik)
             node.var_map[key] = Coerced(child, 'Z')
         elif not compared and _needs_cast(actual, expected):
-            if _apart(actual, expected):
-                child = Coerced(child, _OBJECT)
             node.var_map[key] = Coerced(child, expected)
 
     def _adopt(self, child, expected):
@@ -365,8 +363,6 @@ class _Typer:
                     and not isinstance(node.rhs, CheckCastExpression)
                     and _needs_cast(actual, expected)
                 ):
-                    if _apart(actual, expected):
-                        node.rhs = Coerced(node.rhs, _OBJECT)
                     node.rhs = Coerced(node.rhs, expected)
         elif isinstance(node, MoveExpression):
             lhs = node.var_map.get(node.lhs)

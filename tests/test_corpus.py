@@ -5272,12 +5272,59 @@ class HandlerOrderTests(unittest.TestCase):
         outer = thr.var_map[thr.ref]
         self.assertIsInstance(outer, consttype.Coerced)
         self.assertEqual(outer.type, 'Ljava/lang/Throwable;')
-        self.assertIsInstance(outer.value, consttype.Coerced)
-        self.assertEqual(outer.value.type, 'Ljava/lang/Object;')
+        self.assertNotIsInstance(outer.value, consttype.Coerced)
 
     def test_primitive_widening_overload_casts_char_to_int(self):
         src = method(decompile('corpus.dex', 'Flow'), 'charAsIntOverload')
         self.assertIn('(int) ', src)
+
+    def test_propagate_reaching_nulls_replaces_null_sinks_without_dereferencing_receivers(self):
+        from dadguard.decompiler import dataflow, instruction as ir
+
+        class _G:
+            def __init__(self, insns):
+                self.insns = dict(enumerate(insns))
+                self.rpo = [self]
+
+            def get_loc_with_ins(self):
+                return list(self.insns.items())
+
+            def get_ins_from_loc(self, loc):
+                return self.insns.get(loc)
+
+            def remove_ins(self, loc):
+                self.insns.pop(loc, None)
+
+        z = ir.Variable(0)
+        recv = ir.Variable(1)
+        d0 = ir.AssignExpression(z, ir.Constant(0, 'I'))
+        d1 = ir.AssignExpression(z, ir.Constant(0, 'I'))
+        z.type = 'Landroid/view/View;'
+        z.zero = False
+        recv.type = 'La/B;'
+        call = ir.InvokeInstruction(
+            'a.B', 'm', recv, 'V', ['Ljava/lang/Long;', 'Ljava/lang/String;'], [z, z],
+            ('a/B', 'm', '(Ljava/lang/Long;Ljava/lang/String;)V'),
+        )
+        self_call = ir.InvokeInstruction(
+            'a.B', 'm', z, 'V', ['Ljava/lang/String;'], [z],
+            ('a/B', 'm', '(Ljava/lang/String;)V'),
+        )
+        thr = ir.ThrowExpression(z)
+        g = _G([d0, d1, call, self_call, thr])
+        lvars = {0: z, 1: recv}
+        ud = {(0, 2): [0, 1], (0, 3): [0, 1], (0, 4): [0, 1]}
+        du = {(0, 0): [2, 3, 4], (0, 1): [2, 3, 4]}
+        dataflow.propagate_reaching_nulls(g, lvars, du, ud)
+        self.assertNotEqual(call.args[0], call.args[1])
+        self.assertIsInstance(call.var_map[call.args[0]], ir.Constant)
+        self.assertIsInstance(call.var_map[call.args[1]], ir.Constant)
+        self.assertNotIn((0, 2), ud)
+        self.assertIs(self_call.var_map[self_call.base], z)
+        self.assertIsInstance(self_call.var_map[self_call.args[0]], ir.Constant)
+        self.assertIn((0, 3), ud)
+        self.assertIsInstance(thr.var_map[thr.ref], ir.Constant)
+        self.assertNotIn((0, 4), ud)
 
 
 if __name__ == '__main__':

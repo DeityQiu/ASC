@@ -20,13 +20,22 @@ from collections import defaultdict
 
 from dadguard.decompiler.regions import may_throw, never_throws
 from dadguard.decompiler.instruction import (
+    ArrayStoreInstruction,
     AssignExpression,
+    CheckCastExpression,
     Constant,
+    FilledArrayExpression,
+    InstanceInstruction,
+    InvokeCustomExpression,
+    InvokeInstruction,
     MoveExceptionExpression,
     MoveExpression,
     MoveResultExpression,
     Param,
+    ReturnInstruction,
+    StaticInstruction,
     ThisParam,
+    ThrowExpression,
     Variable,
 )
 from dadguard.decompiler.node import Node
@@ -776,6 +785,24 @@ def build_def_use(graph, lparams):
     return UD, DU
 
 
+def _all_zero_defs(graph, reaching):
+    if not reaching:
+        return False
+    for at in reaching:
+        value = None
+        if at >= 0:
+            made = graph.get_ins_from_loc(at)
+            if type(made) is AssignExpression:
+                value = made.rhs
+        if not (
+            type(value) is Constant
+            and value.type == 'I'
+            and value.cst2 == 0
+        ):
+            return False
+    return True
+
+
 def zero_moves(graph, DU, UD):
     """
     Write `v1 = v0` as `v1 = 0` where v0 can only be the constant 0 there.
@@ -801,23 +828,7 @@ def zero_moves(graph, DU, UD):
             if source == ins.lhs or type(ins.var_map.get(source)) is not Variable:
                 continue
             reaching = UD.get((source, loc))
-            if not reaching:
-                continue
-            zero = True
-            for at in reaching:
-                value = None
-                if at >= 0:
-                    made = graph.get_ins_from_loc(at)
-                    if type(made) is AssignExpression:
-                        value = made.rhs
-                if not (
-                    type(value) is Constant
-                    and value.type == 'I'
-                    and value.cst2 == 0
-                ):
-                    zero = False
-                    break
-            if not zero:
+            if not _all_zero_defs(graph, reaching):
                 continue
             ins.replace(source, Constant(0, 'I'))
             for at in reaching:
@@ -827,6 +838,137 @@ def zero_moves(graph, DU, UD):
                     if not uses:
                         del DU[source, at]
             del UD[source, loc]
+
+
+def _replace_null_expr(expr, source):
+    changed = False
+    if type(expr) is AssignExpression:
+        return _replace_null_expr(expr.rhs, source)
+    var_map = getattr(expr, 'var_map', None)
+    if var_map:
+        for child in list(var_map.values()):
+            if child is not expr and not (child.is_ident() or child.is_const()):
+                if _replace_null_expr(child, source):
+                    changed = True
+    if isinstance(expr, InvokeInstruction) and not isinstance(expr, InvokeCustomExpression):
+        if type(expr.var_map.get(source)) is Variable:
+            local = False
+            for pos, key in enumerate(expr.args):
+                if key == source:
+                    own = ('zero', pos, source)
+                    expr.var_map[own] = Constant(0, 'I')
+                    expr.args[pos] = own
+                    local = True
+            if local:
+                changed = True
+                if expr.base != source:
+                    expr.var_map.pop(source, None)
+        return changed
+    if isinstance(expr, FilledArrayExpression):
+        if type(expr.var_map.get(source)) is Variable:
+            local = False
+            for pos, key in enumerate(expr.args):
+                if key == source:
+                    own = ('zero', pos, source)
+                    expr.var_map[own] = Constant(0, 'I')
+                    expr.args[pos] = own
+                    local = True
+            if local:
+                changed = True
+                expr.var_map.pop(source, None)
+        return changed
+    if isinstance(expr, CheckCastExpression):
+        if expr.arg == source and type(expr.var_map.get(source)) is Variable:
+            expr.replace(source, Constant(0, 'I'))
+            return True
+        return changed
+    if isinstance(expr, ThrowExpression):
+        if expr.ref == source and type(expr.var_map.get(source)) is Variable:
+            expr.replace(source, Constant(0, 'I'))
+            return True
+        return changed
+    if isinstance(expr, ReturnInstruction):
+        if expr.arg == source and type(expr.var_map.get(source)) is Variable:
+            expr.replace(source, Constant(0, 'I'))
+            return True
+        return changed
+    if isinstance(expr, MoveExpression):
+        if (
+            expr.kind == 'L'
+            and expr.rhs == source != expr.lhs
+            and type(expr.var_map.get(source)) is Variable
+        ):
+            expr.replace(source, Constant(0, 'I'))
+            return True
+        return changed
+    if isinstance(expr, StaticInstruction):
+        if expr.rhs == source and type(expr.var_map.get(source)) is Variable:
+            expr.replace(source, Constant(0, 'I'))
+            return True
+        return changed
+    if isinstance(expr, InstanceInstruction):
+        if expr.rhs == source and type(expr.var_map.get(source)) is Variable:
+            if expr.lhs == source:
+                own = ('zero', source)
+                expr.var_map[own] = Constant(0, 'I')
+                expr.rhs = own
+            else:
+                expr.var_map[source] = Constant(0, 'I')
+            return True
+        return changed
+    if isinstance(expr, ArrayStoreInstruction):
+        if expr.rhs == source and type(expr.var_map.get(source)) is Variable:
+            own = ('zero_r', source)
+            expr.var_map[own] = Constant(0, 'I')
+            expr.rhs = own
+            if expr.array != source and expr.index != source:
+                expr.var_map.pop(source, None)
+            return True
+        return changed
+    return changed
+
+
+def propagate_reaching_nulls(graph, lvars, DU, UD):
+    """
+    Replace uses of a non-pure-zero reference variable with ``Constant(0, 'I')``
+    at instructions where every reaching definition in ``UD`` is ``const 0``.
+
+    Run after ``split_variables`` and ``register_propagation`` so variable
+    grouping, numbering, and multi-use expression folding are untouched, while
+    a reference variable that holds ``null`` on early paths and a typed object
+    later (`View v7_0 = null; ... map.get(k, v7_0); ... v7_0 = view;`) writes
+    literal ``null`` where only ``0`` can reach, without dereferencing ``null``
+    on receivers.
+    """
+    for node in graph.rpo:
+        for loc, ins in list(node.get_loc_with_ins()):
+            for source in list(ins.get_used_vars()):
+                var = lvars.get(source)
+                if (
+                    type(var) is not Variable
+                    or getattr(var, 'zero', False)
+                    or not isinstance(var.type, str)
+                    or var.type[:1] not in ('L', '[')
+                ):
+                    continue
+                reaching = UD.get((source, loc))
+                if not _all_zero_defs(graph, reaching):
+                    continue
+                if not _replace_null_expr(ins, source):
+                    continue
+                if source in ins.get_used_vars():
+                    continue
+                for at in set(reaching):
+                    uses = DU.get((source, at))
+                    if uses:
+                        while loc in uses:
+                            uses.remove(loc)
+                        if not uses:
+                            del DU[source, at]
+                            dead = graph.get_ins_from_loc(at)
+                            if dead is not None and not dead.has_side_effect():
+                                graph.remove_ins(at)
+                UD.pop((source, loc), None)
 
 
 def place_declarations(graph, dvars, du, ud):

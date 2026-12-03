@@ -43,6 +43,7 @@ from dadguard.decompiler.dataflow import (
     build_def_use,
     dead_code_elimination,
     place_declarations,
+    propagate_reaching_nulls,
     register_propagation,
     split_variables,
     zero_moves,
@@ -154,6 +155,7 @@ class DvMethod:
         split_variables(graph, self.var_to_name, def_uses, use_defs)
         dead_code_elimination(graph, def_uses, use_defs)
         register_propagation(graph, def_uses, use_defs)
+        propagate_reaching_nulls(graph, self.var_to_name, def_uses, use_defs)
         # constants now sit where they are used, which is what types them
         type_constants(graph, self.type)
 
