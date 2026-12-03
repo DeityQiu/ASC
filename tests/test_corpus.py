@@ -5045,6 +5045,33 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertIsInstance(ret.var_map[ret.arg], consttype.Narrowed)
         self.assertEqual(ret.var_map[ret.arg].type, 'C')
 
+    def test_cast_expression_coerces_boolean_operand_for_wide_casts(self):
+        from dadguard.decompiler import consttype
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            CastExpression,
+            Param,
+            ReturnInstruction,
+            Variable,
+        )
+
+        p_flag = Param(1, 'Z')
+        cast_long = CastExpression('(long)', 'J', p_flag)
+        ret = ReturnInstruction(Variable(2))
+        ret.replace(2, cast_long)
+
+        g = Graph()
+        blk = StatementBlock('b', [ret])
+        g.add_node(blk)
+        g.entry = blk
+        g.rpo = [blk]
+        consttype.type_constants(g, 'J')
+
+        coerced = cast_long.var_map[cast_long.arg]
+        self.assertIsInstance(coerced, consttype.Coerced)
+        self.assertEqual(coerced.type, 'I')
+
 
 if __name__ == '__main__':
     unittest.main()

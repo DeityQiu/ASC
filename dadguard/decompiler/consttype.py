@@ -423,8 +423,15 @@ class _Typer:
         elif isinstance(node, NewArrayExpression):
             self._child(node, node.size, 'I')
         elif isinstance(node, CastExpression):
-            # (int-to-byte and the like: of a number)
+            # (int-to-byte, int-to-long and the like: a boolean is 0 or 1)
             self._child(node, node.arg, 'I' if node.op in _FROM_INT else None)
+            child = node.var_map.get(node.arg)
+            if (
+                child is not None
+                and not isinstance(child, (Constant, Coerced))
+                and self._type_of(node, node.arg) == 'Z'
+            ):
+                node.var_map[node.arg] = Coerced(child, 'I')
         elif isinstance(node, UnaryExpression):
             self._child(node, node.arg, node.type)
         else:

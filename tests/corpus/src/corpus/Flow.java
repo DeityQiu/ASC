@@ -334,4 +334,7 @@ public class Flow {
         out[1] = (byte) v;
         return out[0] * 100 + out[1];
     }
+    public static long boolToWide(boolean flag, long base) {
+        return (base - (long) (flag ? 1 : 0)) + (long) ((double) (flag ? 1 : 0) * 2.0);
+    }
 }

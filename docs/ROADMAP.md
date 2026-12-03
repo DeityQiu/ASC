@@ -1162,6 +1162,10 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
      - **VM 截断窄化写入指令（`aput`/`iput`/`sput`/`return`/数组填充）补 `(byte)`/`(short)`/`(char)` 窄化强转**：
        - 成因：此前 `consttype._argument` 只在方法实参处为 `byte`/`short`/`char` 补 `Narrowed` 强转，而在字节码本身执行窄化截断的数组写入（`aput-byte/char/short`）、字段写入（`iput-*`/`sput-*`）、`FilledArrayExpression` 与 `return` 处未对 `int`（或布尔转成的 `(b ? 1 : 0)` 及不同窄整型）补强转（如 `KMAC`、`KeccakDigest`、`TupleHash`、`PSSSigner`、`HPKE`、`Polynomial`）。刻意不对局部变量赋值 `AssignExpression`/`MoveExpression` 补窄化强转，避免把不截断的寄存器搬运误截断。同时在 `_child` 入口拆开上一轮的 `Narrowed` 防止多轮重复包裹。
        - 结果：**MT 剩余全部 15 条 `int → byte/short` 有损转换及 2 条 `boolean → byte/short` 全部清零**（至此两应用的 `float→int`、`double→long`、`int→char/byte/short` 有损转换全部为 0，仅剩 1 条平坦化类 `l/_᩷ܽܿ` 的 `long→int`）；Clash 0 变化（144 条不变）；MT 总错误 2,780 → 2,763（净减 17 条，0 新增报错），零错误文件 23,715 → 23,723 / 24,626（`KMAC`、`KeccakDigest`、`TupleHash`、`PSSSigner`、`HPKE`、`Polynomial`、`l/_᩸֨᩺`、`l/_᩹ۛۡ` 8 个文件清零，0 新变坏，共仅改动 10 个文件且 `clean→clean` 为 0，逐行全量核查）。语料新增 `Flow.narrowStores` 接入往返测试，另加单测，452 个测试通过。
+     - **数值类型强转 `CastExpression` 对 `boolean` 操作数补 `(b ? 1 : 0)`**：
+       - 成因：Dalvik 的 `int-to-long`、`int-to-float`、`int-to-double`、`int-to-byte`、`int-to-char`、`int-to-short`（`_FROM_INT`）把 32 位寄存器里的布尔 `0`/`1` 转成目标数值类型，但 Java 禁止 `(long) bool`、`(double) bool` 等布尔到数值的直接强转。此前 `consttype.py` 在 `CastExpression` 处调用 `self._child(node, node.arg, 'I' if node.op in _FROM_INT else None)`，而 `_child` 只对字面常量或弱变量做适配，对真实 `'Z'` 类型变量/表达式未包裹 `Coerced(child, 'I')`（之前仅在 `BinaryExpression` 单独包了 `Coerced`），导致 `((long) v_bool)` 在 `javac` 报 `incompatible types: boolean cannot be converted to long`。
+       - 修复：在 `CastExpression` 分支里若操作数静态类型为 `'Z'`（且非字面常量/已包裹 `Coerced`），包裹 `Coerced(child, 'I')` 输出 `((long) (v_bool ? 1 : 0))`。
+       - 结果：**MT 全部 13 条 `boolean cannot be converted to long` 彻底清零**；Clash 0 变化（144 条不变，零错误文件 1,458 / 1,518 不变）；MT 总错误 2,763 → 2,750（净减 13 条，0 新增报错），零错误文件 23,723 → 23,736 / 24,626（净增 13 个零错误文件，共仅改动这 13 个 `err→clean` 文件，`clean→clean` 为 0，全部逐行全量核查无重载变化）。语料新增 `Flow.boolToWide` 接入往返测试，另加单测，453 个测试通过。
    - **接下来的队列**（监督会话转达用户要求：按此顺序持续做，不停下来等确认；每步汇报到
      `orca orchestration send --to <监督终端>`，终端句柄会变，找标题"Orca 会话任务规划"）：
      1. （已做）6efdc15 多出的"引用有歧义"。
