@@ -183,7 +183,7 @@ class Text(str):
 
 
 def _literal(ins):
-    for name in ('B', 'BBBB', 'BBBBBBBB'):
+    for name in ('B', 'BBBB', 'BBBBBBBB', 'BBBBBBBBBBBBBBBB'):
         if hasattr(ins, name):
             return getattr(ins, name)
     return None
@@ -212,13 +212,16 @@ def _forwarding(encoded):
                 else:
                     table.pop(moved[0], None)
             continue
-        if 0x12 <= opcode <= 0x15:  # const
+        if 0x12 <= opcode <= 0x19:  # const / const-wide
             value = _literal(ins)
             if value is None:
                 return None
             register = ins.AA if hasattr(ins, 'AA') else ins.A
             constants[register] = value
             index_of.pop(register, None)
+            if opcode >= 0x16:
+                constants.pop(register + 1, None)
+                index_of.pop(register + 1, None)
             continue
         if opcode in (0x1A, 0x1B):  # const-string
             # (R8 moves what a constant with a body is called, and what
@@ -278,7 +281,12 @@ def resolve(methods, enum_descriptor, cls, descriptor, count, extras=None):
         types = _parameter_types(encoded.get_descriptor())
         if target == ENUM:
             if cls != enum_descriptor:
-                return None
+                # R8 strips an enum's trivial `(String, int)` constructor
+                # when every constant has a body, leaving the body's `<init>`
+                # calling `Enum.<init>` directly.
+                if extras or types or len(sources) != 2:
+                    return None
+                return []
             extras = {source[1] for source in sources if source[0] == 'param'}
             if len(extras) != 2 or len(values) != len(types):
                 return None
@@ -570,6 +578,26 @@ _BOXES = (
 _BOX_NAMES = tuple(box[1:-1] for box in _BOXES)
 
 
+def _active_children(node):
+    """Active operand subtrees of `node`, skipping stale replaced `var_map` keys."""
+    operands = getattr(node, 'var_map', None) or {}
+    if isinstance(node, ArrayOf):
+        return [operands[i] for i in range(node.count) if i in operands]
+    children = []
+    for one in getattr(node, 'args', None) or ():
+        if one in operands:
+            children.append(operands[one])
+    for slot in _SLOTS:
+        held = getattr(node, slot, None)
+        if isinstance(held, IRForm):
+            children.append(held)
+        elif held is not None and held in operands:
+            children.append(operands[held])
+    if 'value' in operands:
+        children.append(operands['value'])
+    return children
+
+
 def _variables_in(node, found, depth=0):
     """The variables read in an expression, into `found`."""
     if type(node) is Variable:
@@ -577,11 +605,7 @@ def _variables_in(node, found, depth=0):
         return
     if depth > 16 or isinstance(node, str):
         return
-    children = list(getattr(node, 'var_map', {}).values())
-    rhs = getattr(node, 'rhs', None)
-    if hasattr(rhs, 'var_map') or type(rhs) is Variable:
-        children.append(rhs)
-    for child in children:
+    for child in _active_children(node):
         if child is not node:
             _variables_in(child, found, depth + 1)
 
@@ -600,24 +624,9 @@ def _count_reads(node, counts, written=None, depth=0):
         return
     if depth > 24 or node is None or isinstance(node, str):
         return
-    operands = getattr(node, 'var_map', None) or {}
-    args = list(getattr(node, 'args', None) or ())
-    for key, child in list(operands.items()):
-        times = 0
-        for one in args:
-            times += one == key
-        for slot in _SLOTS:
-            held = getattr(node, slot, None)
-            times += not isinstance(held, IRForm) and held is not None and held == key
-        if times == 0:
-            if key == written:
-                continue  # (only what the instruction writes)
-            times = 1
-        for _ in range(times):
+    for child in _active_children(node):
+        if child is not node:
             _count_reads(child, counts, None, depth + 1)
-    rhs = getattr(node, 'rhs', None)
-    if isinstance(rhs, IRForm):
-        _count_reads(rhs, counts, None, depth + 1)
 
 
 class ArrayOf(IRForm):
@@ -752,6 +761,7 @@ def settle(plan, graph):
                 inner = source(value.v, depth + 1)
                 if inner is not None and not inner.once:
                     found = _Source(inner.value, [ins])
+                    found.via = value.v
             elif value is None or isinstance(value, NewInstance):
                 pass
             elif value.is_const():
@@ -792,6 +802,8 @@ def settle(plan, graph):
             found = source(variable)
             if found is None:
                 return False
+            if getattr(found, 'via', None) is not None:
+                more.add(found.via)
             _variables_in(found.value, more)
         if more <= wanted:
             break
@@ -860,13 +872,12 @@ def uses_locals(plan):
     def local(node, depth=0):
         if type(node) is Variable:
             return True
-        if depth > 16:
+        if depth > 16 or isinstance(node, str):
             return False
-        children = list(getattr(node, 'var_map', {}).values())
-        rhs = getattr(node, 'rhs', None)
-        if hasattr(rhs, 'var_map') or type(rhs) is Variable:
-            children.append(rhs)
-        return any(child is not node and local(child, depth + 1) for child in children)
+        return any(
+            child is not node and local(child, depth + 1)
+            for child in _active_children(node)
+        )
 
     for name in plan.calls:
         try:

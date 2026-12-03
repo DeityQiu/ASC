@@ -1240,6 +1240,132 @@ class EnumTests(unittest.TestCase):
         source = decompile('corpus.dex', 'Flow$Op')
         self.assertIn('Op(String p3, corpus.Flow_IA p4)\n    {\n        this(p3);\n', source)
 
+    def test_enum_forwarding_long_consts_r8_body_super_and_stale_varmap(self):
+        from dadguard.decompiler import enums
+        from dadguard.decompiler import instruction as ir
+
+        # 1) _active_children / uses_locals ignore stale replaced var_map keys:
+        call = ir.InvokeInstruction(
+            'x.E', '<init>', ir.Variable(1), 'V', ['I'],
+            [ir.Constant(5, 'I')], ('x/E', '<init>', '(I)V'),
+        )
+        call.var_map[99] = ir.Variable(99)  # zombie key not in args or _SLOTS
+
+        class _Plan:
+            arguments = {'A': [('arg', 0)]}
+            calls = {'A': call}
+
+        self.assertFalse(enums.uses_locals(_Plan()))
+        found_vars = set()
+        enums._variables_in(call, found_vars)
+        self.assertNotIn(99, found_vars)
+
+        # 2) resolve accepts a constant-body `<init>()` calling `Enum.<init>` directly
+        #    when R8 stripped the enum's trivial `(String, int)` constructor:
+        class _Ins:
+            def __init__(self, op, **kw):
+                self._op = op
+                self.__dict__.update(kw)
+
+            def get_op_value(self):
+                return self._op
+
+            def get_raw_string(self):
+                return getattr(self, '_str', '')
+
+        class _Ref:
+            def __init__(self, cls_name, name, desc):
+                self._c, self._n, self._d = cls_name, name, desc
+
+            def get_class_name(self):
+                return self._c
+
+            def get_name(self):
+                return self._n
+
+            def get_descriptor(self):
+                return self._d
+
+        class _CM:
+            def __init__(self, refs):
+                self._refs = refs
+
+            def get_method_ref(self, idx):
+                return self._refs[idx]
+
+        class _Code:
+            def __init__(self, regs, ins):
+                self._r, self._i = regs, ins
+
+            def get_registers_size(self):
+                return self._r
+
+            def get_ins_size(self):
+                return self._i
+
+        class _Encoded:
+            def __init__(self, desc, regs, ins, insns):
+                self._d, self._c, self._insns = desc, _Code(regs, ins), insns
+
+            def get_code(self):
+                return self._c
+
+            def get_descriptor(self):
+                return self._d
+
+            def get_instructions(self):
+                return self._insns
+
+        cm_body = _CM({0: _Ref('Ljava/lang/Enum;', '<init>', '(Ljava/lang/String;I)V')})
+        body_ctor = _Encoded(
+            '()V',
+            3,
+            1,
+            [
+                _Ins(0x1A, AA=0, _str='A'),
+                _Ins(0x12, A=1, B=0),
+                _Ins(0x70, A=3, C=2, D=0, E=1, F=0, G=0, BBBB=0, cm=cm_body),
+            ],
+        )
+        self.assertEqual(
+            enums.resolve({('Lx/E$1;', '()V'): body_ctor}, 'Lx/E;', 'Lx/E$1;', '()V', 0, {}),
+            [],
+        )
+
+        # 3) _forwarding tracks 64-bit const-wide (0x16..0x19) into long constructor params:
+        cm_long = _CM(
+            {
+                0: _Ref('Lx/E;', '<init>', '(Ljava/lang/String;IJ)V'),
+                1: _Ref('Ljava/lang/Enum;', '<init>', '(Ljava/lang/String;I)V'),
+            }
+        )
+        sub_long = _Encoded(
+            '()V',
+            5,
+            1,
+            [
+                _Ins(0x1A, AA=0, _str='BIG'),
+                _Ins(0x12, A=1, B=0),
+                _Ins(0x18, AA=2, BBBBBBBBBBBBBBBB=-9223372036854775808),
+                _Ins(0x70, A=5, C=4, D=0, E=1, F=2, G=3, BBBB=0, cm=cm_long),
+            ],
+        )
+        enum_long = _Encoded(
+            '(Ljava/lang/String;IJ)V',
+            5,
+            5,
+            [_Ins(0x70, A=3, C=0, D=1, E=2, F=0, G=0, BBBB=1, cm=cm_long)],
+        )
+        resolved = enums.resolve(
+            {('Lx/E$1;', '()V'): sub_long, ('Lx/E;', '(Ljava/lang/String;IJ)V'): enum_long},
+            'Lx/E;',
+            'Lx/E$1;',
+            '()V',
+            0,
+            {'(Ljava/lang/String;IJ)V': (0, 1)},
+        )
+        self.assertEqual(resolved, [('const', -9223372036854775808, 'J')])
+
 
 class _Instructions:
     """A graph of one block, for enums.plan."""
