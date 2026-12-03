@@ -4839,6 +4839,70 @@ class HandlerOrderTests(unittest.TestCase):
             util.set_constructions(saved_c)
             enums.set_class_loader(saved_loader, saved_tables)
 
+    def test_retype_variables_keeps_float_and_double_across_weak_and_cycle_copies(self):
+        from dadguard.decompiler import dataflow
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            AssignExpression,
+            Constant,
+            MoveExpression,
+            Param,
+            Variable,
+        )
+
+        # 1. A weak constant-only wide variable copied into v_best beside a real double:
+        #    v_best must become 'D' (not 'J', which would leave 60.0 as 4633641066610819072L).
+        v_weak = Variable(1)
+        v_best = Variable(2)
+        p_dbl = Param(3, 'D')
+        ins0 = AssignExpression(v_weak, Constant(4633641066610819072, 'J'))
+        ins1 = MoveExpression(v_best, v_weak, 'J')
+        ins2 = MoveExpression(v_best, p_dbl, 'J')
+        ins3 = AssignExpression(v_best, Constant(4632092954238910464, 'J'))
+
+        # 2. A 2-variable copy cycle (v_cur <-> v_copy) with a raw int Constant(0) and a float:
+        #    even when v_copy is visited before the float feeder, neither locks to 'I'.
+        v_cur = Variable(4)
+        v_copy = Variable(5)
+        v_flt_src = Variable(6)
+        p_flt = Param(7, 'F')
+        ins4 = MoveExpression(v_cur, v_copy, 'I')
+        ins5 = AssignExpression(v_cur, Constant(0, 'I'))
+        ins6 = MoveExpression(v_cur, v_flt_src, 'I')
+        ins7 = MoveExpression(v_copy, v_cur, 'I')
+        ins8 = MoveExpression(v_flt_src, p_flt, 'I')
+
+        class _Graph:
+            def __init__(self, instructions):
+                self.instructions = instructions
+
+            def get_ins_from_loc(self, loc):
+                return self.instructions[loc]
+
+        g = _Graph([ins0, ins1, ins2, ins3, ins4, ins5, ins6, ins7, ins8])
+
+        dataflow.retype_variables(
+            g,
+            [
+                (v_weak, [0]),
+                (v_best, [1, 2, 3]),
+                (v_cur, [4, 5, 6]),
+                (v_copy, [7]),
+                (v_flt_src, [8]),
+            ],
+        )
+        self.assertEqual(v_best.type, 'D')
+        self.assertEqual(v_cur.type, 'F')
+        self.assertEqual(v_copy.type, 'F')
+
+        # Corpus check: Flow.doubleSeed has 60.0 and 49.0, never raw IEEE-754 long bits.
+        src = decompile('corpus.dex', 'Flow')
+        self.assertIn('60.0', src)
+        self.assertIn('49.0', src)
+        self.assertNotIn('4633641066610819072L', src)
+        self.assertNotIn('4632092954238910464L', src)
+
 
 if __name__ == '__main__':
     unittest.main()

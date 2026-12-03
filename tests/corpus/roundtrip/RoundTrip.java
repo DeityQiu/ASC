@@ -125,6 +125,8 @@ public class RoundTrip {
             try { o.append(',').append(Flow.<RuntimeException>rethrowSwapped(k)); }
             catch (Throwable e) { o.append(',').append(e.getClass().getSimpleName()).append(':').append(e.getMessage()); }
         }
+        o.append(',').append(Flow.doubleSeed(1, 20.0)).append(',').append(Flow.doubleSeed(1, 55.0)).append(',').append(Flow.doubleSeed(0, 33.5));
+        o.append(',').append(Flow.floatLoop(0, 2.5f)).append(',').append(Flow.floatLoop(4, 2.5f));
         return o.toString();
     }
 

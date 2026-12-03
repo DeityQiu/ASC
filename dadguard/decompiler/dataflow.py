@@ -616,65 +616,71 @@ def retype_variables(graph, typed):
     lifted = [variable.type for variable, _ in typed]
     for variable, _ in typed:
         variable.type = None
-    # (as many rounds as it takes: a type goes from one variable to the
-    # next through copies, and generated code has long chains of them)
-    for _ in range(max(6, min(len(typed) + 1, 200))):
-        changed = False
-        for variable, defs in typed:
-            computed, constants, numbers = [], [], False
-            # (its own type is what is asked: `v = v | call()` is a boolean
-            # if the call is, whatever v was taken for until now)
-            current, variable.type = variable.type, None
-            for loc in defs:
-                if loc < 0:
+    # Run computed types to a fixed point first so raw constants (`const 0`,
+    # `const-wide ...`) and weak constant-only variables do not stamp `int`
+    # or `long` onto copy cycles whose real definitions are `float`/`double`
+    # or references; only variables still untyped afterwards take constants.
+    for allow_constants in (False, True):
+        for _ in range(max(6, min(len(typed) + 1, 200))):
+            changed = False
+            for variable, defs in typed:
+                computed, constants, numbers = [], [], False
+                # (its own type is what is asked: `v = v | call()` is a boolean
+                # if the call is, whatever v was taken for until now)
+                current, variable.type = variable.type, None
+                for loc in defs:
+                    if loc < 0:
+                        continue
+                    try:
+                        rhs = graph.get_ins_from_loc(loc).get_rhs()
+                    except Exception:
+                        rhs = None
+                    found = _defined_type(graph, loc)
+                    if not found:
+                        continue
+                    if type(rhs) is Constant and rhs.type in ('I', 'J'):
+                        constants.append(found)
+                        numbers = numbers or rhs.cst2 not in (0, 1)
+                    elif type(rhs) is Variable and getattr(rhs, 'weak', False) and found in ('I', 'J'):
+                        constants.append(found)
+                        numbers = numbers or not getattr(rhs, 'bits', False)
+                    else:
+                        computed.append(found)
+                variable.type = current
+                # the int/long type of a raw constant gives way to anything else
+                types = computed or (constants if allow_constants else None)
+                if not types:
                     continue
-                try:
-                    rhs = graph.get_ins_from_loc(loc).get_rhs()
-                except Exception:
-                    rhs = None
-                found = _defined_type(graph, loc)
-                if not found:
-                    continue
-                if type(rhs) is Constant and rhs.type in ('I', 'J'):
-                    constants.append(found)
-                    numbers = numbers or rhs.cst2 not in (0, 1)
-                else:
-                    computed.append(found)
-            variable.type = current
-            # the int type of a null/0 constant gives way to anything else
-            types = computed or constants
-            if not types:
-                continue
-            references = [t for t in types if t[0] in 'L[']
-            new_type = (references or types)[0]
-            if not references and new_type in ('B', 'S', 'C') and any(
-                t == 'I' or (t in ('B', 'S', 'C') and t != new_type) for t in types
-            ):
-                # A char, a byte, a short are ints to Dalvik, and a
-                # register has one after the other. A variable given both
-                # is the one that takes both: `char c = codePointAt(...)`
-                # is no Java, `int c = text.charAt(0)` is.
-                new_type = 'I'
-            if not references and 'Z' in types and (
-                numbers or any(t in ('I', 'B', 'S', 'C') for t in types)
-            ):
-                # R8 keeps a boolean and a number in one register where the
-                # two are never alive together and the verifier sees ints
-                # in both. One variable in Java then has to be the number:
-                # the boolean is written into it as 1 or 0 (consttype).
-                new_type = next(t for t in types if t != 'Z') if not numbers else 'I'
-            # Objects of different classes in one variable: without the
-            # class hierarchy their common type is not known, so the
-            # variable is an Object and each use says what it needs
-            # (consttype.Coerced).
-            variable.vague = len(set(references)) > 1
-            if variable.vague:
-                new_type = 'Ljava/lang/Object;'
-            if new_type != variable.type:
-                variable.type = new_type
-                changed = True
-        if not changed:
-            break
+                references = [t for t in types if t[0] in 'L[']
+                new_type = (references or types)[0]
+                if not references and new_type in ('B', 'S', 'C') and any(
+                    t == 'I' or (t in ('B', 'S', 'C') and t != new_type) for t in types
+                ):
+                    # A char, a byte, a short are ints to Dalvik, and a
+                    # register has one after the other. A variable given both
+                    # is the one that takes both: `char c = codePointAt(...)`
+                    # is no Java, `int c = text.charAt(0)` is.
+                    new_type = 'I'
+                if not references and 'Z' in types and (
+                    numbers or any(t in ('I', 'B', 'S', 'C') for t in types)
+                ):
+                    # R8 keeps a boolean and a number in one register where the
+                    # two are never alive together and the verifier sees ints
+                    # in both. One variable in Java then has to be the number:
+                    # the boolean is written into it as 1 or 0 (consttype).
+                    new_type = next(t for t in types if t != 'Z') if not numbers else 'I'
+                # Objects of different classes in one variable: without the
+                # class hierarchy their common type is not known, so the
+                # variable is an Object and each use says what it needs
+                # (consttype.Coerced).
+                variable.vague = len(set(references)) > 1
+                if variable.vague:
+                    new_type = 'Ljava/lang/Object;'
+                if new_type != variable.type:
+                    variable.type = new_type
+                    changed = True
+            if not changed:
+                break
     for (variable, _), old in zip(typed, lifted):
         if variable.type is None:
             variable.type = old

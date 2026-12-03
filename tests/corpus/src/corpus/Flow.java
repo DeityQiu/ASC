@@ -287,4 +287,26 @@ public class Flow {
             throw (E) e;
         }
     }
+    public static double doubleSeed(int mode, double x) {
+        double best = 60.0;
+        if (mode == 1) {
+            if (x > 50.0) {
+                best = 49.0;
+            }
+        } else {
+            best = x;
+        }
+        return Math.max(best, 10.0);
+    }
+    public static float floatLoop(int n, float seed) {
+        float cur = (n > 0) ? seed : 0.0f;
+        for (int i = 0; i < n; i++) {
+            float copy = cur;
+            if (i == 2) {
+                copy = copy + 1.5f;
+            }
+            cur = copy;
+        }
+        return cur;
+    }
 }
