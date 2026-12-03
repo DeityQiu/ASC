@@ -603,7 +603,7 @@ class _Typer:
                             isinstance(written, str)
                             and written[:1] == 'L'
                             and written != start
-                            and node.name != '<init>'
+                            and (node.name != '<init>' or not isinstance(receiver, ThisParam))
                             and known.is_a(written, start) is True
                         ):
                             start = written
@@ -659,7 +659,7 @@ class _Typer:
                         isinstance(written, str)
                         and written[:1] == 'L'
                         and written != start
-                        and node.name != '<init>'
+                        and (node.name != '<init>' or not isinstance(receiver, ThisParam))
                         and known.is_a(written, start) is True
                     ):
                         start = written

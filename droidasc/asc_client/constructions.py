@@ -601,6 +601,19 @@ class Constructions:
             own = index is not None
             if own:
                 listed = self._signatures(index)
+                if name == '<init>':
+                    synth = self.missing(current)
+                    if synth:
+                        from droidasc.asc_client.platform_api import parameters as _params
+
+                        listed = list(listed) + [
+                            (
+                                '<init>',
+                                _params(desc.replace(' ', '')[: desc.replace(' ', '').index(')') + 1]),
+                                'V',
+                            )
+                            for desc, _ in synth
+                        ]
             else:
                 listed = self.platform.methods(current)
                 if listed is None:
@@ -609,6 +622,21 @@ class Constructions:
                     # by anything, it compiles)
                     listed = self._abroad(current)
                     own = listed is not None
+                    if own and name == '<init>' and self.app is not None:
+                        synth = self.app.wanted(current)
+                        if synth:
+                            from droidasc.asc_client.platform_api import parameters as _params
+
+                            have = {entry[1] for entry in listed if entry[0] == '<init>'}
+                            extra = []
+                            for desc in synth:
+                                clean = desc.replace(' ', '')
+                                ps = _params(clean[: clean.index(')') + 1])
+                                if ps not in have:
+                                    have.add(ps)
+                                    extra.append(('<init>', ps, 'V'))
+                            if extra:
+                                listed = list(listed) + extra
                 if listed is None:
                     unknown = unknown or current != OBJECT
                     continue

@@ -2960,6 +2960,80 @@ class ConstructionTests(unittest.TestCase):
             self.assertNotIn('is not run', source)
             self.assertNotIn('has no such constructor', source)
 
+    def test_new_instance_checks_subclass_and_synthesized_constructor_overloads(self):
+        from dadguard.decompiler import basic_blocks, consttype, graph as cfg, instruction as ir, util
+
+        class _FakeKnown:
+            _takes_actuals = True
+
+            def is_a(self, sub, sup):
+                if sub == sup:
+                    return True
+                pairs = {
+                    ('Ll/SubEx;', 'Ljava/lang/RuntimeException;'),
+                    ('Ljava/lang/Exception;', 'Ljava/lang/Throwable;'),
+                }
+                return True if (sub, sup) in pairs else False
+
+            def overloaded(self, owner, name, params, pos, shown=None, sure=False, actual=None, actuals=None):
+                if owner == 'Ll/SubEx;' and name == '<init>' and pos == 1:
+                    return actual == 'Ljava/lang/Exception;' and params[1] == 'Ljava/lang/Throwable;'
+                return False
+
+        old_known = util.constructions
+        util.set_constructions(_FakeKnown())
+        try:
+            # 1) new SubEx("msg", ex) invoking RuntimeException.<init>(String, Throwable)
+            # must check SubEx's constructors and coerce `ex` to `(Throwable)`.
+            alloc = ir.NewInstance('Ll/SubEx;')
+            v_new = ir.Variable(0)
+            v_new.type = 'Ll/SubEx;'
+            msg = ir.Param(1, 'Ljava/lang/String;')
+            ex = ir.Param(2, 'Ljava/lang/Exception;')
+            call = ir.InvokeInstruction(
+                'java/lang/RuntimeException',
+                '<init>',
+                v_new,
+                'V',
+                ['Ljava/lang/String;', 'Ljava/lang/Throwable;'],
+                [msg, ex],
+                ('java/lang/RuntimeException', '<init>', '(Ljava/lang/String;Ljava/lang/Throwable;)V'),
+            )
+            call.var_map[call.base] = alloc
+            g = cfg.Graph()
+            blk = basic_blocks.StatementBlock('b', [call, ir.ReturnInstruction(None)])
+            blk.type.is_return = True
+            g.entry = blk
+            g.add_node(blk)
+            g.compute_rpo()
+            consttype.type_constants(g, 'V')
+            self.assertIsInstance(call.var_map[call.args[1]], consttype.Coerced)
+            self.assertEqual(call.var_map[call.args[1]].type, 'Ljava/lang/Throwable;')
+
+            # 2) super("msg", ex) inside SubEx.<init> (`receiver` is ThisParam)
+            # resolves on RuntimeException, NOT SubEx, so no redundant cast.
+            this_p = ir.ThisParam(0, 'Ll/SubEx;')
+            ex2 = ir.Param(2, 'Ljava/lang/Exception;')
+            sup_call = ir.InvokeInstruction(
+                'java/lang/RuntimeException',
+                '<init>',
+                this_p,
+                'V',
+                ['Ljava/lang/String;', 'Ljava/lang/Throwable;'],
+                [msg, ex2],
+                ('java/lang/RuntimeException', '<init>', '(Ljava/lang/String;Ljava/lang/Throwable;)V'),
+            )
+            g2 = cfg.Graph()
+            blk2 = basic_blocks.StatementBlock('b2', [sup_call, ir.ReturnInstruction(None)])
+            blk2.type.is_return = True
+            g2.entry = blk2
+            g2.add_node(blk2)
+            g2.compute_rpo()
+            consttype.type_constants(g2, 'V')
+            self.assertNotIsInstance(sup_call.var_map[sup_call.args[1]], consttype.Coerced)
+        finally:
+            util.set_constructions(old_known)
+
 
 class RecordTests(unittest.TestCase):
     """P5: records, desugared by D8 or not."""
