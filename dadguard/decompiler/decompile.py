@@ -580,6 +580,13 @@ class DvClass:
                 if name not in declared
             ]
             dvmethod.throws = [util.get_type(name) for name in declared]
+            if dvmethod.generic and dvmethod.generic[3]:
+                written_throws = set(dvmethod.generic[3])
+                dvmethod.declared_throws = tuple(
+                    name for name in declared if util.get_type(name) in written_throws
+                )
+            else:
+                dvmethod.declared_throws = tuple(declared)
             dvmethod.annotation_default = self.annotation_defaults.get(
                 method.get_name()
             )

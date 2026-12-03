@@ -4452,6 +4452,47 @@ class HandlerOrderTests(unittest.TestCase):
             body.index('} catch (RuntimeException '),
         )
 
+    def test_undeclared_checked_throws_and_reassigned_catch_use_asc_rethrow(self):
+        body = squeeze(flow('rethrowSwapped'))
+        self.assertIn('throw asc_rethrow(', body)
+
+        from dadguard.decompiler import treewriter, util
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import CheckCastExpression, NewInstance, Variable
+
+        saved = util.constructions
+        util.set_constructions(AscHandler()._constructions((CORPUS / 'corpus.dex').read_bytes()))
+        try:
+            dummy_graph = Graph()
+            dummy_node = StatementBlock('n', [])
+            dummy_graph.add_node(dummy_node)
+            dummy_graph.entry = dummy_node
+
+            class DummyMethod:
+                name = 'f'
+                access = []
+                type = '()V'
+                lparams = []
+                var_to_name = {}
+                declared_throws = ()
+
+            method_no_throws = DummyMethod()
+            writer = treewriter.TreeWriter(dummy_graph, method_no_throws, [], set())
+            new_io = NewInstance('Ljava/io/IOException;')
+            cast_thr = CheckCastExpression(Variable(2), 'Throwable', 'Ljava/lang/Throwable;')
+            self.assertTrue(writer._needs_rethrow(new_io))
+            self.assertTrue(writer._needs_rethrow(cast_thr))
+            self.assertFalse(writer._needs_rethrow(new_io, [['Ljava/io/IOException;']]))
+
+            method_with_io = DummyMethod()
+            method_with_io.declared_throws = ('Ljava/io/IOException;',)
+            writer2 = treewriter.TreeWriter(dummy_graph, method_with_io, [], set())
+            self.assertFalse(writer2._needs_rethrow(new_io))
+            self.assertTrue(writer2._needs_rethrow(cast_thr))
+        finally:
+            util.set_constructions(saved)
+
 
 if __name__ == '__main__':
     unittest.main()

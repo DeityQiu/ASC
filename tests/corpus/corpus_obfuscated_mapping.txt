@@ -374,35 +374,38 @@ corpus.Flow -> corpus.j:
     58:77:int resources(java.lang.StringBuilder,int):156:156 -> Q
     78:88:int resources(java.lang.StringBuilder,int):160:160 -> Q
     89:97:int resources(java.lang.StringBuilder,int):162:162 -> Q
-    0:5:int seek(int):0:0 -> R
-    3:18:int sneakyIo(int):250:250 -> S
-    19:26:int sneakyIo(int):251:251 -> S
-    0:0:void sneakyThrow(java.lang.Throwable):247:247 -> T
-    25:33:java.lang.String sparse(int):17:17 -> U
-    34:45:java.lang.String sparse(int):16:16 -> U
-    0:68:java.lang.String strsw(java.lang.String):21:21 -> V
-    69:71:java.lang.String strsw(java.lang.String):23:23 -> V
-    72:74:java.lang.String strsw(java.lang.String):22:22 -> V
-    75:77:java.lang.String strsw(java.lang.String):23:23 -> V
-    78:83:java.lang.String strsw(java.lang.String):22:22 -> V
-    84:87:java.lang.String strsw(java.lang.String):23:23 -> V
-    1:6:java.lang.String strsw2(java.lang.String,int):185:185 -> W
-    7:74:java.lang.String strsw2(java.lang.String,int):186:186 -> W
-    75:94:java.lang.String strsw2(java.lang.String,int):191:191 -> W
-    95:114:java.lang.String strsw2(java.lang.String,int):190:190 -> W
-    115:133:java.lang.String strsw2(java.lang.String,int):188:188 -> W
-    134:153:java.lang.String strsw2(java.lang.String,int):189:189 -> W
-    154:177:java.lang.String strsw2(java.lang.String,int):187:187 -> W
-    0:6:int useLike(java.lang.StringBuilder,int):222:222 -> X
-    7:11:int useLike(java.lang.StringBuilder,int):224:224 -> X
-    12:16:int useLike(java.lang.StringBuilder,int):226:226 -> X
-    17:22:int useLike(java.lang.StringBuilder,int):225:225 -> X
-    1:6:int whileTry(java.util.Iterator):38:38 -> Y
-    7:26:int whileTry(java.util.Iterator):39:39 -> Y
-    0:11:corpus.Flow$Five wider(int):72:72 -> Z
-      # {"id":"com.android.tools.r8.residualsignature","signature":"(I)Lcorpus/j$f;"}
+    0:8:int rethrowSwapped(int):282:282 -> R
+    9:15:int rethrowSwapped(int):285:285 -> R
+    16:16:int rethrowSwapped(int):287:287 -> R
+    0:5:int seek(int):0:0 -> S
+    3:18:int sneakyIo(int):250:250 -> T
+    19:26:int sneakyIo(int):251:251 -> T
+    0:0:void sneakyThrow(java.lang.Throwable):247:247 -> U
+    25:33:java.lang.String sparse(int):17:17 -> V
+    34:45:java.lang.String sparse(int):16:16 -> V
+    0:68:java.lang.String strsw(java.lang.String):21:21 -> W
+    69:71:java.lang.String strsw(java.lang.String):23:23 -> W
+    72:74:java.lang.String strsw(java.lang.String):22:22 -> W
+    75:77:java.lang.String strsw(java.lang.String):23:23 -> W
+    78:83:java.lang.String strsw(java.lang.String):22:22 -> W
+    84:87:java.lang.String strsw(java.lang.String):23:23 -> W
+    1:6:java.lang.String strsw2(java.lang.String,int):185:185 -> X
+    7:74:java.lang.String strsw2(java.lang.String,int):186:186 -> X
+    75:94:java.lang.String strsw2(java.lang.String,int):191:191 -> X
+    95:114:java.lang.String strsw2(java.lang.String,int):190:190 -> X
+    115:133:java.lang.String strsw2(java.lang.String,int):188:188 -> X
+    134:153:java.lang.String strsw2(java.lang.String,int):189:189 -> X
+    154:177:java.lang.String strsw2(java.lang.String,int):187:187 -> X
+    0:6:int useLike(java.lang.StringBuilder,int):222:222 -> Y
+    7:11:int useLike(java.lang.StringBuilder,int):224:224 -> Y
+    12:16:int useLike(java.lang.StringBuilder,int):226:226 -> Y
+    17:22:int useLike(java.lang.StringBuilder,int):225:225 -> Y
+    1:6:int whileTry(java.util.Iterator):38:38 -> Z
+    7:26:int whileTry(java.util.Iterator):39:39 -> Z
     0:4:int $r8$lambda$Nc7k-YKyhepF4ICsf8OFBkvtAYY(int):0:0 -> a
       # {"id":"com.android.tools.r8.synthesized"}
+    0:11:corpus.Flow$Five wider(int):72:72 -> a0
+      # {"id":"com.android.tools.r8.residualsignature","signature":"(I)Lcorpus/j$f;"}
     2:15:int again(java.util.concurrent.BlockingQueue,java.lang.StringBuilder):103:103 -> b
     0:11:boolean anyTrue(boolean[]):99:99 -> c
     0:6:boolean bools(boolean,boolean):0:0 -> d

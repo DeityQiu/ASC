@@ -9,6 +9,7 @@ from dadguard.decompiler import assigned, regions, structure, util
 from dadguard.decompiler.instruction import (
     AssignExpression,
     BaseClass,
+    Constant,
     IRForm,
     InvokeCustomExpression,
     InvokeInstruction,
@@ -104,9 +105,13 @@ class TreeWriter(Writer):
         super().__init__(graph, method)
         self.tree = tree
         self.caught = caught
+        self.reassigned_catch_vars = set()
+        self.catch_clause_types = {}
         self.escaping = self._escaping_catch_variables()
         self.caught_names = 0
         self.unseen = set()
+        self._active_catches = []
+        self._precise_catch = {}
         # the label that ends a state machine in a static initialiser
         self.leave = None
 
@@ -134,6 +139,8 @@ class TreeWriter(Writer):
 
         collect(self.tree)
         self.catch_parameters = {catch.exception.ref for catch in catches}
+        self.reassigned_catch_vars = set()
+        self.catch_clause_types = {}
         if not catches:
             return {}
         uses, _ = _counts(_forms(self.tree))
@@ -142,10 +149,16 @@ class TreeWriter(Writer):
             key = catch.exception.ref
             types.setdefault(key, []).append(catch.types)
             own, _ = _counts(_forms(catch.body))
+            _, body_defs = _counts(
+                [form for form in _forms(catch.body) if form not in self.caught]
+            )
             inside[key] = inside.get(key, 0) + own[key]
+            if body_defs[key]:
+                self.reassigned_catch_vars.add(key)
         escaping = {}
         for key, found in types.items():
             if len(found) == 1 and uses[key] == inside[key] and not every:
+                self.catch_clause_types[key] = found[0]
                 continue
             first = found[0]
             if len(first) == 1 and first[0] and all(each == first for each in found):
@@ -221,19 +234,66 @@ class TreeWriter(Writer):
             )
             variable.declared = True
 
-    def visit_throw(self, ref):
-        """
-        `throw v;` of a Throwable held in a variable. javac wants every
-        checked exception a statement can throw declared, and knows what a
-        catch parameter can be but not what a variable can: the bytecode's
-        rethrow does not compile as written. RETHROW (appended to the class
-        when used) throws it unseen by that check.
-        """
+    def _thrown_by_ref(self, ref, precise=None):
+        if ref is None:
+            return ()
+        if isinstance(ref, Constant):
+            return ('Ljava/lang/NullPointerException;',)
+        if isinstance(ref, Variable) and precise is not None and ref.v in precise:
+            return tuple(precise[ref.v])
         if (
             isinstance(ref, Variable)
-            and ref.get_type() in ('Ljava/lang/Throwable;', 'Ljava/lang/Exception;')
-            and (ref.v in self.escaping or ref.v not in self.catch_parameters)
+            and ref.v in self.catch_parameters
+            and ref.v not in self.escaping
+            and ref.v not in self.reassigned_catch_vars
         ):
+            clauses = self.catch_clause_types.get(ref.v)
+            if clauses:
+                return tuple(one or THROWABLE for one in clauses)
+        rtype = ref.get_type()
+        if rtype == 'null':
+            return ('Ljava/lang/NullPointerException;',)
+        return (rtype or THROWABLE,)
+
+    def _needs_rethrow(self, ref, active_catches=(), precise=None):
+        if ref is None or isinstance(ref, Constant):
+            return False
+        known = util.constructions
+        if known is None:
+            return (
+                isinstance(ref, Variable)
+                and ref.get_type() in ('Ljava/lang/Throwable;', 'Ljava/lang/Exception;')
+                and (
+                    ref.v in self.escaping
+                    or ref.v not in self.catch_parameters
+                    or ref.v in self.reassigned_catch_vars
+                )
+            )
+        rtype = ref.get_type()
+        if rtype == 'null' or not rtype or known.is_a(rtype, THROWABLE) is not True:
+            return False
+        covered = list(getattr(self.method, 'declared_throws', None) or ())
+        for group in active_catches:
+            covered.extend(group)
+        for one in self._thrown_by_ref(ref, precise):
+            if (
+                known.is_a(one, 'Ljava/lang/RuntimeException;') is True
+                or known.is_a(one, 'Ljava/lang/Error;') is True
+            ):
+                continue
+            if not any(known.is_a(one, allowed) is True for allowed in covered):
+                return True
+        return False
+
+    def visit_throw(self, ref):
+        """
+        `throw expr;` where javac sees an uncaught, undeclared checked
+        exception (a Throwable/Exception in a variable or cast, a reassigned
+        catch parameter, or a checked exception thrown out of a method that
+        cannot declare `throws`). RETHROW (appended to the class when used)
+        throws it unseen by that check.
+        """
+        if self._needs_rethrow(ref, self._active_catches, self._precise_catch):
             self.write_ind()
             self.write('throw %s(' % RETHROW, data="THROW")
             ref.visit(self)
@@ -275,7 +335,13 @@ class TreeWriter(Writer):
     def write_Guarded(self, statement):
         self._open_compound('try')
         self.line('try {', "TRY_START")
-        self.block(statement.body)
+        self._active_catches.append(
+            [one or THROWABLE for types, _, _, _ in statement.routes for one in types]
+        )
+        try:
+            self.block(statement.body)
+        finally:
+            self._active_catches.pop()
         self.caught_names += 1
         name = 'caught%d' % self.caught_names
         self.line('} catch (Throwable %s) {' % name, "CATCH")
@@ -625,7 +691,24 @@ class TreeWriter(Writer):
         self.line('}', "CASE_END")
         self._close_compound()
 
-    def _javac_thrown_in_form(self, form, out, precise=None):
+    def _precise_types(self, inner_all, clause_types, earlier):
+        known = util.constructions
+        if known is None:
+            return {one or THROWABLE for one in clause_types}
+        found = set()
+        alts = [one or THROWABLE for one in _alternatives(clause_types)]
+        for thrown in inner_all:
+            if any(known.is_a(thrown, prev) is True for prev in earlier):
+                continue
+            if any(known.is_a(thrown, alt) is True for alt in alts):
+                found.add(thrown)
+            else:
+                for alt in alts:
+                    if known.is_a(alt, thrown) is not False:
+                        found.add(alt)
+        return found
+
+    def _javac_thrown_in_form(self, form, out, active=(), precise=None):
         known = util.constructions
         if known is None:
             out.add(THROWABLE)
@@ -661,114 +744,104 @@ class TreeWriter(Writer):
                     out.update(known.declared_throws(owner, name, desc))
             elif isinstance(node, ThrowExpression):
                 ref = (getattr(node, 'var_map', None) or {}).get(node.ref)
-                if ref is not None and ref.is_const():
-                    out.add('Ljava/lang/NullPointerException;')
-                elif isinstance(ref, Variable) and precise and ref.v in precise:
-                    out.update(precise[ref.v])
-                elif not (
-                    isinstance(ref, Variable)
-                    and ref.get_type() in ('Ljava/lang/Throwable;', 'Ljava/lang/Exception;')
-                    and (ref.v in self.escaping or ref.v not in self.catch_parameters)
-                ):
-                    thrown_type = ref.get_type() if ref is not None else None
-                    out.add(
-                        'Ljava/lang/NullPointerException;'
-                        if thrown_type == 'null'
-                        else (thrown_type or THROWABLE)
-                    )
+                if self._needs_rethrow(ref, active, precise):
+                    out.add('Ljava/lang/RuntimeException;')
+                else:
+                    out.update(self._thrown_by_ref(ref, precise))
             for child in (getattr(node, 'var_map', None) or {}).values():
                 if child is not node:
                     walk(child)
 
         walk(form)
 
-    def _javac_thrown_in_cond(self, cond, out, precise=None):
+    def _javac_thrown_in_cond(self, cond, out, active=(), precise=None):
         if cond is None:
             return
         if cond[0] == 'ins':
             for ins in cond[1].get_ins()[-1:]:
-                self._javac_thrown_in_form(ins, out, precise)
+                self._javac_thrown_in_form(ins, out, active, precise)
             return
         for part in cond[1:]:
             if isinstance(part, tuple):
-                self._javac_thrown_in_cond(part, out, precise)
+                self._javac_thrown_in_cond(part, out, active, precise)
 
-    def _javac_thrown_in_body(self, statements, out, precise=None):
+    def _javac_thrown_in_body(self, statements, out, active=(), precise=None):
         known = util.constructions
         for stmt in statements or ():
             if isinstance(stmt, structure.Basic):
                 for ins in stmt.instructions:
                     if ins not in self.caught:
-                        self._javac_thrown_in_form(ins, out, precise)
+                        self._javac_thrown_in_form(ins, out, active, precise)
             elif isinstance(stmt, structure.If):
-                self._javac_thrown_in_cond(stmt.cond, out, precise)
-                self._javac_thrown_in_body(stmt.then, out, precise)
-                self._javac_thrown_in_body(stmt.orelse, out, precise)
+                self._javac_thrown_in_cond(stmt.cond, out, active, precise)
+                self._javac_thrown_in_body(stmt.then, out, active, precise)
+                self._javac_thrown_in_body(stmt.orelse, out, active, precise)
             elif isinstance(stmt, structure.Loop):
-                self._javac_thrown_in_cond(stmt.cond, out, precise)
-                self._javac_thrown_in_body(stmt.body, out, precise)
+                self._javac_thrown_in_cond(stmt.cond, out, active, precise)
+                self._javac_thrown_in_body(stmt.body, out, active, precise)
             elif isinstance(stmt, structure.Block):
-                self._javac_thrown_in_body(stmt.body, out, precise)
+                self._javac_thrown_in_body(stmt.body, out, active, precise)
             elif isinstance(stmt, structure.Sync):
-                self._javac_thrown_in_form(stmt.enter, out, precise)
-                self._javac_thrown_in_body(stmt.body, out, precise)
+                self._javac_thrown_in_form(stmt.enter, out, active, precise)
+                self._javac_thrown_in_body(stmt.body, out, active, precise)
             elif isinstance(stmt, structure.Switch):
                 if stmt.subject is not None:
-                    self._javac_thrown_in_form(stmt.subject, out, precise)
+                    self._javac_thrown_in_form(stmt.subject, out, active, precise)
                 else:
                     for ins in stmt.node.get_ins()[-1:]:
-                        self._javac_thrown_in_form(ins, out, precise)
+                        self._javac_thrown_in_form(ins, out, active, precise)
                 for _, _, group_body in stmt.groups:
-                    self._javac_thrown_in_body(group_body, out, precise)
+                    self._javac_thrown_in_body(group_body, out, active, precise)
             elif isinstance(stmt, structure.Try):
-                inner = self._javac_thrown_in_try(stmt, precise)
                 caught = [t or THROWABLE for c in stmt.catches for t in c.types]
-                for thrown in inner:
+                inner = self._javac_thrown_in_try(stmt, list(active) + [caught], precise)
+                inner_all = inner | set(self._unthrown_checked_from(stmt, inner))
+                for thrown in inner_all:
                     if not any(known.is_a(thrown, one) is True for one in caught):
                         out.add(thrown)
+                earlier = []
                 for catch in stmt.catches:
                     inner_precise = dict(precise or {})
                     if (
                         catch.exception is not None
                         and catch.exception.ref not in self.escaping
-                        and len(catch.types) == 1
-                        and catch.types[0] in (None, THROWABLE, 'Ljava/lang/Exception;')
+                        and catch.exception.ref not in self.reassigned_catch_vars
                     ):
-                        inner_precise[catch.exception.ref] = inner
-                    self._javac_thrown_in_body(catch.body, out, inner_precise)
+                        inner_precise[catch.exception.ref] = self._precise_types(
+                            inner_all, catch.types, earlier
+                        )
+                    self._javac_thrown_in_body(catch.body, out, active, inner_precise)
+                    earlier.extend(one or THROWABLE for one in _alternatives(catch.types))
                 if stmt.final is not None:
-                    self._javac_thrown_in_body(stmt.final, out, precise)
+                    self._javac_thrown_in_body(stmt.final, out, active, precise)
             else:
                 for inner_body in structure._bodies(stmt):
-                    self._javac_thrown_in_body(inner_body, out, precise)
+                    self._javac_thrown_in_body(inner_body, out, active, precise)
 
-    def _javac_thrown_in_try(self, statement, precise=None):
+    def _javac_thrown_in_try(self, statement, active=(), precise=None):
         known = util.constructions
         out = set()
         if known is None:
             return {THROWABLE}
         for resource in statement.resources or ():
-            self._javac_thrown_in_form(resource, out, precise)
+            self._javac_thrown_in_form(resource, out, active, precise)
             lhs = (getattr(resource, 'var_map', None) or {}).get(getattr(resource, 'lhs', None))
             res_type = lhs.get_type() if lhs is not None else None
             if res_type and res_type[:1] == 'L':
                 out.update(known.declared_throws(res_type, 'close', '()V'))
             else:
                 out.add(THROWABLE)
-        self._javac_thrown_in_body(statement.body, out, precise)
+        self._javac_thrown_in_body(statement.body, out, active, precise)
         return out
 
-    def _unthrown_checked(self, statement):
-        """Checked exception types in `statement.catches` that javac does
-        not see thrown by `statement`'s try body (or sees already caught by
-        an earlier clause of the same try), in clause order."""
+    def _unthrown_checked_from(self, statement, inner_thrown):
         known = util.constructions
         if known is None or not statement.catches:
             return []
         clauses = [_alternatives(catch.types) for catch in statement.catches]
         if not any(regions._checked_only(one) for types in clauses for one in types):
             return []
-        thrown = set(self._javac_thrown_in_try(statement))
+        thrown = set(inner_thrown)
         if THROWABLE in thrown:
             return []
         needed, earlier = [], []
@@ -790,29 +863,49 @@ class TreeWriter(Writer):
                 earlier.append(one or THROWABLE)
         return needed
 
+    def _unthrown_checked(self, statement):
+        """Checked exception types in `statement.catches` that javac does
+        not see thrown by `statement`'s try body (or sees already caught by
+        an earlier clause of the same try), in clause order."""
+        caught = [t or THROWABLE for c in statement.catches for t in c.types]
+        inner = self._javac_thrown_in_try(
+            statement, self._active_catches + [caught], self._precise_catch
+        )
+        return self._unthrown_checked_from(statement, inner)
+
     def write_Try(self, statement):
         self._open_compound('try')
-        if statement.resources:
-            self.write('%stry (' % self.space(), data="TRY_START")
-            for position, resource in enumerate(statement.resources):
-                if position:
-                    self.write('; ', data="TRY_RESOURCE_NEXT")
-                self.resource(resource)
-            self.write(') {\n', data="TRY_RESOURCE_END")
-        else:
-            self.line('try {', "TRY_START")
-        unthrown = self._unthrown_checked(statement)
-        if unthrown:
-            self.inc_ind()
-            for one in unthrown:
-                shown = get_type(one)
-                self.write('%s%s.<' % (self.space(), THROWS_HELPER), data="STATEMENT")
-                self.write(shown)
-                self.write_ext(('EXCEPTION_TYPE', shown, one))
-                self.write('>declared(); // ASC: keep catch\n', data="STATEMENT")
-            self.dec_ind()
-        self.block(statement.body)
+        own_caught = [t or THROWABLE for c in statement.catches for t in c.types]
+        inner_thrown = self._javac_thrown_in_try(
+            statement, self._active_catches + [own_caught], self._precise_catch
+        )
+        unthrown = self._unthrown_checked_from(statement, inner_thrown)
+        inner_all = inner_thrown | set(unthrown)
+        self._active_catches.append(own_caught)
+        try:
+            if statement.resources:
+                self.write('%stry (' % self.space(), data="TRY_START")
+                for position, resource in enumerate(statement.resources):
+                    if position:
+                        self.write('; ', data="TRY_RESOURCE_NEXT")
+                    self.resource(resource)
+                self.write(') {\n', data="TRY_RESOURCE_END")
+            else:
+                self.line('try {', "TRY_START")
+            if unthrown:
+                self.inc_ind()
+                for one in unthrown:
+                    shown = get_type(one)
+                    self.write('%s%s.<' % (self.space(), THROWS_HELPER), data="STATEMENT")
+                    self.write(shown)
+                    self.write_ext(('EXCEPTION_TYPE', shown, one))
+                    self.write('>declared(); // ASC: keep catch\n', data="STATEMENT")
+                self.dec_ind()
+            self.block(statement.body)
+        finally:
+            self._active_catches.pop()
         self.write('%s}' % self.space(), data="TRY_START_END")
+        earlier = []
         for catch in statement.catches:
             catch.types = _alternatives(catch.types)
             self.write(' catch (', data="CATCH")
@@ -855,7 +948,31 @@ class TreeWriter(Writer):
                 self.write(' = %s' % name, data="NAME_VARIABLE")
                 self.end_ins()
                 self.dec_ind()
-            self.block(catch.body)
+            had_precise, prev_precise = False, None
+            if (
+                catch.exception is not None
+                and catch.exception.ref not in self.escaping
+                and catch.exception.ref not in self.reassigned_catch_vars
+            ):
+                ref_key = catch.exception.ref
+                had_precise = ref_key in self._precise_catch
+                prev_precise = self._precise_catch.get(ref_key)
+                self._precise_catch[ref_key] = self._precise_types(
+                    inner_all, catch.types, earlier
+                )
+            try:
+                self.block(catch.body)
+            finally:
+                if (
+                    catch.exception is not None
+                    and catch.exception.ref not in self.escaping
+                    and catch.exception.ref not in self.reassigned_catch_vars
+                ):
+                    if had_precise:
+                        self._precise_catch[ref_key] = prev_precise
+                    else:
+                        self._precise_catch.pop(ref_key, None)
+            earlier.extend(one or THROWABLE for one in catch.types)
             self.write('%s}' % self.space(), data="CATCH_END")
         if statement.final is not None:
             self.write(' finally {\n', data="FINALLY")

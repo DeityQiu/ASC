@@ -276,4 +276,15 @@ public class Flow {
         }
         return state[0];
     }
+    @SuppressWarnings("unchecked")
+    public static <E extends Throwable> int rethrowSwapped(int v) throws E {
+        try {
+            return sneakyIo(v);
+        } catch (Throwable e) {
+            if (v == -1) {
+                e = new IllegalStateException("swapped");
+            }
+            throw (E) e;
+        }
+    }
 }
