@@ -5389,6 +5389,56 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertEqual(len(info.body), 2)
         self.assertIsNone(info.lambda_form)
 
+    def test_merged_branch_keeps_impure_condition_and_drops_pure_condition(self):
+        from dadguard.decompiler import basic_blocks, graph as cfg, instruction as ir, structure
+
+        recv = ir.Param(0, 'Landroid/os/IBinder;')
+        call = ir.InvokeInstruction(
+            'android/os/IBinder', 'transact', recv, 'Z', [], [],
+            ('android/os/IBinder', 'transact', '()Z'),
+        )
+        tmp = ir.Variable(1)
+        impure_cond = ir.ConditionalZExpression('==', tmp)
+        impure_cond.var_map[impure_cond.arg] = call
+
+        g1 = cfg.Graph()
+        n_cond = basic_blocks.CondBlock('c', [impure_cond])
+        n_ret = basic_blocks.StatementBlock('r', [ir.ReturnInstruction(None)])
+        n_ret.type.is_return = True
+        n_cond.true = n_ret
+        n_cond.false = n_ret
+        g1.entry = n_cond
+        g1.add_node(n_cond)
+        g1.add_node(n_ret)
+        g1.add_edge(n_cond, n_ret)
+        g1.compute_rpo()
+        tree1, _ = structure.build(g1)
+        self.assertTrue(any(isinstance(s, structure.If) for s in tree1))
+        disp1, _ = structure.dispatch(g1)
+        self.assertTrue(
+            any(
+                isinstance(s, structure.If)
+                for _, body in disp1[0].cases
+                for s in body
+            )
+        )
+
+        pure_var = ir.Param(0, 'I')
+        pure_cond = ir.ConditionalZExpression('==', pure_var)
+        g2 = cfg.Graph()
+        p_cond = basic_blocks.CondBlock('pc', [pure_cond])
+        p_ret = basic_blocks.StatementBlock('pr', [ir.ReturnInstruction(None)])
+        p_ret.type.is_return = True
+        p_cond.true = p_ret
+        p_cond.false = p_ret
+        g2.entry = p_cond
+        g2.add_node(p_cond)
+        g2.add_node(p_ret)
+        g2.add_edge(p_cond, p_ret)
+        g2.compute_rpo()
+        tree2, _ = structure.build(g2)
+        self.assertFalse(any(isinstance(s, structure.If) for s in tree2))
+
 
 if __name__ == '__main__':
     unittest.main()

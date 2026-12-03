@@ -36,6 +36,11 @@ import os
 import sys
 
 from dadguard.decompiler.instruction import (
+    BaseClass,
+    BinaryExpression,
+    CastExpression,
+    ConditionalExpression,
+    ConditionalZExpression,
     Constant,
     InvokeInstruction,
     MonitorExitExpression,
@@ -43,6 +48,8 @@ from dadguard.decompiler.instruction import (
     ReturnInstruction,
     StaticExpression,
     ThisParam,
+    UnaryExpression,
+    Variable,
 )
 from dadguard.decompiler.regions import find_regions, handler_order, never_throws
 
@@ -259,6 +266,45 @@ def negate(cond):
     if cond[0] == 'not':
         return cond[1]
     return ('not', cond)
+
+
+def _pure_cond_ins(ins):
+    """Whether dropping a branch test has no side effect and cannot throw."""
+    if isinstance(ins, (Constant, Variable, BaseClass)):
+        return True
+    if ins.has_side_effect():
+        return False
+    if not isinstance(
+        ins,
+        (
+            ConditionalExpression,
+            ConditionalZExpression,
+            BinaryExpression,
+            UnaryExpression,
+            CastExpression,
+        ),
+    ):
+        return False
+    if (
+        isinstance(ins, BinaryExpression)
+        and ins.op in ('/', '%')
+        and ins.type not in ('F', 'D')
+    ):
+        divisor = (getattr(ins, 'var_map', None) or {}).get(ins.arg2)
+        if not (type(divisor) is Constant and divisor.cst2 not in (0, None)):
+            return False
+    return all(
+        _pure_cond_ins(child)
+        for child in (getattr(ins, 'var_map', None) or {}).values()
+        if child is not ins
+    )
+
+
+def _pure_cond_tree(cond):
+    if cond[0] == 'ins':
+        ins = cond[1].get_ins()
+        return not ins or _pure_cond_ins(ins[-1])
+    return all(_pure_cond_tree(part) for part in cond[1:])
 
 
 # -- translation --------------------------------------------------------------
@@ -898,6 +944,8 @@ class _Level:
         if node.type.is_cond:
             code = [Basic(node, instructions[:-1])] if instructions[1:] else []
             if node.true is node.false or node.false is None:
+                if instructions and not _pure_cond_ins(instructions[-1]):
+                    code.append(If(('ins', node), [], []))
                 return code + self.branch(vertex, node.true, context)
             code.append(
                 If(
@@ -1329,6 +1377,8 @@ def dispatch(graph, constructor=False):
             plain = instructions[:-1] + after
             body = [Basic(node, plain, cut=True)] if plain else []
             if node.true is node.false or node.false is None:
+                if instructions and not _pure_cond_ins(instructions[-1]):
+                    body.append(If(('ins', node), [], []))
                 body.append(jump(node.true))
             else:
                 body.append(
@@ -1880,7 +1930,7 @@ def _falls(statements, label):
     if second is False:
         return first
     if then is True and orelse is True:
-        return True
+        return True if _pure_cond_tree(cond) else None
     return ('or', first, second)
 
 
