@@ -4634,6 +4634,211 @@ class HandlerOrderTests(unittest.TestCase):
         out2 = ''.join(w2.buffer)
         self.assertLess(out2.index('Throwable v0_9;'), out2.index('try {'))
 
+    def test_instance_twin_override_keeps_supertype_and_platform_name(self):
+        from dadguard.decompiler import decompile as dad
+        from dadguard.decompiler import enums, util
+
+        class FakeMethod:
+            def __init__(self, idx, name, descriptor, flags, calls=()):
+                self._idx = idx
+                self._name = name
+                self._descriptor = descriptor
+                self._flags = flags
+                self._calls = calls
+
+            def get_method_idx(self):
+                return self._idx
+
+            def get_name(self):
+                return self._name
+
+            def get_descriptor(self):
+                return self._descriptor
+
+            def get_access_flags(self):
+                return self._flags
+
+            def get_code(self):
+                return None
+
+            def get_instructions(self):
+                return [
+                    type('Ins', (), {
+                        'get_name': lambda self: 'invoke-virtual',
+                        'get_output': lambda self, text=text: text,
+                    })()
+                    for text in self._calls
+                ]
+
+        class FakePlatform:
+            def methods(self, desc):
+                if desc == 'Ljava/lang/Appendable;':
+                    return (('append', ('C',), 'Ljava/lang/Appendable;', ''),)
+                if desc == 'Landroid/text/Editable;':
+                    return (('delete', ('I', 'I'), 'Landroid/text/Editable;', ''),)
+                if desc == 'Landroid/view/ViewGroup;':
+                    return (('generateDefaultLayoutParams', (), 'Landroid/view/ViewGroup$LayoutParams;', ''),)
+                return ()
+
+        class FakeConstructions:
+            platform = FakePlatform()
+
+            def outline(self, desc):
+                table = {
+                    'Lpkg/Buf;': (
+                        'Ljava/lang/Object;',
+                        ('Ljava/lang/Appendable;',),
+                        (
+                            ('append', '(C)V', 0x11),
+                            ('append', '(C)Ljava/lang/Appendable;', 0x1051),
+                        ),
+                    ),
+                    'Lpkg/Linear;': (
+                        'Landroid/view/ViewGroup;',
+                        (),
+                        (('generateDefaultLayoutParams', '()Lpkg/Linear$LP;', 0x1),),
+                    ),
+                    'Lpkg/Menu;': (
+                        'Lpkg/Linear;',
+                        (),
+                        (
+                            ('generateDefaultLayoutParams', '()Landroid/view/ViewGroup$LayoutParams;', 0x1051),
+                            ('generateDefaultLayoutParams', '()Lpkg/Linear$LP;', 0x1051),
+                            ('generateDefaultLayoutParams', '()Lpkg/Menu$LP;', 0x9),
+                        ),
+                    ),
+                    'Lpkg/BaseEd;': (
+                        'Ljava/lang/Object;',
+                        ('Landroid/text/Editable;',),
+                        (('delete', '(I I)Lpkg/BaseEd;', 0x1),),
+                    ),
+                    'Lpkg/SubEd;': (
+                        'Lpkg/BaseEd;',
+                        (),
+                        (
+                            ('delete', '(I I)Landroid/text/Editable;', 0x11),
+                            ('delete', '(I I)Lpkg/BaseEd;', 0x11),
+                            ('delete', '(I I)V', 0x11),
+                        ),
+                    ),
+                    'Lpkg/Node;': (
+                        'Ljava/lang/Object;',
+                        (),
+                        (('a', '(I)Lpkg/Node;', 0x401),),
+                    ),
+                    'Lpkg/NodePrim;': ('Lpkg/Node;', (), ()),
+                    'Lpkg/ConcNode;': (
+                        'Ljava/lang/Object;',
+                        ('Lpkg/Node;',),
+                        (
+                            ('a', '(I)Lpkg/Node;', 0x11),
+                            ('a', '(I)Lpkg/NodePrim;', 0x1041),
+                        ),
+                    ),
+                }
+                return table.get(desc)
+
+            def above(self, desc):
+                out = self.outline(desc)
+                if out is not None:
+                    return ([out[0]] if out[0] else []) + list(out[1])
+                if desc == 'Lpkg/Linear$LP;':
+                    return ['Landroid/view/ViewGroup$LayoutParams;']
+                if desc == 'Lpkg/Menu$LP;':
+                    return ['Lpkg/Linear$LP;']
+                return []
+
+            def is_a(self, one, other):
+                if one == other or other == 'Ljava/lang/Object;':
+                    return True
+                seen, q = set(), [one]
+                while q:
+                    cur = q.pop(0)
+                    if cur == other:
+                        return True
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    out = self.outline(cur)
+                    if out is not None:
+                        if out[0]:
+                            q.append(out[0])
+                        q.extend(out[1])
+                    else:
+                        q.extend(self.above(cur))
+                return False
+
+        saved_c = util.constructions
+        saved_loader, saved_tables = enums.load_class, enums._tables
+        util.set_constructions(FakeConstructions())
+        enums.set_class_loader(None, {})
+        try:
+            # 1. Platform Appendable.append(char): bridge returning Appendable keeps 'append',
+            #    R8 void twin becomes 'append_2', and _bridge_forwarder keeps the bridge.
+            m_void = FakeMethod(1, 'append', '(C)V', 0x11)
+            m_app = FakeMethod(
+                2, 'append', '(C)Ljava/lang/Appendable;', 0x1051,
+                ['v0, v1, Lpkg/Buf;->append(C)V'],
+            )
+            ren = dict(enums.twin_names([m_void, m_app], 'Lpkg/Buf;'))
+            self.assertNotIn(m_app, ren)
+            self.assertEqual(ren[m_void], 'append_2')
+            self.assertEqual(
+                enums.instance_twin_name('Lpkg/Buf;', 'append', '(C)V', 'Lpkg/Buf;'),
+                'append_2',
+            )
+            self.assertIsNone(
+                enums.instance_twin_name('Lpkg/Buf;', 'append', '(C)Ljava/lang/Appendable;', 'Lpkg/Buf;')
+            )
+            cls = dad.DvClass.__new__(dad.DvClass)
+            cls.thisclass = 'Lpkg/Buf;'
+            cls.superclass = 'Ljava/lang/Object;'
+            cls.interfaces = ['Ljava/lang/Appendable;']
+            cls.methods = [m_void, m_app]
+            cls.class_signature = None
+            self.assertFalse(cls._bridge_forwarder(m_app))
+
+            # 2. Narrower superclass bridge beside a static sibling (ActionMenuView shape)
+            m_vg = FakeMethod(3, 'generateDefaultLayoutParams', '()Landroid/view/ViewGroup$LayoutParams;', 0x1051)
+            m_lin = FakeMethod(4, 'generateDefaultLayoutParams', '()Lpkg/Linear$LP;', 0x1051)
+            m_st = FakeMethod(5, 'generateDefaultLayoutParams', '()Lpkg/Menu$LP;', 0x9)
+            ren_menu = dict(enums.twin_names([m_vg, m_lin, m_st], 'Lpkg/Menu;'))
+            self.assertNotIn(m_lin, ren_menu)
+            self.assertEqual(ren_menu[m_vg], 'generateDefaultLayoutParams_bridge')
+            self.assertEqual(ren_menu[m_st], 'generateDefaultLayoutParams_3')
+
+            # 3. 3-twin group (Editable + narrower BaseEd + void) keeps BaseEd
+            m_ed = FakeMethod(6, 'delete', '(I I)Landroid/text/Editable;', 0x11)
+            m_base = FakeMethod(7, 'delete', '(I I)Lpkg/BaseEd;', 0x11)
+            m_v = FakeMethod(8, 'delete', '(I I)V', 0x11)
+            ren_ed = dict(enums.twin_names([m_ed, m_base, m_v], 'Lpkg/SubEd;'))
+            self.assertNotIn(m_base, ren_ed)
+            self.assertIsNone(
+                enums.instance_twin_name('Lpkg/SubEd;', 'delete', '(I I)Landroid/text/Editable;', 'Lpkg/SubEd;')
+            )
+            self.assertEqual(
+                enums.instance_twin_name('Lpkg/SubEd;', 'delete', '(I I)V', 'Lpkg/SubEd;'),
+                'delete_3',
+            )
+
+            # 4. When R8 pushes a narrower 0x40 bridge up beside a final wider method,
+            #    the bridge keeps 'a' for subclasses and forwards to 'a_2' without recursion.
+            m_node = FakeMethod(9, 'a', '(I)Lpkg/Node;', 0x11)
+            m_prim = FakeMethod(10, 'a', '(I)Lpkg/NodePrim;', 0x1041, ['v0, v1, Lpkg/ConcNode;->a(I)Lpkg/Node;'])
+            ren_node = dict(enums.twin_names([m_node, m_prim], 'Lpkg/ConcNode;'))
+            self.assertNotIn(m_prim, ren_node)
+            self.assertEqual(ren_node[m_node], 'a_2')
+            self.assertEqual(
+                enums.instance_twin_name('Lpkg/ConcNode;', 'a', '(I)Lpkg/Node;', 'Lpkg/ConcNode;'),
+                'a_2',
+            )
+            self.assertIsNone(
+                enums.instance_twin_name('Lpkg/ConcNode;', 'a', '(I)Lpkg/NodePrim;', 'Lpkg/ConcNode;')
+            )
+        finally:
+            util.set_constructions(saved_c)
+            enums.set_class_loader(saved_loader, saved_tables)
+
 
 if __name__ == '__main__':
     unittest.main()

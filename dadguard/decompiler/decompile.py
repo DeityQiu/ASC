@@ -547,8 +547,14 @@ class DvClass:
             ]
             names = self._method_names = {
                 encoded.get_method_idx(): shown
-                for encoded, shown in enums.twin_names(every)
+                for encoded, shown in enums.twin_names(every, self.thisclass)
             }
+            inst_counts = {}
+            for encoded in every:
+                if not (encoded.get_access_flags() & 0x8):
+                    desc = encoded.get_descriptor()
+                    sig = (encoded.get_name(), enums.key(desc[: desc.index(')') + 1]))
+                    inst_counts[sig] = inst_counts.get(sig, 0) + 1
             supers = [self.superclass] if self.superclass else []
             supers.extend(self.interfaces or ())
             for encoded in every:
@@ -559,14 +565,15 @@ class DvClass:
                     )
                     if shown:
                         names.setdefault(encoded.get_method_idx(), shown)
-                elif supers and not (encoded.get_access_flags() & 0x1040):
-                    for above in supers:
-                        shown = enums.instance_twin_name(
-                            above, encoded.get_name(), encoded.get_descriptor()
+                elif supers:
+                    desc = encoded.get_descriptor()
+                    sig = (encoded.get_name(), enums.key(desc[: desc.index(')') + 1]))
+                    if inst_counts.get(sig) == 1:
+                        shown = enums.inherited_instance_twin_name(
+                            self.thisclass, encoded.get_name(), desc
                         )
                         if shown:
                             names[encoded.get_method_idx()] = shown
-                            break
         return names
 
     def process_method(self, num: int) -> None:
@@ -1558,18 +1565,42 @@ class DvClass:
             return False
         owner = self.thisclass
         descriptor = encoded.get_descriptor()
+        if enums.instance_twin_name(owner, encoded.get_name(), descriptor) is not None:
+            return False
+        renames = getattr(self, '_method_names', None)
+        renamed_objs = None
+        if renames is None:
+            every = [
+                m.method if isinstance(m, DvMethod) else m
+                for m in self.methods
+            ]
+            renamed_objs = {id(m) for m, _ in enums.twin_names(every, owner)}
         name = util.method_alias(owner, encoded.get_name(), descriptor)
-        parameters = descriptor[: descriptor.index(')') + 1]
+        parameters = enums.key(descriptor[: descriptor.index(')') + 1])
+        enc_ret = enums.key(descriptor).rsplit(')', 1)[1]
         count = len(util.get_params_type(descriptor))
         for other in self.methods:
             twin = other.method if isinstance(other, DvMethod) else other
             if twin is encoded or twin.get_access_flags() & 0x48:
                 continue
+            if (
+                twin.get_method_idx() in renames
+                if renames is not None
+                else id(twin) in renamed_objs
+            ):
+                continue
             twin_descriptor = twin.get_descriptor()
             if util.method_alias(owner, twin.get_name(), twin_descriptor) != name:
                 continue
+            same_params = enums.key(twin_descriptor[: twin_descriptor.index(')') + 1]) == parameters
+            if same_params and enums._incompatible_return(
+                util.constructions,
+                enums.key(twin_descriptor).rsplit(')', 1)[1],
+                enc_ret,
+            ):
+                continue
             if not (
-                twin_descriptor[: twin_descriptor.index(')') + 1] == parameters
+                same_params
                 or (
                     len(util.get_params_type(twin_descriptor)) == count
                     and (
@@ -1640,6 +1671,8 @@ class DvClass:
             ):
                 return False
             if above != self.thisclass and known.is_a(self.thisclass, above) is not True:
+                return False
+            if enums.instance_twin_name(above, called.get_name(), target) is not None:
                 return False
             # (named as of this class and declared above it: inherited)
             result = target.rpartition(')')[2]

@@ -959,67 +959,247 @@ def outline(descriptor):
     return _tables[key_]
 
 
+def _ret_of(encoded):
+    return key(encoded.get_descriptor()).rsplit(')', 1)[1]
+
+
+def _satisfies_return(known, sub_ret, sup_ret):
+    """Whether `sub_ret` is return-type-substitutable for `sup_ret` in Java."""
+    if sub_ret == sup_ret:
+        return True
+    while sub_ret.startswith('[') and sup_ret.startswith('['):
+        sub_ret = sub_ret[1:]
+        sup_ret = sup_ret[1:]
+    if sub_ret == sup_ret:
+        return True
+    if sup_ret == 'Ljava/lang/Object;' and sub_ret[:1] in 'L[':
+        return True
+    if known is not None and sub_ret[:1] == 'L' and sup_ret[:1] == 'L':
+        return known.is_a(sub_ret, sup_ret) is True
+    return False
+
+
+def _incompatible_return(known, kept_ret, ret):
+    """Whether `kept_ret` is known NOT to be assignable to `ret` in Java."""
+    if kept_ret == ret:
+        return False
+    while kept_ret.startswith('[') and ret.startswith('['):
+        kept_ret = kept_ret[1:]
+        ret = ret[1:]
+    if kept_ret == ret:
+        return False
+    if ret == 'Ljava/lang/Object;' and kept_ret[:1] in 'L[':
+        return False
+    if kept_ret[:1] == 'L' and ret[:1] == 'L':
+        return known is not None and known.is_a(kept_ret, ret) is False
+    return True
+
+
 def _narrowest(twins):
     """
     Of instance methods that differ in what they return, the one that
-    returns the narrowest class, if there is one: `Foo clone()` beside
-    `Object clone()`. That is the method of the source, and the one Java
-    can declare where a superclass has the method too (what it returns
-    must be what the overridden one does, or less); the others are what
-    the compiler made of it for callers that know the wider type. R8
-    copies the body into each and takes the flags off, so neither the
-    flags nor a call from one to the other says which is which.
+    returns the narrowest reference/array type, if there is one:
+    `Foo clone()` beside `Object clone()`. Static siblings in `twins` are
+    ignored so R8-devirtualized static helpers do not block selection.
     """
     known = util.constructions
-    if known is None or any(encoded.get_access_flags() & 0x8 for encoded in twins):
+    if known is None:
         return None
-    returned = [
-        key(encoded.get_descriptor()).rsplit(')', 1)[1] for encoded in twins
-    ]
-    if any(kind[:1] != 'L' for kind in returned):
+    instance = [e for e in twins if not (e.get_access_flags() & 0x8)]
+    if len(instance) < 2:
+        return None
+    returned = [_ret_of(encoded) for encoded in instance]
+    if any(kind[:1] not in 'L[' for kind in returned):
         return None
     for position, kind in enumerate(returned):
         if all(
-            other == position or (one != kind and known.is_a(kind, one) is True)
+            other == position or (one != kind and _satisfies_return(known, kind, one))
             for other, one in enumerate(returned)
         ):
-            return twins[position]
+            return instance[position]
     return None
 
 
-def twin_names(methods):
+def _inherited_returns(owner, name, parameters, visiting=frozenset()):
+    """
+    Return types declared under un-renamed `name` with `parameters` by
+    classes and interfaces above `owner`.
+    """
+    known = util.constructions
+    if known is None or not owner or len(visiting) > 32:
+        return ()
+    all_reqs = []
+    seen, queue = {owner}, list(known.above(owner) or ())
+    while queue and len(seen) < 256:
+        anc = queue.pop(0)
+        if not anc or anc in seen:
+            continue
+        seen.add(anc)
+        anc_out = outline(anc)
+        if anc_out is not None:
+            matching = [
+                _OutlineMethod(m_name, m_desc, m_flags)
+                for m_name, m_desc, m_flags in anc_out[2]
+                if m_name == name
+                and not (m_flags & 0xA)
+                and tuple(_parameter_types(m_desc)) == parameters
+            ]
+            if len(matching) == 1:
+                if anc not in visiting and inherited_instance_twin_name(
+                    anc, name, matching[0].get_descriptor(), visiting | {anc}
+                ) is not None:
+                    pass
+                else:
+                    r = _ret_of(matching[0])
+                    if r not in all_reqs:
+                        all_reqs.append(r)
+            elif len(matching) >= 2 and anc not in visiting:
+                kept = _order_twins(matching, anc, visiting | {anc})[0]
+                r = _ret_of(kept)
+                if r not in all_reqs:
+                    all_reqs.append(r)
+        platform = getattr(known, 'platform', None)
+        if platform is not None:
+            for pm, pp, pr, pf in platform.methods(anc) or ():
+                if pm == name and 's' not in pf and pp == parameters:
+                    if pr not in all_reqs:
+                        all_reqs.append(pr)
+        queue.extend(known.above(anc) or ())
+    return tuple(all_reqs)
+
+
+def _order_twins(twins, owner=None, visiting=frozenset()):
+    """
+    Order a `(name, params)` twin group so `ordered[0]` is the method that
+    must keep the original name: an instance method satisfying supertype /
+    platform overrides before an R8-specialized sibling, then the narrowest
+    covariant return, then non-bridge before bridge.
+    """
+    outline_pos = {}
+    if owner:
+        own_out = outline(owner)
+        if own_out is not None:
+            outline_pos = {
+                (m[0], key(m[1])): idx for idx, m in enumerate(own_out[2])
+            }
+    indexed = list(enumerate(twins))
+    indexed.sort(
+        key=lambda pair: (
+            bool(pair[1].get_access_flags() & 0x8),
+            bool(pair[1].get_access_flags() & 0x1040),
+            outline_pos.get(
+                (pair[1].get_name(), key(pair[1].get_descriptor())), pair[0]
+            ),
+        )
+    )
+    ordered = [pair[1] for pair in indexed]
+    instance = [e for e in ordered if not (e.get_access_flags() & 0x8)]
+    if len(instance) >= 2:
+        chosen = None
+        known = util.constructions
+        if owner and known is not None:
+            params = tuple(_parameter_types(instance[0].get_descriptor()))
+            all_reqs = _inherited_returns(
+                owner, instance[0].get_name(), params, visiting
+            )
+            if all_reqs:
+                full = [
+                    e for e in instance
+                    if all(_satisfies_return(known, _ret_of(e), r) for r in all_reqs)
+                ]
+                if full:
+                    chosen = _narrowest(full) or full[0]
+        if chosen is None:
+            chosen = _narrowest(instance)
+        if chosen is not None and chosen is not ordered[0]:
+            ordered.remove(chosen)
+            ordered.insert(0, chosen)
+    return ordered
+
+
+def _final_twin_names_above(owner, name, parameters, visiting=frozenset()):
+    """Names of `final` renamed instance twins in ancestors above `owner`."""
+    known = util.constructions
+    if known is None or not owner or len(visiting) > 32:
+        return set()
+    blocked = set()
+    seen, queue = {owner}, list(known.above(owner) or ())
+    while queue and len(seen) < 256:
+        anc = queue.pop(0)
+        if not anc or anc in seen or anc in visiting:
+            continue
+        seen.add(anc)
+        anc_out = outline(anc)
+        if anc_out is not None:
+            inst_map = _twins_of(anc, visiting | {anc})[1]
+            for m_name, m_desc, m_flags in anc_out[2]:
+                if (
+                    m_name == name
+                    and (m_flags & 0x10)
+                    and not (m_flags & 0xA)
+                    and tuple(_parameter_types(m_desc)) == parameters
+                ):
+                    shown = inst_map.get((m_name, key(m_desc)))
+                    if shown:
+                        blocked.add(shown)
+        queue.extend(known.above(anc) or ())
+    return blocked
+
+
+def _group_renames(name, twins, owner=None, visiting=frozenset()):
+    """[(encoded, shown_name)] for `ordered[1:]`, keeping `ordered[0]` under `name`."""
+    ordered = _order_twins(twins, owner, visiting)
+    params = tuple(_parameter_types(ordered[0].get_descriptor()))
+    base = util.java_name(name)
+    used = {base}
+    if owner:
+        used |= _final_twin_names_above(owner, name, params, visiting)
+    assigned = {}
+    if owner:
+        for encoded in ordered[1:]:
+            if encoded.get_access_flags() & 0x8:
+                continue
+            inherited = inherited_instance_twin_name(
+                owner, name, encoded.get_descriptor(), visiting | {owner}
+            )
+            if inherited and inherited not in used:
+                assigned[id(encoded)] = inherited
+                used.add(inherited)
+    result = []
+    for position, encoded in enumerate(ordered[1:], 2):
+        shown = assigned.get(id(encoded))
+        if shown is None:
+            bridge = encoded.get_access_flags() & 0x1040
+            if bridge and position == 2 and ('%s_bridge' % base) not in used:
+                shown = '%s_bridge' % base
+            else:
+                num = position
+                while ('%s_%d' % (base, num)) in used:
+                    num += 1
+                shown = '%s_%d' % (base, num)
+            used.add(shown)
+        result.append((encoded, shown))
+    return ordered[0], result
+
+
+def twin_names(methods, owner=None):
     """
     [(method, name)] for the methods of a class that cannot be declared
     under their own: Java tells methods apart by name and parameters, the
-    VM by what they return as well. The first of each set keeps the name
-    (a real method before a synthetic one), the others get a suffix.
+    VM by what they return as well. The one satisfying inherited / platform
+    signatures (or narrowest return) keeps the name, the others get a suffix.
     """
     groups, found = {}, []
     for encoded in methods:
         descriptor = encoded.get_descriptor()
         groups.setdefault(
-            (encoded.get_name(), descriptor[: descriptor.index(')') + 1]), []
+            (encoded.get_name(), key(descriptor[: descriptor.index(')') + 1])), []
         ).append(encoded)
     for (name, _), twins in groups.items():
         if len(twins) < 2 or name.startswith('<'):
             continue
-        # (an instance method before a static one: it may be what a
-        # method of a class above is overridden by, and has to be called
-        # what that is)
-        twins.sort(key=lambda encoded: (
-            bool(encoded.get_access_flags() & 0x8),
-            bool(encoded.get_access_flags() & 0x1040),
-        ))
-        narrowest = _narrowest(twins)
-        if narrowest is not None:
-            twins.remove(narrowest)
-            twins.insert(0, narrowest)
-        for position, encoded in enumerate(twins[1:], 2):
-            bridge = encoded.get_access_flags() & 0x1040
-            found.append((encoded, '%s_%s' % (
-                util.java_name(name),
-                'bridge' if bridge and position == 2 else position,
-            )))
+        _, renamed = _group_renames(name, twins, owner)
+        found.extend(renamed)
     return found
 
 
@@ -1041,9 +1221,9 @@ class _OutlineMethod:
         return self._flags
 
 
-def _twins_of(owner):
+def _twins_of(owner, visiting=frozenset()):
     """({(name, key(desc)): shown} for static twins, same for incompatible
-    non-bridge instance twins) of `owner`."""
+    renamed instance twins) of `owner`."""
     table = _tables.get(('twins2', owner))
     if table is not None:
         return table
@@ -1052,43 +1232,30 @@ def _twins_of(owner):
         table = ({}, {})
         _tables[('twins2', owner)] = table
         return table
+    _tables[('twins2', owner)] = ({}, {})
     entries = [_OutlineMethod(m[0], m[1], m[2]) for m in found[2]]
     groups, static_map, instance_map = {}, {}, {}
     for encoded in entries:
         descriptor = encoded.get_descriptor()
         groups.setdefault(
-            (encoded.get_name(), descriptor[: descriptor.index(')') + 1]), []
+            (encoded.get_name(), key(descriptor[: descriptor.index(')') + 1])), []
         ).append(encoded)
     known = util.constructions
     for (m_name, _), twins in groups.items():
         if len(twins) < 2 or m_name.startswith('<'):
             continue
-        twins.sort(key=lambda encoded: (
-            bool(encoded.get_access_flags() & 0x8),
-            bool(encoded.get_access_flags() & 0x1040),
-        ))
-        narrowest = _narrowest(twins)
-        if narrowest is not None:
-            twins.remove(narrowest)
-            twins.insert(0, narrowest)
-        kept_ret = key(twins[0].get_descriptor()).rsplit(')', 1)[1]
-        for position, encoded in enumerate(twins[1:], 2):
+        kept, renamed = _group_renames(m_name, twins, owner, visiting)
+        kept_ret = _ret_of(kept)
+        for encoded, shown in renamed:
             flags = encoded.get_access_flags()
-            shown = '%s_%s' % (
-                util.java_name(m_name),
-                'bridge' if (flags & 0x1040) and position == 2 else position,
-            )
             desc_key = (m_name, key(encoded.get_descriptor()))
             if flags & 0x8:
                 static_map[desc_key] = shown
-            elif not (flags & 0x1040):
+            else:
                 ret = desc_key[1].rsplit(')', 1)[1]
-                if kept_ret == ret:
-                    continue
-                if kept_ret[:1] in 'L[' and ret[:1] in 'L[':
-                    if known is not None and known.is_a(kept_ret, ret) is False:
-                        instance_map[desc_key] = shown
-                else:
+                if _incompatible_return(known, kept_ret, ret) or (
+                    (kept.get_access_flags() & 0x40) and not (flags & 0x40)
+                ):
                     instance_map[desc_key] = shown
     table = (static_map, instance_map)
     _tables[('twins2', owner)] = table
@@ -1111,18 +1278,86 @@ def twin_name(owner, name, descriptor):
         return None
 
 
+def inherited_instance_twin_name(owner, name, descriptor, visiting=frozenset()):
+    """
+    Shown name inherited by a non-static `(name, descriptor)` override on
+    `owner` from an ancestor class or interface that renamed that twin, or
+    None if no overridable ancestor renamed it.
+    """
+    known = util.constructions
+    if (known is None and load_class is None) or not owner or len(visiting) > 32:
+        return None
+    try:
+        desc_key = (name, key(descriptor))
+        params = tuple(_parameter_types(desc_key[1]))
+        seen, queue = {owner}, []
+        if known is not None:
+            queue.extend(known.above(owner) or ())
+        else:
+            own_out = outline(owner)
+            if own_out is not None:
+                if own_out[0]:
+                    queue.append(own_out[0])
+                queue.extend(own_out[1])
+        while queue and len(seen) < 256:
+            current = queue.pop(0)
+            if not current or current in seen:
+                continue
+            seen.add(current)
+            found = outline(current)
+            if found is not None:
+                same_param_inst = [
+                    (m_name, m_desc, m_flags)
+                    for m_name, m_desc, m_flags in found[2]
+                    if m_name == name
+                    and not (m_flags & 0xA)
+                    and tuple(_parameter_types(m_desc)) == params
+                ]
+                exact = next(
+                    (m for m in same_param_inst if key(m[1]) == desc_key[1]),
+                    None,
+                )
+                if exact is not None:
+                    if exact[2] & 0x10:
+                        return None
+                    shown = _twins_of(current, visiting | {current})[1].get(desc_key)
+                    if shown is not None:
+                        return shown
+                    if len(same_param_inst) >= 2:
+                        return None
+            if known is not None:
+                queue.extend(known.above(current) or ())
+            elif found is not None:
+                if found[0]:
+                    queue.append(found[0])
+                queue.extend(found[1])
+        return None
+    except Exception:
+        return None
+
+
 def instance_twin_name(owner, name, descriptor, receiver_type=None):
     """
-    What a non-bridge instance method `(name, descriptor)` is declared as
-    when R8 merged unrelated methods with the same parameters and
-    incompatible return types into `owner` or a supertype of `owner`.
-    Covariant-return bridge pairs are never renamed here.
+    What an instance method `(name, descriptor)` is declared as when R8
+    merged methods with the same parameters and incompatible return types
+    into `owner` or a supertype of `owner`. Covariant-return bridge pairs
+    are never renamed here.
     """
     known = util.constructions
     if known is None and load_class is None:
         return None
     try:
         desc_key = (name, key(descriptor))
+        params = tuple(_parameter_types(desc_key[1]))
+        own_out = outline(owner)
+        own_declares = False
+        if own_out is not None:
+            for m_name, m_desc, m_flags in own_out[2]:
+                if m_name == name and key(m_desc) == desc_key[1]:
+                    if m_flags & 0x8:
+                        return None
+                    own_declares = True
+                    break
         seen, queue = set(), [owner]
         while queue and len(seen) < 256:
             current = queue.pop(0)
@@ -1131,19 +1366,31 @@ def instance_twin_name(owner, name, descriptor, receiver_type=None):
             seen.add(current)
             found = outline(current)
             if found is not None:
-                for m_name, m_desc, m_flags in found[2]:
-                    if m_name == name and key(m_desc) == desc_key[1]:
-                        if m_flags & 0x1048:
-                            return None
-                        break
+                same_param_inst = [
+                    (m_name, m_desc, m_flags)
+                    for m_name, m_desc, m_flags in found[2]
+                    if m_name == name
+                    and not (m_flags & 0x8)
+                    and not (current != owner and (m_flags & 0x2))
+                    and tuple(_parameter_types(m_desc)) == params
+                ]
+                exact = next(
+                    (m for m in same_param_inst if key(m[1]) == desc_key[1]),
+                    None,
+                )
+                if exact is not None and current != owner and own_declares and (exact[2] & 0x10):
+                    return None
                 shown = _twins_of(current)[1].get(desc_key)
                 if shown is not None:
                     if (
                         receiver_type is None
                         or known is None
+                        or receiver_type == current
                         or known.is_a(receiver_type, current) is True
                     ):
                         return shown
+                    return None
+                if exact is not None and len(same_param_inst) >= 2:
                     return None
             if known is not None:
                 queue.extend(known.above(current) or ())
