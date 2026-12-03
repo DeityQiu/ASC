@@ -117,9 +117,11 @@ def store_array_inst(val_a, val_b, val_c, ar_type, vmap):
     return ArrayStoreInstruction(reg_a, reg_b, reg_c, ar_type)
 
 
-def assign_cast_exp(val_a, val_b, val_op, op_type, vmap):
+def assign_cast_exp(val_a, val_b, val_op, op_type, vmap, src_type=None):
     reg_a, reg_b = get_variables(vmap, val_a, val_b)
-    return AssignExpression(reg_a, CastExpression(val_op, op_type, reg_b))
+    return AssignExpression(
+        reg_a, CastExpression(val_op, op_type, reg_b, src_type=src_type)
+    )
 
 
 def assign_binary_exp(ins, val_op, op_type, vmap):
@@ -1088,77 +1090,77 @@ def negdouble(ins, vmap):
 
 # int-to-long vA, vB ( 4b, 4b )
 def inttolong(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(long)', 'J', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(long)', 'J', vmap, 'I')
 
 
 # int-to-float vA, vB ( 4b, 4b )
 def inttofloat(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(float)', 'F', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(float)', 'F', vmap, 'I')
 
 
 # int-to-double vA, vB ( 4b, 4b )
 def inttodouble(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(double)', 'D', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(double)', 'D', vmap, 'I')
 
 
 # long-to-int vA, vB ( 4b, 4b )
 def longtoint(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(int)', 'I', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(int)', 'I', vmap, 'J')
 
 
 # long-to-float vA, vB ( 4b, 4b )
 def longtofloat(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(float)', 'F', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(float)', 'F', vmap, 'J')
 
 
 # long-to-double vA, vB ( 4b, 4b )
 def longtodouble(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(double)', 'D', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(double)', 'D', vmap, 'J')
 
 
 # float-to-int vA, vB ( 4b, 4b )
 def floattoint(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(int)', 'I', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(int)', 'I', vmap, 'F')
 
 
 # float-to-long vA, vB ( 4b, 4b )
 def floattolong(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(long)', 'J', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(long)', 'J', vmap, 'F')
 
 
 # float-to-double vA, vB ( 4b, 4b )
 def floattodouble(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(double)', 'D', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(double)', 'D', vmap, 'F')
 
 
 # double-to-int vA, vB ( 4b, 4b )
 def doubletoint(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(int)', 'I', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(int)', 'I', vmap, 'D')
 
 
 # double-to-long vA, vB ( 4b, 4b )
 def doubletolong(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(long)', 'J', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(long)', 'J', vmap, 'D')
 
 
 # double-to-float vA, vB ( 4b, 4b )
 def doubletofloat(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(float)', 'F', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(float)', 'F', vmap, 'D')
 
 
 # int-to-byte vA, vB ( 4b, 4b )
 def inttobyte(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(byte)', 'B', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(byte)', 'B', vmap, 'I')
 
 
 # int-to-char vA, vB ( 4b, 4b )
 def inttochar(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(char)', 'C', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(char)', 'C', vmap, 'I')
 
 
 # int-to-short vA, vB ( 4b, 4b )
 def inttoshort(ins, vmap):
-    return assign_cast_exp(ins.A, ins.B, '(short)', 'S', vmap)
+    return assign_cast_exp(ins.A, ins.B, '(short)', 'S', vmap, 'I')
 
 
 # add-int vAA, vBB, vCC ( 8b, 8b, 8b )

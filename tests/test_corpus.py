@@ -577,6 +577,48 @@ class ConstantTypeTests(unittest.TestCase):
         widened = typed_constant(Constant(5, 'I'), 'J')
         self.assertEqual((widened.cst2, widened.type), (5, 'J'))
 
+    def test_primitive_conversion_opcodes_preserve_source_operand_type(self):
+        from types import SimpleNamespace
+        from dadguard.decompiler import basic_blocks, consttype, graph as cfg, instruction as ir, opcode_ins
+
+        vmap = {}
+        f2d = opcode_ins.floattodouble(SimpleNamespace(A=0, B=1), vmap).rhs
+        self.assertEqual(f2d.src_type, 'F')
+        f2d.var_map[f2d.arg] = ir.Constant(0x3E800000, 'I')  # 0.25f
+
+        d2f = opcode_ins.doubletofloat(SimpleNamespace(A=2, B=3), vmap).rhs
+        self.assertEqual(d2f.src_type, 'D')
+        d2f.var_map[d2f.arg] = ir.Constant(0x3FE8000000000000, 'J')  # 0.75
+
+        l2d = opcode_ins.longtodouble(SimpleNamespace(A=4, B=5), vmap).rhs
+        self.assertEqual(l2d.src_type, 'J')
+        l2d.var_map[l2d.arg] = ir.Constant(0, 'I')
+
+        i2d = opcode_ins.inttodouble(SimpleNamespace(A=6, B=7), vmap).rhs
+        self.assertEqual(i2d.src_type, 'I')
+        i2d.var_map[i2d.arg] = ir.Constant(0x3E800000, 'I')
+
+        g = cfg.Graph()
+        blk = basic_blocks.StatementBlock('b', [
+            ir.AssignExpression(ir.Variable(0), f2d),
+            ir.AssignExpression(ir.Variable(2), d2f),
+            ir.AssignExpression(ir.Variable(4), l2d),
+            ir.AssignExpression(ir.Variable(6), i2d),
+            ir.ReturnInstruction(None),
+        ])
+        blk.type.is_return = True
+        g.entry = blk
+        g.add_node(blk)
+        g.compute_rpo()
+        consttype.type_constants(g, 'V')
+
+        self.assertEqual(f2d.var_map[f2d.arg].cst, '0.25f')
+        self.assertEqual(d2f.var_map[d2f.arg].cst, '0.75')
+        self.assertEqual(l2d.var_map[l2d.arg].type, 'J')
+        # int-to-double must keep the int bits as int, NOT reinterpret as float
+        self.assertIs(type(i2d.var_map[i2d.arg]), ir.Constant)
+        self.assertEqual(i2d.var_map[i2d.arg].cst2, 0x3E800000)
+
 
 class ClassMetadataTests(unittest.TestCase):
     """Roadmap P4: what descriptors erase is recovered from annotations."""

@@ -487,8 +487,14 @@ class _Typer:
         elif isinstance(node, NewArrayExpression):
             self._child(node, node.size, 'I')
         elif isinstance(node, CastExpression):
-            # (int-to-byte, int-to-long and the like: a boolean is 0 or 1)
-            self._child(node, node.arg, 'I' if node.op in _FROM_INT else None)
+            # (int-to-byte, int-to-long and the like: a boolean is 0 or 1,
+            # and float-to-double / double-to-float keep their float/double
+            # constant operand rather than printing IEEE-754 bits as int/long)
+            self._child(
+                node,
+                node.arg,
+                node.src_type or ('I' if node.op in _FROM_INT else None),
+            )
             child = node.var_map.get(node.arg)
             if (
                 child is not None

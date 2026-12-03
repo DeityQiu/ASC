@@ -1338,9 +1338,10 @@ class UnaryExpression(IRForm):
 
 
 class CastExpression(UnaryExpression):
-    def __init__(self, op, atype, arg):
+    def __init__(self, op, atype, arg, src_type=None):
         super().__init__(op, arg, atype)
         self.clsdesc = atype
+        self.src_type = src_type
 
     def is_const(self):
         return self.var_map[self.arg].is_const()
