@@ -51,6 +51,21 @@ from dadguard.decompiler.instruction import (
 
 _INTS = ('I', 'B', 'S', 'C', 'J')
 _OBJECT = 'Ljava/lang/Object;'
+_ARRAY_SUPERS = (
+    _OBJECT,
+    'Ljava/lang/Cloneable;',
+    'Ljava/io/Serializable;',
+)
+_PRIM_CODES = {
+    'boolean': 'Z',
+    'byte': 'B',
+    'short': 'S',
+    'char': 'C',
+    'int': 'I',
+    'long': 'J',
+    'float': 'F',
+    'double': 'D',
+}
 _FROM_INT = ('(byte)', '(char)', '(short)')
 
 
@@ -138,15 +153,33 @@ def _needs_cast(actual, expected):
     if (
         not isinstance(actual, str)
         or not expected
-        or expected[0] not in 'L['
+        or actual[:1] not in 'L['
+        or expected[:1] not in 'L['
         or expected == _OBJECT
         or actual == expected
     ):
         return False
     if actual == _OBJECT:
         return True
+    if actual[0] == '[' or expected[0] == '[':
+        if actual[0] == '[' and expected in _ARRAY_SUPERS:
+            return False
+        if actual[0] != expected[0]:
+            return True
+        a, e = actual, expected
+        while a[:1] == '[' and e[:1] == '[':
+            a, e = a[1:], e[1:]
+        if (
+            a == e
+            or (a[:1] == '[' and e in _ARRAY_SUPERS)
+            or (e == _OBJECT and a[:1] in 'L[')
+        ):
+            return False
+        if a[:1] != 'L' or e[:1] != 'L':
+            return True
+        actual, expected = a, e
     known = util.constructions
-    if known is None or actual[0] != 'L' or expected[0] != 'L':
+    if known is None:
         return False
     return known.is_a(actual, expected) is False
 
@@ -162,14 +195,31 @@ def _apart(value, other, compared=False):
     Only for a value of a class of the DEX: what a class of the platform
     is, is not known here, and a cast from one was a cast in the source.
     """
+    if (
+        not isinstance(value, str)
+        or not isinstance(other, str)
+        or value[:1] not in 'L['
+        or other[:1] not in 'L['
+        or value == other
+        or _OBJECT in (value, other)
+    ):
+        return False
+    if value[0] == '[' or other[0] == '[':
+        while value[:1] == '[' and other[:1] == '[':
+            value, other = value[1:], other[1:]
+        if value == other:
+            return False
+        if value[:1] not in 'L[' or other[:1] not in 'L[':
+            return True
+        if _OBJECT in (value, other):
+            return False
+        if value[0] == '[':
+            return other not in _ARRAY_SUPERS
+        if other[0] == '[':
+            return value not in _ARRAY_SUPERS
     known = util.constructions
     if (
         known is None
-        or not isinstance(value, str)
-        or not isinstance(other, str)
-        or value[:1] != 'L'
-        or other[:1] != 'L'
-        or _OBJECT in (value, other)
         or known.is_interface(value) is None
         or (known.is_interface(other) is None and not known.defines(value))
     ):
@@ -246,6 +296,8 @@ class _Typer:
             # (a number where Java wants a boolean: 0 is false to Dalvik)
             node.var_map[key] = Coerced(child, 'Z')
         elif not compared and _needs_cast(actual, expected):
+            if _apart(actual, expected):
+                child = Coerced(child, _OBJECT)
             node.var_map[key] = Coerced(child, expected)
 
     def _adopt(self, child, expected):
@@ -308,6 +360,8 @@ class _Typer:
                     and not isinstance(node.rhs, CheckCastExpression)
                     and _needs_cast(actual, expected)
                 ):
+                    if _apart(actual, expected):
+                        node.rhs = Coerced(node.rhs, _OBJECT)
                     node.rhs = Coerced(node.rhs, expected)
         elif isinstance(node, MoveExpression):
             lhs = node.var_map.get(node.lhs)
@@ -329,9 +383,17 @@ class _Typer:
                 self._argument(node, position, key, ptype)
             owner = None
             if node.name != '<init>' and isinstance(node.triple[0], str):
-                # (the triple has the class name without L...;)
+                # (get_triple()[0] is get_class_name()[1:-1]: a class without
+                # L...;, or an array without its first `[` and last char)
                 owner = node.triple[0]
-                if owner and owner[0] != '[':
+                cls_text = getattr(node, 'cls', None)
+                if isinstance(cls_text, str) and cls_text.endswith('[]'):
+                    if 'L' in owner:
+                        owner = '[%s;' % owner
+                    else:
+                        prim = _PRIM_CODES.get(cls_text.split('[', 1)[0])
+                        owner = ('[' * cls_text.count('[]') + prim) if prim else None
+                elif owner and owner[0] != '[':
                     owner = 'L%s;' % owner
             self._child(node, node.base, owner)
         elif isinstance(node, StaticInstruction):

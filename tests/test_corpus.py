@@ -5161,6 +5161,120 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertIn('Object ', src)
         self.assertIn('catch (NegativeArraySizeException caught', src)
 
+    def test_apart_and_needs_cast_handle_arrays_and_inconvertible_coercions(self):
+        from dadguard.decompiler import consttype, util
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            AssignExpression,
+            BaseClass,
+            BinaryExpression,
+            CheckCastExpression,
+            InvokeInstruction,
+            InvokeStaticInstruction,
+            ThrowExpression,
+            Variable,
+        )
+
+        self.assertTrue(consttype._apart('[Ljava/lang/Object;', 'Ljava/lang/Runnable;'))
+        self.assertFalse(consttype._apart('[Ljava/lang/Object;', 'Ljava/io/Serializable;'))
+        self.assertTrue(consttype._apart('[B', '[Ljava/lang/Object;'))
+        self.assertFalse(consttype._apart('[[I', '[Ljava/lang/Object;'))
+        self.assertFalse(consttype._apart('[[I', '[Ljava/lang/Cloneable;'))
+        self.assertTrue(consttype._apart('[[I', '[Ljava/lang/String;'))
+        self.assertTrue(consttype._needs_cast('[J', 'Ljava/lang/CharSequence;'))
+        self.assertFalse(consttype._needs_cast('[Ljava/lang/String;', '[Ljava/lang/Object;'))
+
+        # A zero-only variable typed as long[] at one site emits `null` for CharSequence
+        v_null = Variable(1)
+        v_null.type = '[J'
+        v_null.zero = True
+        call = InvokeStaticInstruction(
+            'Landroid/text/TextUtils;',
+            'isEmpty',
+            BaseClass('android.text.TextUtils', descriptor='Landroid/text/TextUtils;'),
+            'Z',
+            ['Ljava/lang/CharSequence;'],
+            [v_null],
+            ('android/text/TextUtils', 'isEmpty', '(Ljava/lang/CharSequence;)Z'),
+        )
+        # An Object[] checked against an unrelated class via instanceof / check-cast wraps (Object)
+        v_arr = Variable(2)
+        v_arr.type = '[Ljava/lang/Object;'
+        inst = BinaryExpression(
+            'instanceof',
+            v_arr,
+            BaseClass('corpus.Flow', descriptor='Lcorpus/Flow;'),
+            'Z',
+        )
+        cast = CheckCastExpression(v_arr, 'corpus.Flow', 'Lcorpus/Flow;')
+        # A String thrown as Throwable wraps ((Throwable) ((Object) v_str)) when constructions knows both
+        v_str = Variable(3)
+        v_str.type = 'Ljava/lang/String;'
+        thr = ThrowExpression(v_str)
+
+        class _Known:
+            def defines(self, d):
+                return d == 'Lcorpus/Flow;'
+
+            def is_interface(self, d):
+                return False
+
+            def is_final(self, d):
+                return d == 'Ljava/lang/String;'
+
+            def is_a(self, a, b):
+                return a == b or b == 'Ljava/lang/Object;'
+
+            def overloaded(self, *args, **kwargs):
+                return False
+
+        # Reference-array clone() whose get_triple()[0] is get_class_name()[1:-1]
+        # ('Ljava/lang/Object') must reconstruct '[Ljava/lang/Object;', not 'LLjava/lang/Object;'
+        arr_clone = InvokeInstruction(
+            'Object[]',
+            'clone',
+            v_arr,
+            'Ljava/lang/Object;',
+            [],
+            [],
+            ('Ljava/lang/Object', 'clone', '()Ljava/lang/Object;'),
+        )
+        g = Graph()
+        blk = StatementBlock(
+            'b',
+            [
+                AssignExpression(Variable(10), call),
+                AssignExpression(Variable(11), inst),
+                AssignExpression(Variable(12), cast),
+                AssignExpression(Variable(13), arr_clone),
+                thr,
+            ],
+        )
+        g.add_node(blk)
+        g.entry = blk
+        g.rpo = [blk]
+        saved = util.constructions
+        try:
+            util.constructions = _Known()
+            consttype.type_constants(g, 'V')
+        finally:
+            util.constructions = saved
+
+        self.assertIs(arr_clone.var_map[arr_clone.base], v_arr)
+
+        self.assertIsInstance(call.var_map[call.args[0]], consttype.RawConstant)
+        self.assertEqual(call.var_map[call.args[0]].cst, 'null')
+        self.assertIsInstance(inst.var_map[inst.arg1], consttype.Coerced)
+        self.assertEqual(inst.var_map[inst.arg1].type, 'Ljava/lang/Object;')
+        self.assertIsInstance(cast.var_map[cast.arg], consttype.Coerced)
+        self.assertEqual(cast.var_map[cast.arg].type, 'Ljava/lang/Object;')
+        outer = thr.var_map[thr.ref]
+        self.assertIsInstance(outer, consttype.Coerced)
+        self.assertEqual(outer.type, 'Ljava/lang/Throwable;')
+        self.assertIsInstance(outer.value, consttype.Coerced)
+        self.assertEqual(outer.value.type, 'Ljava/lang/Object;')
+
 
 if __name__ == '__main__':
     unittest.main()
