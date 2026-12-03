@@ -5597,6 +5597,77 @@ class HandlerOrderTests(unittest.TestCase):
             util.set_class_lookup(old_lookup)
             util.set_current_scope(*old_scope)
 
+    def test_lone_instance_method_with_incompatible_inherited_return_is_renamed(self):
+        from dadguard.decompiler import enums, util
+
+        outlines = {
+            'Ll/BaseBuilder;': (
+                'Ljava/lang/Object;',
+                (),
+                [('add', '(Ljava/lang/Object;)Ll/BaseBuilder;', 0x0401)],
+            ),
+            'Ll/ArrayBuilder;': (
+                'Ll/BaseBuilder;',
+                (),
+                [('add', '(Ljava/lang/Object;)V', 0x0011)],
+            ),
+            'Ll/ListBuilder;': (
+                'Ll/ArrayBuilder;',
+                (),
+                [('add', '(Ljava/lang/Object;)Ll/BaseBuilder;', 0x0011)],
+            ),
+            'Ll/SubAbstract;': (
+                'Ll/BaseBuilder;',
+                (),
+                [('add', '(Ljava/lang/Object;)V', 0x0401)],
+            ),
+        }
+
+        class _FakeKnown:
+            platform = None
+
+            def above(self, desc):
+                out = outlines.get(desc)
+                return ([out[0]] if out and out[0] else []) + list(out[1] if out else ())
+
+            def outline(self, desc):
+                return outlines.get(desc)
+
+            def is_a(self, sub, sup):
+                if sub == sup or sup == 'Ljava/lang/Object;':
+                    return True
+                cur = sub
+                while cur in outlines:
+                    cur = outlines[cur][0]
+                    if cur == sup:
+                        return True
+                return False
+
+        old_known = util.constructions
+        enums._tables.clear()
+        util.set_constructions(_FakeKnown())
+        try:
+            _, inst_arr = enums._twins_of('Ll/ArrayBuilder;')
+            self.assertEqual(inst_arr, {('add', '(Ljava/lang/Object;)V'): 'add_2'})
+            _, inst_list = enums._twins_of('Ll/ListBuilder;')
+            self.assertEqual(inst_list, {})
+            self.assertIsNone(
+                enums.inherited_instance_twin_name(
+                    'Ll/ListBuilder;', 'add', '(Ljava/lang/Object;)Ll/BaseBuilder;'
+                )
+            )
+            self.assertEqual(
+                enums.instance_twin_name(
+                    'Ll/ArrayBuilder;', 'add', '(Ljava/lang/Object;)V', 'Ll/ListBuilder;'
+                ),
+                'add_2',
+            )
+            # Abstract methods (`0x0400`) must not be renamed to a fresh `_2` obligation
+            self.assertEqual(enums._twins_of('Ll/SubAbstract;')[1], {})
+        finally:
+            util.set_constructions(old_known)
+            enums._tables.clear()
+
 
 if __name__ == '__main__':
     unittest.main()

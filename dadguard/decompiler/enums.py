@@ -1028,6 +1028,7 @@ def _inherited_returns(owner, name, parameters, visiting=frozenset()):
     known = util.constructions
     if known is None or not owner or len(visiting) > 32:
         return ()
+    owner_pkg = owner[1 : owner.rfind('/')] if '/' in owner else ''
     all_reqs = []
     seen, queue = {owner}, list(known.above(owner) or ())
     while queue and len(seen) < 256:
@@ -1037,17 +1038,24 @@ def _inherited_returns(owner, name, parameters, visiting=frozenset()):
         seen.add(anc)
         anc_out = outline(anc)
         if anc_out is not None:
+            anc_pkg = anc[1 : anc.rfind('/')] if '/' in anc else ''
             matching = [
                 _OutlineMethod(m_name, m_desc, m_flags)
                 for m_name, m_desc, m_flags in anc_out[2]
                 if m_name == name
                 and not (m_flags & 0xA)
+                and ((m_flags & 0x5) or (not (m_flags & 0x7) and anc_pkg == owner_pkg))
                 and tuple(_parameter_types(m_desc)) == parameters
             ]
             if len(matching) == 1:
-                if anc not in visiting and inherited_instance_twin_name(
-                    anc, name, matching[0].get_descriptor(), visiting | {anc}
-                ) is not None:
+                m_key = (name, key(matching[0].get_descriptor()))
+                if anc not in visiting and (
+                    _twins_of(anc, visiting | {anc})[1].get(m_key) is not None
+                    or inherited_instance_twin_name(
+                        anc, name, matching[0].get_descriptor(), visiting | {anc}
+                    )
+                    is not None
+                ):
                     pass
                 else:
                     r = _ret_of(matching[0])
@@ -1182,6 +1190,35 @@ def _group_renames(name, twins, owner=None, visiting=frozenset()):
     return ordered[0], result
 
 
+def _single_incompatible_rename(name, encoded, existing_names, owner=None, visiting=frozenset()):
+    """Shown name for a lone concrete instance method on `owner` whose return
+    type is incompatible with every overridable `(name, params)` above."""
+    known = util.constructions
+    if not owner or known is None or (encoded.get_access_flags() & 0x040A):
+        return None
+    params = tuple(_parameter_types(encoded.get_descriptor()))
+    all_reqs = _inherited_returns(owner, name, params, visiting)
+    if not all_reqs:
+        return None
+    sub_ret = _ret_of(encoded)
+    if not all(_incompatible_return(known, sub_ret, req) for req in all_reqs):
+        return None
+    used = set(existing_names) | {util.java_name(name)}
+    used |= _final_twin_names_above(owner, name, params, visiting)
+    inherited = inherited_instance_twin_name(
+        owner, name, encoded.get_descriptor(), visiting | {owner}
+    )
+    if inherited and inherited not in used:
+        return inherited
+    base = util.java_name(name)
+    if (encoded.get_access_flags() & 0x1040) and ('%s_bridge' % base) not in used:
+        return '%s_bridge' % base
+    num = 2
+    while ('%s_%d' % (base, num)) in used:
+        num += 1
+    return '%s_%d' % (base, num)
+
+
 def twin_names(methods, owner=None):
     """
     [(method, name)] for the methods of a class that cannot be declared
@@ -1190,15 +1227,24 @@ def twin_names(methods, owner=None):
     signatures (or narrowest return) keeps the name, the others get a suffix.
     """
     groups, found = {}, []
+    existing_names = {util.java_name(m.get_name()) for m in methods if not m.get_name().startswith('<')}
     for encoded in methods:
         descriptor = encoded.get_descriptor()
         groups.setdefault(
             (encoded.get_name(), key(descriptor[: descriptor.index(')') + 1])), []
         ).append(encoded)
     for (name, _), twins in groups.items():
-        if len(twins) < 2 or name.startswith('<'):
+        if name.startswith('<'):
+            continue
+        if len(twins) == 1:
+            shown = _single_incompatible_rename(name, twins[0], existing_names, owner)
+            if shown is not None:
+                existing_names.add(shown)
+                found.append((twins[0], shown))
             continue
         _, renamed = _group_renames(name, twins, owner)
+        for _, sh in renamed:
+            existing_names.add(sh)
         found.extend(renamed)
     return found
 
@@ -1241,12 +1287,20 @@ def _twins_of(owner, visiting=frozenset()):
             (encoded.get_name(), key(descriptor[: descriptor.index(')') + 1])), []
         ).append(encoded)
     known = util.constructions
+    existing_names = {util.java_name(e.get_name()) for e in entries if not e.get_name().startswith('<')}
     for (m_name, _), twins in groups.items():
-        if len(twins) < 2 or m_name.startswith('<'):
+        if m_name.startswith('<'):
+            continue
+        if len(twins) == 1:
+            shown = _single_incompatible_rename(m_name, twins[0], existing_names, owner, visiting)
+            if shown is not None:
+                existing_names.add(shown)
+                instance_map[(m_name, key(twins[0].get_descriptor()))] = shown
             continue
         kept, renamed = _group_renames(m_name, twins, owner, visiting)
         kept_ret = _ret_of(kept)
         for encoded, shown in renamed:
+            existing_names.add(shown)
             flags = encoded.get_access_flags()
             desc_key = (m_name, key(encoded.get_descriptor()))
             if flags & 0x8:
