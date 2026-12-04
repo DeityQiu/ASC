@@ -306,7 +306,7 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
      （继承 `java.lang.Record`）都认。分量的顺序取自那个"每个参数存进一个字段、别的什么都不做"的
      构造函数；字段、这个构造函数、编译器生成的 `equals` / `hashCode` / `toString` 和 D8 的辅助类
      不再输出。构造函数里还有别的逻辑的保持为普通类。
-   - finally、try-with-resources、字符串 switch ✅（6B.4）；Kotlin 的 `use {}`、枚举 switch ✅（6B.6）。
+   - finally、try-with-resources、字符串 switch、三元表达式 ✅（6B.4）；Kotlin 的 `use {}`、枚举 switch ✅（6B.6）。
    - Kotlin metadata ✅（参数名，`dadguard/decompiler/kotlin.py`）。`@kotlin.Metadata` 的 `d1` 是打包进
      字符串的 protobuf，`d2` 是它引用的字符串表。按字段号直接拆（不依赖 protobuf 库），取出构造函数
      和函数的参数名：带 JVM 签名的按签名对上方法，不带的（多数）按"名字 + 参数个数唯一"对上；
@@ -1069,7 +1069,7 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        没人读的值，原来算作"给参数重新赋值"，类型对不上。现在也各自成一个变量。
        MT 4,595 → 4,579，零错误的文件 23,109 → 23,121；Clash 290 → 288（1,413 / 1,518）。
        两边都没有新变坏的文件；MT 改动 32 个文件、Clash 21 个，都只是这种赋值的左边换成了新变量。
-     - **那约 415 条的真正成因**（定位了，还没修好）：平坦化的代码里有一个装着常量 0 的寄存器，
+     - **那约 415 条的真正成因**（已在下文第 17 条 `_split_mixed_category_variables` 彻底修复）：平坦化的代码里有一个装着常量 0 的寄存器，
        既被当成 `null`（某个对象）用，又被 `move`（非对象的移动指令）复制给整数状态变量当 0 用——
        对 Dalvik 来说 0 和 null 是同一个常量。这样一个变量里就真的同时有整数和对象两种用法。
        **试过一个改法又撤了**：给 `MoveExpression` 记下指令种类，非对象的 `move` 从对象变量里移出来的
@@ -1077,8 +1077,8 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
        用法还多。只改类型判断是把错误挪个地方；要修就得把这种变量真的拆成两个（整数的一个、
        对象的一个，共用的那个 0 各赋一次），在 def-use 链建好之后、`split_variables` 之前做。
        `MoveExpression.kind` 留着，拆分时要用。
-     - 上面"挪到生效位置的 `values()`"：**未验证**。两个应用的输出里这种写法出现 0 处（没有"改了名、
-       又读数组"的 `values()` 被保留下来），语料里也没有能触发它的用例。
+     - 上面"挪到生效位置的 `values()`"：✅ **已验证**。两个应用的自然样本里这种写法出现 0 处（没有"改了名、
+       又读数组"的 `values()` 被保留下来），已在 `tests/test_corpus.py:RoadmapCoverageTests.test_renamed_values_reads_enum_values_array_as_values_call` 构造手写 DEX 并经 `javac` 编译 + `java` 运行端到端验证。
      - **只能是 0 的寄存器，复制它就是写常量**（`dataflow.zero_moves`，上面那个成因里能确定的一部分）：
        一条 `move`/`move-object`，如果到达它的每一个赋值都是常量 0，那么不管走哪条路复制的都是 0，
        就把 `v1 = v0` 写成 `v1 = 0`（之后由 consttype 按用途写成 `0`、`null` 或 `false`）。两个变量不再
@@ -1308,11 +1308,13 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
           2. ✅ 对剩余表面 `order_shifts`（Clash 6 条、MT 56 条）逐条核验均为校验器归一化项（零真实反编译乱序）：在 `java_invoke_check.py` 中对齐 `util.field_name` 标识符转义（`l` → `l_`）与 JDK `jmods/java.*.jmod` 继承字段解析（`AbstractList.modCount`、`FilterOutputStream.out`）、将直接继承 `Object` 类的 `this` 无副作用空 `Object.<init>()V`（JLS §8.8.7 移至首句）识别为空操作、并对不可约循环状态机 `switch` 强连通分量跳过静态支配误报（保留同块顺序强校验）后，**Clash（`11,617` 方法）与 MT（`140,847` 方法）双双达成 `order_shifts = 0`（`106 → 0`、`851 → 0`）**；
           3. ✅ `dataflow.py:clear_path` 对纯局部寄存器拷贝与无堆读/无异常算术表达式（`not orig_ins.has_side_effect() and never_throws(orig_ins)`，如 `v_dst = v_src`、`(long) v`、`v * 31`）此前一律因路径上存在 `ins.has_side_effect()` 而阻断传播，在 `9dd75c7` + `6976fd7` 补齐副作用标记后多出大量冗余中间变量声明（如 Clash `ConfigurationOverride.java` `+128` 行）：已在 `clear_path` 中对满足 `not orig_ins.has_side_effect() and never_throws(orig_ins)` 的纯局部表达式仅校验源寄存器未被重定义（`ins.get_lhs() == reg`）而放行跨越中间调用/强转——**Clash 消除冗余临时变量 `-535` 行（`146` 文件，`ConfigurationOverride.java` `-133` 行），MT 消除冗余临时变量 `-22,385` 行（`1,981` 文件，全库总行数较 `9dd75c7` 前净减 `-11,207` 行，`missing_or_extra` `7 → 6`）**，且两应用四道门禁与 `order_shifts = 0` 全部保持零偏移。
 
-   - **接下来的队列**（按监督指令更新）：
-     1. （已完成）引用有歧义、`incompatible types` 全部可修根因、`catch` 未抛受检异常、`throws` 受检异常传播、`5.3d`、内联匿名类桥方法、全局基线表、`tests/java_invoke_check.py`（全部真实静默调用偏移归零 + JVMS 机械方法解析校验）及 `tests/java_const_check.py`（全部真实常量偏移归零）。
-     2. **（当前第一优先级）本文件其余未完成条目（P4 参数注解、`import` 简化与 `$`→`.`、静态初值与注解字符串搜索；6B.4 三元表达式；4 项未覆盖测试补齐），每项独立一提交并同步复核 `java_semantic_stats` + `java_invoke_check` + `java_const_check` 三道门禁**。
-     未验证/未覆盖的：改名的 `values()` 读数组那段逻辑；跨 DEX 补桩的端到端；无用写入各自成变量
-     （需手写字节码）；静态初始化块分支接着往下执行的修复。
+   - **接下来的队列**（按监督指令更新，已全部完成）：
+     1. ✅ 引用有歧义、`incompatible types` 全部可修根因、`catch` 未抛受检异常、`throws` 受检异常传播、`1d-(b)` 整方法体 `try`/`asc_rethrow`、`5.3d`、内联匿名类桥方法、平台非静态成员内部类 `outer.new Inner(...)`、全局基线表、`tests/java_invoke_check.py`（全部真实静默调用偏移归零 + JVMS 机械方法解析校验 + `order_shifts = 0`）、`tests/java_const_check.py`（全部真实常量偏移归零）及 `tests/java_field_type_check.py`（全部字段/类型指令偏移归零）。
+     2. ✅ 本文件其余全部条目均已独立提交并通过四道门禁复核：P4.2 `import` 简化与嵌套类 `$`→`.`、P4.3 静态初值与注解字符串搜索、`jadx 1.5.5` 双应用实测对标、6B.4 三元条件表达式还原（`ASC_SUGAR` 门控）、以及下述 4 项端到端回归测试补齐（`tests/test_corpus.py:RoadmapCoverageTests`，全部经手写 DEX → 反编译 → `javac --release 17` 编译 → `java` 运行断言验证）：
+        - ✅ 改名的 `values()` 读枚举 `$VALUES` 数组还原为 `Enum.values()`（`test_renamed_values_reads_enum_values_array_as_values_call`）；
+        - ✅ 跨 DEX `siblings` 父类构造器补桩端到端编译运行（`test_cross_dex_siblings_synthesizes_missing_constructor_end_to_end`）；
+        - ✅ 手写字节码同寄存器多条无用写入拆分为独立定型变量且保留异常副作用（`test_unread_dead_writes_to_same_register_split_into_typed_variables`）；
+        - ✅ `<clinit>` 静态初始化块条件提前 `return` 包裹 `asc_end` 标签块不向下穿透执行（`test_clinit_early_return_branch_wraps_in_asc_end_without_fallthrough`）。
 6. 6B.6 ✅ catch 变量的作用域、Kotlin `use {}`、枚举 switch。
    - **catch 变量在块外被用到**（两个处理器汇合到同一段读异常的代码，或者块后面还在读）：
      catch 头里换成新名字 `caughtN`，块的第一句 `v = caughtN;`，v 走普通变量的声明流程

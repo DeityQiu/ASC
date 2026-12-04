@@ -6956,5 +6956,578 @@ class ImportAndInnerClassTests(unittest.TestCase):
         self.assertIn('public class Top$Literal {', lit_src)
 
 
+def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
+    """Build a valid minimal DEX file from declarative class/field/method specs.
+
+    class_specs: list of dicts:
+      {
+        'desc': b'Lpkg/Foo;',
+        'access': 0x0001,
+        'super': b'Ljava/lang/Object;',
+        'sfields': [(b'NAME', b'I', 0x0009), ...],
+        'ifields': [(b'name', b'Ljava/lang/String;', 0x0001), ...],
+        'directs': [(b'<init>', b'V', (b'Ljava/lang/String;',), 0x10001, (regs, ins, outs, insns_fn)), ...],
+        'virtuals': [...],
+      }
+    extra_fields: [(owner_b, name_b, type_b), ...]
+    extra_methods: [(owner_b, name_b, ret_b, params_tuple_b), ...]
+    """
+    import hashlib
+    import struct
+    import zlib
+    from tests.dex_fixture import uleb
+
+    def shorty_of(ret, params):
+        ch = lambda d: b'L' if d[:1] in (b'L', b'[') else d
+        return ch(ret) + b''.join(ch(p) for p in params)
+
+    str_set = set()
+    type_set = set()
+    proto_set = set()
+    field_set = set(extra_fields)
+    method_set = set(extra_methods)
+
+    for cs in class_specs:
+        type_set.add(cs['desc'])
+        type_set.add(cs['super'])
+        for fn, ft, _ in cs.get('sfields', ()):
+            field_set.add((cs['desc'], fn, ft))
+        for fn, ft, _ in cs.get('ifields', ()):
+            field_set.add((cs['desc'], fn, ft))
+        for mn, ret, params, _, _ in list(cs.get('directs', ())) + list(cs.get('virtuals', ())):
+            method_set.add((cs['desc'], mn, ret, tuple(params)))
+
+    # Collect extra types referenced in insns via helper probe pass after string/type discovery
+    for owner, fn, ft in field_set:
+        type_set.update((owner, ft))
+        str_set.add(fn)
+    for owner, mn, ret, params in method_set:
+        type_set.update((owner, ret, *params))
+        str_set.add(mn)
+        proto_set.add((shorty_of(ret, params), ret, params))
+    for cs in class_specs:
+        for s in cs.get('extra_strings', ()):
+            str_set.add(s)
+        for t in cs.get('extra_types', ()):
+            type_set.add(t)
+
+    for t in type_set:
+        str_set.add(t)
+    for sh, _, _ in proto_set:
+        str_set.add(sh)
+
+    strings = sorted(str_set)
+    sidx = {s: i for i, s in enumerate(strings)}
+    types = sorted(type_set, key=lambda t: sidx[t])
+    tidx = {t: i for i, t in enumerate(types)}
+    protos = sorted(proto_set, key=lambda p: (tidx[p[1]], [tidx[x] for x in p[2]]))
+    pidx = {(p[1], p[2]): i for i, p in enumerate(protos)}
+    fields = sorted(field_set, key=lambda f: (tidx[f[0]], sidx[f[1]], tidx[f[2]]))
+    fidx = {f: i for i, f in enumerate(fields)}
+    methods = sorted(method_set, key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[(m[2], m[3])]))
+    midx = {m: i for i, m in enumerate(methods)}
+
+    ctx = {'s': sidx, 't': tidx, 'f': fidx, 'm': midx}
+    buf = bytearray(112)
+    sections = [(0, 1, 0)]
+
+    def section(kind, size, data, align=4):
+        if not size:
+            return 0
+        buf.extend(b'\0' * (-len(buf) % align))
+        off = len(buf)
+        sections.append((kind, size, off))
+        buf.extend(data)
+        return off
+
+    string_ids = section(1, len(strings), bytes(4 * len(strings)))
+    type_ids = section(2, len(types), b''.join(struct.pack('<I', sidx[t]) for t in types))
+    proto_ids = section(3, len(protos), bytes(12 * len(protos)))
+    field_ids = section(
+        4, len(fields),
+        b''.join(struct.pack('<HHI', tidx[o], tidx[ft], sidx[fn]) for o, fn, ft in fields),
+    )
+    method_ids = section(
+        5, len(methods),
+        b''.join(struct.pack('<HHI', tidx[o], pidx[(r, ps)], sidx[mn]) for o, mn, r, ps in methods),
+    )
+    class_defs = section(6, len(class_specs), bytes(32 * len(class_specs)))
+    data_off = len(buf)
+
+    tlist_offs = {}
+    non_empty_params = sorted({p[2] for p in protos if p[2]}, key=lambda ps: [tidx[x] for x in ps])
+    if non_empty_params:
+        buf.extend(b'\0' * (-len(buf) % 4))
+        first_tl = len(buf)
+        for params in non_empty_params:
+            buf.extend(b'\0' * (-len(buf) % 4))
+            tlist_offs[params] = len(buf)
+            buf.extend(struct.pack('<I', len(params)) + b''.join(struct.pack('<H', tidx[x]) for x in params))
+        sections.append((0x1001, len(non_empty_params), first_tl))
+    for i, (sh, ret, params) in enumerate(protos):
+        struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[ret], tlist_offs.get(params, 0))
+
+    sdata = bytearray()
+    soffs = []
+    base_s = len(buf)
+    for s in strings:
+        soffs.append(base_s + len(sdata))
+        sdata.extend(uleb(len(s)) + s + b'\0')
+    section(0x2002, len(strings), bytes(sdata), align=1)
+    for i, off in enumerate(soffs):
+        struct.pack_into('<I', buf, string_ids + 4 * i, off)
+
+    code_items = []
+    for cs in class_specs:
+        for grp in ('directs', 'virtuals'):
+            for mn, ret, params, acc, body_spec in cs.get(grp, ()):
+                if body_spec is not None:
+                    regs, ins_sz, outs_sz, fn = body_spec
+                    insns = fn(ctx)
+                    code_items.append(((cs['desc'], mn, ret, tuple(params)), regs, ins_sz, outs_sz, insns))
+
+    code_offs = {}
+    if code_items:
+        buf.extend(b'\0' * (-len(buf) % 4))
+        first_code = len(buf)
+        for mkey, regs, ins_sz, outs_sz, insns in code_items:
+            buf.extend(b'\0' * (-len(buf) % 4))
+            code_offs[mkey] = len(buf)
+            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, 0, 0, len(insns) // 2) + insns)
+        sections.append((0x2001, len(code_items), first_code))
+
+    cdata_blobs = []
+    for ci, cs in enumerate(class_specs):
+        sf = sorted(
+            [(fidx[(cs['desc'], fn, ft)], acc) for fn, ft, acc in cs.get('sfields', ())],
+            key=lambda x: x[0],
+        )
+        inf = sorted(
+            [(fidx[(cs['desc'], fn, ft)], acc) for fn, ft, acc in cs.get('ifields', ())],
+            key=lambda x: x[0],
+        )
+        dm = sorted(
+            [
+                (midx[(cs['desc'], mn, ret, tuple(params))], acc, code_offs.get((cs['desc'], mn, ret, tuple(params)), 0))
+                for mn, ret, params, acc, _ in cs.get('directs', ())
+            ],
+            key=lambda x: x[0],
+        )
+        vm = sorted(
+            [
+                (midx[(cs['desc'], mn, ret, tuple(params))], acc, code_offs.get((cs['desc'], mn, ret, tuple(params)), 0))
+                for mn, ret, params, acc, _ in cs.get('virtuals', ())
+            ],
+            key=lambda x: x[0],
+        )
+        if not (sf or inf or dm or vm):
+            cdata_off = 0
+        else:
+            cb = bytearray(uleb(len(sf)) + uleb(len(inf)) + uleb(len(dm)) + uleb(len(vm)))
+            prev = 0
+            for fid, acc in sf:
+                cb.extend(uleb(fid - prev) + uleb(acc))
+                prev = fid
+            prev = 0
+            for fid, acc in inf:
+                cb.extend(uleb(fid - prev) + uleb(acc))
+                prev = fid
+            prev = 0
+            for mid, acc, coff in dm:
+                cb.extend(uleb(mid - prev) + uleb(acc) + uleb(coff))
+                prev = mid
+            prev = 0
+            for mid, acc, coff in vm:
+                cb.extend(uleb(mid - prev) + uleb(acc) + uleb(coff))
+                prev = mid
+            cdata_blobs.append((ci, bytes(cb)))
+
+    cdata_offs = {}
+    if cdata_blobs:
+        first_cd = len(buf)
+        for ci, raw_cb in cdata_blobs:
+            cdata_offs[ci] = len(buf)
+            buf.extend(raw_cb)
+        sections.append((0x2000, len(cdata_blobs), first_cd))
+
+    for ci, cs in enumerate(class_specs):
+        struct.pack_into(
+            '<IIIIIIII', buf, class_defs + 32 * ci,
+            tidx[cs['desc']], cs['access'], tidx[cs['super']],
+            0, 0xFFFFFFFF, 0, cdata_offs.get(ci, 0), 0,
+        )
+
+    buf.extend(b'\0' * (-len(buf) % 4))
+    map_off = len(buf)
+    sections.append((0x1000, 1, map_off))
+    buf.extend(struct.pack('<I', len(sections)))
+    for kind, count, offset in sorted(sections, key=lambda x: x[2]):
+        buf.extend(struct.pack('<HHII', kind, 0, count, offset))
+    buf[:8] = b'dex\n035\0'
+    struct.pack_into('<IIIIII', buf, 32, len(buf), 112, 0x12345678, 0, 0, map_off)
+    struct.pack_into(
+        '<IIIIIIIIIIIIII', buf, 56,
+        len(strings), string_ids,
+        len(types), type_ids,
+        len(protos), proto_ids,
+        len(fields), field_ids,
+        len(methods), method_ids,
+        len(class_specs), class_defs,
+        len(buf) - data_off, data_off,
+    )
+    buf[12:32] = hashlib.sha1(buf[32:]).digest()
+    struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+    return bytes(buf)
+
+
+class RoadmapCoverageTests(unittest.TestCase):
+    """End-to-end coverage for the 4 roadmap verification items."""
+
+    def test_renamed_values_reads_enum_values_array_as_values_call(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def clinit_insns(c):
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Color;'])
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'RED'])
+                + b'\x12\x02'
+                + struct.pack('<BBHH', 0x70, 0x30, c['m'][(b'Lpkg/Color;', b'<init>', b'V', (b'Ljava/lang/String;', b'I'))], 0x0210)
+                + struct.pack('<BBH', 0x69, 0x00, c['f'][(b'Lpkg/Color;', b'RED', b'Lpkg/Color;')])
+                + struct.pack('<BBH', 0x22, 0x01, c['t'][b'Lpkg/Color;'])
+                + struct.pack('<BBH', 0x1A, 0x02, c['s'][b'BLUE'])
+                + b'\x12\x13'
+                + struct.pack('<BBHH', 0x70, 0x30, c['m'][(b'Lpkg/Color;', b'<init>', b'V', (b'Ljava/lang/String;', b'I'))], 0x0321)
+                + struct.pack('<BBH', 0x69, 0x01, c['f'][(b'Lpkg/Color;', b'BLUE', b'Lpkg/Color;')])
+                + b'\x12\x22'
+                + struct.pack('<BBH', 0x23, 0x22, c['t'][b'[Lpkg/Color;'])
+                + b'\x12\x03'
+                + b'\x4d\x00\x02\x03'
+                + b'\x12\x13'
+                + b'\x4d\x01\x02\x03'
+                + struct.pack('<BBH', 0x69, 0x02, c['f'][(b'Lpkg/Color;', b'$VALUES', b'[Lpkg/Color;')])
+                + b'\x0e\x00'
+            )
+
+        def init_insns(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x30, c['m'][(b'Ljava/lang/Enum;', b'<init>', b'V', (b'Ljava/lang/String;', b'I'))], 0x0210)
+                + b'\x0e\x00'
+            )
+
+        def values_body(c):
+            return (
+                struct.pack('<BBH', 0x62, 0x00, c['f'][(b'Lpkg/Color;', b'$VALUES', b'[Lpkg/Color;')])
+                + struct.pack('<BBHH', 0x6E, 0x10, c['m'][(b'[Lpkg/Color;', b'clone', b'Ljava/lang/Object;', ())], 0x0000)
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x1F, 0x00, c['t'][b'[Lpkg/Color;'])
+                + b'\x11\x00'
+            )
+
+        def valueof_body(c):
+            return (
+                struct.pack('<BBH', 0x1C, 0x00, c['t'][b'Lpkg/Color;'])
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][(b'Ljava/lang/Enum;', b'valueOf', b'Ljava/lang/Enum;', (b'Ljava/lang/Class;', b'Ljava/lang/String;'))], 0x0010)
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x1F, 0x00, c['t'][b'Lpkg/Color;'])
+                + b'\x11\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Color;',
+                    'access': 0x4011,
+                    'super': b'Ljava/lang/Enum;',
+                    'extra_strings': [b'RED', b'BLUE'],
+                    'extra_types': [b'[Lpkg/Color;'],
+                    'sfields': [
+                        (b'$VALUES', b'[Lpkg/Color;', 0x101A),
+                        (b'BLUE', b'Lpkg/Color;', 0x4019),
+                        (b'RED', b'Lpkg/Color;', 0x4019),
+                    ],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (4, 0, 3, clinit_insns)),
+                        (b'<init>', b'V', (b'Ljava/lang/String;', b'I'), 0x10002, (3, 3, 3, init_insns)),
+                        (b'copyAll', b'[Lpkg/Color;', (), 0x0009, (1, 0, 1, values_body)),
+                        (b'valueOf', b'Lpkg/Color;', (b'Ljava/lang/String;',), 0x0009, (2, 1, 2, valueof_body)),
+                        (b'values', b'[Lpkg/Color;', (), 0x0009, (1, 0, 1, values_body)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Enum;', b'<init>', b'V', (b'Ljava/lang/String;', b'I')),
+                (b'Ljava/lang/Enum;', b'valueOf', b'Ljava/lang/Enum;', (b'Ljava/lang/Class;', b'Ljava/lang/String;')),
+                (b'[Lpkg/Color;', b'clone', b'Ljava/lang/Object;', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/Color;')
+        self.assertIn('public enum Color {', src)
+        self.assertIn('Color.values()', src)
+        self.assertNotIn('$VALUES', src)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pkg').mkdir()
+            (p / 'pkg' / 'Color.java').write_text(src, encoding='utf-8')
+            (p / 'Runner.java').write_text(
+                'import java.util.Arrays;\nimport pkg.Color;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        System.out.print(Arrays.toString(Color.copyAll()));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'Color.java'), str(p / 'Runner.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + src)
+            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, '[RED, BLUE]')
+
+    def test_cross_dex_siblings_synthesizes_missing_constructor_end_to_end(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        import zipfile
+        from droidasc.asc_client import siblings
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def super_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + struct.pack('<BBH', 0x5B, 0x01, c['f'][(b'Lpkg/Super;', b'tag', b'Ljava/lang/String;')])
+                + b'\x0e\x00'
+            )
+
+        dex1 = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Super;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'tag', b'Ljava/lang/String;', 0x0011)],
+                    'directs': [(b'<init>', b'V', (b'Ljava/lang/String;',), 0x10001, (2, 2, 1, super_init))],
+                },
+                {
+                    'desc': b'Lpkg/Sub;',
+                    'access': 0x0001,
+                    'super': b'Lpkg/Super;',
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+
+        def caller_make(c):
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Sub;'])
+                + struct.pack('<BBHH', 0x70, 0x20, c['m'][(b'Lpkg/Super;', b'<init>', b'V', (b'Ljava/lang/String;',))], 0x0010)
+                + b'\x11\x00'
+            )
+
+        dex2 = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Caller;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_types': [b'Lpkg/Sub;'],
+                    'directs': [(b'make', b'Lpkg/Sub;', (b'Ljava/lang/String;',), 0x0009, (2, 1, 2, caller_make))],
+                }
+            ],
+            extra_methods=[(b'Lpkg/Super;', b'<init>', b'V', (b'Ljava/lang/String;',))],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            apk = p / 'multi.apk'
+            with zipfile.ZipFile(apk, 'w') as zf:
+                zf.writestr('classes.dex', dex1)
+                zf.writestr('classes2.dex', dex2)
+
+            h = AscHandler()
+            h.siblings = siblings.of_apk(str(apk))
+            sup_src = h.getclass(dex1, 'Lpkg/Super;')
+            sub_src = h.getclass(dex1, 'Lpkg/Sub;')
+            cal_src = h.getclass(dex2, 'Lpkg/Caller;')
+            self.assertIn('public Sub(String p1)', sub_src)
+            self.assertIn('super(p1);', sub_src)
+
+            pkg_d = p / 'src' / 'pkg'
+            pkg_d.mkdir(parents=True)
+            (pkg_d / 'Super.java').write_text(sup_src, encoding='utf-8')
+            (pkg_d / 'Sub.java').write_text(sub_src, encoding='utf-8')
+            (pkg_d / 'Caller.java').write_text(cal_src, encoding='utf-8')
+            (p / 'src' / 'Runner.java').write_text(
+                'import pkg.Caller;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        System.out.print(Caller.make("cross-dex-ok").tag);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                [
+                    'javac', '--release', '17', '-d', str(cls_d),
+                    str(pkg_d / 'Super.java'), str(pkg_d / 'Sub.java'),
+                    str(pkg_d / 'Caller.java'), str(p / 'src' / 'Runner.java'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + sub_src + '\n' + cal_src)
+            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, 'cross-dex-ok')
+
+    def test_unread_dead_writes_to_same_register_split_into_typed_variables(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def probe_insns(_c):
+            # regs=6, ins=3 -> v3=p0(int), v4=p1(int[]), v5=p2(String[])
+            # 1) v0 = 0 (read as index)
+            # 2) aget-object v3, v5, v0 -> unread String write into int param p0
+            # 3) aget v1, v4, v0        -> unread int write into never-read v1
+            # 4) aget-object v1, v5, v0 -> unread String write into never-read v1
+            # 5) aget-object v0, v5, v0 -> unread String write into previously-read int v0
+            # 6) v2 = 42; return v2
+            return (
+                b'\x12\x00'
+                + b'\x46\x03\x05\x00'
+                + b'\x44\x01\x04\x00'
+                + b'\x46\x01\x05\x00'
+                + b'\x46\x00\x05\x00'
+                + struct.pack('<BBh', 0x13, 0x02, 42)
+                + b'\x0f\x02'
+            )
+
+        dex = _build_custom_dex([
+            {
+                'desc': b'Lpkg/DeadWrites;',
+                'access': 0x0001,
+                'super': b'Ljava/lang/Object;',
+                'directs': [
+                    (b'probe', b'I', (b'I', b'[I', b'[Ljava/lang/String;'), 0x0009, (6, 3, 0, probe_insns)),
+                ],
+            }
+        ])
+        src = AscHandler().getclass(dex, 'Lpkg/DeadWrites;')
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pkg').mkdir()
+            (p / 'pkg' / 'DeadWrites.java').write_text(src, encoding='utf-8')
+            (p / 'Runner.java').write_text(
+                'import pkg.DeadWrites;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        int r = DeadWrites.probe(7, new int[]{9}, new String[]{"s"});\n'
+                '        int caught = 0;\n'
+                '        try { DeadWrites.probe(7, new int[]{}, new String[]{"s"}); } catch (ArrayIndexOutOfBoundsException e) { caught++; }\n'
+                '        try { DeadWrites.probe(7, new int[]{9}, new String[]{}); } catch (ArrayIndexOutOfBoundsException e) { caught++; }\n'
+                '        System.out.print(r + "," + caught);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'DeadWrites.java'), str(p / 'Runner.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + src)
+            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, '42,2')
+
+    def test_clinit_early_return_branch_wraps_in_asc_end_without_fallthrough(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def clinit_insns(c):
+            return (
+                struct.pack('<BBh', 0x13, 0x00, 10)
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/ClinitGuard;', b'STATE', b'I')])
+                + struct.pack('<BBH', 0x63, 0x01, c['f'][(b'Lpkg/ExtFlag;', b'STOP', b'Z')])
+                + struct.pack('<BBh', 0x38, 0x01, 3)
+                + b'\x0e\x00'
+                + struct.pack('<BBh', 0x13, 0x00, 99)
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/ClinitGuard;', b'STATE', b'I')])
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/ClinitGuard;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'STATE', b'I', 0x0009)],
+                    'directs': [(b'<clinit>', b'V', (), 0x10008, (2, 0, 0, clinit_insns))],
+                }
+            ],
+            extra_fields=[(b'Lpkg/ExtFlag;', b'STOP', b'Z')],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/ClinitGuard;')
+        self.assertIn('asc_end: {', src)
+        self.assertIn('break asc_end;', src)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pkg').mkdir()
+            (p / 'pkg' / 'ClinitGuard.java').write_text(src, encoding='utf-8')
+            (p / 'pkg' / 'ExtFlag.java').write_text(
+                'package pkg;\n'
+                'public class ExtFlag {\n'
+                '    public static final boolean STOP = Boolean.getBoolean("stop");\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (p / 'Runner.java').write_text(
+                'import pkg.ClinitGuard;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        System.out.print(ClinitGuard.STATE);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                [
+                    'javac', '--release', '17', '-d', str(cls_d),
+                    str(p / 'pkg' / 'ClinitGuard.java'), str(p / 'pkg' / 'ExtFlag.java'), str(p / 'Runner.java'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + src)
+            r_stop = subprocess.run(['java', '-Dstop=true', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            r_cont = subprocess.run(['java', '-Dstop=false', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(r_stop.stdout, '10')
+            self.assertEqual(r_cont.stdout, '99')
+
+
 if __name__ == '__main__':
     unittest.main()
