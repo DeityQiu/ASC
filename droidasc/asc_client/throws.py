@@ -34,7 +34,7 @@ import tempfile
 
 THROWABLE = 'Ljava/lang/Throwable;'
 _INVOKES = frozenset(range(0x6E, 0x73)) | frozenset(range(0x74, 0x79))
-VERSION = 5
+VERSION = 10
 
 
 def scan(dex_buf):
@@ -196,6 +196,11 @@ def _sites(dalvik, parsed, method):
     # thrown where it is made, and that is nearly all there is. (An
     # exception thrown on by the handler that caught it is followed
     # properly: _thrown_on.)
+    uninit_this = set()
+    if method.get_name() == '<init>':
+        code_item = method.get_code()
+        if code_item is not None:
+            uninit_this.add(code_item.get_registers_size() - code_item.get_ins_size())
     held, offset, returned = {}, 0, None
     for ins in method.get_instructions():
         positions[offset] = len(code)
@@ -205,9 +210,17 @@ def _sites(dalvik, parsed, method):
             if opcode in _INVOKES:
                 named = ins.cm.get_method_ref(ins.BBBB)
                 descriptor = named.get_descriptor().replace(' ', '')
-                sites.append((offset, 'call', (
+                call_kind = 'call_super' if uninit_this else 'call'
+                sites.append((offset, call_kind, (
                     named.get_class_name(), named.get_name(), descriptor,
                 )))
+                if (
+                    uninit_this
+                    and opcode in (0x70, 0x76)
+                    and named.get_name() == '<init>'
+                    and (ins.C if opcode == 0x70 else ins.CCCC) in uninit_this
+                ):
+                    uninit_this.clear()
                 returned = descriptor.rsplit(')', 1)[1]
                 if opcode in (0x71, 0x77) and descriptor.endswith(
                     ';Ljava/lang/Throwable;)V'
@@ -219,7 +232,7 @@ def _sites(dalvik, parsed, method):
                     register = ins.C if opcode == 0x71 else ins.CCCC
                     resource = held.get(register) or descriptor[1:].split(';')[0] + ';'
                     if isinstance(resource, str) and resource[:1] == 'L':
-                        sites.append((offset, 'call', (resource, 'close', '()V')))
+                        sites.append((offset, call_kind, (resource, 'close', '()V')))
             elif opcode in (0x22, 0x1F):  # new-instance, check-cast
                 held[ins.AA] = ins.cm.get_type(ins.BBBB)
             elif opcode == 0x0D:  # move-exception
@@ -228,10 +241,25 @@ def _sites(dalvik, parsed, method):
                 held[ins.AA] = returned
             elif opcode == 0x07:
                 held[ins.A] = held.get(ins.B)
+                if uninit_this:
+                    if ins.B in uninit_this:
+                        uninit_this.add(ins.A)
+                    else:
+                        uninit_this.discard(ins.A)
             elif opcode == 0x08:
                 held[ins.AA] = held.get(ins.BBBB)
+                if uninit_this:
+                    if ins.BBBB in uninit_this:
+                        uninit_this.add(ins.AA)
+                    else:
+                        uninit_this.discard(ins.AA)
             elif opcode == 0x09:
                 held[ins.AAAA] = held.get(ins.BBBB)
+                if uninit_this:
+                    if ins.BBBB in uninit_this:
+                        uninit_this.add(ins.AAAA)
+                    else:
+                        uninit_this.discard(ins.AAAA)
             elif opcode == 0x27:  # throw
                 if held.get(ins.AA):
                     sites.append((offset, 'throw', held[ins.AA]))
@@ -390,7 +418,7 @@ def solve(scans, platform):
                 overriders.setdefault(other, []).append(key)
     for key, (_, sites, _) in methods.items():
         for what, value, _ in sites:
-            if what == 'call':
+            if what in ('call', 'call_super'):
                 target = resolve(value)
                 if target is not None and target[0] == 'app':
                     callers.setdefault(target[1], set()).add(key)
@@ -422,7 +450,7 @@ def solve(scans, platform):
         for what, value, handlers in methods[key][1]:
             if what == 'throw':
                 exceptions = (value,)
-            elif what == 'call':
+            elif what in ('call', 'call_super'):
                 target = resolve(value)
                 if target is None:
                     continue
@@ -472,11 +500,41 @@ def solve(scans, platform):
             ):
                 refused.add((key, exception))
     # 3. and what would have to be declared by one of those: a method
-    #    called there with the exception getting out, a method overriding
+    #    called there with the exception getting out, a method overriding.
+    #    Exception: a constructor `<init>` whose `super(...)` / `this(...)`
+    #    invocation itself throws a checked exception cannot enclose `super`
+    #    in a `try` block (JLS §8.8.7), so it must keep its `throws` clause
+    #    while its constrained callers catch via `asc_rethrow`.
+    must_declare = set()
+    changed = True
+    while changed:
+        changed = False
+        for key, (_, sites, _) in methods.items():
+            if key[1] != '<init>' or key in handles:
+                continue
+            for what, value, handlers in sites:
+                if what != 'call_super':
+                    continue
+                target = resolve(value)
+                if target is None:
+                    continue
+                if target[0] == 'platform':
+                    excs = target[1]
+                else:
+                    excs = [exc for other_key, exc in must_declare if other_key == target[1]]
+                for exception in excs:
+                    if (
+                        (key, exception) not in must_declare
+                        and checked(exception)
+                        and gets_out(key, exception, handlers)
+                    ):
+                        must_declare.add((key, exception))
+                        changed = True
+
     passing = {}  # (caller, exception) -> the methods it has it from
     for key in everything:
         for what, value, handlers in methods[key][1]:
-            if what != 'call':
+            if what not in ('call', 'call_super'):
                 continue
             target = resolve(value)
             if target is None or target[0] != 'app':
@@ -490,7 +548,11 @@ def solve(scans, platform):
         sources = list(passing.get((key, exception), ())) + list(overriders.get(key, ()))
         for other in sources:
             pair = (other, exception)
-            if exception in everything.get(other, ()) and pair not in refused:
+            if (
+                exception in everything.get(other, ())
+                and pair not in refused
+                and pair not in must_declare
+            ):
                 refused.add(pair)
                 queue.append(pair)
     allowed = {

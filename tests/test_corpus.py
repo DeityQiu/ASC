@@ -2855,6 +2855,129 @@ class ThrowsTests(unittest.TestCase):
         self.assertIn(' fetch(int p1) throws IOException\n', source)
         self.assertEqual(util.thrown('Lcorpus/Control;', 'fetch', '(I)V'), ())
 
+    def test_super_constructor_throws_is_kept_and_undeclared_body_is_wrapped(self):
+        import subprocess
+        import tempfile
+
+        classes = {
+            'LSub;': ('Ljava/io/FileInputStream;', ()),
+            'LRunner;': (self.OBJECT, ('Ljava/lang/Runnable;',)),
+        }
+        found = self.solve(
+            classes,
+            {
+                ('LSub;', '<init>', '(Ljava/io/File;)V'): (
+                    0x1,
+                    [(('call_super', ('Ljava/io/FileInputStream;', '<init>', '(Ljava/io/File;)V')), [])],
+                    {},
+                ),
+                ('LRunner;', 'run', '()V'): (
+                    0x1,
+                    [(('call', ('LSub;', '<init>', '(Ljava/io/File;)V')), [])],
+                    {},
+                ),
+            },
+        )
+        self.assertEqual(
+            found.get(('LSub;', '<init>', '(Ljava/io/File;)V')),
+            ('Ljava/io/FileNotFoundException;',),
+        )
+        self.assertIsNone(found.get(('LRunner;', 'run', '()V')))
+
+        # End-to-end D8 + decompile + javac test for 1d-(b) whole-body try wrapper on:
+        # (1) constrained override method (Runnable.run), (2) constructor after super(...),
+        # (3) <clinit>, (4) method with an existing top-level try, and (5) SubStream(File) super(f).
+        r8_jar = Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar'
+        if not r8_jar.exists():
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stub_src = tmp_path / 'stub'
+            real_src = tmp_path / 'real'
+            stub_cls = tmp_path / 'stub_cls'
+            real_cls = tmp_path / 'real_cls'
+            for d in (stub_src, real_src, stub_cls, real_cls):
+                d.mkdir()
+            (stub_src / 'Helper.java').write_text(
+                'package pkg;\npublic class Helper { public static int io() { return 1; } }\n',
+                encoding='utf-8',
+            )
+            (real_src / 'Helper.java').write_text(
+                'package pkg;\nimport java.io.*;\npublic class Helper {\n'
+                '    public static int io() throws IOException { return new FileInputStream("a").read(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (real_src / 'SubStream.java').write_text(
+                'package pkg;\nimport java.io.*;\npublic class SubStream extends FileInputStream {\n'
+                '    public SubStream(File f) throws FileNotFoundException { super(f); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (stub_src / 'SubStream.java').write_text(
+                'package pkg;\nimport java.io.*;\npublic class SubStream {\n'
+                '    public SubStream(File f) {}\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (stub_src / 'Sneaky.java').write_text(
+                'package pkg;\nimport java.io.*;\npublic class Sneaky implements Runnable {\n'
+                '    static final SubStream BOOT = new SubStream(new File("a"));\n'
+                '    final SubStream val;\n'
+                '    public Sneaky(File f) { this.val = new SubStream(f); }\n'
+                '    @Override public void run() { new Sneaky(new File("b")).existingTry("c"); new SubStream(new File("d")); }\n'
+                '    public SubStream existingTry(String s) {\n'
+                '        try { Class.forName(s); return new SubStream(new File(s)); }\n'
+                '        catch (ClassNotFoundException e) { return null; }\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(stub_cls),
+                 str(stub_src / 'Helper.java'), str(stub_src / 'SubStream.java'), str(stub_src / 'Sneaky.java')],
+                check=True,
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(real_cls),
+                 str(real_src / 'Helper.java'), str(real_src / 'SubStream.java')],
+                check=True,
+            )
+            dex_dir = tmp_path / 'dex'
+            dex_dir.mkdir()
+            subprocess.run(
+                [
+                    'java', '-cp', str(r8_jar), 'com.android.tools.r8.D8',
+                    '--min-api', '26', '--output', str(dex_dir),
+                    str(real_cls / 'pkg' / 'Helper.class'),
+                    str(real_cls / 'pkg' / 'SubStream.class'),
+                    str(stub_cls / 'pkg' / 'Sneaky.class'),
+                ],
+                check=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            handler = AscHandler()
+            out_src = tmp_path / 'decompiled' / 'pkg'
+            out_src.mkdir(parents=True)
+            for cname in ('Helper', 'SubStream', 'Sneaky'):
+                code = handler.getclass(dex_bytes, f'Lpkg/{cname};')
+                (out_src / f'{cname}.java').write_text(code, encoding='utf-8')
+            sub_code = (out_src / 'SubStream.java').read_text(encoding='utf-8')
+            sneaky_code = (out_src / 'Sneaky.java').read_text(encoding='utf-8')
+            self.assertIn('public SubStream(File p1) throws FileNotFoundException', sub_code)
+            self.assertIn('// ASC: catches undeclared checked exception(s) thrown by bytecode', sneaky_code)
+            self.assertGreaterEqual(sneaky_code.count('throw asc_rethrow(asc_t);'), 4)
+            # Constructor wraps AFTER super(), never around super()
+            self.assertNotIn('try {\n            super(', sneaky_code)
+            out_cls = tmp_path / 'recompiled'
+            out_cls.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(out_cls),
+                 str(out_src / 'Helper.java'), str(out_src / 'SubStream.java'), str(out_src / 'Sneaky.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
 
 class JavacGivesUpTests(unittest.TestCase):
     """javac checks class after class and does not survive every error:
