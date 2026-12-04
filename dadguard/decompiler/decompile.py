@@ -831,7 +831,13 @@ class DvClass:
 
         list_proto = []
         for annotation in self.class_annotations:
-            list_proto.append(('ANNOTATION', '%s\n' % annotation))
+            if annotation in (
+                '@FunctionalInterface',
+                '@java.lang.FunctionalInterface',
+            ) and not self._is_valid_functional_interface():
+                list_proto.append(('COMMENT', '/* %s */\n' % annotation))
+            else:
+                list_proto.append(('ANNOTATION', '%s\n' % annotation))
         if notes:
             list_proto.append(('COMMENT', '/* %s */ ' % ' '.join(notes)))
         if (
@@ -1154,6 +1160,101 @@ class DvClass:
                     )
             changed.append(section)
         return changed
+
+    def _is_valid_functional_interface(self) -> bool:
+        """Whether this interface satisfies JLS 9.8 (one abstract non-Object method)."""
+        if 'interface' not in self.access or 'annotation' in self.access:
+            return False
+
+        def signature(name, descriptor):
+            descriptor = enums.key(descriptor)
+            return name, descriptor[: descriptor.index(')') + 1]
+
+        obj_methods = {
+            ('equals', '(Ljava/lang/Object;)'),
+            ('hashCode', '()'),
+            ('toString', '()'),
+        }
+        abstracts = set()
+        defaults = set()
+        for idx, method in enumerate(self.methods):
+            if isinstance(method, DvMethod) and self._bridge_forwarder(method):
+                continue
+            encoded = method.method if isinstance(method, DvMethod) else method
+            flags = encoded.get_access_flags()
+            name = encoded.get_name()
+            if flags & 0x8 or name.startswith('<'):
+                continue
+            desc = encoded.get_descriptor()
+            shown = self._declared_names().get(encoded.get_method_idx()) or util.method_alias(
+                self.thisclass, name, desc
+            )
+            sig = signature(shown, desc)
+            if sig in obj_methods:
+                continue
+            if flags & 0x400:
+                abstracts.add(sig)
+            else:
+                defaults.add(sig)
+
+        known = util.constructions
+        queue = list(self.interfaces or ())
+        seen = {self.thisclass}
+        unknown_super = False
+        while queue and len(seen) <= 256:
+            itf = queue.pop()
+            if itf in seen:
+                continue
+            seen.add(itf)
+            loaded = enums.outline(itf) if enums.load_class is not None else None
+            if (
+                loaded is None
+                and known is not None
+                and not known.defines(itf)
+            ):
+                kind = known.platform.cls(itf)
+                pmethods = known.platform.methods(itf)
+                if kind is not None and pmethods is not None:
+                    loaded = (
+                        kind[1],
+                        kind[2],
+                        [
+                            (
+                                mname,
+                                '(%s)%s' % (' '.join(params), ret),
+                                0x1
+                                | (0x8 if 's' in mflags else 0)
+                                | (0x400 if 'a' in mflags else 0),
+                            )
+                            for mname, params, ret, mflags in pmethods
+                        ],
+                    )
+            if loaded is None:
+                unknown_super = True
+                continue
+            for mname, desc, flags in loaded[2]:
+                if flags & 0x8 or mname.startswith('<'):
+                    continue
+                shown = util.method_alias(itf, mname, desc)
+                sig = signature(shown, desc)
+                if sig in obj_methods:
+                    continue
+                if flags & 0x400:
+                    # Ignore erased bridge redeclarations on superinterfaces
+                    # when a narrower overload with the same name is present
+                    if flags & 0x40:
+                        continue
+                    abstracts.add(sig)
+                else:
+                    defaults.add(sig)
+            queue.extend(loaded[1])
+
+        remaining = abstracts - defaults
+        if len(remaining) == 1:
+            return True
+        if unknown_super and len(remaining) == 0:
+            return True
+        return False
 
     def _unimplemented(self):
         """

@@ -656,6 +656,69 @@ class ClassMetadataTests(unittest.TestCase):
             'package corpus;\n// member class of corpus.Basics\n@java.lang.annotation.Retention('
             'value=java.lang.annotation.RetentionPolicy.RUNTIME)\n@interface Rt {'))
 
+    def test_desugared_functional_interface_demotes_invalid_annotation(self):
+        from dadguard.decompiler import decompile as dad
+
+        class _Method:
+            def __init__(self, idx, name, desc, flags):
+                self._i, self._n, self._d, self._f = idx, name, desc, flags
+
+            def get_method_idx(self):
+                return self._i
+
+            def get_name(self):
+                return self._n
+
+            def get_descriptor(self):
+                return self._d
+
+            def get_access_flags(self):
+                return self._f
+
+        def make_itf(methods):
+            cls = dad.DvClass.__new__(dad.DvClass)
+            cls.inner = False
+            cls.package = 'p'
+            cls.name = 'Fn'
+            cls.thisclass = 'Lp/Fn;'
+            cls.superclass = 'Ljava/lang/Object;'
+            cls.interfaces = []
+            cls.access = ['public', 'interface', 'abstract']
+            cls.class_signature = None
+            cls.class_annotations = ['@FunctionalInterface']
+            cls.field_signatures = {}
+            cls.field_annotations = {}
+            cls.fields = []
+            cls.failures = {}
+            cls.methods = methods
+            cls._method_names = {}
+            parts = []
+            for _, sec in cls.get_source_ext():
+                dad._flatten_tokens(sec, parts)
+            return ''.join(parts)
+
+        # Valid 1-abstract-method (+ Object.equals) keeps @FunctionalInterface:
+        valid = make_itf(
+            [
+                _Method(0, 'apply', '(I)I', 0x401),
+                _Method(1, 'equals', '(Ljava/lang/Object;)Z', 0x401),
+            ]
+        )
+        self.assertIn('\n@FunctionalInterface\npublic interface Fn {', valid)
+
+        # Desugared 2-abstract-method interface demotes to /* @FunctionalInterface */:
+        desugared = make_itf(
+            [
+                _Method(0, 'apply', '(I)I', 0x401),
+                _Method(1, 'andThen', '(Lp/Fn;)Lp/Fn;', 0x401),
+            ]
+        )
+        self.assertIn('\n/* @FunctionalInterface */\npublic interface Fn {', desugared)
+
+        # Stripped 0-abstract-method interface also demotes:
+        empty = make_itf([])
+        self.assertIn('\n/* @FunctionalInterface */\npublic interface Fn {', empty)
+
     def test_annotation_element_defaults(self):
         source = decompile('corpus.dex', 'Basics$Rt')
         for declaration in ('int[] arr() default {};', "char c() default 'c';",
