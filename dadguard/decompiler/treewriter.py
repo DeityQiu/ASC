@@ -706,6 +706,15 @@ class TreeWriter(Writer):
         self.condition(cond[2], False)
         self.write(')', data="COND_CLOSE")
 
+    def visit_ternary(self, cond, if_true, if_false):
+        self.write('((', data="COND_OPEN")
+        self.condition(cond)
+        self.write(') ? ', data="TERNARY_THEN")
+        if_true.visit(self)
+        self.write(' : ', data="TERNARY_ELSE")
+        if_false.visit(self)
+        self.write(')', data="COND_CLOSE")
+
     # -- statements --------------------------------------------------------
 
     def body(self, statements):

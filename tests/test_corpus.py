@@ -534,7 +534,7 @@ class ConstantTypeTests(unittest.TestCase):
 
     def test_p2_8_null_for_references(self):
         self.assertIn('(p5 != null)', basics('cond'))
-        self.assertIn('v5_2 = null;', basics('cond'))
+        self.assertIn('? null : "x"', basics('cond'))
         self.assertIn("Character.valueOf('c'), null}", basics('varargs'))
         self.assertIn('if (p3 < 0) {', basics('thrower'))
 
@@ -544,9 +544,8 @@ class ConstantTypeTests(unittest.TestCase):
         self.assertNotIn('return 0;', body)
         # a variable that only receives 0/1 and is returned as boolean
         body = basics('cmp')
-        self.assertIn('boolean v0_1;', body)
-        self.assertIn('v0_1 = false;', body)
-        self.assertIn('v0_1 = true;', body)
+        self.assertIn('? false : true)', body)
+        self.assertNotIn('? 0 : 1)', body)
         self.assertIn('boolean v2_0 = true;', basics('cond'))
         self.assertIn('(p1 ^ true)', flow('bools'))
 
@@ -1198,6 +1197,23 @@ class SugarTests(unittest.TestCase):
         self.assertIn('int v0_4 = p1.ordinal(); if (v0_4 == Flow.Dir.S.ordinal()) { return 10; }', body)
         self.assertIn('if (v0_4 == Flow.Dir.N.ordinal()) { return 30; } return 0;', body)
         self.assertNotIn('Maps.MAP', body)
+
+    def test_ternary_expressions_and_asc_sugar_toggle(self):
+        from unittest import mock
+
+        self.assertIn(
+            'return ((p1 <= 0) ? ((p1 >= -10) ? -1 : -2) : ((p1 <= 10) ? 1 : 2));',
+            squeeze(basics('ternNest')),
+        )
+        self.assertIn(
+            'String v5_2 = ((!(p5 instanceof String)) ? ((p3 <= 3) ? null : "x") : ((String) p5));',
+            squeeze(basics('cond')),
+        )
+        with mock.patch.dict(os.environ, {'ASC_SUGAR': '0'}):
+            raw_cls = AscHandler().getclass((CORPUS / 'corpus.dex').read_bytes(), 'Lcorpus/Basics;')
+        no_sugar = squeeze(raw_cls[raw_cls.index('public int ternNest'):])
+        self.assertNotIn('? -1 : -2', no_sugar)
+        self.assertIn('if (p1 <= 0)', no_sugar)
 
     def test_enum_tables_come_from_the_bytecode(self):
         from dadguard.decompiler import enums
@@ -4570,7 +4586,7 @@ class InterfaceInitialiserTests(unittest.TestCase):
         self.assertIn('public static final String MODE = AscStatic.MODE;', body)
         self.assertIn('final class AscStatic { static int LEN; static String MODE; static {', body)
         # what it sets are its own fields, by their names alone
-        self.assertRegex(body, r'\} MODE = v\w+; LEN = ')
+        self.assertRegex(body, r'String v\w+ = \(\(System\.getProperty\("corpus\.none"\) != null\) \? "set" : "none"\); MODE = v\w+; LEN = ')
         self.assertNotIn('Branchy.MODE =', body)
         # nothing of the kind where a field has its value in the DEX
         self.assertNotIn('AscStatic', decompile('corpus.dex', 'Basics'))
@@ -5204,7 +5220,11 @@ class ControlFlowTests(unittest.TestCase):
             body,
         )
         body = squeeze(control('tryIf'))
-        self.assertIn('} v0_1 = (v0_0 + p2); } catch (RuntimeException unused1) { v0_1 = 0; }', body)
+        self.assertIn(
+            'try { int v0_0 = ((p2 <= 0) ? p1.length() : Integer.parseInt(p1)); v0_1 = (v0_0 + p2); } '
+            'catch (RuntimeException unused1) { v0_1 = 0; }',
+            body,
+        )
 
     def test_p2_10_catch_clauses_of_one_try(self):
         body = squeeze(control('separateCatches'))

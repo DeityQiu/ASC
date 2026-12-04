@@ -1179,7 +1179,12 @@ def _build(graph, regions, machines=True):
         if os.environ.get('ASC_SUGAR') != '0' and not builder.knots:
             from dadguard.decompiler import sugar
 
-            if sugar.restore(tree):
+            if sugar.restore(
+                tree,
+                caught=builder.caught,
+                return_type=getattr(graph, 'return_type', None),
+                generic_return=getattr(graph, 'generic_return', False),
+            ):
                 simplify(tree)
         return tree, builder.caught
     except RecursionError:

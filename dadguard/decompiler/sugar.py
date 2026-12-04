@@ -38,10 +38,11 @@ from dadguard.decompiler.instruction import (
     ReturnInstruction,
     StaticExpression,
     SwitchExpression,
+    TernaryExpression,
     ThrowExpression,
     Variable,
 )
-from dadguard.decompiler import enums
+from dadguard.decompiler import enums, inline, util
 from dadguard.decompiler.regions import may_throw, never_throws
 from dadguard.decompiler.util import field_name, java_name
 from dadguard.decompiler.structure import (
@@ -1845,10 +1846,343 @@ def _enum_switches(root):
     return _enum_comparisons(root) or changed
 
 
-def restore(tree):
+class _TernaryNode:
+    __slots__ = ('_base', 'type', 'var_to_declare')
+
+    def __init__(self, base, var_to_declare):
+        self._base = base
+        self.type = base.type
+        self.var_to_declare = var_to_declare
+
+    def get_ins(self):
+        return self._base.get_ins()
+
+
+_PRIM_SET = frozenset(('Z', 'B', 'S', 'C', 'I', 'J', 'F', 'D'))
+
+
+def _expr_type(expr):
+    if expr is None:
+        return None
+    if getattr(expr, 'cst', None) == 'null' or (
+        isinstance(expr, Constant) and expr.cst2 == 'null'
+    ):
+        return 'null'
+    try:
+        return expr.get_type()
+    except Exception:
+        return None
+
+
+def _ok_ternary_expr(expr, depth=0):
+    if expr is None or depth > 32:
+        return False
+    if getattr(expr, 'late_assign', False) or getattr(expr, 'followers', None):
+        return False
+    if inline.registry and isinstance(expr, InvokeInstruction) and expr.name == '<init>':
+        base = expr.var_map.get(expr.base)
+        created = getattr(expr, 'late_new', None) or base
+        info = inline.registry.get(getattr(created, 'type', None))
+        if info is not None and (info.lambda_form is None or info.captures):
+            return False
+    for sub in (getattr(expr, 'var_map', None) or {}).values():
+        if sub is not expr and isinstance(sub, IRForm):
+            if not _ok_ternary_expr(sub, depth + 1):
+                return False
+    return True
+
+
+def _ok_ternary_pair(expr_a, expr_b, expected, generic_target=False):
+    if not isinstance(expected, str) or not expected or expected == 'V':
+        return False
+    if not _ok_ternary_expr(expr_a) or not _ok_ternary_expr(expr_b):
+        return False
+    ta, tb = _expr_type(expr_a), _expr_type(expr_b)
+    if not isinstance(ta, str) or not isinstance(tb, str) or not ta or not tb:
+        return False
+    if expected in _PRIM_SET:
+        if ta not in _PRIM_SET or tb not in _PRIM_SET:
+            return False
+        if expected == 'I':
+            return ta in ('B', 'S', 'C', 'I') and tb in ('B', 'S', 'C', 'I')
+        return ta == expected and tb == expected
+    if expected[:1] not in ('L', '['):
+        return False
+    if not (ta == 'null' or ta[:1] in ('L', '[')) or not (tb == 'null' or tb[:1] in ('L', '[')):
+        return False
+    known = util.constructions
+    if known is not None and hasattr(known, 'is_poly_return'):
+        for ex in (expr_a, expr_b):
+            if (
+                isinstance(ex, InvokeInstruction)
+                and ex.name != '<init>'
+                and isinstance(getattr(ex, 'triple', (None,))[0], str)
+                and known.is_poly_return('L%s;' % ex.triple[0], ex.name, ex.triple[2])
+            ):
+                return False
+    if generic_target:
+        # Avoid erasing or widening generic target inference across mismatched/raw calls
+        if ta != tb and 'null' not in (ta, tb):
+            return False
+        for ex in (expr_a, expr_b):
+            if isinstance(ex, InvokeInstruction):
+                return False
+    if ta == 'null' and tb == 'null':
+        return True
+    if ta == 'null':
+        return tb == expected or (known is not None and known.is_a(tb, expected) is True)
+    if tb == 'null':
+        return ta == expected or (known is not None and known.is_a(ta, expected) is True)
+    if ta == tb:
+        return ta == expected or (known is not None and known.is_a(ta, expected) is True)
+    if known is None:
+        return False
+    if known.is_a(ta, expected) is not True or known.is_a(tb, expected) is not True:
+        return False
+    return (
+        expected == 'Ljava/lang/Object;'
+        or known.is_a(ta, tb) is True
+        or known.is_a(tb, ta) is True
+    )
+
+
+def _extract_assign(ins, caught):
+    if ins in caught or getattr(ins, 'followers', None):
+        return None
+    if isinstance(ins, AssignExpression) and ins.lhs is not None:
+        var = ins.var_map.get(ins.lhs)
+        if isinstance(var, Variable) and not getattr(var, 'this', False) and ins.rhs is not None:
+            return var, ins.rhs
+    elif isinstance(ins, MoveExpression) and ins.lhs is not None and ins.rhs != ins.lhs:
+        var = ins.var_map.get(ins.lhs)
+        rhs = ins.var_map.get(ins.rhs)
+        if isinstance(var, Variable) and not getattr(var, 'this', False) and rhs is not None:
+            return var, rhs
+    return None
+
+
+def _merge_decls(*nodes):
+    merged = {}
+    for n in nodes:
+        if n is not None:
+            for v in getattr(n, 'var_to_declare', ()):
+                merged[v] = None
+    return merged
+
+
+def _is_if_return(stmt):
+    return (
+        isinstance(stmt, If)
+        and not stmt.orelse
+        and len(stmt.then) == 1
+        and isinstance(stmt.then[0], Basic)
+        and len(stmt.then[0].instructions) == 1
+        and isinstance(stmt.then[0].instructions[0], ReturnInstruction)
+    )
+
+
+def _ternaries(root, caught=(), return_type=None, generic_return=False):
+    changed = False
+    folded_vars = []
+
+    def walk(body, assigned_above):
+        nonlocal changed
+        seen = set(assigned_above)
+        idx = 0
+        while idx < len(body):
+            stmt = body[idx]
+            if isinstance(stmt, Basic):
+                for v in stmt.node.var_to_declare:
+                    seen.add(v.v)
+                for ins in stmt.instructions:
+                    w = _defined(ins)
+                    if w is not None:
+                        seen.add(w)
+                idx += 1
+                continue
+
+            if isinstance(stmt, If):
+                walk(stmt.then, seen)
+                walk(stmt.orelse, seen)
+                cond_tests = list(_cond_tests(stmt.cond))
+                cond_nodes = list(_cond_nodes(stmt.cond))
+                valid_cond = (
+                    bool(cond_tests)
+                    and not any(getattr(t, 'followers', None) for t in cond_tests)
+                    and any(t.get_used_vars() or t.has_side_effect() for t in cond_tests)
+                )
+                if valid_cond and len(stmt.then) == 1 and isinstance(stmt.then[0], Basic):
+                    b_then = stmt.then[0]
+                    if len(b_then.instructions) == 1:
+                        ins_a = b_then.instructions[0]
+                        # 1a. if (c) { return a; } else { return b; }
+                        if (
+                            isinstance(ins_a, ReturnInstruction)
+                            and ins_a.arg is not None
+                            and ins_a not in caught
+                            and not getattr(ins_a, 'followers', None)
+                            and len(stmt.orelse) == 1
+                            and isinstance(stmt.orelse[0], Basic)
+                            and len(stmt.orelse[0].instructions) == 1
+                        ):
+                            b_else = stmt.orelse[0]
+                            ins_b = b_else.instructions[0]
+                            if (
+                                isinstance(ins_b, ReturnInstruction)
+                                and ins_b.arg is not None
+                                and ins_b not in caught
+                                and not getattr(ins_b, 'followers', None)
+                            ):
+                                ea = ins_a.var_map.get(ins_a.arg)
+                                eb = ins_b.var_map.get(ins_b.arg)
+                                if _ok_ternary_pair(ea, eb, return_type, generic_return):
+                                    tern = TernaryExpression(stmt.cond, cond_tests, ea, eb, return_type)
+                                    mnode = _TernaryNode(b_then.node, _merge_decls(*cond_nodes, b_then.node, b_else.node))
+                                    body[idx] = Basic(mnode, [ReturnInstruction(tern)], cut=b_then.cut and b_else.cut)
+                                    changed = True
+                                    idx += 1
+                                    continue
+                        # 1b. if (c) { return a; } return b; (unless tail of a >=3-case if-return dispatch chain)
+                        in_dispatch_chain = (
+                            idx >= 2
+                            and _is_if_return(body[idx - 1])
+                            and _is_if_return(body[idx - 2])
+                        )
+                        if (
+                            not in_dispatch_chain
+                            and isinstance(ins_a, ReturnInstruction)
+                            and ins_a.arg is not None
+                            and ins_a not in caught
+                            and not getattr(ins_a, 'followers', None)
+                            and not stmt.orelse
+                            and idx + 1 < len(body)
+                            and isinstance(body[idx + 1], Basic)
+                            and len(body[idx + 1].instructions) == 1
+                        ):
+                            b_next = body[idx + 1]
+                            ins_b = b_next.instructions[0]
+                            if (
+                                isinstance(ins_b, ReturnInstruction)
+                                and ins_b.arg is not None
+                                and ins_b not in caught
+                                and not getattr(ins_b, 'followers', None)
+                            ):
+                                ea = ins_a.var_map.get(ins_a.arg)
+                                eb = ins_b.var_map.get(ins_b.arg)
+                                if _ok_ternary_pair(ea, eb, return_type, generic_return):
+                                    tern = TernaryExpression(stmt.cond, cond_tests, ea, eb, return_type)
+                                    mnode = _TernaryNode(b_then.node, _merge_decls(*cond_nodes, b_then.node, b_next.node))
+                                    body[idx : idx + 2] = [Basic(mnode, [ReturnInstruction(tern)], cut=b_then.cut and b_next.cut)]
+                                    changed = True
+                                    idx += 1
+                                    continue
+                        # 2. if (c) { v = a; } else { v = b; }
+                        if (
+                            not b_then.cut
+                            and len(stmt.orelse) == 1
+                            and isinstance(stmt.orelse[0], Basic)
+                            and not stmt.orelse[0].cut
+                            and len(stmt.orelse[0].instructions) == 1
+                        ):
+                            b_else = stmt.orelse[0]
+                            pa = _extract_assign(ins_a, caught)
+                            pb = _extract_assign(b_else.instructions[0], caught)
+                            if pa is not None and pb is not None and pa[0].v == pb[0].v:
+                                target_var, ea = pa
+                                _, eb = pb
+                                expected = target_var.get_type()
+                                if _ok_ternary_pair(ea, eb, expected, False):
+                                    tern = TernaryExpression(stmt.cond, cond_tests, ea, eb, expected)
+                                    self_ref = (
+                                        type(target_var) is Variable
+                                        and getattr(target_var, 'param_init', None) is None
+                                        and not getattr(target_var, 'default_init', False)
+                                        and target_var.v in tern.get_used_vars()
+                                        and target_var.v not in seen
+                                    )
+                                    if not self_ref:
+                                        assign = AssignExpression.__new__(AssignExpression)
+                                        IRForm.__init__(assign)
+                                        assign.lhs = target_var.v
+                                        assign.var_map[target_var.v] = target_var
+                                        assign.rhs = tern
+                                        mnode = _TernaryNode(
+                                            b_then.node,
+                                            _merge_decls(*cond_nodes, b_then.node, b_else.node),
+                                        )
+                                        body[idx] = Basic(mnode, [assign], cut=False)
+                                        folded_vars.append(target_var)
+                                        seen.add(target_var.v)
+                                        changed = True
+                                        idx += 1
+                                        continue
+                idx += 1
+                continue
+
+            for inner in _bodies(stmt):
+                walk(inner, seen)
+            idx += 1
+
+    walk(root, set())
+    if not changed:
+        return False
+
+    uses, defs = _counts(_forms(root))
+    for tv in folded_vars:
+        if (
+            type(tv) is Variable
+            and getattr(tv, 'param_init', None) is None
+            and not getattr(tv, 'default_init', False)
+            and defs[tv.v] == 1
+        ):
+            _undeclare(root, tv)
+
+    def fold_trailing_return(body):
+        for stmt in body:
+            for inner in _bodies(stmt):
+                fold_trailing_return(inner)
+        i = 0
+        while i + 1 < len(body):
+            s1, s2 = body[i], body[i + 1]
+            if (
+                isinstance(s1, Basic)
+                and not s1.cut
+                and len(s1.instructions) == 1
+                and isinstance(s1.instructions[0], AssignExpression)
+                and isinstance(s1.instructions[0].rhs, TernaryExpression)
+                and isinstance(s2, Basic)
+                and len(s2.instructions) == 1
+                and isinstance(s2.instructions[0], ReturnInstruction)
+                and s2.instructions[0].arg == s1.instructions[0].lhs
+            ):
+                key = s1.instructions[0].lhs
+                tv = s1.instructions[0].var_map.get(key)
+                tern = s1.instructions[0].rhs
+                if (
+                    type(tv) is Variable
+                    and getattr(tv, 'param_init', None) is None
+                    and not getattr(tv, 'default_init', False)
+                    and uses[key] == 1
+                    and defs[key] == 1
+                    and _ok_ternary_pair(tern.if_true, tern.if_false, return_type, generic_return)
+                ):
+                    tern.type = return_type
+                    mdecls = _merge_decls(s1.node, s2.node)
+                    mdecls.pop(tv, None)
+                    body[i : i + 2] = [Basic(_TernaryNode(s2.node, mdecls), [ReturnInstruction(tern)], cut=s2.cut)]
+                    _undeclare(root, tv)
+                    continue
+            i += 1
+
+    fold_trailing_return(root)
+    return True
+
+
+def restore(tree, caught=(), return_type=None, generic_return=False):
     """Rewrite tree in place; whether anything changed."""
     changed = _Finally(tree).run()
     changed = _string_switches(tree) or changed
     if enums.load_class is not None:
         changed = _enum_switches(tree) or changed
+    changed = _ternaries(tree, caught, return_type, generic_return) or changed
     return changed

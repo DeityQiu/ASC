@@ -1591,3 +1591,39 @@ class StaticExpression(IRForm):
 
     def __str__(self):
         return '{}.{}'.format(self.cls, self.name)
+
+
+class TernaryExpression(IRForm):
+    def __init__(self, cond, cond_tests, if_true, if_false, rtype):
+        super().__init__()
+        self.v = ('ternary', id(self))
+        self.cond = cond
+        self.cond_tests = tuple(cond_tests)
+        self.if_true = if_true
+        self.if_false = if_false
+        self.type = rtype
+        for idx, test in enumerate(self.cond_tests):
+            self.var_map[('cond', idx)] = test
+        self.var_map['true'] = if_true
+        self.var_map['false'] = if_false
+
+    def get_type(self):
+        return self.type
+
+    def has_side_effect(self):
+        return (
+            any(t.has_side_effect() for t in self.cond_tests)
+            or self.if_true.has_side_effect()
+            or self.if_false.has_side_effect()
+        )
+
+    def get_used_vars(self):
+        used = []
+        for t in self.cond_tests:
+            used.extend(t.get_used_vars())
+        used.extend(self.if_true.get_used_vars())
+        used.extend(self.if_false.get_used_vars())
+        return used
+
+    def visit(self, visitor):
+        return visitor.visit_ternary(self.cond, self.if_true, self.if_false)

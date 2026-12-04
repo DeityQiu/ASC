@@ -150,6 +150,11 @@ class DvMethod:
         # Construct the CFG
         reset_node_ids()
         graph = construct(self.start_block, self.var_to_name, self.exceptions)
+        graph.return_type = self.type
+        graph.generic_return = bool(
+            getattr(self, 'generic', None)
+            and ('<' in self.generic[2] or getattr(self, 'returns_type_var', False))
+        )
         self.graph = graph
 
         use_defs, def_uses = build_def_use(graph, self.lparams)
