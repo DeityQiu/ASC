@@ -1209,23 +1209,37 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
      | F. R8 跨接口返回类型遮蔽 / 形参收窄 / 平台擦除泛型集合 | 7 | 3 | `l/_ܶۤᩳ`（5：子接口 `l._ۙۨᩳ` 声明同名无参方法返回无关类型遮蔽父接口 `l._ۡۨᩳ._ۢ()`）、`l/_᩹᩸ᩳ`（1：R8 收窄形参类型）、`l/_᩷᩹ۘ`（1：`AccessibilityRecord.getText()` 泛型 `List<CharSequence>.add` 接收擦除 `Object`）。 |
      | **合计** | **652** | **62**（去重） | 常规可修根因已全部收口，剩余 90.2%（588/652）集中在平坦化混淆状态机。 |
 
-   - **MT 与 Clash 全局剩余 `javac` 语义错误基线表**（`0df2ddf` 基线；自起始基线 `0259039` 起：MT 总错误 **4,217 → 2,555** [-39.4%]、零错文件 **23,249 → 23,800 / 24,626 [96.65%]**；Clash 总错误 **285 → 141** [-50.5%]、零错文件 **1,413 → 1,460 / 1,518 [96.18%]**，另有 1 个文件 `ConfigurationModule.java` 因复杂泛型推断被 `javac` 主动跳过）：
+   - **MT 与 Clash 全局剩余 `javac` 语义错误基线表**（`cc05acb` 基线；自起始基线 `0259039` 起：MT 总错误 **4,217 → 2,555 → 2,082** [-50.6%]、零错文件 **23,249 → 23,800 → 23,910 / 24,626 [97.09%]**；Clash 总错误 **285 → 141 → 137** [-51.9%]、零错文件 **1,413 → 1,460 → 1,464 / 1,518 [96.44%]**，另有 1 个文件 `ConfigurationModule.java` 因复杂泛型推断被 `javac` 主动跳过）：
 
      | 类别 | MT 错误数 | MT 文件数 | Clash 错误数 | Clash 文件数 | 可修性判定与根因说明 |
      |---|---:|---:|---:|---:|---|
      | 1. `java.base` 模块包冲突（`package exists in another module`） | 52 | 52 | 0 | 0 | **不可修（环境限制）**：APK 自带脱糖 `java.io.*` / `java.nio.file.*` / `java.util.function.*` 类，JDK 9+ 模块系统禁止非补丁源码声明 `java.base` 同名包。 |
      | 2. `catch` 未声明抛出的受检异常（`never thrown in try`） | 10 | 2 | 0 | 0 | **已收口（758→10）**：仅剩 `l/_֨۬ۡ`（9）与 `l/_ۤۙ֨`（1）两个超大型平坦化文件内空/纯运算分支残留异常表。 |
      | 3. 类型不兼容（`incompatible types`） | 652 | 62 | 6 | 5 | **已收口**：MT 见上表（90.2% 为平坦化）；Clash 6 条为 R8 合成 lambda 类合并（1）、擦除集合返回赋给 `ArrayList`（2）、Kotlin 协程异常/上下文擦除收窄（3）。 |
-     | 4. 受检异常未声明或捕获（`unreported exception`） | 175 | 103 | 87 | 31 | **不可修（语言规则限制，MT 415→175）**：均为重写平台/接口未声明该受检异常的方法（Java 禁止子类型 `throws` 超出父方法签名），字节码利用 JVM 不校验受检异常直接抛出（Kotlin/R8 内联常见）；刻意不用运行期包装伪造异常栈。 |
-     | 5. 找不到符号或外部包（`cannot find symbol / package does not exist`） | 286 | 93 | 23 | 5 | **不可修（APK 裁剪/可选依赖）**：编译期可选库被 R8 剥离但死分支仍保留引用（如 Clash 的 `org.conscrypt`、`org.bouncycastle.jsse`；MT 的 `androidx.window.sidecar`、厂商 SDK 及 R8 合并后对已内联匿名类名的跨类引用）。 |
-     | 6. 继承/重写/桥方法与脱糖接口签名冲突（`override / abstract / clashes`） | 526 | 331 | 3 | 2 | **主体不可修（脱糖分裂）**：MT 约 85% 为集合/流类同时接入 JDK `Collection`/`Iterable`（要求返回 `java.util.Spliterator`/`Stream`）与内置脱糖接口（返回 `l._ܶ᩸ܰ`/`l._ܿۗܰ`）造成的返回类型冲突；Clash 3 条为 Kotlin 序列化/协程接口默认方法与 R8 裁剪冲突。 |
-     | 7. 方法或构造器实参不匹配（`cannot be applied / no suitable`） | 174 | 57 | 4 | 4 | **主体不可修**：R8 跨类合并构造器缺失无参 `super()`（如 Clash 的 `HorizontalScrollView`/`ViewPager`/`ResourcesWrapper` 4 条；MT 的混淆子类及退化枚举构造器）。 |
-     | 8. 运算符/解引用/数组下标操作数类型错（`bad operand / dereference / array`） | 94 | 36 | 0 | 0 | **主体为平坦化**：集中于 `l/_֨۬ۡ` 等平坦化状态机的 `Object` 算术/数组访问，以及少量 R8 死分支 `null.close()` / `Object` 数组读取。 |
+     | 4. 受检异常未声明或捕获（`unreported exception`） | 157 | 93 | 87 | 31 | **不可修（语言规则限制，MT 415→157）**：同包遮蔽修复后进一步降至 157 条；剩余均为重写平台/接口未声明该受检异常的方法（Java 禁止子类型 `throws` 超出父方法签名），字节码利用 JVM 不校验受检异常直接抛出；刻意不用运行期包装伪造异常栈。 |
+     | 5. 找不到符号或外部包（`cannot find symbol / package does not exist`） | 288 | 93 | 23 | 5 | **不可修（APK 裁剪/可选依赖）**：编译期可选库被 R8 剥离但死分支仍保留引用（如 Clash 的 `org.conscrypt`、`org.bouncycastle.jsse`；MT 的 `androidx.window.sidecar`、厂商 SDK 及 R8 合并后对已内联匿名类名的跨类引用）。 |
+     | 6. 继承/重写/桥方法与脱糖接口签名冲突（`override / abstract / clashes`） | 587 | 356 | 3 | 2 | **主体不可修（脱糖分裂）**：MT 主体为集合/流类同时接入 JDK `Collection`/`Iterable`（要求返回 `java.util.Spliterator`/`Stream`）与内置脱糖接口（返回 `l._ܶ᩸ܰ`/`l._ܿۗܰ`）造成的返回类型冲突（注：部分前序未解开的退化类修复后显露出底层脱糖接口签名冲突）；Clash 3 条为 Kotlin 序列化/协程接口默认方法与 R8 裁剪冲突。 |
+     | 7. 方法或构造器实参不匹配（`cannot be applied / no suitable`） | 66 | 43 | 0 | 0 | **已收口（MT 174→66，Clash 4→0 全部清零）**：跨 DEX/平台构造器合成与枚举/无参 `this()` 修复后，剩余子项拆解见下表。 |
+     | 8. 运算符/解引用/数组下标操作数类型错（`bad operand / dereference / array`） | 28 | 15 | 0 | 0 | **已收口（94→28）**：集中于平坦化状态机的 `Object` 算术/数组访问，以及少量 R8 死分支 `null.close()` / `Object` 数组读取。 |
      | 9. 静态上下文引用实例成员/`super`（`non-static ... from static context`） | 40 | 22 | 9 | 8 | **不可修（R8 方法静态化/脱糖默认方法）**：R8 将含 `invokespecial Super.m(this)` 的桥接/辅助方法改为 `static`（如 Clash `ComponentActivity`/`CardView`/`ActionBarContextView`），Java 语法禁止静态方法内写 `super.m()`。 |
-     | 10. `final` 字段定值分析失败（`final variable / not initialized`） | 215 | 68 | 0 | 0 | **主体为平坦化/混淆构造流**：平坦化构造器或 `<clinit>` 经复杂分支/辅助方法赋值静态 `final` 字段，超出 `javac` 确定性赋值（JLS Ch.16）可证明范围。 |
+     | 10. `final` 字段定值分析失败（`final variable / not initialized`） | 17 | 3 | 0 | 0 | **已收口（215→17，-92.1%）**：实例 `final` 未初始化（24→0）与非枚举静态 `final` 默认零值填充（77→0）及常规枚举（97→0）全部清零；仅剩 3 个退化枚举类的常量字段赋值（见下表）。 |
      | 11. 重载引用歧义（`reference to ... is ambiguous`） | 6 | 6 | 2 | 2 | **已收口（MT 136→6）**：剩余 6+2 条均为 Android SDK 泛型返回方法（如 `<T extends View> T findViewById`、`<T extends Parcelable> T getParcelable/readParcelable`）直接作为重载实参且字节码擦除了目标类型实参，或 `android-all.jar` 隐藏 OEM 重载（`setRemoteInputHistory(null)`）。 |
-     | 12. 其他零星语义错（枚举退化/修饰符/不可达语句等） | 325 | 62 | 7 | 5 | **主体不可修**：MT 平坦化枚举 `<clinit>` 退化后的 `enum classes may not be instantiated`（如 `l/_ۖ᩹᩺`）、加固壳 `native` 构造器修饰符、Kotlin `NoSuchFileException` 构造器转发顺序等。 |
-     | **总计** | **2,555** | **826**（去重） | **141** | **58**（去重） | 两应用非混淆/非脱糖常规代码的可编译率已逼近理论上限（96.65% / 96.18%）。 |
+     | 12. 其他零星语义错（枚举退化/修饰符/名称擦除冲突等） | 179 | 28 | 7 | 5 | **已收口（MT 325→179）**：`@FunctionalInterface`（25→0）、`unreachable statement`（5→0）与常规枚举退化全部清零；剩余子项拆解见下表。 |
+     | **总计** | **2,082** | **716**（去重） | **137** | **54**（去重） | 两应用非混淆/非脱糖常规代码的可编译率已达 **97.09% / 96.44%**。 |
+
+   - **MT 宽泛类别（第 12、10、7 类）精确子项与平坦化拆分表**（`cc05acb` 基线，全部可修非平坦化根因均已收口）：
+
+     | 所属大类与精确子项 | 总错误数（文件数） | 非平坦化错误数（文件数） | 可修性判定与精确根因 |
+     |---|---:|---:|---|
+     | **12a.** `switch` 选择器为 `Object` 而 `case` 为 `int` | 121（2） | **0（0）** | **不可修（平坦化混淆）**：全数位于 `l/_֨۬ۡ`、`l/_ۤۙ֨` 控制流平坦化状态机复用 `Object` 槽存 `int` 状态字。 |
+     | **12b.** 退化枚举残留（`enum may not be instantiated` 17 + `values/valueOf already defined` 6 + `modifier public` 3 + `call to super` 3） | 29（3） | **9（1）** | **不可修（平坦化/R8 内联）**：`l/_ۖ᩹᩺` 与 `l/_ܰۛܺ`（20 条/2 文件）为 `short[]` 加密表平坦化 `<clinit>`；唯一非平坦化类 `l/_ۜۛܰ`（脱糖 `StreamOpFlag`，9 条/1 文件）因 R8 将多句 `EnumMap.put` 构造器辅助逻辑内联到 `<clinit>` 常量创建之前，Java `enum` 常量头语法无法容纳前置可变语句。 |
+     | **12c.** 构造器带 `native` 修饰符（`modifier native not allowed here`） | 16（14） | **10（9）** | **不可修（加固壳/DEX 特有）**：DEX 允许 `<init>` 标记 `ACC_NATIVE`（壳抽空指令在运行期回填），JLS §8.8.3 禁止构造器声明 `native`。 |
+     | **12d.** 同擦除签名冲突（`name clash: same erasure yet neither overrides`） | 10（7） | **10（7）** | **不可修（脱糖分裂）**：D8 `PrimitiveIterator` / `Spliterator$OfPrimitive` / `Path` 脱糖类同时携带擦除版 `(Object)` 与具体版方法，与 JDK 标准库接口冲突。 |
+     | **12e.** 初始化块/显式构造器调用位置限制（`initializer must complete normally` 1 + `explicit ctor / return before super` 2） | 3（2） | **3（2）** | **不可修（字节码桩/JLS §8.6/§8.8.7）**：`MediaDrmThrowable` 脱糖异常桩在实例初始化块无条件 `throw`（1），`l/_ܳ֫᩺` 在分支内调用 `super(...)` 或前置 `return`（2）。 |
+     | **10a.** 退化枚举静态 `final` 常量字段赋值（`cannot assign a value to static final variable`） | 17（3） | **5（1）** | **已收口（215→17）**：实例 `final` 未初始化（24→0）与非枚举静态 `final`（77→0）全部清零；仅剩同上 3 个退化枚举（非平坦化仅 `l/_ۜۛܰ` 5 条）。 |
+     | **7a.** 构造器实参不匹配/缺无参构造器（`constructor cannot be applied` 37 + `no suitable constructor` 5） | 42（28） | **29（25）** | **已收口（无构造器子类跨 DEX/平台转发已全部补齐）**：剩余为子类自身保有部分带参构造器而父类对应重载被 R8 裁剪/合并（如 `SimpleImmutableEntry()` 无参隐式 `super()`、Android 16 4 参 `BackEvent` 超出 API 34 `android.jar`）。 |
+     | **7b.** 方法找不到匹配重载（`no suitable method found`） | 20（12） | **9（6）** | **不可修（脱糖/平坦化）**：非平坦化 9 条（6 文件）全为脱糖 `PrimitiveIterator`/`OfPrimitive` 调用 `super.forEachRemaining(Object)` / `super.tryAdvance(Object)`；其余 11 条为平坦化 `Object` 槽调方法。 |
+     | **7c.** 方法实参类型不匹配（`method cannot be applied`） | 4（3） | **4（3）** | **不可修（高 API 签名/交集擦除）**：Android 14/15 新签名（`ViewConfiguration.getScaled*FlingVelocity(int,int,int)` 2 条、`BaseInputConnection.replaceText` 4 参重载 1 条）超出 API 34 `android.jar`，及 `MaterialAutoCompleteTextView.<T extends ListAdapter & Filterable>setAdapter(T)` 交集类型擦除（1 条）。 |
 
    - **常设全量字节码调用一致性检测器 `tests/java_invoke_check.py`**（用法：`python tests/java_invoke_check.py app.apk --classpath android.jar [--dex all] [--reuse DIR] [--keep DIR]`）：
      - **机制**：在 `java_semantic_stats.py` 筛出零错误 `.java` 文件后，从 DEX 类表（含跨 DEX `Constructions` 合成构造器、`throws` 受检异常推断、孪生/桥接改名与 `InnerClasses` 属性）生成轻量 `.class` 头桩作为 `-Xprefer:source` 后的回退类路径，使零错误 `.java` 源码顺利跑完 `javac` `GENERATE` 阶段而不受破损邻接文件阻塞或触发 `TransTypes` 崩溃；随后逐方法提取编译产出的 `.class` `invoke*` / `invokedynamic` 目标序列（展开 `LambdaMetafactory` lambda、内联匿名内部类与接口 `AscStatic.<clinit>`），与原 DEX 同一方法的 `invoke-*` 目标序列逐一对齐比对。
