@@ -395,7 +395,10 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
     result = Plan()
     definitions = {}
     for ins in instructions:
-        if isinstance(ins, AssignExpression) and ins.lhs is not None:
+        if (
+            isinstance(ins, AssignExpression)
+            or (isinstance(ins, MoveExpression) and type(ins.get_rhs()) is not Variable)
+        ) and ins.lhs is not None:
             definitions.setdefault(ins.lhs, []).append(ins)
     named = {}  # the instruction creating a constant with a field -> its name
     holders = set()  # variables holding a constant
@@ -453,7 +456,7 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
             if len(defined) != 1:
                 return None
             creator = defined[0]
-            value = creator.rhs
+            value = creator.get_rhs()
             holders.add(ins.rhs)
             result.held[ins.rhs] = ins.name
             result.skip.add(creator)
@@ -491,7 +494,7 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
                 holders.add(ins.rhs)
                 result.held[ins.rhs] = named[creator]
                 continue
-            value = creator.rhs
+            value = creator.get_rhs()
         elif isinstance(stored, InvokeInstruction):
             variable, creator, value = None, ins, stored
         else:
@@ -541,7 +544,7 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
     for ins in instructions:
         if ins in result.skip:
             continue
-        if isinstance(ins, AssignExpression) and ins.lhs in arrays:
+        if isinstance(ins, (AssignExpression, MoveExpression)) and ins.lhs in arrays:
             result.skip.add(ins)
             continue
         if isinstance(ins, ArrayStoreInstruction) and ins.array in arrays:

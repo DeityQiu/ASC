@@ -20,22 +20,40 @@ from collections import defaultdict
 
 from dadguard.decompiler.regions import may_throw, never_throws
 from dadguard.decompiler.instruction import (
+    ArrayLengthExpression,
+    ArrayLoadExpression,
     ArrayStoreInstruction,
     AssignExpression,
+    BinaryCompExpression,
+    BinaryExpression,
+    CastExpression,
     CheckCastExpression,
+    ConditionalExpression,
+    ConditionalZExpression,
     Constant,
+    FillArrayExpression,
     FilledArrayExpression,
+    InstanceExpression,
     InstanceInstruction,
     InvokeCustomExpression,
     InvokeInstruction,
+    InvokeStaticInstruction,
+    MonitorEnterExpression,
+    MonitorExitExpression,
     MoveExceptionExpression,
     MoveExpression,
     MoveResultExpression,
+    NewArrayExpression,
+    NewInstance,
     Param,
+    RefExpression,
     ReturnInstruction,
+    StaticExpression,
     StaticInstruction,
+    SwitchExpression,
     ThisParam,
     ThrowExpression,
+    UnaryExpression,
     Variable,
 )
 from dadguard.decompiler.node import Node
@@ -259,6 +277,203 @@ def _fold_move_results(graph, du, ud):
             graph.remove_ins(loc)
 
 
+def _eval_children(expr):
+    """Active child expressions of ``expr`` in Java left-to-right evaluation order."""
+    v_m = getattr(expr, 'var_map', None) or {}
+    if isinstance(expr, AssignExpression):
+        return [expr.rhs] if expr.rhs is not None else []
+    if isinstance(expr, MoveExpression):
+        child = v_m.get(expr.rhs)
+        return [child] if child is not None else []
+    if isinstance(expr, ArrayStoreInstruction):
+        return [v_m[expr.array], v_m[expr.index], v_m[expr.rhs]]
+    if isinstance(expr, StaticInstruction):
+        return [v_m[expr.rhs]]
+    if isinstance(expr, InstanceInstruction):
+        return [v_m[expr.lhs], v_m[expr.rhs]]
+    if isinstance(expr, InvokeStaticInstruction):
+        return [v_m[a] for a in expr.args]
+    if isinstance(expr, InvokeInstruction):
+        return [v_m[expr.base]] + [v_m[a] for a in expr.args]
+    if isinstance(expr, ReturnInstruction):
+        return [v_m[expr.arg]] if expr.arg is not None else []
+    if isinstance(expr, SwitchExpression):
+        return [v_m[expr.src]]
+    if isinstance(expr, CheckCastExpression):
+        return [v_m[expr.arg]] if expr.arg is not None else []
+    if isinstance(expr, ArrayLoadExpression):
+        return [v_m[expr.array], v_m[expr.idx]]
+    if isinstance(expr, ArrayLengthExpression):
+        return [v_m[expr.array]]
+    if isinstance(expr, NewArrayExpression):
+        return [v_m[expr.size]]
+    if isinstance(expr, FilledArrayExpression):
+        return [v_m[a] for a in expr.args]
+    if isinstance(expr, FillArrayExpression):
+        return [v_m[expr.reg]]
+    if isinstance(expr, MoveExceptionExpression):
+        return []
+    if isinstance(expr, RefExpression):
+        return [v_m[expr.ref]]
+    if isinstance(expr, (BinaryExpression, ConditionalExpression)):
+        return [v_m[expr.arg1], v_m[expr.arg2]]
+    if isinstance(expr, (UnaryExpression, ConditionalZExpression, InstanceExpression)):
+        return [v_m[expr.arg]]
+    return []
+
+
+def _var_occurrences(expr, var) -> int:
+    if isinstance(expr, Variable):
+        return 1 if expr.v == var else 0
+    return sum(_var_occurrences(ch, var) for ch in _eval_children(expr))
+
+
+def _is_pure_sb_op(expr, src_locs) -> bool:
+    if not isinstance(expr, InvokeInstruction):
+        return False
+    if expr.triple[0] not in ('java/lang/StringBuilder', 'java/lang/StringBuffer'):
+        return False
+    if expr.name == '<init>':
+        return getattr(expr, 'late_new', None) is None and all(
+            _max_effect_loc(expr.var_map[a], src_locs) < 0 for a in expr.args
+        )
+    if expr.name == 'append' and len(expr.ptype) == 1 and expr.ptype[0] != 'Ljava/lang/Object;':
+        return True
+    return False
+
+
+_INF_LOC = 10**9
+
+
+def _own_effect_loc(expr, src_locs, default=_INF_LOC) -> int:
+    if _is_pure_sb_op(expr, src_locs):
+        return -1
+    if isinstance(
+        expr,
+        (
+            InvokeInstruction,
+            ArrayStoreInstruction,
+            StaticInstruction,
+            InstanceInstruction,
+            FillArrayExpression,
+            MonitorEnterExpression,
+            MonitorExitExpression,
+        ),
+    ) or (isinstance(expr, CheckCastExpression) and expr.has_side_effect()):
+        return src_locs.get(id(expr), default)
+    return -1
+
+
+def _max_effect_loc(expr, src_locs, default=_INF_LOC) -> int:
+    best = _own_effect_loc(expr, src_locs, default)
+    for ch in _eval_children(expr):
+        c_loc = _max_effect_loc(ch, src_locs, default)
+        if c_loc > best:
+            best = c_loc
+    return best
+
+
+def _min_effect_loc(expr, src_locs, default=_INF_LOC) -> int:
+    own = _own_effect_loc(expr, src_locs, default)
+    best = own if own >= 0 else _INF_LOC
+    for ch in _eval_children(expr):
+        c_loc = _min_effect_loc(ch, src_locs, default)
+        if c_loc < best:
+            best = c_loc
+    return best
+
+
+def _stamp_locs(expr, loc: int, src_locs: dict) -> None:
+    if expr is None or isinstance(expr, (Variable, Constant)):
+        return
+    src_locs.setdefault(id(expr), loc)
+    for ch in _eval_children(expr):
+        _stamp_locs(ch, loc, src_locs)
+
+
+def _is_commutative_int_or_eq(expr) -> bool:
+    if (
+        isinstance(expr, BinaryExpression)
+        and not isinstance(expr, BinaryCompExpression)
+        and expr.op in ('+', '*', '&', '|', '^')
+        and expr.type in ('I', 'J', 'Z', 'B', 'S', 'C')
+    ):
+        return True
+    if isinstance(expr, (BinaryCompExpression, ConditionalExpression)) and expr.op in ('==', '!='):
+        return True
+    return False
+
+
+def _prepare_inline_at_var(ins, var, orig_ins, orig_loc=0, src_locs=None) -> bool:
+    """
+    Verify that replacing ``var`` inside ``ins`` with ``orig_ins.get_rhs()``
+    preserves Java left-to-right evaluation order relative to side-effecting
+    subexpressions already folded into ``ins``, commuting integer/boolean
+    commutative binary operands when safe.
+    """
+    rhs = orig_ins.get_rhs()
+    if rhs.is_const() or not orig_ins.has_side_effect():
+        return True
+    if _var_occurrences(ins, var) != 1:
+        return False
+    if src_locs is None:
+        src_locs = {}
+
+    orig_min = _min_effect_loc(rhs, src_locs, default=orig_loc)
+    orig_max = _max_effect_loc(rhs, src_locs, default=orig_loc)
+    if orig_max < 0:
+        return True
+
+    flips = []
+    cur = ins
+    while not isinstance(cur, Variable):
+        children = _eval_children(cur)
+        target_idx = None
+        for idx, ch in enumerate(children):
+            if _var_occurrences(ch, var):
+                target_idx = idx
+                break
+        if target_idx is None:
+            return False
+        left_conflict = any(
+            _max_effect_loc(children[k], src_locs) > orig_min
+            for k in range(target_idx)
+        )
+        right_conflict = any(
+            _min_effect_loc(children[k], src_locs) < orig_max
+            for k in range(target_idx + 1, len(children))
+        )
+        if left_conflict or right_conflict:
+            if (
+                target_idx == 1
+                and left_conflict
+                and not right_conflict
+                and _is_commutative_int_or_eq(cur)
+                and max(orig_max, _max_effect_loc(children[1], src_locs))
+                < _min_effect_loc(children[0], src_locs)
+            ):
+                flips.append(cur)
+                cur = children[1]
+                continue
+            if (
+                target_idx == 0
+                and right_conflict
+                and not left_conflict
+                and _is_commutative_int_or_eq(cur)
+                and min(orig_min, _min_effect_loc(children[0], src_locs))
+                > _max_effect_loc(children[1], src_locs)
+            ):
+                flips.append(cur)
+                cur = children[0]
+                continue
+            return False
+        cur = children[target_idx]
+
+    for b_expr in flips:
+        b_expr.arg1, b_expr.arg2 = b_expr.arg2, b_expr.arg1
+    return True
+
+
 def register_propagation(graph, du, ud):
     """
     Propagate the temporary registers between instructions and remove them if
@@ -270,6 +485,10 @@ def register_propagation(graph, du, ud):
     We have to be careful to the side effects some instructions may have.
     To do the propagation, we use the computed DU and UD chains.
     """
+    src_locs = {}
+    for node in graph.rpo:
+        for loc, ins in node.get_loc_with_ins():
+            _stamp_locs(ins, loc, src_locs)
     _fold_move_results(graph, du, ud)
     change = True
     while change:
@@ -339,7 +558,12 @@ def register_propagation(graph, du, ud):
                         if not clear_path(graph, None, loc, i):
                             continue
 
-                    ins.replace(var, orig_ins.get_rhs())
+                    if not _prepare_inline_at_var(ins, var, orig_ins, loc, src_locs):
+                        continue
+
+                    rhs_val = orig_ins.get_rhs()
+                    _stamp_locs(rhs_val, loc, src_locs)
+                    ins.replace(var, rhs_val)
                     ud[var, i].remove(loc)
                     if len(ud[var, i]) == 0:
                         ud.pop((var, i))

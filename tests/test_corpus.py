@@ -6095,5 +6095,131 @@ class HandlerOrderTests(unittest.TestCase):
             enums._tables.clear()
 
 
+class EvaluationOrderPropagationTests(unittest.TestCase):
+    """register_propagation must preserve Java left-to-right evaluation order."""
+
+    def test_non_commutative_args_do_not_invert_call_order(self):
+        from dadguard.decompiler import dataflow as df, instruction as ir
+
+        v0 = ir.Variable(0)
+        v1 = ir.Variable(1)
+        call_a = ir.AssignExpression(
+            v0,
+            ir.InvokeStaticInstruction(
+                'p/C', 'a', ir.BaseClass('p.C', 'Lp/C;'), 'I', [], [], ('p/C', 'a', '()I')
+            ),
+        )
+        call_b = ir.AssignExpression(
+            v1,
+            ir.InvokeStaticInstruction(
+                'p/C', 'b', ir.BaseClass('p.C', 'Lp/C;'), 'I', [], [], ('p/C', 'b', '()I')
+            ),
+        )
+        use_ins = ir.ReturnInstruction(v1)
+        sink = ir.InvokeStaticInstruction(
+            'p/C', 'f', ir.BaseClass('p.C', 'Lp/C;'), 'I', ['I', 'I'], [v1, v0], ('p/C', 'f', '(II)I')
+        )
+        use_ins.var_map[v1.v] = sink
+
+        # Simulate v1 = b() already folded into arg 0 (`f(b(), v0)`): inlining v0 = a()
+        # into arg 1 must be refused because `b()` would run before `a()`.
+        sink.replace(v1.v, call_b.get_rhs())
+        self.assertFalse(df._prepare_inline_at_var(use_ins, v0.v, call_a))
+
+    def test_commutative_int_addition_flips_to_preserve_call_order(self):
+        from dadguard.decompiler import dataflow as df, instruction as ir
+
+        v0 = ir.Variable(0)
+        v1 = ir.Variable(1)
+        call_a = ir.AssignExpression(
+            v0,
+            ir.InvokeStaticInstruction(
+                'p/C', 'a', ir.BaseClass('p.C', 'Lp/C;'), 'I', [], [], ('p/C', 'a', '()I')
+            ),
+        )
+        call_b = ir.InvokeStaticInstruction(
+            'p/C', 'b', ir.BaseClass('p.C', 'Lp/C;'), 'I', [], [], ('p/C', 'b', '()I')
+        )
+        add = ir.BinaryExpression('+', v1, v0, 'I')
+        add.replace(v1.v, call_b)
+        ret = ir.ReturnInstruction(v1)
+        ret.var_map[v1.v] = add
+
+        # `b() + v0` commutes to `v0 + b()` so inlining `a()` yields `a() + b()`.
+        self.assertTrue(df._prepare_inline_at_var(ret, v0.v, call_a))
+        ret.replace(v0.v, call_a.get_rhs())
+        self.assertIs(add.var_map[add.arg1], call_a.get_rhs())
+        self.assertIs(add.var_map[add.arg2], call_b)
+
+    def test_move_expression_forwards_side_effect_and_min_loc_blocks_nested_swap(self):
+        from dadguard.decompiler import dataflow as df, instruction as ir
+
+        v0, v1, v2 = ir.Variable(0), ir.Variable(1), ir.Variable(2)
+        call_a = ir.InvokeStaticInstruction(
+            'p/C', 'a', ir.BaseClass('p.C', 'Lp/C;'), 'I', [], [], ('p/C', 'a', '()I')
+        )
+        call_b = ir.InvokeStaticInstruction(
+            'p/C', 'b', ir.BaseClass('p.C', 'Lp/C;'), 'I', [], [], ('p/C', 'b', '()I')
+        )
+        mv = ir.MoveExpression(v2, v0, 'I')
+        self.assertFalse(mv.has_side_effect())
+        mv.replace(v0.v, call_a)
+        self.assertTrue(mv.has_side_effect())
+
+        # `call_a` originated at loc 10, `call_b` at loc 20, and `mv` (`v2 = (double) a()`)
+        # sits at loc 30 > 20; inlining `v2` into arg 1 of `atan2(b(), v2)` must still fail
+        # because `_min_effect_loc(mv) == 10 < 20`.
+        src_locs = {id(call_a): 10, id(call_b): 20}
+        wrapped_a = ir.AssignExpression(v2, ir.CastExpression('(double)', 'D', v0, 'I'))
+        wrapped_a.replace(v0.v, call_a)
+        sink = ir.InvokeStaticInstruction(
+            'p/C', 'atan2', ir.BaseClass('p.C', 'Lp/C;'), 'D', ['D', 'D'], [v1, v2], ('p/C', 'atan2', '(DD)D')
+        )
+        sink.replace(v1.v, call_b)
+        ret = ir.ReturnInstruction(v1)
+        ret.var_map[v1.v] = sink
+        self.assertFalse(df._prepare_inline_at_var(ret, v2.v, wrapped_a, orig_loc=30, src_locs=src_locs))
+
+    def test_enum_plan_accepts_move_expression_holding_constant_creation(self):
+        from dadguard.decompiler import enums, graph as gmod, instruction as ir
+        from dadguard.decompiler.basic_blocks import StatementBlock
+
+        v_arr = ir.Variable(4)
+        v_tmp = ir.Variable(2)
+        v_hi = ir.Variable(16)
+        v_sz = ir.Constant(1, 'I', 1)
+        v_idx = ir.Constant(0, 'I', 0)
+        v_name = ir.Constant('"Trojan"', 'Ljava/lang/String;', 0)
+        v_ord = ir.Constant(0, 'I', 0)
+
+        new_ins = ir.NewInstance('Lp/E;')
+        init_call = ir.InvokeDirectInstruction(
+            'java/lang/Enum',
+            '<init>',
+            v_tmp,
+            'V',
+            ['Ljava/lang/String;', 'I'],
+            [v_name, v_ord],
+            ('java/lang/Enum', '<init>', '(Ljava/lang/String;I)V'),
+        )
+        init_call.replace(v_tmp.v, new_ins)
+        mv_const = ir.MoveExpression(v_hi, v_tmp, 'L')
+        mv_const.replace(v_tmp.v, init_call)
+
+        mk_arr = ir.AssignExpression(v_arr, ir.NewArrayExpression(v_sz, '[Lp/E;'))
+        aput = ir.ArrayStoreInstruction(v_hi, v_arr, v_idx, 'L')
+        sput_vals = ir.StaticInstruction(v_arr, 'Lp/E;', '[Lp/E;', '$VALUES')
+
+        gr = gmod.Graph()
+        blk = StatementBlock('b0', [mv_const, mk_arr, aput, sput_vals])
+        gr.add_node(blk)
+        gr.entry = blk
+        gr.compute_rpo()
+
+        p = enums.plan(gr, 'Lp/E;', [], {}, {})
+        self.assertIsNotNone(p)
+        self.assertEqual(p.order, ['Trojan'])
+
+
 if __name__ == '__main__':
     unittest.main()

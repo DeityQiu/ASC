@@ -286,7 +286,7 @@ class MoveExpression(IRForm):
         lhs.set_type(rhs.get_type())
 
     def has_side_effect(self):
-        return False
+        return self.var_map[self.rhs].has_side_effect()
 
     def is_call(self):
         return self.var_map[self.rhs].is_call()
