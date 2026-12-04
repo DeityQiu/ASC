@@ -644,8 +644,10 @@ class Constructions:
             seen.add(current)
             index = self._type_index(current)
             own = index is not None
+            raw_has_init = False
             if own:
                 listed = self._signatures(index)
+                raw_has_init = any(entry[0] == '<init>' for entry in listed)
                 if name == '<init>':
                     synth = self.missing(current)
                     if synth:
@@ -667,6 +669,8 @@ class Constructions:
                     # by anything, it compiles)
                     listed = self._abroad(current)
                     own = listed is not None
+                    if own:
+                        raw_has_init = any(entry[0] == '<init>' for entry in listed)
                     if own and name == '<init>' and self.app is not None:
                         synth = self.app.wanted(current)
                         if synth:
@@ -733,7 +737,121 @@ class Constructions:
                     return True
             if name != '<init>':
                 queue.extend(self.above(current) or ())
+            elif own and not raw_has_init:
+                sup = (self.above(current) or (None,))[0]
+                if sup and sup != OBJECT:
+                    queue.append(sup)
         return unknown and not sure and parameters[position] != OBJECT
+
+    def _dex_poly_methods(self, index):
+        cache = self.__dict__.setdefault('_poly_dex', {})
+        if index not in cache:
+            from dadguard.decompiler import signature as sig_mod
+            from droidasc.asc_core.utils.leb128 import read_uleb128_fast
+
+            poly = set()
+            try:
+                buf = self.buf
+                cdefs_off, cdefs_sz = self.dex.header.classes
+                ann_dir_off = 0
+                for ci in range(cdefs_sz):
+                    base = cdefs_off + 32 * ci
+                    if struct.unpack_from('<I', buf, base)[0] == index:
+                        ann_dir_off = struct.unpack_from('<I', buf, base + 20)[0]
+                        break
+                if ann_dir_off:
+                    _, f_sz, m_sz, _ = struct.unpack_from('<IIII', buf, ann_dir_off)
+                    m_table = ann_dir_off + 16 + 8 * f_sz
+                    methods_off, _ = self.dex.header.methods
+                    for mi in range(m_sz):
+                        m_idx, m_ann_off = struct.unpack_from('<II', buf, m_table + 8 * mi)
+                        set_sz = struct.unpack_from('<I', buf, m_ann_off)[0]
+                        for si in range(set_sz):
+                            item_off = struct.unpack_from('<I', buf, m_ann_off + 4 + 4 * si)[0]
+                            pos = item_off + 1
+                            type_idx, step = read_uleb128_fast(buf, pos)
+                            pos += step
+                            if self.dex.get_type(type_idx).descriptor != 'Ldalvik/annotation/Signature;':
+                                continue
+                            nelems, step = read_uleb128_fast(buf, pos)
+                            pos += step
+                            if nelems < 1:
+                                continue
+                            _, step = read_uleb128_fast(buf, pos)
+                            pos += step
+                            if buf[pos] != 0x1C:
+                                continue
+                            arr_len, step = read_uleb128_fast(buf, pos + 1)
+                            pos += 1 + step
+                            parts = []
+                            ok = True
+                            for _ in range(arr_len):
+                                hdr = buf[pos]
+                                if (hdr & 0x1F) != 0x17:
+                                    ok = False
+                                    break
+                                bcnt = (hdr >> 5) + 1
+                                s_idx = int.from_bytes(buf[pos + 1 : pos + 1 + bcnt], 'little')
+                                pos += 1 + bcnt
+                                parts.append(self.dex.get_string(s_idx))
+                            if ok and parts and sig_mod.returns_unconstrained_type_variable(''.join(parts)):
+                                _, proto_idx, name_idx = struct.unpack_from('<HHI', buf, methods_off + 8 * m_idx)
+                                proto = self.dex.get_prototype(proto_idx)
+                                poly.add((
+                                    self.dex.get_string(name_idx),
+                                    tuple(p.descriptor for p in proto.parameters_type),
+                                    self.dex.get_type(proto.return_type_idx).descriptor,
+                                ))
+            except Exception:
+                pass
+            cache[index] = frozenset(poly)
+        return cache[index]
+
+    def is_poly_return(self, owner, name, descriptor):
+        """Whether `(owner, name, descriptor)` resolves to a generic method
+        returning an unconstrained method-level type variable `<T ...> T`."""
+        from droidasc.asc_client.platform_api import parameters
+
+        if not isinstance(owner, str) or owner[:1] != 'L' or name == '<init>':
+            return False
+        descriptor = descriptor.replace(' ', '')
+        key = (owner, name, descriptor)
+        cache = self.__dict__.setdefault('_poly_return', {})
+        if key in cache:
+            return cache[key]
+        params = parameters(descriptor[: descriptor.index(')') + 1])
+        ret = descriptor[descriptor.index(')') + 1 :]
+        if ret[:1] != 'L':
+            cache[key] = False
+            return False
+        seen, queue, result = set(), [owner], False
+        while queue and len(seen) < 128:
+            current = queue.pop(0)
+            if current in seen:
+                continue
+            seen.add(current)
+            index = self._type_index(current)
+            if index is not None:
+                if any(
+                    m_name == name and m_params == params and m_ret == ret
+                    for m_name, m_params, m_ret in self._signatures(index)
+                ):
+                    result = (name, params, ret) in self._dex_poly_methods(index)
+                    break
+            else:
+                listed = self.platform.methods(current)
+                if listed is not None:
+                    non_bridge = [
+                        entry
+                        for entry in listed
+                        if entry[0] == name and tuple(entry[1]) == params and 'b' not in entry[3]
+                    ]
+                    if non_bridge:
+                        result = any('g' in entry[3] for entry in non_bridge)
+                        break
+            queue.extend(self.above(current) or ())
+        cache[key] = result
+        return result
 
     def missing(self, descriptor):
         """

@@ -195,3 +195,51 @@ def returns_type_variable(text):
         return is_type_var
 
     return bool(_parse(text, production))
+
+
+def returns_unconstrained_type_variable(text):
+    """Whether the method declares `<T:...>` and returns bare `TT;` without `TT;` in its parameters."""
+    if not text or text[0] != '<':
+        return False
+    depth, pos, names = 0, 0, set()
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == '<':
+            if depth == 0:
+                pos += 1
+                start = pos
+                while pos < n and text[pos] != ':':
+                    pos += 1
+                if pos > start:
+                    names.add(text[start:pos])
+                depth = 1
+                continue
+            depth += 1
+        elif ch == '>':
+            depth -= 1
+            if depth == 0:
+                pos += 1
+                break
+            if depth < 0:
+                return False
+        elif ch == ';' and depth == 1 and pos + 1 < n and text[pos + 1] not in ':>':
+            start = pos + 1
+            pos = start
+            while pos < n and text[pos] != ':':
+                pos += 1
+            if pos > start:
+                names.add(text[start:pos])
+            continue
+        pos += 1
+    if not names or pos >= n or text[pos] != '(':
+        return False
+    close = text.find(')', pos)
+    if close < 0:
+        return False
+    params_sig = text[pos + 1 : close]
+    ret_sig = text[close + 1 :].split('^', 1)[0]
+    return any(
+        ret_sig == ('T%s;' % tv) and ('T%s;' % tv) not in params_sig
+        for tv in names
+    )

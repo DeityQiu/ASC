@@ -40,6 +40,56 @@ PUBLIC, PROTECTED, STATIC, FINAL = 0x1, 0x4, 0x8, 0x10
 INTERFACE, ABSTRACT, SYNTHETIC = 0x200, 0x400, 0x1000
 
 
+def is_unconstrained_typevar_return(sig):
+    """Whether a JVMS MethodSignature `<T:...>(params)TT;` returns a
+    method-level type variable `T` that does not appear in `params`."""
+    if not sig or sig[0] != '<':
+        return False
+    depth, pos, names = 0, 0, set()
+    n = len(sig)
+    while pos < n:
+        ch = sig[pos]
+        if ch == '<':
+            if depth == 0:
+                pos += 1
+                start = pos
+                while pos < n and sig[pos] != ':':
+                    pos += 1
+                if pos > start:
+                    names.add(sig[start:pos])
+                depth = 1
+                continue
+            depth += 1
+        elif ch == '>':
+            depth -= 1
+            if depth == 0:
+                pos += 1
+                break
+            if depth < 0:
+                return False
+        elif ch == ';' and depth == 1 and pos + 1 < n and sig[pos + 1] not in ':>':
+            start = pos + 1
+            pos = start
+            while pos < n and sig[pos] != ':':
+                pos += 1
+            if pos > start:
+                names.add(sig[start:pos])
+            continue
+        pos += 1
+    if not names or pos >= n or sig[pos] != '(':
+        return False
+    close = sig.find(')', pos)
+    if close < 0:
+        return False
+    params_sig = sig[pos + 1 : close]
+    ret_sig = sig[close + 1 :].split('^', 1)[0]
+    for tv in names:
+        token = 'T%s;' % tv
+        if ret_sig == token and token not in params_sig:
+            return True
+    return False
+
+
 def read_class(data):
     """(name, flags, superclass, interfaces, [(name, descriptor, flags)])
     of a class file: its constant pool and the headers of its methods."""
@@ -91,16 +141,20 @@ def read_class(data):
             )
             position += 8
             thrown = ()
+            sig = None
             for _ in range(attributes):
                 size = struct.unpack_from('>I', data, position + 2)[0]
-                if pool[struct.unpack_from('>H', data, position)[0]] == 'Exceptions':
+                attr_name = pool[struct.unpack_from('>H', data, position)[0]]
+                if attr_name == 'Exceptions':
                     count = struct.unpack_from('>H', data, position + 6)[0]
                     thrown = tuple(
                         name_of(struct.unpack_from('>H', data, position + 8 + 2 * each)[0])
                         for each in range(count)
                     )
+                elif attr_name == 'Signature':
+                    sig = pool[struct.unpack_from('>H', data, position + 6)[0]]
                 position += 6 + size
-            found.append((pool[name], pool[descriptor], access, thrown))
+            found.append((pool[name], pool[descriptor], access, thrown, sig))
         return found
 
     members()  # (the fields)
@@ -115,7 +169,7 @@ def line(found):
         + ('f' if flags & FINAL else '')
     )
     written = []
-    for method, descriptor, access, thrown in sorted(methods):
+    for method, descriptor, access, thrown, sig in sorted(methods, key=lambda m: m[:4]):
         if not access & (PUBLIC | PROTECTED):
             continue
         if method == '<clinit>':
@@ -128,6 +182,7 @@ def line(found):
             # no method of the source, and the code an inherited
             # `compareTo(Object)` has all the same)
             + ('b' if access & SYNTHETIC else '')
+            + ('g' if sig and not (access & SYNTHETIC) and is_unconstrained_typevar_return(sig) else '')
         )
         written.append(
             method + descriptor + (':' + marks if marks else '')

@@ -658,9 +658,20 @@ class _Typer:
                     ):
                         node.var_map[key] = Narrowed(child, ptype)
         elif ptype[:1] in ('L', '['):
+            known = util.constructions
             null = type(child) is RawConstant and child.cst == 'null'
+            poly_ret = (
+                not null
+                and not isinstance(child, Coerced)
+                and known is not None
+                and hasattr(known, 'is_poly_return')
+                and isinstance(child, InvokeInstruction)
+                and child.name != '<init>'
+                and isinstance(getattr(child, 'triple', (None,))[0], str)
+                and known.is_poly_return('L%s;' % child.triple[0], child.name, child.triple[2])
+            )
             actual = None
-            if not null:
+            if not null and not poly_ret:
                 # Any other value says which method by its type, and that
                 # can be the wrong one: of m(Object) and m(Text), Java
                 # calls the second for a Text, whichever the code called.
@@ -677,7 +688,6 @@ class _Typer:
                     or actual[:1] not in ('L', '[')
                 ):
                     return
-            known = util.constructions
             owner = getattr(node, 'triple', (None,))[0]
             if known is not None and isinstance(owner, str) and owner[:1] != '[':
                 # (`null` fits every class: which method is meant, where
@@ -690,6 +700,9 @@ class _Typer:
                 # the object is written as, which may be one below the
                 # class the call names and have a method more of the name)
                 start = 'L%s;' % owner
+                ptypes = list(node.ptype)
+                pos = position
+                inlined_info = None
                 try:
                     receiver = node.var_map.get(node.base)
                     written = receiver.get_type() if receiver is not None else None
@@ -701,16 +714,39 @@ class _Typer:
                         and known.is_a(written, start) is True
                     ):
                         start = written
+                    if node.name == '<init>' and isinstance(written, str):
+                        from dadguard.decompiler import inline
+
+                        info = inline.registry.get(written)
+                        if (
+                            info is not None
+                            and info.lambda_form is None
+                            and info.super_descriptor
+                            and info.super_ptype
+                            and position in info.super_args
+                        ):
+                            inlined_info = info
+                            pos = info.super_args.index(position)
+                            start = info.super_descriptor
+                            ptypes = list(info.super_ptype)
+                            ptype = ptypes[pos]
                 except Exception:
                     pass
                 extra = (
-                    (_Typer._call_actuals(node),)
+                    (
+                        [
+                            _Typer._call_actuals(node)[idx]
+                            for idx in inlined_info.super_args
+                        ]
+                        if inlined_info is not None
+                        else _Typer._call_actuals(node),
+                    )
                     if getattr(known, '_takes_actuals', False)
                     else ()
                 )
                 if known.overloaded(
-                    start, name, list(node.ptype), position, shown,
-                    not null, actual, *extra,
+                    start, name, ptypes, pos, shown,
+                    not null and not poly_ret, actual, *extra,
                 ):
                     node.var_map[key] = Coerced(child, ptype)
 

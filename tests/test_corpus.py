@@ -3077,6 +3077,63 @@ class LooseTypeTests(unittest.TestCase):
             self.source,
         )
 
+    def test_poly_generic_return_and_constructorless_subclass_disambiguate(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR')
+        if not r8_jar or not Path(r8_jar).exists() or not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('R8_JAR / javac unavailable')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_dir = p / 'src' / 'pkg'
+            src_dir.mkdir(parents=True)
+            (src_dir / 'BaseState.java').write_text(
+                'package pkg;\n'
+                'public abstract class BaseState {\n'
+                '    public BaseState(BaseState s) {}\n'
+                '    public BaseState(String s) {}\n'
+                '    public static final BaseState EMPTY = new BaseState((BaseState) null) {};\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    public static <T extends CharSequence> T fetch(int k) { return (T) "ok"; }\n'
+                '    public static String sink(String s) { return s; }\n'
+                '    public static String sink(StringBuilder sb) { return sb.toString(); }\n'
+                '    public static String sink(Object o) { return String.valueOf(o); }\n'
+                '    public static String use(int k) { return sink((Object) fetch(k)); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_dir = p / 'cls'
+            dex_dir = p / 'dex'
+            cls_dir.mkdir()
+            dex_dir.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_dir), str(src_dir / 'BaseState.java')],
+                check=True,
+            )
+            # Strip constructors from BaseState$1 in a custom subclass or test via D8 + R8/no-ctor:
+            # Compile with D8 keeping signatures:
+            clz = sorted(str(c) for c in cls_dir.rglob('*.class'))
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir)] + clz,
+                check=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/BaseState;')
+            self.assertIn('BaseState.sink(((Object) BaseState.fetch(', decompiled)
+            out_src = p / 'out' / 'pkg'
+            out_src.mkdir(parents=True)
+            (out_src / 'BaseState.java').write_text(decompiled, encoding='utf-8')
+            out_cls = p / 'out_cls'
+            out_cls.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(out_cls), str(out_src / 'BaseState.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + decompiled)
+
     def test_methods_that_differ_in_what_they_return(self):
         # (javac makes none; D8's outline classes are full of them)
         from dadguard.decompiler import enums

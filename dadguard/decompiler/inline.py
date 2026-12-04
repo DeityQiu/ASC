@@ -45,6 +45,8 @@ class Info:
         self.descriptor = None
         self.constructor = None  # its descriptor, enums.key form
         self.shown = None  # the type after `new`
+        self.super_descriptor = None
+        self.super_ptype = ()
         self.super_args = []  # constructor parameter indices passed to super
         self.captures = []  # (parameter index, field name, field type)
         self.body = []  # tokens of the members, 4 spaces deep
@@ -63,7 +65,7 @@ def _constructor_shape(encoded, class_descriptor, superclass):
     index_of = {
         this + 1 + slot: index for index, slot in enumerate(enums._slots(types))
     }
-    captures, super_args, called = [], [], False
+    captures, super_args, super_ptype, called = [], [], (), False
     for ins in encoded.get_instructions():
         opcode = ins.get_op_value()
         if 0x59 <= opcode <= 0x5F:  # iput*
@@ -81,6 +83,7 @@ def _constructor_shape(encoded, class_descriptor, superclass):
             if not registers or registers[0] != this:
                 return None
             callee = enums._parameter_types(method.get_descriptor())
+            super_ptype = tuple(callee)
             for slot in enums._slots(callee):
                 register = registers[1 + slot] if 1 + slot < len(registers) else None
                 if register not in index_of:
@@ -93,7 +96,7 @@ def _constructor_shape(encoded, class_descriptor, superclass):
             return None
     if not called or len({name for _, name, _ in captures}) != len(captures):
         return None
-    return captures, super_args
+    return captures, super_args, super_ptype
 
 
 def _first(tokens, kind):
@@ -167,7 +170,9 @@ def info_for(dvclass, source_ext):
     info = Info()
     info.descriptor = descriptor
     info.constructor = enums.key(constructors[0].get_descriptor())
-    info.captures, info.super_args = shape
+    info.super_descriptor = dvclass.superclass
+    info.captures, info.super_args = shape[:2]
+    info.super_ptype = shape[2] if len(shape) > 2 else ()
     # what it is an instance of, with type arguments when the class has them
     from dadguard.decompiler.signature import parse_class_signature
 
