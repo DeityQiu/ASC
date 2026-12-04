@@ -138,7 +138,11 @@ class SearchDialog:
         start_idx = len(self.rows)
         self.rows.extend(rows)
         for offset, row in enumerate(rows):
-            method_name = row["method_text"].split("->", 1)[1]
+            method_name = (
+                row["method_text"].split("->", 1)[1]
+                if "->" in row["method_text"]
+                else "<class>"
+            )
             self.tree.insert(
                 "",
                 tk.END,

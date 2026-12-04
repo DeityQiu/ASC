@@ -357,21 +357,37 @@ class EditorController:
             target_type, target_class, target_name, target_descriptor, occurrence,
         )
         exact = reference is not None
-        # Older/aggregated worker rows may not identify the exact expression.
-        # In that case the containing method declaration remains a useful jump.
-        if reference is None:
+        # Older/aggregated worker rows or field/class metadata hits may not
+        # identify a method-body expression; jump to the owning declaration.
+        if reference is None and method_name:
             reference = find_member_declaration(
                 references, "method", method_name, method_descriptor
             )
-        if reference is None:
+        if reference is None and method_name:
             reference = find_member_declaration(references, "method", method_name, "")
+        if reference is None and method_name:
+            reference = find_member_declaration(
+                references, "field", method_name, method_descriptor
+            )
+        if reference is None and method_name:
+            reference = find_member_declaration(references, "field", method_name, "")
+        if reference is None and not method_name:
+            reference = next(
+                (item for item in references if item[2] == "class" and item[6]),
+                None,
+            )
         self.pending_navigation = None
+        loc_label = (
+            f"{dalvik_to_dot(dalvik_class)}->{method_name}"
+            if method_name
+            else dalvik_to_dot(dalvik_class)
+        )
         if reference is None:
-            self.set_status(f"Search location not found: {dalvik_to_dot(dalvik_class)}->{method_name}")
+            self.set_status(f"Search location not found: {loc_label}")
             return
         self._move_to_reference(tab, reference)
         suffix = "" if exact else " (exact expression unavailable)"
-        self.set_status(f"Opened search hit {dalvik_to_dot(dalvik_class)}->{method_name}{suffix}")
+        self.set_status(f"Opened search hit {loc_label}{suffix}")
 
     def _move_to_reference(self, tab, reference):
         index = f"1.0+{reference[0]}c"

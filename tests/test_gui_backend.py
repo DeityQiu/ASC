@@ -106,6 +106,26 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(row["target_descriptor"], "Ljava/lang/String;")
         self.assertEqual(row["occurrence"], 0)
 
+    def test_result_parser_handles_class_and_static_field_string_hits(self):
+        cls_row = parse_result_line(
+            "classes.dex | Lcorpus/Named; | matched=(padded) | occurrence=0",
+            "string",
+        )
+        self.assertEqual(cls_row["class_name"], "Lcorpus/Named;")
+        self.assertEqual(cls_row["class_display"], "corpus.Named")
+        self.assertEqual(cls_row["method_name"], "")
+        self.assertEqual(cls_row["method_descriptor"], "")
+        self.assertEqual(cls_row["target_name"], "padded")
+
+        fld_row = parse_result_line(
+            "classes.dex | Lcorpus/Basics;->CS:Ljava/lang/String; | matched=(hello) | occurrence=0",
+            "string",
+        )
+        self.assertEqual(fld_row["class_name"], "Lcorpus/Basics;")
+        self.assertEqual(fld_row["method_name"], "CS")
+        self.assertEqual(fld_row["method_descriptor"], "Ljava/lang/String;")
+        self.assertEqual(fld_row["target_name"], "hello")
+
     def test_member_search_type_is_limited_to_direct_member_modes(self):
         self.assertTrue(is_member_search("method"))
         self.assertTrue(is_member_search("field"))

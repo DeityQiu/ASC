@@ -174,11 +174,11 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 | 参数注解 ✅ | 解析 `annotations_directory_item` 的 `parameter_annotations`（`annotation_set_ref_list`），过滤 `dalvik.annotation.*` 后按形参逐一输出（含 `varargs`、抽象/接口方法；重建枚举构造器剥离 `(name, ordinal)` 与成员内部类构造器前导 `this$0` 时自动对齐形参下标），同步保持 CLI 与 GUI 元数据 token 流一致 |
 | 注解元素默认值 ✅ | `int[] nums() default {};`，来自 `AnnotationDefault` |
 | 编译器注解不再原样打印 ✅ | `dalvik.annotation.*` 只作为数据使用 |
+| 静态初值与注解字符串搜索 ✅ | `ClassDefItemScan.scan_string_metadata` / `AscHandler.findrefs` 在方法指令扫描之外，覆盖 `static_values_off`（静态常量初值与数组）、非 `dalvik.annotation.*` 的类/字段/方法/参数注解字符串值以及 `dalvik.annotation.AnnotationDefault` 注解元素默认字符串值（跳过 `dalvik.annotation.Signature` 描述符切片与注解属性名），同步适配 CLI 与 GUI 搜索跳转 |
 
 未完成：
 
 - import 简化，`$` 内部类名转成 `.`（需要 `InnerClass` 信息判断哪些 `$` 是嵌套关系）。
-- 搜索范围扩展到静态初值和注解里的字符串。
 
 ## P5 相对 jadx 的能力缺口
 

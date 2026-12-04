@@ -561,6 +561,17 @@ class AscHandler:
         ret = f"{field.cls.fullname}->{field.name}"
         return f"{ret}:{field.type.descriptor}" if include_descriptor else ret
 
+    def _format_owner(
+        self, dex, owner_kind : str, owner_idx : int, include_descriptor : bool = False,
+    ) -> str:
+        if owner_kind == "class":
+            return dex.types[owner_idx].descriptor
+        if owner_kind == "field":
+            field = dex.fields[owner_idx]
+            ret = f"{field.cls.fullname}->{field.name}"
+            return f"{ret}:{field.type.descriptor}" if include_descriptor else ret
+        return self._format_method(dex, owner_idx, include_descriptor=include_descriptor)
+
     def findrefs(
         self, dex_name : str, dex_buf : bytes, find_type : str, find : dict,
         aggregate : bool = True, regex : bool = False, signatures : bool = False,
@@ -586,6 +597,11 @@ class AscHandler:
         query = copy.deepcopy(find)
         matched_idxs = ref_manager.find_ref(query, True)
         mids = query[find_type]
+        meta_hits = (
+            ref_manager.find_string_metadata_refs()
+            if find_type == "string"
+            else []
+        )
         if not aggregate:
             ret = []
             occurrences = defaultdict(int)
@@ -604,18 +620,33 @@ class AscHandler:
                     dex, find_type, idx, include_descriptor=True
                 )
                 for mid in midxs:
-                    key = (mid, idx)
+                    key = (("method", mid), idx)
                     occurrence = occurrences[key]
                     occurrences[key] += 1
                     ret.append(
                         f"{dex_name} | {self._format_method(dex, mid, include_descriptor=True)} | "
                         f"matched=({matched}) | occurrence={occurrence}"
                     )
+            for owner_kind, owner_idx, idx in meta_hits:
+                key = ((owner_kind, owner_idx), idx)
+                occurrence = occurrences[key]
+                occurrences[key] += 1
+                matched = self._format_matched_name(
+                    dex, find_type, idx, include_descriptor=True
+                )
+                owner_text = self._format_owner(
+                    dex, owner_kind, owner_idx, include_descriptor=True
+                )
+                ret.append(
+                    f"{dex_name} | {owner_text} | "
+                    f"matched=({matched}) | occurrence={occurrence}"
+                )
             return ret
 
+        _KIND_ORDER = {"class": 0, "field": 1, "method": 2}
         grouped = defaultdict(set)
-        # Aggregate mode collapses repeated targets per containing method while
-        # preserving deterministic method/target ordering in the output.
+        # Aggregate mode collapses repeated targets per containing owner while
+        # preserving deterministic owner/target ordering in the output.
         for i in range(len(mids)):
             midx = mids[i]
             if midx is None:
@@ -626,18 +657,23 @@ class AscHandler:
             else:
                 midxs = [midx]
             for mid in midxs:
-                grouped[mid].add(idx)
+                grouped[(_KIND_ORDER["method"], "method", mid)].add(idx)
+        for owner_kind, owner_idx, idx in meta_hits:
+            grouped[(_KIND_ORDER[owner_kind], owner_kind, owner_idx)].add(idx)
 
         ret = []
-        for mid in sorted(grouped):
+        for _, owner_kind, owner_idx in sorted(grouped):
             # Without descriptors several overloads print the same text;
             # list each distinct name once.
             names = dict.fromkeys(
-                self._format_matched_name(dex, find_type, idx, include_descriptor=signatures)
-                for idx in sorted(grouped[mid])
+                self._format_matched_name(
+                    dex, find_type, idx, include_descriptor=signatures
+                )
+                for idx in sorted(grouped[(_KIND_ORDER[owner_kind], owner_kind, owner_idx)])
             )
             matched = "; ".join(names)
-            ret.append(
-                f"{dex_name} | {self._format_method(dex, mid, include_descriptor=signatures)} | matched=({matched})"
+            owner_text = self._format_owner(
+                dex, owner_kind, owner_idx, include_descriptor=signatures
             )
+            ret.append(f"{dex_name} | {owner_text} | matched=({matched})")
         return ret

@@ -114,9 +114,14 @@ def build_find_query(
 
 
 def _split_member_text(text : str, member_type : str):
+    if "->" not in text:
+        return text, "", ""
     class_name, member_text = text.split("->", 1)
     if member_type == "method":
         split_at = member_text.find("(")
+        if split_at < 0 and ":" in member_text:
+            split_at = member_text.rfind(":")
+            return class_name, member_text[:split_at], member_text[split_at + 1:]
     else:
         split_at = member_text.rfind(":")
     if split_at < 0:

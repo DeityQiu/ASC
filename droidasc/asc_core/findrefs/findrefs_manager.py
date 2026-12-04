@@ -21,6 +21,7 @@ class FindRefManager:
         self.insn_locator = None
         self.code_scanner = None
         self.class_def_item_scanner = None
+        self.last_located_strings = set()
 
     def _get_str_locator(self, build = False):
         locator = self.str_locator
@@ -95,6 +96,7 @@ class FindRefManager:
     # locate result will overwrite input find in-place, then scanner writes ref mids back into each key
     # extends writes class idx back into find and returns directly, dont scan code item
     def find_ref(self, find : dict, mark = False):
+        self.last_located_strings = set()
         if "extends" in find:
             find["extends"] = self._get_class_def_item_scanner().scan_extends(find["extends"])
             return find["extends"]
@@ -105,6 +107,7 @@ class FindRefManager:
         has_idx = False
         if "string" in find:
             find["string"] = self._get_str_locator(True).locate(find["string"])
+            self.last_located_strings = set(find["string"])
             if find["string"]:
                 has_idx = True
         if "type" in find:
@@ -129,3 +132,9 @@ class FindRefManager:
 
         self._get_code_scanner().scan(find, mark)
         return self._get_code_scanner().mark_idx
+
+    def find_string_metadata_refs(self, target_str_idxs=None) -> list:
+        idxs = self.last_located_strings if target_str_idxs is None else target_str_idxs
+        if not idxs:
+            return []
+        return self._get_class_def_item_scanner().scan_string_metadata(idxs)
