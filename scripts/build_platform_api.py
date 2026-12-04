@@ -158,15 +158,32 @@ def read_class(data):
         return found
 
     members()  # (the fields)
-    return name_of(this), flags, name_of(above), implemented, members()
+    methods = members()
+    nonstatic_inner = False
+    class_name = name_of(this)
+    attr_count = struct.unpack_from('>H', data, position)[0]
+    position += 2
+    for _ in range(attr_count):
+        attr_name = pool[struct.unpack_from('>H', data, position)[0]]
+        attr_size = struct.unpack_from('>I', data, position + 2)[0]
+        if attr_name == 'InnerClasses':
+            num_classes = struct.unpack_from('>H', data, position + 6)[0]
+            for k in range(num_classes):
+                ic, oc, _, iflags = struct.unpack_from('>HHHH', data, position + 8 + 8 * k)
+                if ic and name_of(ic) == class_name and oc and not (iflags & STATIC):
+                    nonstatic_inner = True
+                    break
+        position += 6 + attr_size
+    return class_name, flags, name_of(above), implemented, methods, nonstatic_inner
 
 
 def line(found):
-    name, flags, above, implemented, methods = found
+    name, flags, above, implemented, methods, nonstatic_inner = found
     kinds = (
         ('i' if flags & INTERFACE else '')
         + ('a' if flags & ABSTRACT and not flags & INTERFACE else '')
         + ('f' if flags & FINAL else '')
+        + ('m' if nonstatic_inner else '')
     )
     written = []
     for method, descriptor, access, thrown, sig in sorted(methods, key=lambda m: m[:4]):

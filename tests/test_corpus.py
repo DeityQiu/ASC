@@ -3134,6 +3134,55 @@ class LooseTypeTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + '\n' + decompiled)
 
+    def test_nonstatic_platform_inner_class_uses_qualified_new(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR')
+        cp = os.environ.get('CP')
+        if not r8_jar or not cp or not Path(r8_jar).exists() or not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('R8_JAR / CP / javac unavailable')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_dir = p / 'src' / 'pkg'
+            src_dir.mkdir(parents=True)
+            (src_dir / 'MyVpn.java').write_text(
+                'package pkg;\n'
+                'import android.net.VpnService;\n'
+                'public class MyVpn extends VpnService {\n'
+                '    public static VpnService.Builder make(MyVpn svc) {\n'
+                '        return svc.new Builder();\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_dir = p / 'cls'
+            dex_dir = p / 'dex'
+            cls_dir.mkdir()
+            dex_dir.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-cp', cp, '-d', str(cls_dir), str(src_dir / 'MyVpn.java')],
+                check=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir), str(cls_dir / 'pkg' / 'MyVpn.class')],
+                check=True,
+            )
+            decompiled = AscHandler().getclass((dex_dir / 'classes.dex').read_bytes(), 'Lpkg/MyVpn;')
+            self.assertIn('.new Builder()', decompiled)
+            out_src = p / 'out' / 'pkg'
+            out_src.mkdir(parents=True)
+            (out_src / 'MyVpn.java').write_text(decompiled, encoding='utf-8')
+            out_cls = p / 'out_cls'
+            out_cls.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-cp', cp, '-d', str(out_cls), str(out_src / 'MyVpn.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + decompiled)
+
     def test_methods_that_differ_in_what_they_return(self):
         # (javac makes none; D8's outline classes are full of them)
         from dadguard.decompiler import enums

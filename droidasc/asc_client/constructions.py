@@ -419,6 +419,21 @@ class Constructions:
             return known is not None and bool(known[2] & 0x10)
         return known is not None and 'f' in known[0]
 
+    def nonstatic_inner(self, descriptor):
+        """`(outer_descriptor, simple_name)` when `descriptor` is a non-static
+        member class of the platform (whose source constructor takes an
+        enclosing `outer.new Inner(...)` receiver rather than an explicit
+        `Outer` first parameter), else `None`."""
+        if not isinstance(descriptor, str) or descriptor[:1] != 'L' or '$' not in descriptor:
+            return None
+        known = self.platform.cls(descriptor)
+        if known is None or 'm' not in known[0]:
+            return None
+        cut = descriptor.rfind('$')
+        if cut <= 1 or cut + 1 >= len(descriptor) - 1:
+            return None
+        return 'L%s;' % descriptor[1:cut], descriptor[cut + 1 : -1]
+
     def is_interface(self, descriptor):
         """True or False for a class of the DEX or of the platform, None
         for one that is not known."""

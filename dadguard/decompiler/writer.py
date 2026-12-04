@@ -762,6 +762,21 @@ class Writer:
             if info is not None and self._write_inline(info, args, invokeInstr):
                 return
         assigned = False
+        created_inner = base if isinstance(base, NewInstance) else late_new
+        inner_pair = (
+            util.constructions.nonstatic_inner(getattr(created_inner, 'type', None))
+            if (
+                name == '<init>'
+                and created_inner is not None
+                and args
+                and ptype
+                and util.constructions is not None
+                and hasattr(util.constructions, 'nonstatic_inner')
+            )
+            else None
+        )
+        if inner_pair is not None and ptype[0] != inner_pair[0]:
+            inner_pair = None
         # A static method of the body of an enum's constant, called in
         # that body: the body is written after the constant and has no
         # name there to call it by.
@@ -770,7 +785,25 @@ class Writer:
             and 'L%s;' % invokeInstr.triple[0] == self.method.cls_name
             and util.enum_of_body(self.method.cls_name) is not None
         )
-        if late_new is not None and name == '<init>' and type(base) is Variable:
+        if inner_pair is not None and (isinstance(base, NewInstance) or (late_new is not None and type(base) is Variable)):
+            if late_new is not None and type(base) is Variable and getattr(invokeInstr, 'late_assign', False):
+                self.write('(', data="ASSIGN_OPEN")
+                base.visit(self)
+                self.write(' = ', data="ASSIGN")
+                assigned = True
+            outer_arg = args[0]
+            args = args[1:]
+            wrap_outer = not isinstance(outer_arg, Variable)
+            if wrap_outer:
+                self.write('(', data="PAREN_START")
+            outer_arg.visit(self)
+            if wrap_outer:
+                self.write(')', data="PAREN_END")
+            simple_inner = java_name(inner_pair[1])
+            self.write('.new %s' % simple_inner)
+            self.write_ext(('NEW', '.new '))
+            self.write_ext(('NAME_CLASS_NEW', simple_inner, created_inner.type, created_inner))
+        elif late_new is not None and name == '<init>' and type(base) is Variable:
             if getattr(invokeInstr, 'late_assign', False):
                 # inside an expression, and the variable is read elsewhere
                 self.write('(', data="ASSIGN_OPEN")
