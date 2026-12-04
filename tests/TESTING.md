@@ -210,7 +210,13 @@ original DEX method's `invoke-*` targets, using augmenting-path bipartite
 matching and separating verified compiler/decompiler sugar from genuine overload
 shifts and dropped or extra calls (`--reuse` reuses an existing
 `java_semantic_stats --keep` directory; `--reuse-classes` re-runs the bytecode
-comparison directly on a compiled `.class` tree).
+comparison directly on a compiled `.class` tree). In addition to multiset call
+alignment, `java_invoke_check.py` partitions each method into basic blocks and
+checks intra-basic-block evaluation order (`order_shifts`) across side-effecting
+calls (`invoke*`), field writes (`iput*`/`sput*` vs `putfield`/`putstatic`), and
+standalone array writes (`aput*` vs non-array-literal `*astore`), verifying full
+sequence order on straight-line methods and same-block order plus `.class` CFG
+dominance on branching methods.
 
 Each noise/sugar rule is constrained so real shifts cannot be swallowed, and the
 script prints `(sugar_methods / all_methods / call_sites)` per rule (`sugar_methods`

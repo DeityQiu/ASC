@@ -53,6 +53,9 @@ from tests.java_semantic_stats import (  # noqa: E402
 
 _H = struct.Struct('<H').unpack_from
 _I = struct.Struct('<I').unpack_from
+_b = struct.Struct('<b').unpack_from
+_h = struct.Struct('<h').unpack_from
+_i = struct.Struct('<i').unpack_from
 _DESC_CLASS_RE = re.compile(r'L([^;<]+);')
 _TWIN_SUFFIX_RE = re.compile(r'(?:bridge|static|\d+)(?:_(?:bridge|static|\d+))*')
 _ANON_DEX_RE = re.compile(r'\$\d+$')
@@ -82,6 +85,37 @@ def split_params(desc: str):
         pos += 1
         params.append(desc[start:pos])
     return tuple(params), desc[pos + 1 :]
+
+
+def _desc_slots(desc: str):
+    params, ret = split_params(desc)
+    arg_s = sum(2 if p in ('J', 'D') else 1 for p in params)
+    ret_s = 0 if ret == 'V' else (2 if ret in ('J', 'D') else 1)
+    return arg_s, ret_s
+
+
+def _read_uleb(buf: bytes, pos: int):
+    res, shift = 0, 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+
+
+def _read_sleb(buf: bytes, pos: int):
+    res, shift = 0, 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            if shift < 32 and (b & 0x40):
+                res |= -(1 << shift)
+            return res, pos
 
 
 def is_boxing(owner: str, name: str, desc: str) -> bool:
@@ -175,10 +209,11 @@ def parse_class_header(data: bytes):
     pos += 2 * icount
     fcount = struct.unpack_from('>H', data, pos)[0]
     pos += 2
+    fields = []
     for _ in range(fcount):
-        pos += 6
-        ac = struct.unpack_from('>H', data, pos)[0]
-        pos += 2
+        fflags, fname_idx, fdesc_idx, ac = struct.unpack_from('>HHHH', data, pos)
+        pos += 8
+        fields.append((cp[fname_idx], cp[fdesc_idx], fflags))
         for _ in range(ac):
             pos += 2
             al = struct.unpack_from('>I', data, pos)[0]
@@ -194,7 +229,7 @@ def parse_class_header(data: bytes):
             pos += 2
             al = struct.unpack_from('>I', data, pos)[0]
             pos += 4 + al
-    return this_cls, sup_cls, tuple(itfs), tuple(methods)
+    return this_cls, sup_cls, tuple(itfs), tuple(methods), tuple(fields)
 
 
 def parse_class_file(data: bytes):
@@ -248,10 +283,11 @@ def parse_class_file(data: bytes):
 
     fcount = struct.unpack_from('>H', data, pos)[0]
     pos += 2
+    decl_fields = []
     for _ in range(fcount):
-        pos += 6
-        ac = struct.unpack_from('>H', data, pos)[0]
-        pos += 2
+        fflags, fname_idx, fdesc_idx, ac = struct.unpack_from('>HHHH', data, pos)
+        pos += 8
+        decl_fields.append((cp[fname_idx][1], cp[fdesc_idx][1], fflags))
         for _ in range(ac):
             pos += 2
             al = struct.unpack_from('>I', data, pos)[0]
@@ -266,14 +302,24 @@ def parse_class_file(data: bytes):
         mname = cp[mname_idx][1]
         mdesc = cp[mdesc_idx][1]
         code_bytes = None
+        exc_table = ()
         for _ in range(ac):
             aname_idx, al = struct.unpack_from('>HI', data, pos)
             pos += 6
             if cp[aname_idx][1] == 'Code':
                 code_len = struct.unpack_from('>I', data, pos + 4)[0]
                 code_bytes = data[pos + 8 : pos + 8 + code_len]
+                epos = pos + 8 + code_len
+                elen = struct.unpack_from('>H', data, epos)[0]
+                epos += 2
+                excs = []
+                for _ in range(elen):
+                    sp, ep, hp, ct = struct.unpack_from('>HHHH', data, epos)
+                    epos += 8
+                    excs.append((sp, ep, hp, ct))
+                exc_table = tuple(excs)
             pos += al
-        raw_methods.append((mflags, mname, mdesc, code_bytes))
+        raw_methods.append((mflags, mname, mdesc, code_bytes, exc_table))
 
     bsms = []
     cls_ac = struct.unpack_from('>H', data, pos)[0]
@@ -300,74 +346,419 @@ def parse_class_file(data: bytes):
         return owner, cp[nt[1]][1], cp[nt[2]][1]
 
     methods = {}
-    for mflags, mname, mdesc, code_bytes in raw_methods:
+    order_methods = {}
+    for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         invokes = []
-        if code_bytes is not None:
-            pc = 0
-            n = len(code_bytes)
-            while pc < n:
-                op = code_bytes[pc]
-                if op in (0xB6, 0xB7, 0xB8, 0xB9):
-                    idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
-                    owner, name, desc = resolve_ref(idx)
-                    kind = {0xB6: 'virtual', 0xB7: 'special', 0xB8: 'static', 0xB9: 'interface'}[op]
-                    invokes.append((kind, owner, name, desc))
-                    pc += 5 if op == 0xB9 else 3
-                elif op == 0xBA:
-                    idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
-                    indy = cp[idx]
-                    bsm_idx, nt_idx = indy[1], indy[2]
-                    nt = cp[nt_idx]
-                    dyn_name, dyn_desc = cp[nt[1]][1], cp[nt[2]][1]
-                    if bsm_idx < len(bsms):
-                        mh_idx, b_args = bsms[bsm_idx]
-                        mh = cp[mh_idx]
-                        bsm_owner, bsm_name, _ = resolve_ref(mh[2])
-                        target = None
-                        if bsm_owner == 'java/lang/invoke/LambdaMetafactory' and len(b_args) >= 2:
-                            tmh = cp[b_args[1]]
-                            if tmh and tmh[0] == 15:
-                                target = (tmh[1],) + resolve_ref(tmh[2])
-                        invokes.append(('indy', bsm_owner, bsm_name, dyn_desc, dyn_name, target))
-                    pc += 5
-                elif op == 0xAA:
-                    pad = (4 - ((pc + 1) % 4)) % 4
-                    base = pc + 1 + pad
-                    low, high = struct.unpack_from('>ii', code_bytes, base + 4)
-                    pc = base + 12 + 4 * (high - low + 1)
-                elif op == 0xAB:
-                    pad = (4 - ((pc + 1) % 4)) % 4
-                    base = pc + 1 + pad
-                    npairs = struct.unpack_from('>i', code_bytes, base + 4)[0]
-                    pc = base + 8 + 8 * npairs
-                elif op == 0xC4:
-                    sub = code_bytes[pc + 1]
-                    pc += 6 if sub == 0x84 else 4
-                elif op in (
-                    0x10, 0x12, 0x15, 0x16, 0x17, 0x18, 0x19,
-                    0x36, 0x37, 0x38, 0x39, 0x3A, 0xA9, 0xBC,
-                ):
-                    pc += 2
-                elif op in (
-                    0x11, 0x13, 0x14, 0x84, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E,
-                    0x9F, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8,
-                    0xB2, 0xB3, 0xB4, 0xB5, 0xBB, 0xBD, 0xC0, 0xC1, 0xC6, 0xC7,
-                ):
-                    pc += 3
-                elif op == 0xC5:
-                    pc += 4
-                elif op in (0xC8, 0xC9):
-                    pc += 5
+        if code_bytes is None:
+            methods[(mname, mdesc)] = (mflags, invokes)
+            order_methods[(mname, mdesc)] = (mflags, [], {})
+            continue
+        n = len(code_bytes)
+        leaders = {0}
+        for sp, ep, hp, _ in exc_table:
+            if 0 <= sp < n:
+                leaders.add(sp)
+            if 0 <= ep < n:
+                leaders.add(ep)
+            if 0 <= hp < n:
+                leaders.add(hp)
+        insns = []
+        pc = 0
+        while pc < n:
+            op = code_bytes[pc]
+            jtargets = ()
+            falls = True
+            info = None
+            if op in (0xB6, 0xB7, 0xB8, 0xB9):
+                idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                owner, name, desc = resolve_ref(idx)
+                kind = {0xB6: 'virtual', 0xB7: 'special', 0xB8: 'static', 0xB9: 'interface'}[op]
+                invokes.append((kind, owner, name, desc))
+                info = ('call', kind, owner, name, desc)
+                npc = pc + (5 if op == 0xB9 else 3)
+            elif op == 0xBA:
+                idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                indy = cp[idx]
+                bsm_idx, nt_idx = indy[1], indy[2]
+                nt = cp[nt_idx]
+                dyn_name, dyn_desc = cp[nt[1]][1], cp[nt[2]][1]
+                if bsm_idx < len(bsms):
+                    mh_idx, b_args = bsms[bsm_idx]
+                    mh = cp[mh_idx]
+                    bsm_owner, bsm_name, _ = resolve_ref(mh[2])
+                    target = None
+                    if bsm_owner == 'java/lang/invoke/LambdaMetafactory' and len(b_args) >= 2:
+                        tmh = cp[b_args[1]]
+                        if tmh and tmh[0] == 15:
+                            target = (tmh[1],) + resolve_ref(tmh[2])
+                    inv_item = ('indy', bsm_owner, bsm_name, dyn_desc, dyn_name, target)
+                    invokes.append(inv_item)
+                    info = inv_item
+                npc = pc + 5
+            elif op in (0xB2, 0xB3, 0xB4, 0xB5):
+                idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                owner, fname, fdesc = resolve_ref(idx)
+                fkind = {0xB2: 'sget', 0xB3: 'sput', 0xB4: 'iget', 0xB5: 'iput'}[op]
+                info = (fkind, owner, fname, fdesc)
+                npc = pc + 3
+            elif 0x99 <= op <= 0xA6 or op in (0xC6, 0xC7):
+                rel = struct.unpack_from('>h', code_bytes, pc + 1)[0]
+                npc = pc + 3
+                jtargets = (pc + rel,)
+                leaders.add(pc + rel)
+                if npc < n:
+                    leaders.add(npc)
+            elif op in (0xA7, 0xA8):
+                rel = struct.unpack_from('>h', code_bytes, pc + 1)[0]
+                npc = pc + 3
+                jtargets = (pc + rel,)
+                falls = op == 0xA8
+                leaders.add(pc + rel)
+                if npc < n:
+                    leaders.add(npc)
+            elif op in (0xC8, 0xC9):
+                rel = struct.unpack_from('>i', code_bytes, pc + 1)[0]
+                npc = pc + 5
+                jtargets = (pc + rel,)
+                falls = op == 0xC9
+                leaders.add(pc + rel)
+                if npc < n:
+                    leaders.add(npc)
+            elif op == 0xAA:
+                pad = (4 - ((pc + 1) % 4)) % 4
+                base = pc + 1 + pad
+                dfl, low, high = struct.unpack_from('>iii', code_bytes, base)
+                cnt = high - low + 1
+                offs = struct.unpack_from(f'>{cnt}i', code_bytes, base + 12)
+                npc = base + 12 + 4 * cnt
+                jtargets = tuple({pc + dfl} | {pc + o for o in offs})
+                falls = False
+                for t in jtargets:
+                    leaders.add(t)
+                if npc < n:
+                    leaders.add(npc)
+            elif op == 0xAB:
+                pad = (4 - ((pc + 1) % 4)) % 4
+                base = pc + 1 + pad
+                dfl, npairs = struct.unpack_from('>ii', code_bytes, base)
+                offs = [struct.unpack_from('>i', code_bytes, base + 8 + 8 * k + 4)[0] for k in range(npairs)]
+                npc = base + 8 + 8 * npairs
+                jtargets = tuple({pc + dfl} | {pc + o for o in offs})
+                falls = False
+                for t in jtargets:
+                    leaders.add(t)
+                if npc < n:
+                    leaders.add(npc)
+            elif op in (0xAC, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xBF, 0xA9):
+                npc = pc + (2 if op == 0xA9 else 1)
+                falls = False
+                if npc < n:
+                    leaders.add(npc)
+            elif op == 0xC4:
+                sub = code_bytes[pc + 1]
+                npc = pc + (6 if sub == 0x84 else 4)
+            elif op in (0x10, 0x12, 0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A, 0xBC):
+                npc = pc + 2
+            elif op in (0x11, 0x13, 0x14, 0x84, 0xBB, 0xBD, 0xC0, 0xC1):
+                npc = pc + 3
+            elif op == 0xC5:
+                info = ('multi', code_bytes[pc + 3])
+                npc = pc + 4
+            else:
+                npc = pc + 1
+            insns.append((pc, npc, op, info, jtargets, falls))
+            pc = npc
+
+        sorted_leaders = sorted(l for l in leaders if 0 <= l < n)
+        block_of_pc = {}
+        b_ranges = []
+        for bi, lpc in enumerate(sorted_leaders):
+            end_pc = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else n
+            b_ranges.append((lpc, end_pc))
+            block_of_pc[lpc] = bi
+
+        def find_block(target_pc):
+            if target_pc in block_of_pc:
+                return block_of_pc[target_pc]
+            for bi_k, (s_pc, e_pc) in enumerate(b_ranges):
+                if s_pc <= target_pc < e_pc:
+                    return bi_k
+            return None
+
+        blocks_events = [[] for _ in b_ranges]
+        succs = {bi: set() for bi in range(len(b_ranges))}
+        for bi, (s_pc, e_pc) in enumerate(b_ranges):
+            for sp, ep, hp, _ in exc_table:
+                if s_pc < ep and e_pc > sp:
+                    hb = find_block(hp)
+                    if hb is not None:
+                        succs[bi].add(hb)
+
+        cur_bi = 0
+        stk = []
+
+        def pop_n(cnt):
+            for _ in range(cnt):
+                if stk:
+                    stk.pop()
+
+        for pc, npc, op, info, jtargets, falls in insns:
+            if pc in block_of_pc and block_of_pc[pc] != cur_bi:
+                cur_bi = block_of_pc[pc]
+                stk = []
+            if op in (0xBC, 0xBD):
+                pop_n(1)
+                stk.append('NEW_ARR')
+            elif op == 0x59:
+                top = stk[-1] if stk else 'O'
+                stk.append('DUP_INIT_ARR' if top == 'NEW_ARR' else top)
+            elif 0x4F <= op <= 0x56:
+                pop_n(2 if op in (0x50, 0x52) else 1)
+                pop_n(1)
+                arr_tag = stk.pop() if stk else 'O'
+                if arr_tag != 'DUP_INIT_ARR':
+                    acat = {
+                        0x4F: 'I32', 0x51: 'I32',
+                        0x50: 'W64', 0x52: 'W64',
+                        0x53: 'L',
+                        0x54: 'B',
+                        0x55: 'C',
+                        0x56: 'S',
+                    }[op]
+                    blocks_events[cur_bi].append(('aput', acat))
+            elif info is not None and info[0] == 'call':
+                _, kind, _, _, desc = info
+                a_s, r_s = _desc_slots(desc)
+                pop_n(a_s + (0 if kind == 'static' else 1))
+                stk.extend(['O'] * r_s)
+                blocks_events[cur_bi].append(info)
+            elif info is not None and info[0] == 'indy':
+                _, _, _, dyn_desc, _, _ = info
+                a_s, r_s = _desc_slots(dyn_desc)
+                pop_n(a_s)
+                stk.extend(['O'] * r_s)
+                blocks_events[cur_bi].append(info)
+            elif info is not None and info[0] in ('sget', 'sput', 'iget', 'iput'):
+                fk, owner, fname, fdesc = info
+                w = 2 if fdesc in ('J', 'D') else 1
+                if fk == 'sget':
+                    stk.extend(['O'] * w)
+                elif fk == 'iget':
+                    pop_n(1)
+                    stk.extend(['O'] * w)
+                elif fk == 'sput':
+                    pop_n(w)
+                    blocks_events[cur_bi].append(('fput', 'sput', owner, fname, fdesc))
                 else:
-                    pc += 1
+                    pop_n(1 + w)
+                    blocks_events[cur_bi].append(('fput', 'iput', owner, fname, fdesc))
+            elif 0x01 <= op <= 0x08 or op in (0x0B, 0x0C, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x19) or (0x1A <= op <= 0x1D) or (0x22 <= op <= 0x2D) or op == 0xBB:
+                stk.append('O')
+            elif op in (0x09, 0x0A, 0x0E, 0x0F, 0x14, 0x16, 0x18) or (0x1E <= op <= 0x21):
+                stk.extend(['O', 'O'])
+            elif op in (0x2E, 0x30, 0x32, 0x33, 0x34, 0x35):
+                pop_n(2)
+                stk.append('O')
+            elif op in (0x2F, 0x31):
+                pop_n(2)
+                stk.extend(['O', 'O'])
+            elif op in (0x36, 0x38, 0x3A) or (0x3B <= op <= 0x3E) or (0x43 <= op <= 0x4E) or op == 0x57 or op in (0xC2, 0xC3):
+                pop_n(1)
+            elif op in (0x37, 0x39) or (0x3F <= op <= 0x42) or op == 0x58:
+                pop_n(2)
+            elif op == 0x5A:
+                t1 = stk.pop() if stk else 'O'
+                t2 = stk.pop() if stk else 'O'
+                stk.extend([t1, t2, t1])
+            elif op == 0x5B:
+                t1 = stk.pop() if stk else 'O'
+                t2 = stk.pop() if stk else 'O'
+                t3 = stk.pop() if stk else 'O'
+                stk.extend([t1, t3, t2, t1])
+            elif op == 0x5C:
+                t1 = stk[-1] if stk else 'O'
+                t2 = stk[-2] if len(stk) >= 2 else 'O'
+                stk.extend([t2, t1])
+            elif op == 0x5F:
+                if len(stk) >= 2:
+                    stk[-1], stk[-2] = stk[-2], stk[-1]
+            elif op in (0x60, 0x62, 0x64, 0x66, 0x68, 0x6A, 0x6C, 0x6E, 0x70, 0x72, 0x78, 0x7A, 0x7C, 0x7E, 0x80, 0x82, 0x95, 0x96):
+                pop_n(2)
+                stk.append('O')
+            elif op in (0x61, 0x63, 0x65, 0x67, 0x69, 0x6B, 0x6D, 0x6F, 0x71, 0x73, 0x7F, 0x81, 0x83):
+                pop_n(4)
+                stk.extend(['O', 'O'])
+            elif op in (0x79, 0x7B, 0x7D):
+                pop_n(3)
+                stk.extend(['O', 'O'])
+            elif op in (0x85, 0x87, 0x8C, 0x8D):
+                pop_n(1)
+                stk.extend(['O', 'O'])
+            elif op in (0x88, 0x89, 0x8E, 0x90):
+                pop_n(2)
+                stk.append('O')
+            elif op in (0x94, 0x97, 0x98):
+                pop_n(4)
+                stk.append('O')
+            elif op == 0xC5:
+                pop_n(info[1])
+                stk.append('O')
+
+            if npc >= n or npc in block_of_pc:
+                for jt in jtargets:
+                    jb = find_block(jt)
+                    if jb is not None:
+                        succs[cur_bi].add(jb)
+                if falls and npc < n:
+                    fb = find_block(npc)
+                    if fb is not None:
+                        succs[cur_bi].add(fb)
+
         methods[(mname, mdesc)] = (mflags, invokes)
+        order_methods[(mname, mdesc)] = (mflags, blocks_events, succs)
     return {
         'this': this_cls,
         'super': sup_cls,
         'interfaces': itfs,
         'flags': cflags,
+        'fields': tuple(decl_fields),
         'methods': methods,
+        'order_methods': order_methods,
     }
+
+
+def scan_dex_method_order(dex, method):
+    """Return basic-block partitioned side-effect sequences (calls, iput/sput, aput) for a DexMethod."""
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    off = method._code_off
+    if off == 0:
+        return None
+    buf = dex.buf
+    tries_size = _H(buf, off + 6)[0]
+    insns_size = _I(buf, off + 12)[0]
+    start = off + 16
+    end = start + insns_size * 2
+
+    leaders = {0}
+    if tries_size > 0:
+        tries_pos = end + (2 if insns_size % 2 else 0)
+        handlers_base = tries_pos + 8 * tries_size
+        for k in range(tries_size):
+            t_start = _I(buf, tries_pos + 8 * k)[0]
+            t_cnt = _H(buf, tries_pos + 8 * k + 4)[0]
+            h_off = _H(buf, tries_pos + 8 * k + 6)[0]
+            if 0 <= t_start < insns_size:
+                leaders.add(t_start)
+            if 0 <= t_start + t_cnt < insns_size:
+                leaders.add(t_start + t_cnt)
+            hp = handlers_base + h_off
+            h_sz, hp = _read_sleb(buf, hp)
+            for _ in range(abs(h_sz)):
+                _, hp = _read_uleb(buf, hp)
+                h_addr, hp = _read_uleb(buf, hp)
+                if 0 <= h_addr < insns_size:
+                    leaders.add(h_addr)
+            if h_sz <= 0:
+                ca_addr, hp = _read_uleb(buf, hp)
+                if 0 <= ca_addr < insns_size:
+                    leaders.add(ca_addr)
+
+    pos = start
+    decoded = []
+    while pos < end:
+        u = (pos - start) // 2
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            if kind == 1:
+                units = count * 2 + 4
+            elif kind == 2:
+                units = count * 4 + 2
+            else:
+                units = (_I(buf, pos + 4)[0] * count + 1) // 2 + 4
+            pos += units * 2
+            continue
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        ulen = known.oplen
+        ev = None
+        if op == 0x28:
+            leaders.add(u + _b(buf, pos + 1)[0])
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op == 0x29 or (0x32 <= op <= 0x3D):
+            leaders.add(u + _h(buf, pos + 2)[0])
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op == 0x2A:
+            leaders.add(u + _i(buf, pos + 2)[0])
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x2B, 0x2C):
+            pay_rel = _i(buf, pos + 2)[0]
+            pay_pos = start + (u + pay_rel) * 2
+            if start <= pay_pos < end and buf[pay_pos] == 0:
+                pkind, pcnt = buf[pay_pos + 1], _H(buf, pay_pos + 2)[0]
+                if pkind == 1:
+                    for k in range(pcnt):
+                        leaders.add(u + _i(buf, pay_pos + 8 + 4 * k)[0])
+                elif pkind == 2:
+                    for k in range(pcnt):
+                        leaders.add(u + _i(buf, pay_pos + 4 + 4 * pcnt + 4 * k)[0])
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27):
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
+            midx = _H(buf, pos + 2)[0]
+            dm = dex.get_method(midx)
+            owner_desc = dm.cls.fullname
+            owner_int = owner_desc[1:-1] if owner_desc.startswith('L') else owner_desc
+            proto = dm.prototype
+            p_str = ''.join(p.descriptor for p in proto.parameters_type)
+            r_str = dex.get_type(proto.return_type_idx).descriptor
+            ikind = {
+                0x6E: 'virtual', 0x74: 'virtual',
+                0x6F: 'super',   0x75: 'super',
+                0x70: 'direct',  0x76: 'direct',
+                0x71: 'static',  0x77: 'static',
+                0x72: 'interface', 0x78: 'interface',
+            }[op]
+            ev = ('call', ikind, owner_int, dm.name, f'({p_str}){r_str}')
+        elif 0x59 <= op <= 0x5F or 0x67 <= op <= 0x6D:
+            fidx = _H(buf, pos + 2)[0]
+            df = dex.get_field(fidx)
+            owner_desc = df.cls.fullname
+            owner_int = owner_desc[1:-1] if owner_desc.startswith('L') else owner_desc
+            ev = ('fput', 'iput' if op <= 0x5F else 'sput', owner_int, df.name, df.type.descriptor)
+        elif 0x4B <= op <= 0x51:
+            acat = {
+                0x4B: 'I32',
+                0x4C: 'W64',
+                0x4D: 'L',
+                0x4E: 'B',
+                0x4F: 'B',
+                0x50: 'C',
+                0x51: 'S',
+            }[op]
+            ev = ('aput', acat)
+        decoded.append((u, ev))
+        pos += ulen * 2
+
+    s_leaders = sorted(l for l in leaders if 0 <= l < insns_size)
+    if not s_leaders:
+        return [[]]
+    blocks = [[] for _ in s_leaders]
+    li = 0
+    for u, ev in decoded:
+        while li + 1 < len(s_leaders) and u >= s_leaders[li + 1]:
+            li += 1
+        if ev is not None:
+            blocks[li].append(ev)
+    return blocks
 
 
 def scan_dex_method_invokes(dex, method):
@@ -1020,10 +1411,10 @@ class _ClasspathLookup:
                 continue
             hdr = parse_class_header(data)
             if hdr is not None:
-                _, sup, itfs, methods = hdr
+                _, sup, itfs, methods, fields = hdr
                 sup_d = f'L{sup};' if sup else None
                 itf_ds = tuple(f'L{i};' for i in itfs)
-                parsed = (sup_d, itf_ds, methods)
+                parsed = (sup_d, itf_ds, methods, fields)
                 break
         self.cache[desc] = parsed
         return parsed
@@ -1085,6 +1476,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
         d for d, (_, _, _, flags) in cls_records.items() if (flags & 0x4000)
     }
     dex_init_descs = {}
+    dex_fields_map = {}
     for d, (dx, _, cd, _) in cls_records.items():
         inits = set()
         for m in cd.methods:
@@ -1092,10 +1484,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 pr = dx.get_prototype(m.proto_idx)
                 inits.add(f"({''.join(p.descriptor for p in pr.parameters_type)})V")
         dex_init_descs[d] = inits
+        dex_fields_map[d] = tuple((f.name, f.type.descriptor, f.access_flags) for f in cd.fields)
 
     ancestors_cache = {}
     decl_cache = {}
     resolve_cache = {}
+    f_resolve_cache = {}
 
     def pkg_of(d_str: str) -> str:
         inner = d_str[1:-1] if d_str.startswith('L') and d_str.endswith(';') else d_str
@@ -1317,6 +1711,56 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     sugar_rule_methods = collections.Counter()
     overload_shifts = []
     missing_or_extra = []
+    order_shifts = []
+
+    def resolve_field(owner_int: str, fname: str, fdesc: str, is_cls_side: bool):
+        key = (owner_int, fname, fdesc, is_cls_side)
+        if key in f_resolve_cache:
+            return f_resolve_cache[key]
+        start_d = f'L{owner_int};'
+        q = [start_d]
+        seen = set()
+        while q:
+            cur = q.pop(0)
+            if cur in seen or not cur:
+                continue
+            seen.add(cur)
+            if cur in dex_fields_map:
+                for dfn, dfd, dfl in dex_fields_map[cur]:
+                    shown = util.field_alias(cur, dfn, dfd)
+                    match_n = (
+                        (shown == fname or util.java_name(dfn) == fname)
+                        if is_cls_side
+                        else (dfn == fname and dfd == fdesc)
+                    )
+                    if match_n and (dfd == fdesc or is_sub_desc(dfd, fdesc) or is_sub_desc(fdesc, dfd)):
+                        res = (cur, shown, dfd, dfl)
+                        f_resolve_cache[key] = res
+                        return res
+            elif cur.startswith('L@anon:'):
+                ac = anon_compiled[cur[7:-1]]
+                for cfn, cfd, cfl in ac.get('fields', ()):
+                    ufd = unmap_desc(cfd)
+                    if cfn == fname and ufd == fdesc:
+                        res = (cur, cfn, ufd, cfl)
+                        f_resolve_cache[key] = res
+                        return res
+            else:
+                cph = cp_lookup.get(cur)
+                if cph is not None and len(cph) >= 4:
+                    for cfn, cfd, cfl in cph[3]:
+                        if cfn == fname:
+                            res = (cur, cfn, cfd, cfl)
+                            f_resolve_cache[key] = res
+                            return res
+            sup, itfs = get_hierarchy(cur)
+            for itf in itfs:
+                q.append(itf)
+            if sup:
+                q.append(sup)
+        res = (start_d, util.java_name(fname) if not is_cls_side else fname, fdesc, 0)
+        f_resolve_cache[key] = res
+        return res
 
     try:
         prev_dex = None
@@ -1593,7 +2037,294 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     for nn in (norm_cname(o, n, d),)
                 )
 
+                def _check_method_order():
+                    c_order_entry = cinfo.get('order_methods', {}).get((cmname, cmdesc))
+                    if c_order_entry is None:
+                        return
+                    _, c_blocks_raw, c_succs = c_order_entry
+                    d_blocks_raw = scan_dex_method_order(dex, dm)
+                    if d_blocks_raw is None:
+                        return
+
+                    o_has_indy_concat = any(
+                        ev[0] == 'indy' and ev[1] == 'java/lang/invoke/StringConcatFactory'
+                        for b in c_blocks_raw
+                        for ev in b
+                    )
+                    o_has_sb_d = any(
+                        ev[0] == 'call' and is_string_builder(ev[2], ev[3])
+                        for b in d_blocks_raw
+                        for ev in b
+                    )
+                    o_has_sb_c = o_has_indy_concat or any(
+                        ev[0] == 'call' and is_string_builder(unmap_bin(ev[2]), ev[3])
+                        for b in c_blocks_raw
+                        for ev in b
+                    )
+                    o_has_dex_super_init = any(
+                        ev[0] == 'call'
+                        and ev[3] == '<init>'
+                        and (
+                            same_hierarchy(ev[2], desc[1:-1])
+                            or (cinfo['super'] and ev[2] == unmap_bin(cinfo['super']))
+                        )
+                        for b in d_blocks_raw
+                        for ev in b
+                    )
+                    o_has_close_d = any(
+                        ev[0] == 'call' and ((ev[3] == 'close' and ev[4] == '()V') or ev[3] == 'closeFinally')
+                        for b in d_blocks_raw
+                        for ev in b
+                    )
+                    o_has_close_c = any(
+                        ev[0] == 'call' and ev[3] == 'close' and ev[4] == '()V'
+                        for b in c_blocks_raw
+                        for ev in b
+                    )
+
+                    def _is_order_sugar_call(o, n, d, side):
+                        if is_boxing(o, n, d):
+                            return True
+                        if side == 'javac' and (o, n, d) in (
+                            ('java/lang/Long', 'compare', '(JJ)I'),
+                            ('java/lang/Float', 'compare', '(FF)I'),
+                            ('java/lang/Double', 'compare', '(DD)I'),
+                            ('java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'),
+                            ('java/lang/IllegalStateException', '<init>', '()V'),
+                        ):
+                            return True
+                        if n == 'asc_rethrow' or (o.endswith('$AscThrows') and n == 'declared'):
+                            return True
+                        if is_string_builder(o, n) and (o_has_sb_c if side == 'dex' else o_has_sb_d):
+                            return True
+                        if (
+                            (n == 'ordinal' and d == '()I' and is_enum_owner(o))
+                            or (n == 'values' and d == f'()[L{o};' and is_enum_owner(o))
+                            or (n == 'clone' and d == '()Ljava/lang/Object;' and o.startswith('[L'))
+                        ):
+                            return True
+                        if (o, n, d) in (
+                            ('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;'),
+                            ('java/lang/Object', 'getClass', '()Ljava/lang/Class;'),
+                        ):
+                            return True
+                        if (
+                            (o, n, d) == ('java/lang/Throwable', 'addSuppressed', '(Ljava/lang/Throwable;)V')
+                            or (n == 'closeFinally' and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V')
+                            or (n == 'close' and d == '()V' and (o_has_close_c if side == 'dex' else o_has_close_d))
+                        ):
+                            return True
+                        if (
+                            side == 'javac'
+                            and cmname == '<init>'
+                            and n == '<init>'
+                            and d == '()V'
+                            and (same_hierarchy(o, desc[1:-1]) or (cinfo['super'] and o == unmap_bin(cinfo['super'])))
+                            and not o_has_dex_super_init
+                        ):
+                            return True
+                        return False
+
+                    def _norm_d_ev(ev):
+                        if ev[0] == 'aput':
+                            return ev
+                        if ev[0] == 'fput':
+                            _, fk, o, fn, fd = ev
+                            if (
+                                o.startswith(top_dex_prefix)
+                                and f'L{o};' in cls_records
+                                and bin_name_of.get(f'L{o};') not in compiled_classes
+                            ):
+                                return None
+                            decl_d, shown_fn, rfd, rfl = resolve_field(o, fn, fd, False)
+                            if rfl & 0x1000:
+                                return None
+                            return ('fput', fk, decl_d, shown_fn, rfd)
+                        _, dk, o, n, d = ev
+                        if (
+                            n == '<init>'
+                            and o.startswith(top_dex_prefix)
+                            and f'L{o};' in cls_records
+                            and bin_name_of.get(f'L{o};') not in compiled_classes
+                        ):
+                            return None
+                        if _is_order_sugar_call(o, n, d, 'dex'):
+                            return None
+                        jn = n if n in ('<init>', '<clinit>') else util.java_name(n)
+                        return ('call', n == '<init>', dk == 'static', o, jn, d)
+
+                    def _norm_c_ev(ev):
+                        if ev[0] == 'aput':
+                            return ev
+                        if ev[0] == 'fput':
+                            _, fk, co, fn, fd = ev
+                            uo = unmap_bin(co)
+                            ufd = unmap_desc(fd)
+                            if uo == f'@anon:{bin_name}$AscStatic':
+                                uo = desc[1:-1]
+                            elif uo.startswith('@anon:'):
+                                return None
+                            decl_d, shown_fn, rfd, rfl = resolve_field(uo, fn, ufd, True)
+                            if rfl & 0x1000:
+                                return None
+                            return ('fput', fk, decl_d, shown_fn, rfd)
+                        if ev[0] == 'indy':
+                            return None
+                        _, ck, co, cn, cd = ev
+                        uo = unmap_bin(co)
+                        ud = unmap_desc(cd)
+                        if cn == '<init>' and co in anon_compiled:
+                            return None
+                        if _is_order_sugar_call(uo, cn, ud, 'javac'):
+                            return None
+                        nn = norm_cname(uo, cn, ud)
+                        return ('call', nn == '<init>', ck == 'static', uo, nn, ud)
+
+                    cls_super_int = unmap_bin(cinfo['super']) if cinfo.get('super') else None
+
+                    def _ev_match(de, ce):
+                        if de[0] != ce[0]:
+                            return False
+                        if de[0] == 'aput':
+                            return de[1] == ce[1]
+                        if de[0] == 'fput':
+                            return de[1] == ce[1] and de[2] == ce[2] and de[3] == ce[3]
+                        _, d_init, d_stat, do, dn, dd = de
+                        _, c_init, c_stat, co, cn, cd = ce
+                        if d_init != c_init or d_stat != c_stat or dn != cn:
+                            return False
+                        dp, _ = split_params(dd)
+                        cp_, _ = split_params(cd)
+                        if len(dp) != len(cp_):
+                            return False
+                        if d_init:
+                            do_sub = is_sub_desc(desc, f'L{do};')
+                            co_sub = is_sub_desc(desc, f'L{co};') or (cls_super_int is not None and co == cls_super_int)
+                            if cmname == '<init>' and do_sub and co_sub:
+                                if (f'L{do};' == desc) != (f'L{co};' == desc):
+                                    return False
+                                return dp == cp_
+                            return same_hierarchy(do, co) and dp == cp_
+                        if not same_hierarchy(do, co):
+                            return False
+                        return all(
+                            d_t == c_t or is_sub_desc(c_t, d_t) or is_sub_desc(d_t, c_t)
+                            for d_t, c_t in zip(dp, cp_)
+                        )
+
+                    d_blocks = [[x for ev in b for x in (_norm_d_ev(ev),) if x is not None] for b in d_blocks_raw]
+                    c_blocks = [[x for ev in b for x in (_norm_c_ev(ev),) if x is not None] for b in c_blocks_raw]
+                    c_cfg = {bi: set(nxts) for bi, nxts in c_succs.items()}
+                    if cmname == '<clinit>' and asc_static_bin in anon_compiled:
+                        as_m = anon_compiled[asc_static_bin].get('order_methods', {}).get(('<clinit>', '()V'))
+                        if as_m is not None and as_m[1]:
+                            c_blocks = [[x for ev in sb for x in (_norm_c_ev(ev),) if x is not None] for sb in as_m[1]]
+                            c_cfg = {bi: set(nxts) for bi, nxts in as_m[2].items()}
+
+                    if cmname == '<init>' and d_blocks and c_blocks and d_blocks[0] and c_blocks[0]:
+                        # JLS 8.8.7: super(...)/this(...) must be the first statement in <init>.
+                        # When .class starts immediately with super(...)/this(...) (no side-effecting
+                        # super-arg calls), move the matching super/this call in d_blocks[0] to index 0
+                        # while still checking relative order of all pre/post-super statements.
+                        c0 = c_blocks[0][0]
+                        if c0[0] == 'call' and c0[1] and (
+                            same_hierarchy(c0[3], desc[1:-1]) or (cls_super_int is not None and c0[3] == cls_super_int)
+                        ):
+                            b0 = d_blocks[0]
+                            cand_idxs = [idx_s for idx_s, ev_s in enumerate(b0) if _ev_match(ev_s, c0)]
+                            if cand_idxs:
+                                chosen = cand_idxs[0]
+                                if c0[3] != 'java/lang/Object':
+                                    non_obj = [idx_s for idx_s in cand_idxs if b0[idx_s][3] != 'java/lang/Object']
+                                    if non_obj:
+                                        chosen = non_obj[0]
+                                if chosen > 0:
+                                    d_blocks[0] = [b0[chosen]] + b0[:chosen] + b0[chosen + 1 :]
+
+                    if len(d_blocks) == 1 and len(c_blocks) == 1:
+                        ds, cs = d_blocks[0], c_blocks[0]
+                        if len(ds) != len(cs):
+                            return
+                        stats['order_straight_methods'] += 1
+                        if not all(_ev_match(a, b) for a, b in zip(ds, cs)):
+                            order_shifts.append((bin_name, cmname, cmdesc, ('straight', ds, cs)))
+                        return
+
+                    stats['order_branch_methods'] += 1
+
+                    def _sig(e):
+                        if e[0] == 'aput':
+                            return ('aput', e[1])
+                        if e[0] == 'fput':
+                            return ('fput', e[1], e[2], e[3])
+                        return ('call', e[1], e[2], e[4], len(split_params(e[5])[0]))
+
+                    d_flat = [(bi, ei, e, _sig(e)) for bi, b in enumerate(d_blocks) for ei, e in enumerate(b)]
+                    c_flat = [(bi, ei, e, _sig(e)) for bi, b in enumerate(c_blocks) for ei, e in enumerate(b)]
+                    d_scnt = collections.Counter(s for _, _, _, s in d_flat)
+                    c_scnt = collections.Counter(s for _, _, _, s in c_flat)
+                    c_pos_of = {
+                        s: (bi, ei, e) for bi, ei, e, s in c_flat if c_scnt[s] == 1 and d_scnt[s] == 1
+                    }
+
+                    dom_cache = {}
+
+                    def _entry_reaches_without(target_bi, avoid_bi):
+                        if avoid_bi == 0:
+                            return False
+                        seen_b = dom_cache.get(avoid_bi)
+                        if seen_b is None:
+                            seen_b = {0}
+                            stack_b = [0]
+                            while stack_b:
+                                cur_b = stack_b.pop()
+                                for nb in c_cfg.get(cur_b, ()):
+                                    if nb != avoid_bi and nb not in seen_b:
+                                        seen_b.add(nb)
+                                        stack_b.append(nb)
+                            dom_cache[avoid_bi] = seen_b
+                        return target_bi in seen_b
+
+                    found_shift = None
+                    for b in d_blocks:
+                        uniq = [(e, _sig(e)) for e in b if _sig(e) in c_pos_of]
+                        for k in range(len(uniq) - 1):
+                            (de1, s1), (de2, s2) = uniq[k], uniq[k + 1]
+                            cb1, ci1, ce1 = c_pos_of[s1]
+                            cb2, ci2, ce2 = c_pos_of[s2]
+                            if not (_ev_match(de1, ce1) and _ev_match(de2, ce2)):
+                                continue
+                            if cb1 == cb2:
+                                if ci1 > ci2:
+                                    found_shift = ('same_block_swap', s1, s2)
+                                    break
+                            elif _entry_reaches_without(cb2, cb1):
+                                found_shift = ('dominance_broken', s1, s2)
+                                break
+                        if found_shift:
+                            break
+
+                    if (
+                        not found_shift
+                        and d_blocks
+                        and c_blocks
+                        and len(d_blocks[0]) >= 2
+                        and len(d_blocks[0]) == len(c_blocks[0])
+                        and collections.Counter(_sig(e) for e in d_blocks[0])
+                        == collections.Counter(_sig(e) for e in c_blocks[0])
+                        and not all(_ev_match(a, b) for a, b in zip(d_blocks[0], c_blocks[0]))
+                    ):
+                        found_shift = (
+                            'entry_block_perm',
+                            [_sig(x) for x in d_blocks[0]],
+                            [_sig(x) for x in c_blocks[0]],
+                        )
+
+                    if found_shift:
+                        order_shifts.append((bin_name, cmname, cmdesc, found_shift))
+
                 if d_counter == c_counter:
+                    _check_method_order()
                     stats['exact_match_methods'] += 1
                     noise.update(m_noise)
                     for k in m_noise:
@@ -1886,6 +2617,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     noise_methods[k] += 1
 
                 if not d_left and not c_left:
+                    _check_method_order()
                     stats['sugar_equivalent_methods'] += 1
                     for rname in sorted(m_sugar.keys()) or sorted(m_noise.keys()):
                         sugar_rule_methods[rname] += 1
@@ -1919,6 +2651,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
         'sugar_rule_methods': sugar_rule_methods,
         'overload_shifts': overload_shifts,
         'missing_or_extra': missing_or_extra,
+        'order_shifts': order_shifts,
     }
 
 
@@ -2069,13 +2802,14 @@ def main():
     )
     print(
         'raw_diff_methods=%d exact_after_norm=%d sugar_equivalent=%d '
-        'overload_shifts=%d missing_or_extra_methods=%d'
+        'overload_shifts=%d missing_or_extra_methods=%d order_shifts=%d'
         % (
             st['raw_diff_methods'],
             st['exact_match_methods'],
             st['sugar_equivalent_methods'],
             len(res['overload_shifts']),
             len(res['missing_or_extra']),
+            len(res['order_shifts']),
         )
     )
     if res['noise']:
@@ -2102,6 +2836,10 @@ def main():
         print('missing_or_extra (%d):' % len(res['missing_or_extra']))
         for cls_n, m_n, m_d, d_only, c_only in res['missing_or_extra'][: args.top]:
             print('  %s.%s%s: dex_only=%s javac_only=%s' % (cls_n, m_n, m_d, d_only, c_only))
+    if res['order_shifts']:
+        print('order_shifts (%d):' % len(res['order_shifts']))
+        for cls_n, m_n, m_d, detail in res['order_shifts'][: args.top]:
+            print('  %s.%s%s: %s' % (cls_n, m_n, m_d, detail))
     return 0
 
 

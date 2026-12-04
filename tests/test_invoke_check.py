@@ -290,6 +290,7 @@ class InvokeCheckTests(unittest.TestCase):
         self.assertGreater(res['compiled_top_files'], 0)
         self.assertGreater(res['stats']['compared_methods'], 50)
         self.assertEqual(res['overload_shifts'], [])
+        self.assertEqual(res['order_shifts'], [])
         self.assertIn('sugar_rule_methods', res)
         self.assertIn('noise_methods', res)
 
@@ -790,6 +791,284 @@ class InvokeCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual(len(bad['overload_shifts']), 1)
             self.assertEqual(bad['overload_shifts'][0][2], '(Ljava/lang/String;)V')
+
+    def test_evaluation_order_check_catches_call_and_write_swaps(self):
+        import hashlib
+        import struct
+        import zlib
+        from dex_fixture import uleb
+
+        raw_strings = [
+            b'<init>',
+            b'I',
+            b'II',
+            b'IL',
+            b'IZ',
+            b'Lp/Ord;',
+            b'Ljava/lang/Object;',
+            b'V',
+            b'VI',
+            b'VL',
+            b'[I',
+            b'a',
+            b'b',
+            b'branchCalls',
+            b'f',
+            b'iputVsCall',
+            b'sputVsCall',
+            b'aputVsCall',
+            b'arrayLitOk',
+            b'sf',
+            b'straightCalls',
+        ]
+        strings = sorted(set(raw_strings))
+        sidx = {s: i for i, s in enumerate(strings)}
+        type_descs = sorted(
+            [b'I', b'Lp/Ord;', b'Ljava/lang/Object;', b'V', b'[I'],
+            key=lambda d: sidx[d],
+        )
+        tidx = {d: i for i, d in enumerate(type_descs)}
+        proto_specs = sorted(
+            [
+                (b'I', b'I', ()),
+                (b'II', b'I', (b'I',)),
+                (b'IL', b'I', (b'[I',)),
+                (b'V', b'V', ()),
+                (b'VL', b'V', (b'[I',)),
+            ],
+            key=lambda p: (tidx[p[1]], tuple(tidx[x] for x in p[2])),
+        )
+        pidx = {(p[1], p[2]): i for i, p in enumerate(proto_specs)}
+        field_specs = sorted(
+            [
+                (b'Lp/Ord;', b'f', b'I'),
+                (b'Lp/Ord;', b'sf', b'I'),
+            ],
+            key=lambda f: (tidx[f[0]], sidx[f[1]], tidx[f[2]]),
+        )
+        fidx = {(f[0], f[1], f[2]): i for i, f in enumerate(field_specs)}
+        method_specs = sorted(
+            [
+                (b'Ljava/lang/Object;', b'<init>', (b'V', ())),
+                (b'Lp/Ord;', b'<init>', (b'V', ())),
+                (b'Lp/Ord;', b'a', (b'I', ())),
+                (b'Lp/Ord;', b'aputVsCall', (b'V', (b'[I',))),
+                (b'Lp/Ord;', b'arrayLitOk', (b'I', ())),
+                (b'Lp/Ord;', b'b', (b'I', ())),
+                (b'Lp/Ord;', b'branchCalls', (b'I', (b'I',))),
+                (b'Lp/Ord;', b'iputVsCall', (b'V', ())),
+                (b'Lp/Ord;', b'sputVsCall', (b'V', ())),
+                (b'Lp/Ord;', b'straightCalls', (b'I', ())),
+            ],
+            key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[m[2]]),
+        )
+        midx = {(m[0], m[1], m[2]): i for i, m in enumerate(method_specs)}
+
+        buf = bytearray(112)
+        sections = [(0, 1, 0)]
+
+        def section(kind, size, data, align=4):
+            if size == 0:
+                return 0
+            buf.extend(b'\0' * (-len(buf) % align))
+            off = len(buf)
+            sections.append((kind, size, off))
+            buf.extend(data)
+            return off
+
+        string_ids = section(1, len(strings), bytes(4 * len(strings)))
+        type_ids = section(2, len(type_descs), b''.join(struct.pack('<I', sidx[d]) for d in type_descs))
+        proto_ids = section(3, len(proto_specs), bytes(12 * len(proto_specs)))
+        field_ids = section(
+            4,
+            len(field_specs),
+            b''.join(struct.pack('<HHI', tidx[c], tidx[t], sidx[n]) for c, n, t in field_specs),
+        )
+        method_ids = section(
+            5,
+            len(method_specs),
+            b''.join(struct.pack('<HHI', tidx[c], pidx[pr], sidx[n]) for c, n, pr in method_specs),
+        )
+        class_defs = section(6, 1, bytes(32))
+        data_off = len(buf)
+
+        type_lists_bytes = bytearray()
+        param_offs = []
+        buf.extend(b'\0' * (-len(buf) % 4))
+        tl_base = len(buf)
+        tl_count = sum(1 for _, _, ps in proto_specs if ps)
+        for _, _, ps in proto_specs:
+            if not ps:
+                param_offs.append(0)
+            else:
+                type_lists_bytes.extend(b'\0' * (-(tl_base + len(type_lists_bytes)) % 4))
+                param_offs.append(tl_base + len(type_lists_bytes))
+                type_lists_bytes.extend(struct.pack('<I', len(ps)))
+                for pd in ps:
+                    type_lists_bytes.extend(struct.pack('<H', tidx[pd]))
+        if tl_count:
+            sections.append((0x1001, tl_count, next(o for o in param_offs if o)))
+            buf.extend(type_lists_bytes)
+        for i, (sh, rt, _) in enumerate(proto_specs):
+            struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[rt], param_offs[i])
+
+        sdata = b''.join(uleb(len(s)) + s + b'\0' for s in strings)
+        soff = section(0x2002, len(strings), sdata, align=1)
+        for i, s in enumerate(strings):
+            struct.pack_into('<I', buf, string_ids + 4 * i, soff)
+            soff += len(uleb(len(s))) + len(s) + 1
+
+        call_a = struct.pack('<BBHH', 0x71, 0x00, midx[(b'Lp/Ord;', b'a', (b'I', ()))], 0)
+        call_b = struct.pack('<BBHH', 0x71, 0x00, midx[(b'Lp/Ord;', b'b', (b'I', ()))], 0)
+        call_obj_init = struct.pack('<BBHH', 0x70, 0x10, midx[(b'Ljava/lang/Object;', b'<init>', (b'V', ()))], 0)
+        iput_f = struct.pack('<BBH', 0x59, 0x10, fidx[(b'Lp/Ord;', b'f', b'I')])  # iput v0, v1, f
+        sput_sf = struct.pack('<BBH', 0x67, 0x00, fidx[(b'Lp/Ord;', b'sf', b'I')])  # sput v0, sf
+        aput_i = struct.pack('<BBBB', 0x4B, 0x00, 0x01, 0x00)  # aput v0, v1, v0
+        filled_arr = struct.pack('<BBHH', 0x24, 0x20, tidx[b'[I'], 0x0010)  # filled-new-array {v0, v1}, [I
+
+        m_bodies = {
+            b'<init>': (1, 1, 1, call_obj_init + b'\x0e\x00', True),
+            b'a': (1, 0, 0, b'\x12\x10\x0f\x00', True),
+            b'b': (1, 0, 0, b'\x12\x20\x0f\x00', True),
+            # straightCalls: a(), b(), add, return
+            b'straightCalls': (2, 0, 0, call_a + b'\x0a\x00' + call_b + b'\x0a\x01\xb0\x10\x0f\x00', True),
+            # iputVsCall: this.f = 1; a();
+            b'iputVsCall': (2, 1, 0, b'\x12\x10' + iput_f + call_a + b'\x0e\x00', False),
+            # sputVsCall: sf = 1; a();
+            b'sputVsCall': (1, 0, 0, b'\x12\x10' + sput_sf + call_a + b'\x0e\x00', True),
+            # aputVsCall: arr[0] = 0; a();
+            b'aputVsCall': (2, 1, 0, b'\x12\x00' + aput_i + call_a + b'\x0e\x00', True),
+            # arrayLitOk: new int[]{a(), b()}[0] -> DEX evaluates a(), b(), filled-new-array
+            b'arrayLitOk': (2, 0, 2, call_a + b'\x0a\x00' + call_b + b'\x0a\x01' + filled_arr + b'\x0c\x00\x12\x01\x44\x00\x00\x01\x0f\x00', True),
+            # branchCalls(int p0): if (p0 == 0) goto +9; a(); b(); return v0+v1; :end return 0
+            b'branchCalls': (
+                3, 1, 0,
+                struct.pack('<BBh', 0x38, 0x02, 9) + call_a + b'\x0a\x00' + call_b + b'\x0a\x01\xb0\x10\x0f\x00\x12\x00\x0f\x00',
+                True,
+            ),
+        }
+
+        directs = []
+        virtuals = []
+        for (c, n, pr), m_id in midx.items():
+            if c != b'Lp/Ord;':
+                continue
+            regs, ins_sz, outs_sz, insns, is_dir_or_stat = m_bodies[n]
+            fl = 0x10001 if n == b'<init>' else (0x0009 if is_dir_or_stat else 0x0001)
+            (directs if is_dir_or_stat else virtuals).append((m_id, n, fl, regs, ins_sz, outs_sz, insns))
+        directs.sort()
+        virtuals.sort()
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        first_code = len(buf)
+        code_offs = {}
+        for _, n, _, regs, ins_sz, outs_sz, insns in directs + virtuals:
+            buf.extend(b'\0' * (-len(buf) % 4))
+            code_offs[n] = len(buf)
+            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, 0, 0, len(insns) // 2) + insns)
+        sections.append((0x2001, len(directs) + len(virtuals), first_code))
+
+        cd_bytes = bytearray(uleb(1) + uleb(1) + uleb(len(directs)) + uleb(len(virtuals)))
+        cd_bytes.extend(uleb(fidx[(b'Lp/Ord;', b'sf', b'I')]) + uleb(0x0009))
+        cd_bytes.extend(uleb(fidx[(b'Lp/Ord;', b'f', b'I')]) + uleb(0x0001))
+        prev_m = 0
+        for m_id, n, fl, *_ in directs:
+            cd_bytes.extend(uleb(m_id - prev_m) + uleb(fl) + uleb(code_offs[n]))
+            prev_m = m_id
+        prev_m = 0
+        for m_id, n, fl, *_ in virtuals:
+            cd_bytes.extend(uleb(m_id - prev_m) + uleb(fl) + uleb(code_offs[n]))
+            prev_m = m_id
+        cd_off = section(0x2000, 1, bytes(cd_bytes), align=1)
+        struct.pack_into(
+            '<IIIIIIII', buf, class_defs,
+            tidx[b'Lp/Ord;'], 0x0001, tidx[b'Ljava/lang/Object;'], 0, 0xFFFFFFFF, 0, cd_off, 0,
+        )
+        buf.extend(b'\0' * (-len(buf) % 4))
+        map_off = len(buf)
+        sections.append((0x1000, 1, map_off))
+        buf.extend(struct.pack('<I', len(sections)))
+        for kind, count, offset in sorted(sections, key=lambda x: x[2]):
+            buf.extend(struct.pack('<HHII', kind, 0, count, offset))
+        buf[:8] = b'dex\n035\0'
+        struct.pack_into('<IIIIII', buf, 32, len(buf), 112, 0x12345678, 0, 0, map_off)
+        struct.pack_into(
+            '<IIIIIIIIIIIIII', buf, 56,
+            len(strings), string_ids, len(type_descs), type_ids, len(proto_specs), proto_ids,
+            len(field_specs), field_ids, len(method_specs), method_ids, 1, class_defs,
+            len(buf) - data_off, data_off,
+        )
+        buf[12:32] = hashlib.sha1(buf[32:]).digest()
+        struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+        dex_bytes = bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_path = t / 'classes.dex'
+            dex_path.write_bytes(dex_bytes)
+            (t / 'src' / 'p').mkdir(parents=True)
+            cls_ok = t / 'cls_ok'
+            cls_bad = t / 'cls_bad'
+            cls_ok.mkdir()
+            cls_bad.mkdir()
+
+            # 1) Exact matching evaluation order (including `new int[]{a(), b()}` array literal) -> 0 shifts
+            (t / 'src' / 'p' / 'Ord.java').write_text(
+                'package p;\n'
+                'public class Ord {\n'
+                '    public static int sf;\n'
+                '    public int f;\n'
+                '    public static int a() { return 1; }\n'
+                '    public static int b() { return 2; }\n'
+                '    public static int straightCalls() { return a() + b(); }\n'
+                '    public void iputVsCall() { this.f = 1; a(); }\n'
+                '    public static void sputVsCall() { sf = 1; a(); }\n'
+                '    public static void aputVsCall(int[] arr) { arr[0] = 0; a(); }\n'
+                '    public static int arrayLitOk() { return (new int[] { a(), b() })[0]; }\n'
+                '    public static int branchCalls(int x) { if (x != 0) { return a() + b(); } return 0; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(cls_ok), str(t / 'src' / 'p' / 'Ord.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                ok_res = compare_invokes(model, cls_ok)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['overload_shifts'], [])
+            self.assertEqual(ok_res['missing_or_extra'], [])
+            self.assertEqual(ok_res['order_shifts'], [])
+
+            # 2) Swapped evaluation order in all 5 methods (with identical call multisets!) -> all 5 caught!
+            (t / 'src' / 'p' / 'Ord.java').write_text(
+                'package p;\n'
+                'public class Ord {\n'
+                '    public static int sf;\n'
+                '    public int f;\n'
+                '    public static int a() { return 1; }\n'
+                '    public static int b() { return 2; }\n'
+                '    public static int straightCalls() { return b() + a(); }\n'
+                '    public void iputVsCall() { a(); this.f = 1; }\n'
+                '    public static void sputVsCall() { a(); sf = 1; }\n'
+                '    public static void aputVsCall(int[] arr) { a(); arr[0] = 0; }\n'
+                '    public static int arrayLitOk() { return (new int[] { a(), b() })[0]; }\n'
+                '    public static int branchCalls(int x) { if (x != 0) { return b() + a(); } return 0; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(cls_bad), str(t / 'src' / 'p' / 'Ord.java')], check=True)
+            model2 = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                bad_res = compare_invokes(model2, cls_bad)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(bad_res['overload_shifts'], [])
+            self.assertEqual(bad_res['missing_or_extra'], [])
+            caught_methods = {m_n for _, m_n, _, _ in bad_res['order_shifts']}
+            self.assertEqual(
+                caught_methods,
+                {'straightCalls', 'iputVsCall', 'sputVsCall', 'aputVsCall', 'branchCalls'},
+            )
 
 
 if __name__ == '__main__':
