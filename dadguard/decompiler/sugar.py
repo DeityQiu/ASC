@@ -1055,6 +1055,7 @@ class _Finally:
                 isinstance(declaration, AssignExpression)
                 and _defined(declaration) == resource.v
                 and not isinstance(resource, Param)
+                and not getattr(resource, 'default_init', False)
                 and defs[resource.v] == 1
             ):
                 return False

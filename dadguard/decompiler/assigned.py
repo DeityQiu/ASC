@@ -116,13 +116,14 @@ class _Flow:
         raise structure.Unsupported('not a statement of the rules')
 
     def _Basic(self, statement, state):
-        for ins in statement.instructions:
-            self.read(_read(ins), state)
-            written = _written(ins)
-            if written is not None and written in self.bare:
-                state = state | {written}
-            if isinstance(ins, (ReturnInstruction, ThrowExpression)):
-                return None
+        for orig_ins in statement.instructions:
+            for ins in (orig_ins, *getattr(orig_ins, 'followers', ())):
+                self.read(_read(ins), state)
+                written = _written(ins)
+                if written is not None and written in self.bare:
+                    state = state | {written}
+                if isinstance(ins, (ReturnInstruction, ThrowExpression)):
+                    return None
         return state
 
     def _If(self, statement, state):
@@ -232,6 +233,8 @@ def unseen(tree):
                     bare.add(variable.v)
                 for ins in statement.instructions:
                     note(ins)
+                    for follower in getattr(ins, 'followers', ()):
+                        note(follower)
             elif isinstance(statement, structure.Try):
                 for declaration in statement.resources or ():
                     note(declaration)

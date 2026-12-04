@@ -237,7 +237,7 @@ class AssignExpression(IRForm):
         self.rhs = rhs
 
     def is_propagable(self):
-        return self.rhs.is_propagable()
+        return not getattr(self, '_no_prop', False) and self.rhs.is_propagable()
 
     def is_call(self):
         return self.rhs.is_call()
@@ -889,7 +889,16 @@ class ArrayLoadExpression(ArrayExpression):
         return visitor.visit_aload(v_m[self.array], v_m[self.idx])
 
     def get_type(self):
-        return self.var_map[self.array].get_type().replace('[', '', 1)
+        arr_t = self.var_map[self.array].get_type()
+        if isinstance(arr_t, str) and arr_t.startswith('['):
+            return arr_t[1:]
+        if self.type in ('Z', 'B', 'C', 'S'):
+            return self.type
+        if self.type is None:
+            return 'I'
+        if self.type == 'W':
+            return 'J'
+        return 'Ljava/lang/Object;'
 
     def replace_var(self, old, new):
         if self.array == old:

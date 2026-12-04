@@ -195,11 +195,13 @@ class TreeWriter(Writer):
                 or (known is not None and known.is_a(t, THROWABLE) is not True)
                 for t in ref_types
             )
+            has_default_init = bool(var is not None and getattr(var, 'default_init', False))
             if (
                 len(found) == 1
                 and uses[key] == inside[key]
                 and not every
                 and not is_obj
+                and not has_default_init
             ):
                 self.catch_clause_types[key] = found[0]
                 continue
@@ -224,7 +226,11 @@ class TreeWriter(Writer):
 
         def collect(form, depth=0):
             if isinstance(form, Variable):
-                if not isinstance(form, Param) and getattr(form, 'param_init', None) is None:
+                if (
+                    not isinstance(form, Param)
+                    and getattr(form, 'param_init', None) is None
+                    and not getattr(form, 'default_init', False)
+                ):
                     found.setdefault(form.v, form)
                 return
             if depth > 60 or not isinstance(form, IRForm):
@@ -445,9 +451,39 @@ class TreeWriter(Writer):
     def write_Leave(self, statement):
         self.body([statement.jump])
 
-    def _emit_param_inits(self):
+    def _live_var_keys(self):
+        from dadguard.decompiler.instruction import IRForm, Variable
+
+        found = set()
+
+        def collect(form, depth=0):
+            if isinstance(form, Variable):
+                found.add(form.v)
+                return
+            if depth > 60 or not isinstance(form, IRForm):
+                return
+            for value in list(vars(form).values()):
+                if isinstance(value, dict):
+                    value = list(value.values())
+                if isinstance(value, (list, tuple)):
+                    for item in value:
+                        collect(item, depth + 1)
+                else:
+                    collect(value, depth + 1)
+
+        for node in self.graph.rpo:
+            for ins in node.get_ins() or ():
+                collect(ins)
+        return found
+
+    def _emit_param_inits(self, has_dispatch=False):
+        live = None
         for var in getattr(self.graph, 'param_inits', ()):
             if var.declared:
+                continue
+            if live is None:
+                live = self._live_var_keys()
+            if var.v not in live:
                 continue
             descriptor = var.get_type() or 'Ljava/lang/Object;'
             p_init = var.param_init
@@ -455,6 +491,25 @@ class TreeWriter(Writer):
             self.line(
                 '%s v%s = %s; // ASC: parameter register reused for another type'
                 % (self._shown_type(descriptor), var.name, pname),
+                "DECLARATION",
+            )
+            var.declared = True
+        for var in getattr(self.graph, 'default_inits', ()):
+            if var.declared:
+                continue
+            if live is None:
+                live = self._live_var_keys()
+            if var.v not in live:
+                continue
+            descriptor = var.get_type() or 'Ljava/lang/Object;'
+            need_init = has_dispatch or descriptor not in ('F', 'D') or var.v in self.unseen
+            self.line(
+                '%s v%s%s; // ASC: split mixed primitive/reference register'
+                % (
+                    self._shown_type(descriptor),
+                    var.name,
+                    ' = %s' % default_value(descriptor) if need_init else '',
+                ),
                 "DECLARATION",
             )
             var.declared = True
@@ -469,7 +524,10 @@ class TreeWriter(Writer):
         # the variables declared without a value that Java would not see
         # assigned where they are read
         self.unseen = assigned.unseen(tree)
-        has_param_inits = bool(getattr(self.graph, 'param_inits', None))
+        has_param_inits = bool(
+            getattr(self.graph, 'param_inits', None)
+            or getattr(self.graph, 'default_inits', None)
+        )
         if tree and isinstance(tree[-1], structure.Dispatch) and not tree[-1].knot:
             # (in a constructor, what leads up to `super(...)` comes first.
             # The call alone: then the declarations follow it, as Java has
@@ -491,9 +549,9 @@ class TreeWriter(Writer):
                 self._declare_everything()
                 self.body(first)
                 tree = tree[-1:]
-                self._emit_param_inits()
+                self._emit_param_inits(has_dispatch=True)
             else:
-                self._emit_param_inits()
+                self._emit_param_inits(has_dispatch=True)
                 self._declare_everything()
         else:
             knots = []
@@ -529,7 +587,7 @@ class TreeWriter(Writer):
                     'statement can say: written as a state machine',
                     "COMMENT",
                 )
-                self._emit_param_inits()
+                self._emit_param_inits(has_dispatch=True)
                 self._declare_everything()
                 for dispatch in knots:
                     self.line('int %s = 0;' % dispatch.variable, "DECLARATION")

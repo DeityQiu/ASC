@@ -642,7 +642,7 @@ def group_variables(lvars, DU, UD):
     return variables
 
 
-def split_variables(graph, lvars, DU, UD):
+def split_variables(graph, lvars, DU, UD, return_type=None):
     variables = group_variables(lvars, DU, UD)
 
     if lvars:
@@ -767,8 +767,14 @@ def split_variables(graph, lvars, DU, UD):
                 unread[id(apart)] = (apart, [loc])
     typed.extend(unread.values())
     retype_variables(graph, typed)
-    if param_candidates and _split_incompatible_params(
-        graph, lvars, DU, UD, typed, param_candidates, taken, nb_vars
+    if param_candidates:
+        p_changed, nb_vars = _split_incompatible_params(
+            graph, lvars, DU, UD, typed, param_candidates, taken, nb_vars
+        )
+        if p_changed:
+            retype_variables(graph, typed)
+    if _split_mixed_category_variables(
+        graph, lvars, DU, UD, typed, taken, nb_vars, return_type
     ):
         retype_variables(graph, typed)
 
@@ -903,7 +909,7 @@ def _use_expects_category(ins, reg, want_ref):
         if inner.index == reg:
             return not want_ref
         if inner.rhs == reg:
-            return (inner.type[:1] in 'L[') == want_ref
+            return (inner.type == 'O') == want_ref
     if isinstance(inner, (ArrayLengthExpression, CheckCastExpression, ThrowExpression, MonitorEnterExpression, MonitorExitExpression)):
         return want_ref
     if isinstance(inner, (NewArrayExpression, SwitchExpression)):
@@ -1043,7 +1049,393 @@ def _split_incompatible_params(
                 ins.replace_var(orig_key, local_var)
             UD[(local_var.value(), u)] = UD.pop((orig_key, u), [])
         typed.append((local_var, entry_defs + body_defs))
-    return changed
+    return changed, nb_vars
+
+
+_FAM_DEFAULT_TYPE = {
+    'R': 'Ljava/lang/Object;',
+    'I': 'I',
+    'F': 'F',
+    'J': 'J',
+    'D': 'D',
+}
+
+
+def _type_to_family(t):
+    if not isinstance(t, str) or not t or t == 'V':
+        return None
+    if t[:1] in 'L[':
+        return 'R'
+    if t in ('I', 'Z', 'B', 'S', 'C'):
+        return 'I'
+    if t in ('F', 'J', 'D'):
+        return t
+    return None
+
+
+def _def_family(graph, loc):
+    ins = graph.get_ins_from_loc(loc)
+    if ins is None:
+        return None
+    if isinstance(ins, MoveExceptionExpression):
+        return 'R'
+    if isinstance(ins, MoveExpression):
+        if ins.kind == 'L':
+            return 'R'
+        rhs_v = ins.var_map.get(ins.rhs)
+        f = (
+            _type_to_family(rhs_v.type)
+            if isinstance(rhs_v, Variable) and not getattr(rhs_v, 'weak', False)
+            else None
+        )
+        if ins.kind == 'I':
+            return f if f in ('I', 'F') else 'CONST32'
+        if ins.kind == 'J':
+            return f if f in ('J', 'D') else 'CONST64'
+        return None
+    try:
+        rhs = ins.get_rhs()
+    except Exception:
+        rhs = None
+    if type(rhs) is Constant:
+        if rhs.type == 'I':
+            return 'ZERO32' if rhs.cst2 == 0 else 'CONST32'
+        if rhs.type == 'J':
+            return 'ZERO64' if rhs.cst2 == 0 else 'CONST64'
+        if isinstance(rhs.type, str) and rhs.type[:1] in 'L[':
+            return 'R'
+    return _type_to_family(_defined_type(graph, loc))
+
+
+def _use_families(ins, reg, return_type=None):
+    fams = set()
+    if ins is None:
+        return fams
+    inner = ins.rhs if isinstance(ins, AssignExpression) else ins
+    if isinstance(inner, MoveExpression):
+        if inner.rhs == reg:
+            if inner.kind == 'L':
+                fams.add('R')
+            else:
+                lhs_v = inner.var_map.get(inner.lhs)
+                f = (
+                    _type_to_family(lhs_v.type)
+                    if isinstance(lhs_v, Variable) and not getattr(lhs_v, 'weak', False)
+                    else None
+                )
+                if inner.kind == 'I':
+                    if f in ('I', 'F'):
+                        fams.add(f)
+                    else:
+                        fams.update(('I', 'F'))
+                elif inner.kind == 'J':
+                    if f in ('J', 'D'):
+                        fams.add(f)
+                    else:
+                        fams.update(('J', 'D'))
+        return fams
+    if isinstance(inner, InvokeInstruction) and not isinstance(inner, InvokeCustomExpression):
+        if not isinstance(inner, InvokeStaticInstruction) and inner.base == reg:
+            fams.add('R')
+        for k, pt in zip(inner.args, inner.ptype):
+            if k == reg:
+                f = _type_to_family(pt)
+                if f:
+                    fams.add(f)
+        return fams
+    if isinstance(inner, InstanceExpression):
+        if inner.arg == reg:
+            fams.add('R')
+        return fams
+    if isinstance(inner, InstanceInstruction):
+        if inner.lhs == reg:
+            fams.add('R')
+        if inner.rhs == reg:
+            f = _type_to_family(inner.atype)
+            if f:
+                fams.add(f)
+        return fams
+    if isinstance(inner, StaticInstruction):
+        if inner.rhs == reg:
+            f = _type_to_family(inner.ftype)
+            if f:
+                fams.add(f)
+        return fams
+    if isinstance(inner, ArrayLoadExpression):
+        if inner.array == reg:
+            fams.add('R')
+        if inner.idx == reg:
+            fams.add('I')
+        return fams
+    if isinstance(inner, ArrayStoreInstruction):
+        if inner.array == reg:
+            fams.add('R')
+        if inner.index == reg:
+            fams.add('I')
+        if inner.rhs == reg:
+            if inner.type == 'O':
+                fams.add('R')
+            elif inner.type in ('Z', 'B', 'S', 'C'):
+                fams.add('I')
+            elif inner.type is None:
+                arr_v = inner.var_map.get(inner.array)
+                at = arr_v.get_type() if arr_v is not None else None
+                fams.add('F' if at == '[F' else 'I')
+            elif inner.type == 'W':
+                arr_v = inner.var_map.get(inner.array)
+                at = arr_v.get_type() if arr_v is not None else None
+                fams.add('D' if at == '[D' else 'J')
+        return fams
+    if isinstance(
+        inner,
+        (
+            ArrayLengthExpression,
+            CheckCastExpression,
+            ThrowExpression,
+            MonitorEnterExpression,
+            MonitorExitExpression,
+        ),
+    ):
+        fams.add('R')
+        return fams
+    if isinstance(inner, (NewArrayExpression, SwitchExpression)):
+        fams.add('I')
+        return fams
+    if isinstance(inner, FilledArrayExpression):
+        f = _type_to_family(inner.type[1:])
+        if f:
+            fams.add(f)
+        return fams
+    if isinstance(inner, CastExpression):
+        st = inner.src_type or ('I' if inner.op in ('(byte)', '(char)', '(short)', '(long)', '(float)', '(double)') else None)
+        f = _type_to_family(st)
+        if f:
+            fams.add(f)
+        return fams
+    if isinstance(inner, UnaryExpression):
+        f = _type_to_family(inner.type) or 'I'
+        fams.add(f)
+        return fams
+    if isinstance(inner, BinaryExpression) and not isinstance(inner, BinaryCompExpression):
+        if inner.op == 'instanceof':
+            if inner.arg1 == reg:
+                fams.add('R')
+            return fams
+        if inner.op in ('<<', '>>', '>>>'):
+            if inner.arg1 == reg:
+                fams.add('J' if inner.type == 'J' else 'I')
+            if inner.arg2 == reg:
+                fams.add('I')
+            return fams
+        fams.add(_type_to_family(inner.type) or 'I')
+        return fams
+    if isinstance(inner, (ConditionalExpression, BinaryCompExpression)):
+        if inner.op == 'cmp':
+            fams.add(_type_to_family(inner.type) or 'J')
+        elif inner.op not in ('==', '!='):
+            fams.add('I')
+        else:
+            other_key = inner.arg2 if inner.arg1 == reg else inner.arg1
+            other = inner.var_map.get(other_key)
+            if other is not None and not isinstance(other, Constant):
+                f = _type_to_family(other.get_type())
+                if f:
+                    fams.add(f)
+        return fams
+    if isinstance(inner, ReturnInstruction):
+        if inner.arg == reg and isinstance(return_type, str) and return_type and return_type != 'V':
+            f = _type_to_family(return_type)
+            if f:
+                fams.add(f)
+        return fams
+    return fams
+
+
+def _const_fits_family(dfam, fam):
+    if dfam == 'ZERO32':
+        return fam in ('R', 'I', 'F')
+    if dfam == 'CONST32':
+        return fam in ('I', 'F')
+    if dfam in ('ZERO64', 'CONST64'):
+        return fam in ('J', 'D')
+    return dfam == fam
+
+
+def _split_mixed_category_variables(
+    graph, lvars, DU, UD, typed, taken, nb_vars, return_type=None
+):
+    any_split = False
+    for _round in range(4):
+        round_split = False
+        new_typed = []
+        for var, defs in typed:
+            if (
+                type(var) is not Variable
+                or getattr(var, 'param_init', None) is not None
+                or not defs
+            ):
+                new_typed.append((var, defs))
+                continue
+            key = var.value()
+            body_defs = [d for d in defs if d >= 0]
+            uses = sorted({u for d in body_defs for u in DU.get((key, d), ())})
+            if not uses:
+                new_typed.append((var, defs))
+                continue
+            def_fams = {d: _def_family(graph, d) for d in body_defs}
+            use_fams_raw = {u: _use_families(graph.get_ins_from_loc(u), key, return_type) for u in uses}
+            concrete_defs = {f for f in def_fams.values() if f in _FAM_DEFAULT_TYPE}
+            concrete_uses = {
+                next(iter(ufs))
+                for ufs in use_fams_raw.values()
+                if len(ufs) == 1 and next(iter(ufs)) in _FAM_DEFAULT_TYPE
+            }
+            realizable = {
+                f
+                for f in ('R', 'I', 'F', 'J', 'D')
+                if any(_const_fits_family(df, f) for df in def_fams.values())
+            }
+            implied = set()
+            has_prim32 = 'CONST32' in def_fams.values() or any(ufs == {'I', 'F'} for ufs in use_fams_raw.values())
+            has_prim64 = 'CONST64' in def_fams.values() or any(ufs == {'J', 'D'} for ufs in use_fams_raw.values())
+            if has_prim32 and not ((concrete_defs | concrete_uses) & {'I', 'F'}):
+                implied.add('I')
+            if has_prim64 and not ((concrete_defs | concrete_uses) & {'J', 'D'}):
+                implied.add('J')
+            active = (concrete_defs | concrete_uses | implied) & realizable
+            if any(len(ufs & active) > 1 for ufs in use_fams_raw.values()):
+                new_typed.append((var, defs))
+                continue
+            # Only split when genuinely mixing reference ('R') and primitive,
+            # or mixing distinct incompatible primitive families with concrete defs
+            if len(active) < 2 or ('R' not in active and len(concrete_defs & active) < 2):
+                new_typed.append((var, defs))
+                continue
+
+            ordered_fams = [f for f in ('R', 'I', 'F', 'J', 'D') if f in active]
+            # Resolve uses to families compatible with their reaching definitions
+            resolved_use_fam = {}
+            for u in uses:
+                ud_locs = UD.get((key, u), ())
+                ud_compat = [
+                    f
+                    for f in ordered_fams
+                    if not ud_locs or any(_const_fits_family(def_fams[d], f) for d in ud_locs)
+                ]
+                ufs = use_fams_raw[u] & set(ud_compat)
+                if len(ufs) == 1:
+                    resolved_use_fam[u] = next(iter(ufs))
+                    continue
+                if len(ud_compat) == 1:
+                    resolved_use_fam[u] = ud_compat[0]
+                    continue
+                ud_concrete = [
+                    def_fams[d] for d in ud_locs if def_fams.get(d) in _FAM_DEFAULT_TYPE
+                ]
+                if ud_concrete and len(set(ud_concrete)) == 1 and ud_concrete[0] in active:
+                    resolved_use_fam[u] = ud_concrete[0]
+                elif len(use_fams_raw[u] & active) == 1:
+                    resolved_use_fam[u] = next(iter(use_fams_raw[u] & active))
+                else:
+                    resolved_use_fam[u] = (ud_compat or ordered_fams)[0]
+
+            fam_vars = {ordered_fams[0]: var}
+            for fam in ordered_fams[1:]:
+                suffix = fam.lower()
+                vname = '%s_%s' % (var.name, suffix)
+                while vname in taken:
+                    vname += '_'
+                taken.add(vname)
+                fv = Variable(nb_vars)
+                fv.name = vname
+                fv.type = _FAM_DEFAULT_TYPE[fam]
+                lvars[nb_vars] = fv
+                nb_vars += 1
+                fam_vars[fam] = fv
+
+            var.type = _FAM_DEFAULT_TYPE[ordered_fams[0]]
+            uses_by_fam = {f: [u for u in uses if resolved_use_fam[u] == f] for f in ordered_fams}
+            uses_set_by_fam = {f: set(uses_by_fam[f]) for f in ordered_fams}
+            defs_by_fam = {f: [] for f in ordered_fams}
+
+            # Clear old DU/UD entries for key
+            old_du = {d: list(DU.pop((key, d), ())) for d in body_defs}
+            old_ud = {u: list(UD.pop((key, u), ())) for u in uses}
+
+            for d in body_defs:
+                df = def_fams[d]
+                ins = graph.get_ins_from_loc(d)
+                if df in _FAM_DEFAULT_TYPE and df in fam_vars:
+                    target_fams = [df]
+                else:
+                    # Polymorphic constant def (ZERO32 / CONST32 / ZERO64 / CONST64):
+                    # route to whichever compatible active families have uses reached by d
+                    reached_fams = [
+                        f
+                        for f in ordered_fams
+                        if _const_fits_family(df, f)
+                        and any(u in uses_set_by_fam[f] for u in old_du[d])
+                    ]
+                    if not reached_fams:
+                        reached_fams = [
+                            f for f in ordered_fams if _const_fits_family(df, f)
+                        ][:1] or [ordered_fams[0]]
+                    target_fams = reached_fams
+
+                primary_fam = target_fams[0]
+                primary_var = fam_vars[primary_fam]
+                if primary_var is not var and ins is not None:
+                    ins.replace_lhs(primary_var)
+                defs_by_fam[primary_fam].append(d)
+                p_du = [u for u in old_du[d] if u in uses_set_by_fam[primary_fam]]
+                if p_du:
+                    DU[(primary_var.value(), d)] = p_du
+
+                if len(target_fams) > 1 and ins is not None:
+                    # Shared constant def (e.g. const 0 reaching both ref and int uses)
+                    ins._no_prop = True
+                    rhs_const = ins.get_rhs()
+                    followers = list(getattr(ins, 'followers', ()))
+                    for extra_fam in target_fams[1:]:
+                        extra_var = fam_vars[extra_fam]
+                        c_type = 'J' if extra_fam in ('J', 'D') else 'I'
+                        c_val = rhs_const.cst2 if isinstance(rhs_const, Constant) else 0
+                        dup = AssignExpression(extra_var, Constant(c_val, c_type))
+                        dup.silent = True
+                        followers.append(dup)
+                        defs_by_fam[extra_fam].append(d)
+                        e_du = [u for u in old_du[d] if u in uses_set_by_fam[extra_fam]]
+                        if e_du:
+                            DU[(extra_var.value(), d)] = e_du
+                    ins.followers = followers
+
+            def_set_by_fam = {f: set(defs_by_fam[f]) for f in ordered_fams}
+            default_inits = getattr(graph, 'default_inits', None)
+            if default_inits is None:
+                default_inits = graph.default_inits = []
+
+            for fam in ordered_fams:
+                fv = fam_vars[fam]
+                fkey = fv.value()
+                fv.default_init = True
+                if fv not in default_inits:
+                    default_inits.append(fv)
+                for u in uses_by_fam[fam]:
+                    ins = graph.get_ins_from_loc(u)
+                    if fv is not var and ins is not None:
+                        ins.replace_var(key, fv)
+                    kept_d = [d for d in old_ud[u] if d in def_set_by_fam[fam]]
+                    UD[(fkey, u)] = kept_d
+                new_typed.append((fv, defs_by_fam[fam]))
+
+            round_split = True
+            any_split = True
+
+        typed[:] = new_typed
+        if not round_split:
+            break
+        retype_variables(graph, typed)
+    return any_split
 
 
 def _defined_type(graph, loc):
@@ -1502,6 +1894,7 @@ def place_declarations(graph, dvars, du, ud):
                     not isinstance(dvars[var], Variable)
                     or isinstance(dvars[var], Param)
                     or getattr(dvars[var], 'param_init', None) is not None
+                    or getattr(dvars[var], 'default_init', False)
                 ):
                     continue
                 var_defs_locs = ud[var, loc]

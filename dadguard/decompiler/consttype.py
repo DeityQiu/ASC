@@ -345,6 +345,8 @@ class _Typer:
             if replacement is not None:
                 node.rhs = replacement
             else:
+                if isinstance(node.rhs, ArrayLoadExpression) and expected in ('F', 'D'):
+                    node.rhs._expected_elem = expected
                 self.visit(node.rhs)
                 # (what is assigned, as the variable has it)
                 try:
@@ -430,7 +432,15 @@ class _Typer:
             self._child(node, node.array, None)
             if array_type == _OBJECT:
                 # (an array held as an Object: Java indexes arrays only)
-                of = node.type if node.type in ('Z', 'B', 'S', 'C', 'I', 'J', 'F', 'D') else _OBJECT
+                rhs_t = self._type_of(node, node.rhs)
+                if node.type in ('Z', 'B', 'S', 'C'):
+                    of = node.type
+                elif node.type is None:
+                    of = 'F' if rhs_t == 'F' else 'I'
+                elif node.type == 'W':
+                    of = 'D' if rhs_t == 'D' else 'J'
+                else:
+                    of = _OBJECT
                 node.var_map[node.array] = Coerced(node.var_map[node.array], '[' + of)
         elif isinstance(node, FilledArrayExpression):
             element = node.type[1:] if node.type.startswith('[') else None
@@ -490,8 +500,20 @@ class _Typer:
         elif isinstance(node, ThrowExpression):
             self._child(node, node.ref, 'Ljava/lang/Throwable;')
         elif isinstance(node, ArrayLoadExpression):
+            array_type = self._type_of(node, node.array)
             self._child(node, node.array, None)
             self._child(node, node.idx, 'I')
+            if array_type == _OBJECT:
+                exp_elem = getattr(node, '_expected_elem', None)
+                if node.type in ('Z', 'B', 'S', 'C'):
+                    of = node.type
+                elif node.type is None:
+                    of = 'F' if exp_elem == 'F' else 'I'
+                elif node.type == 'W':
+                    of = 'D' if exp_elem == 'D' else 'J'
+                else:
+                    of = _OBJECT
+                node.var_map[node.array] = Coerced(node.var_map[node.array], '[' + of)
         elif isinstance(node, NewArrayExpression):
             self._child(node, node.size, 'I')
         elif isinstance(node, CastExpression):
@@ -514,6 +536,8 @@ class _Typer:
             self._child(node, node.arg, node.type)
         else:
             self._generic(node)
+        for follower in getattr(node, 'followers', ()):
+            self.visit(follower)
 
     @staticmethod
     def _narrow(node, key, expected):

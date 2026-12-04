@@ -4597,6 +4597,151 @@ class WrittenTwiceTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr + '\n' + decompiled)
 
+    def test_mixed_primitive_reference_register_and_object_array_split(self):
+        import hashlib
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        import zlib
+        from tests.dex_fixture import uleb
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        strings = sorted([
+            b'I', b'L', b'LI', b'Ljava/lang/Object;', b'Ljava/lang/String;',
+            b'Lpkg/MixedSlot;', b'abc', b'compute', b'length', b'valueOf',
+        ])
+        sidx = {s: i for i, s in enumerate(strings)}
+        types = sorted([b'I', b'Ljava/lang/Object;', b'Ljava/lang/String;', b'Lpkg/MixedSlot;'])
+        tidx = {t: i for i, t in enumerate(types)}
+        protos = [
+            (b'I', b'I', ()),
+            (b'LI', b'I', (b'Ljava/lang/Object;', b'I')),
+            (b'L', b'Ljava/lang/String;', (b'Ljava/lang/Object;',)),
+        ]
+        protos.sort(key=lambda p: (tidx[p[1]], [tidx[x] for x in p[2]]))
+        pidx = {(p[1], p[2]): i for i, p in enumerate(protos)}
+        methods = [
+            (b'Lpkg/MixedSlot;', b'compute', (b'I', (b'Ljava/lang/Object;', b'I'))),
+            (b'Ljava/lang/String;', b'length', (b'I', ())),
+            (b'Ljava/lang/String;', b'valueOf', (b'Ljava/lang/String;', (b'Ljava/lang/Object;',))),
+        ]
+        methods.sort(key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[m[2]]))
+        midx = {(m[0], m[1]): i for i, m in enumerate(methods)}
+
+        buf = bytearray(112)
+        sections = [(0, 1, 0)]
+
+        def section(kind, size, data, align=4):
+            buf.extend(b'\0' * (-len(buf) % align))
+            off = len(buf)
+            sections.append((kind, size, off))
+            buf.extend(data)
+            return off
+
+        string_ids = section(1, len(strings), bytes(4 * len(strings)))
+        type_ids = section(2, len(types), b''.join(struct.pack('<I', sidx[t]) for t in types))
+        proto_ids = section(3, len(protos), bytes(12 * len(protos)))
+        method_ids = section(
+            5, len(methods),
+            b''.join(struct.pack('<HHI', tidx[c], pidx[pr], sidx[n]) for c, n, pr in methods),
+        )
+        class_defs = section(6, 1, bytes(32))
+        data_off = len(buf)
+
+        tlist_offs = {}
+        non_empty = [p for p in protos if p[2]]
+        if non_empty:
+            buf.extend(b'\0' * (-len(buf) % 4))
+            first_tl = len(buf)
+            for _, _, params in non_empty:
+                buf.extend(b'\0' * (-len(buf) % 4))
+                tlist_offs[params] = len(buf)
+                buf.extend(struct.pack('<I', len(params)) + b''.join(struct.pack('<H', tidx[x]) for x in params))
+            sections.append((0x1001, len(non_empty), first_tl))
+        for i, (shorty, ret, params) in enumerate(protos):
+            struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[shorty], tidx[ret], tlist_offs.get(params, 0))
+
+        sdata = bytearray()
+        soffs = []
+        base_s = len(buf)
+        for s in strings:
+            soffs.append(base_s + len(sdata))
+            sdata.extend(uleb(len(s)) + s + b'\0')
+        section(0x2002, len(strings), bytes(sdata), align=1)
+        for i, off in enumerate(soffs):
+            struct.pack_into('<I', buf, string_ids + 4 * i, off)
+
+        insns = (
+            b'\x12\x00'
+            + struct.pack('<BBh', 0x3B, 0x03, 4)
+            + struct.pack('<BBH', 0x1A, 0x00, sidx[b'abc'])
+            + struct.pack('<BBHH', 0x71, 0x10, midx[(b'Ljava/lang/String;', b'valueOf')], 0x0000)
+            + b'\x0c\x01'
+            + struct.pack('<BBHH', 0x6E, 0x10, midx[(b'Ljava/lang/String;', b'length')], 0x0001)
+            + b'\x0a\x01'
+            + struct.pack('<BBh', 0x38, 0x03, 3)
+            + b'\x12\x10'
+            + b'\x4a\x00\x02\x00'
+            + b'\xb0\x10'
+            + b'\x0f\x00'
+        )
+        code_off = section(0x2001, 1, struct.pack('<HHHHII', 4, 2, 1, 0, 0, len(insns) // 2) + insns)
+        m_compute = midx[(b'Lpkg/MixedSlot;', b'compute')]
+        cdata = bytes(uleb(0) + uleb(0) + uleb(1) + uleb(0) + uleb(m_compute) + uleb(0x0009) + uleb(code_off))
+        class_data = section(0x2000, 1, cdata, align=1)
+        struct.pack_into(
+            '<IIIIIIII', buf, class_defs,
+            tidx[b'Lpkg/MixedSlot;'], 0x0001, tidx[b'Ljava/lang/Object;'],
+            0, 0xFFFFFFFF, 0, class_data, 0,
+        )
+        buf.extend(b'\0' * (-len(buf) % 4))
+        map_off = len(buf)
+        sections.append((0x1000, 1, map_off))
+        buf.extend(struct.pack('<I', len(sections)))
+        for kind, count, offset in sorted(sections, key=lambda x: x[2]):
+            buf.extend(struct.pack('<HHII', kind, 0, count, offset))
+        buf[:8] = b'dex\n035\0'
+        struct.pack_into('<IIIIII', buf, 32, len(buf), 112, 0x12345678, 0, 0, map_off)
+        struct.pack_into(
+            '<IIIIIIIIIIIIII', buf, 56,
+            len(strings), string_ids, len(types), type_ids, len(protos), proto_ids,
+            0, 0, len(methods), method_ids, 1, class_defs, len(buf) - data_off, data_off,
+        )
+        buf[12:32] = hashlib.sha1(buf[32:]).digest()
+        struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+        dex_bytes = bytes(buf)
+
+        decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/MixedSlot;')
+        self.assertIn('// ASC: split mixed primitive/reference register', decompiled)
+        self.assertIn('((short[]) p2)', decompiled)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pkg_dir = tmp_path / 'pkg'
+            pkg_dir.mkdir()
+            (pkg_dir / 'MixedSlot.java').write_text(decompiled, encoding='utf-8')
+            (tmp_path / 'Runner.java').write_text(
+                'import pkg.MixedSlot;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        short[] a = new short[]{10, 20};\n'
+                '        System.out.print(MixedSlot.compute(a, -1) + "," + MixedSlot.compute(a, 0) + "," + MixedSlot.compute(a, 1));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            out_cls = tmp_path / 'cls'
+            out_cls.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(out_cls), str(pkg_dir / 'MixedSlot.java'), str(tmp_path / 'Runner.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + decompiled)
+            run = subprocess.run(['java', '-cp', str(out_cls), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, '23,14,24')
+
     def test_a_class_without_constructors_passes_its_superclasss_on(self):
         from dadguard.decompiler import decompile as dad, enums
 

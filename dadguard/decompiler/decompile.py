@@ -154,7 +154,7 @@ class DvMethod:
 
         use_defs, def_uses = build_def_use(graph, self.lparams)
         zero_moves(graph, def_uses, use_defs)
-        split_variables(graph, self.var_to_name, def_uses, use_defs)
+        split_variables(graph, self.var_to_name, def_uses, use_defs, self.type)
         dead_code_elimination(graph, def_uses, use_defs)
         register_propagation(graph, def_uses, use_defs)
         propagate_reaching_nulls(graph, self.var_to_name, def_uses, use_defs)
