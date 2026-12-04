@@ -1458,11 +1458,7 @@ def _is_jump(statement):
     return False
 
 
-def _completes(body):
-    """Whether control can run off the end of body."""
-    if not body:
-        return True
-    last = body[-1]
+def _completes_one(last):
     if _is_jump(last):
         return False
     if isinstance(last, If):
@@ -1480,10 +1476,19 @@ def _completes(body):
     if isinstance(last, Sync):
         return _completes(last.body)
     if isinstance(last, Switch):
-        return True
+        if not any(is_default for _, is_default, _ in last.groups):
+            return True
+        return _completes(last.groups[-1][2]) or any(
+            _breaks_plain(group[2]) for group in last.groups
+        )
     if isinstance(last, Dispatch):
         return False
     return True
+
+
+def _completes(body):
+    """Whether control can run off the end of body."""
+    return all(_completes_one(statement) for statement in body)
 
 
 def _bodies(statement):

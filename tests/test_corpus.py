@@ -2031,6 +2031,39 @@ class LoopExitTests(unittest.TestCase):
         self.assertEqual(tree2[0].body, [loop_with_fall])
         self.assertEqual(len(loop_with_fall.body), 2)
 
+    def test_switch_with_default_and_no_break_does_not_complete_for_repeat_returns(self):
+        from dadguard.decompiler import instruction as ir, structure as st
+
+        class RetNode:
+            class type:
+                is_return = True
+                is_throw = False
+
+        ret_true = st.Basic(RetNode, [ir.ReturnInstruction(None)])
+        ret_false = st.Basic(RetNode, [ir.ReturnInstruction(None)])
+        lbl = st.Label()
+        sw = st.Switch(
+            None,
+            [
+                ([1], False, [st.Break(lbl)]),
+                ([], True, [ret_false]),
+            ],
+        )
+        tree = [st.Block(lbl, [sw]), ret_true]
+        st._repeat_returns(tree)
+        # Once `break lbl` in case 1 is replaced with `ret_true`, the switch has
+        # a default branch, no plain `break`, and a non-completing last group,
+        # so the trailing `ret_true` must be dropped instead of left unreachable.
+        self.assertFalse(st._completes([sw]))
+        self.assertEqual(len(tree), 1)
+        self.assertEqual(sw.groups[0][2], [ret_true])
+
+        # Without `default:`, or with a plain `break;`, the switch still completes.
+        sw_no_def = st.Switch(None, [([1], False, [ret_true])])
+        self.assertTrue(st._completes([sw_no_def]))
+        sw_break = st.Switch(None, [([1], False, [st.Break(None)]), ([], True, [ret_false])])
+        self.assertTrue(st._completes([sw_break]))
+
 
 class LateConstructorTests(unittest.TestCase):
     """
