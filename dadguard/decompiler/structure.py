@@ -1699,6 +1699,8 @@ def _hoist_loop_exits(body):
                     # (a `break` with no label is this loop's as well:
                     # _plain_jumps of an earlier round took its label off)
                     and not _plain_jump_of_the_loop(rest)
+                    and not _breaks_plain(first.body)
+                    and not _completes(first.body)
                 ):
                     statement.body = first.body
                     first.body = [statement]

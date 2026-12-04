@@ -1993,6 +1993,44 @@ class LoopExitTests(unittest.TestCase):
             st._plain_jump_of_the_loop([st.If(None, [st.Continue(None)], [])])
         )
 
+    def test_plain_break_or_fallthrough_in_inner_block_prevents_hoist(self):
+        from dadguard.decompiler import structure as st
+
+        outer, inner, exit_lbl = st.Label(), st.Label(), st.Label()
+        # A plain `break;` inside `inner` leaves `outer` (skipping `rest`);
+        # hoisting `rest` after `inner` would make `break;` fall into `rest`
+        # and orphan statements after `outer`.
+        loop_with_break = st.Loop(
+            outer,
+            [
+                st.Block(
+                    inner,
+                    [st.If(('ins', None), [st.Break(None)], []), st.Break(inner)],
+                ),
+                st.Break(exit_lbl),
+            ],
+        )
+        tree = [st.Block(exit_lbl, [loop_with_break])]
+        st._hoist_loop_exits(tree)
+        self.assertEqual(tree[0].body, [loop_with_break])
+        self.assertEqual(len(loop_with_break.body), 2)
+
+        # Likewise, if `inner` can complete normally into `rest`, wrapping
+        # `inner.body` directly in `while (true)` would loop instead of
+        # entering `rest`.
+        inner2, exit_lbl2 = st.Label(), st.Label()
+        loop_with_fall = st.Loop(
+            st.Label(),
+            [
+                st.Block(inner2, [st.If(('ins', None), [st.Break(inner2)], [])]),
+                st.Break(exit_lbl2),
+            ],
+        )
+        tree2 = [st.Block(exit_lbl2, [loop_with_fall])]
+        st._hoist_loop_exits(tree2)
+        self.assertEqual(tree2[0].body, [loop_with_fall])
+        self.assertEqual(len(loop_with_fall.body), 2)
+
 
 class LateConstructorTests(unittest.TestCase):
     """
