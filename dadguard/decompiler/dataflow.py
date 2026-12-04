@@ -18,6 +18,7 @@
 from collections import defaultdict
 
 
+from dadguard.decompiler import util
 from dadguard.decompiler.regions import may_throw, never_throws
 from dadguard.decompiler.instruction import (
     ArrayLengthExpression,
@@ -651,6 +652,7 @@ def split_variables(graph, lvars, DU, UD):
     # (variable, definition locations) of every non-parameter variable, used
     # below to give each one the type of its own definitions
     typed = []
+    param_candidates = []
     for var, versions in variables.items():
         nversions = len(versions)
         orig_var = lvars[var]
@@ -666,6 +668,8 @@ def split_variables(graph, lvars, DU, UD):
         if nversions == 1 and not reused_param:
             if not isinstance(orig_var, Param):
                 typed.append((orig_var, versions[0][0]))
+            elif min(versions[0][0]) < 0 and max(versions[0][0]) >= 0:
+                param_candidates.append((orig_var, versions[0][0], versions[0][1]))
             continue
         if not reused_param:
             lvars.pop(var)
@@ -676,6 +680,8 @@ def split_variables(graph, lvars, DU, UD):
                 else:
                     new_version = Param(var, orig_var.type)
                 lvars[var] = new_version
+                if max(defs) >= 0:
+                    param_candidates.append((new_version, defs, uses))
             else:
                 new_version = Variable(nb_vars)
                 new_version.type = orig_var.type
@@ -761,6 +767,283 @@ def split_variables(graph, lvars, DU, UD):
                 unread[id(apart)] = (apart, [loc])
     typed.extend(unread.values())
     retype_variables(graph, typed)
+    if param_candidates and _split_incompatible_params(
+        graph, lvars, DU, UD, typed, param_candidates, taken, nb_vars
+    ):
+        retype_variables(graph, typed)
+
+
+def _param_write_incompatible(graph, param_var, loc):
+    if param_var.this:
+        return True
+    ptype = param_var.type
+    if not isinstance(ptype, str) or not ptype:
+        return False
+    ins = graph.get_ins_from_loc(loc)
+    if ins is None:
+        return False
+    try:
+        rhs = ins.get_rhs()
+    except Exception:
+        rhs = None
+    if type(rhs) is Constant:
+        val = rhs.cst2
+        if ptype[:1] in 'L[':
+            if rhs.type == 'I' and val == 0:
+                return False
+            if isinstance(rhs.type, str) and rhs.type[:1] in 'L[':
+                if rhs.type == ptype or ptype == 'Ljava/lang/Object;':
+                    return False
+                from dadguard.decompiler import consttype
+
+                return consttype._needs_cast(rhs.type, ptype)
+            return True
+        if ptype == 'Z':
+            return not (
+                (rhs.type == 'I' and val in (0, 1))
+                or (rhs.type == 'Z' and isinstance(val, bool))
+            )
+        if ptype == 'B':
+            return not (rhs.type == 'I' and isinstance(val, int) and -128 <= val <= 127)
+        if ptype == 'S':
+            return not (rhs.type == 'I' and isinstance(val, int) and -32768 <= val <= 32767)
+        if ptype == 'C':
+            return not (rhs.type == 'I' and isinstance(val, int) and 0 <= val <= 0xFFFF)
+        if ptype in ('I', 'F'):
+            return rhs.type not in ('I', ptype)
+        if ptype in ('J', 'D'):
+            return rhs.type not in ('J', ptype)
+        return False
+    dtype = _defined_type(graph, loc)
+    if not isinstance(dtype, str) or not dtype or dtype == 'V':
+        return False
+    if type(rhs) is Variable and getattr(rhs, 'weak', False):
+        if (
+            (ptype == 'Z' and getattr(rhs, 'bits', False))
+            or (ptype == 'C' and getattr(rhs, 'chars', False))
+            or (ptype == 'B' and getattr(rhs, 'bytes', False))
+            or (ptype == 'S' and getattr(rhs, 'shorts', False))
+            or (ptype[:1] in 'L[' and getattr(rhs, 'zero', False))
+            or (ptype == 'F' and dtype == 'I')
+            or (ptype == 'D' and dtype == 'J')
+        ):
+            return False
+    p_ref = ptype[:1] in 'L['
+    d_ref = dtype[:1] in 'L['
+    if p_ref != d_ref:
+        return True
+    if not p_ref:
+        if dtype == ptype or (ptype == 'I' and dtype in ('B', 'S', 'C', 'Z')):
+            return False
+        return True
+    if dtype == 'Ljava/lang/Object;' or ptype == 'Ljava/lang/Object;' or dtype == ptype:
+        return False
+    from dadguard.decompiler import consttype
+
+    return consttype._needs_cast(dtype, ptype)
+
+
+def _use_expects_category(ins, reg, want_ref):
+    from dadguard.decompiler.instruction import (
+        ArrayLengthExpression,
+        ArrayLoadExpression,
+        ArrayStoreInstruction,
+        BinaryCompExpression,
+        BinaryExpression,
+        CheckCastExpression,
+        ConditionalExpression,
+        ConditionalZExpression,
+        FilledArrayExpression,
+        InstanceExpression,
+        InstanceInstruction,
+        InvokeInstruction,
+        InvokeStaticInstruction,
+        MonitorEnterExpression,
+        MonitorExitExpression,
+        MoveExpression,
+        NewArrayExpression,
+        ReturnInstruction,
+        StaticInstruction,
+        SwitchExpression,
+        ThrowExpression,
+    )
+
+    inner = ins.rhs if isinstance(ins, AssignExpression) else ins
+    if isinstance(inner, MoveExpression):
+        if inner.kind == 'L':
+            return want_ref
+        if inner.kind in ('I', 'J'):
+            return not want_ref
+        return None
+    if isinstance(inner, InvokeInstruction):
+        if not isinstance(inner, InvokeStaticInstruction) and inner.base == reg:
+            return want_ref
+        for k, pt in zip(inner.args, inner.ptype):
+            if k == reg:
+                return (pt[:1] in 'L[') == want_ref
+    if isinstance(inner, InstanceExpression):
+        if inner.arg == reg:
+            return want_ref
+    if isinstance(inner, InstanceInstruction):
+        if inner.lhs == reg:
+            return want_ref
+        if inner.rhs == reg:
+            return (inner.atype[:1] in 'L[') == want_ref
+    if isinstance(inner, StaticInstruction):
+        if inner.rhs == reg:
+            return (inner.ftype[:1] in 'L[') == want_ref
+    if isinstance(inner, ArrayLoadExpression):
+        if inner.array == reg:
+            return want_ref
+        if inner.idx == reg:
+            return not want_ref
+    if isinstance(inner, ArrayStoreInstruction):
+        if inner.array == reg:
+            return want_ref
+        if inner.index == reg:
+            return not want_ref
+        if inner.rhs == reg:
+            return (inner.type[:1] in 'L[') == want_ref
+    if isinstance(inner, (ArrayLengthExpression, CheckCastExpression, ThrowExpression, MonitorEnterExpression, MonitorExitExpression)):
+        return want_ref
+    if isinstance(inner, (NewArrayExpression, SwitchExpression)):
+        return not want_ref
+    if isinstance(inner, FilledArrayExpression):
+        elem_ref = inner.type[1:2] in 'L['
+        return elem_ref == want_ref
+    if isinstance(inner, BinaryExpression) and not isinstance(inner, BinaryCompExpression):
+        if inner.op == 'instanceof':
+            return want_ref
+        return not want_ref
+    if isinstance(inner, (ConditionalExpression, BinaryCompExpression)):
+        if inner.op not in ('==', '!='):
+            return not want_ref
+        other_key = inner.arg2 if inner.arg1 == reg else inner.arg1
+        other = inner.var_map.get(other_key)
+        if other is not None and not isinstance(other, Constant):
+            ot = other.get_type()
+            if isinstance(ot, str) and ot:
+                return (ot[:1] in 'L[') == want_ref
+    if isinstance(inner, (ConditionalZExpression, ReturnInstruction)):
+        return None
+    return None
+
+
+def _split_incompatible_params(
+    graph, lvars, DU, UD, typed, param_candidates, taken, nb_vars
+):
+    changed = False
+    for param_var, defs, uses in param_candidates:
+        body_defs = [d for d in defs if d >= 0]
+        if not body_defs or not any(
+            _param_write_incompatible(graph, param_var, d) for d in body_defs
+        ):
+            continue
+        orig_key = param_var.value()
+        ptype = param_var.type
+        p_ref = True if param_var.this else (isinstance(ptype, str) and ptype[:1] in 'L[')
+        body_types = [_defined_type(graph, d) for d in body_defs]
+        cross_defs = [
+            d
+            for d, dt in zip(body_defs, body_types)
+            if isinstance(dt, str) and dt and ((dt[:1] in 'L[') != p_ref)
+        ]
+        name = '%s_p' % param_var.name
+        while name in taken:
+            name += '_'
+        taken.add(name)
+        local_var = Variable(nb_vars)
+        local_var.name = name
+        lvars[nb_vars] = local_var
+        nb_vars += 1
+        changed = True
+
+        if cross_defs:
+            want_ref = not p_ref
+            cross_set = set(cross_defs)
+            local_uses = []
+            for u in uses:
+                ins = graph.get_ins_from_loc(u)
+                if ins is None:
+                    continue
+                ud_locs = UD.get((orig_key, u), [])
+                cat = _use_expects_category(ins, orig_key, want_ref)
+                if cat is True or (cat is None and ud_locs and all(d in cross_set for d in ud_locs)):
+                    local_uses.append(u)
+            local_uses_set = set(local_uses)
+            for d in defs:
+                if d in cross_set:
+                    ins = graph.get_ins_from_loc(d)
+                    if ins is not None:
+                        ins.replace_lhs(local_var)
+                    DU[(local_var.value(), d)] = [
+                        u for u in DU.pop((orig_key, d), ()) if u in local_uses_set
+                    ]
+                else:
+                    DU[(orig_key, d)] = [
+                        u for u in DU.get((orig_key, d), ()) if u not in local_uses_set
+                    ]
+            for u in uses:
+                if u in local_uses_set:
+                    ins = graph.get_ins_from_loc(u)
+                    if ins is not None:
+                        ins.replace_var(orig_key, local_var)
+                    kept = [d for d in UD.pop((orig_key, u), ()) if d in cross_set]
+                    UD[(local_var.value(), u)] = kept or list(cross_defs[:1])
+                    for d in UD[(local_var.value(), u)]:
+                        if u not in DU.setdefault((local_var.value(), d), []):
+                            DU[(local_var.value(), d)].append(u)
+                else:
+                    UD[(orig_key, u)] = [d for d in UD.get((orig_key, u), ()) if d not in cross_set]
+            typed.append((local_var, list(cross_defs)))
+            defs = [d for d in defs if d not in cross_set]
+            uses = [u for u in uses if u not in local_uses_set]
+            body_defs = [d for d in defs if d >= 0]
+            if not body_defs or not any(
+                _param_write_incompatible(graph, param_var, d) for d in body_defs
+            ):
+                continue
+            name2 = '%s_p' % param_var.name
+            while name2 in taken:
+                name2 += '_'
+            taken.add(name2)
+            local_var = Variable(nb_vars)
+            local_var.name = name2
+            lvars[nb_vars] = local_var
+            nb_vars += 1
+
+        pure_param_uses = {
+            u for u in uses if all(d < 0 for d in UD.get((orig_key, u), ()))
+        }
+        merged_uses = [u for u in uses if u not in pure_param_uses]
+        merged_set = set(merged_uses)
+        entry_defs = sorted(
+            {d for u in merged_uses for d in UD.get((orig_key, u), ()) if d < 0}
+        )
+        if entry_defs:
+            local_var.param_init = param_var
+            inits = getattr(graph, 'param_inits', None)
+            if inits is None:
+                inits = graph.param_inits = []
+            inits.append(local_var)
+            for d in entry_defs:
+                old_du = DU.get((orig_key, d), [])
+                DU[(orig_key, d)] = [u for u in old_du if u in pure_param_uses]
+                DU[(local_var.value(), d)] = [u for u in old_du if u in merged_set]
+        for loc in body_defs:
+            ins = graph.get_ins_from_loc(loc)
+            if ins is not None:
+                ins.replace_lhs(local_var)
+            DU[(local_var.value(), loc)] = [
+                u for u in DU.pop((orig_key, loc), ()) if u in merged_set
+            ]
+        for u in merged_uses:
+            ins = graph.get_ins_from_loc(u)
+            if ins is not None:
+                ins.replace_var(orig_key, local_var)
+            UD[(local_var.value(), u)] = UD.pop((orig_key, u), [])
+        typed.append((local_var, entry_defs + body_defs))
+    return changed
 
 
 def _defined_type(graph, loc):
@@ -878,6 +1161,9 @@ def retype_variables(graph, typed):
                 current, variable.type = variable.type, None
                 for loc in defs:
                     if loc < 0:
+                        p_init = getattr(variable, 'param_init', None)
+                        if p_init is not None and isinstance(p_init.type, str) and p_init.type:
+                            computed.append(p_init.type)
                         continue
                     try:
                         rhs = graph.get_ins_from_loc(loc).get_rhs()
@@ -934,8 +1220,18 @@ def retype_variables(graph, typed):
                 # (consttype.Coerced).
                 variable.vague = len(set(references)) > 1
                 if variable.vague:
-                    variable.ref_types = tuple(dict.fromkeys(references))
-                    new_type = 'Ljava/lang/Object;'
+                    common = (
+                        util.constructions.common_type(references)
+                        if getattr(variable, 'param_init', None) is not None
+                        and util.constructions is not None
+                        else 'Ljava/lang/Object;'
+                    )
+                    if common != 'Ljava/lang/Object;':
+                        variable.vague = False
+                        new_type = common
+                    else:
+                        variable.ref_types = tuple(dict.fromkeys(references))
+                        new_type = 'Ljava/lang/Object;'
                 if new_type != variable.type:
                     variable.type = new_type
                     changed = True
@@ -1202,14 +1498,20 @@ def place_declarations(graph, dvars, du, ud):
     for node in graph.post_order():
         for loc, ins in node.get_loc_with_ins():
             for var in ins.get_used_vars():
-                if not isinstance(dvars[var], Variable) or isinstance(
-                    dvars[var], Param
+                if (
+                    not isinstance(dvars[var], Variable)
+                    or isinstance(dvars[var], Param)
+                    or getattr(dvars[var], 'param_init', None) is not None
                 ):
                     continue
                 var_defs_locs = ud[var, loc]
                 def_nodes = set()
                 for def_loc in var_defs_locs:
-                    def_node = graph.get_node_from_loc(def_loc)
+                    def_node = (
+                        graph.entry
+                        if def_loc < 0
+                        else graph.get_node_from_loc(def_loc)
+                    )
                     # TODO: place declarations in catch if needed
                     if def_node.in_catch:
                         continue

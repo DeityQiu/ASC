@@ -221,9 +221,8 @@ def unseen(tree):
         # (what an instruction assigns, where that is a variable of the
         # method's own and not a parameter given another value)
         written = _written(ins)
-        if written is not None and type(
-            getattr(ins, 'var_map', {}).get(written)
-        ) is Variable:
+        var_obj = getattr(ins, 'var_map', {}).get(written) if written is not None else None
+        if type(var_obj) is Variable and getattr(var_obj, 'param_init', None) is None:
             bare.add(written)
 
     def collect(body):

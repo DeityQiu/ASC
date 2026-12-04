@@ -338,6 +338,51 @@ class Constructions:
             cache[key] = self._reaches(descriptor, wanted)
         return cache[key]
 
+    def common_type(self, descriptors):
+        """Unique most-specific common reference supertype of `descriptors`,
+        or OBJECT when none or multiple incomparable supertypes exist."""
+        unique = list(
+            dict.fromkeys(
+                d for d in descriptors if isinstance(d, str) and d[:1] in 'L['
+            )
+        )
+        if not unique:
+            return OBJECT
+        if len(unique) == 1:
+            return unique[0]
+        if OBJECT in unique or any(d[:1] == '[' for d in unique):
+            if all(d[:1] == '[' for d in unique):
+                sub = self.common_type([d[1:] for d in unique])
+                return ('[' + sub) if sub[:1] in 'L[' else OBJECT
+            return OBJECT
+        ancestors = []
+        seen, queue = set(), [unique[0]]
+        while queue:
+            cur = queue.pop(0)
+            if cur in seen or cur == OBJECT:
+                continue
+            seen.add(cur)
+            ancestors.append(cur)
+            for sup in self.above(cur) or ():
+                if sup not in seen and sup != OBJECT:
+                    queue.append(sup)
+        common = [
+            cand
+            for cand in ancestors
+            if all(self.is_a(other, cand) is True for other in unique[1:])
+        ]
+        if not common:
+            return OBJECT
+        minimal = [
+            cand
+            for cand in common
+            if not any(
+                other != cand and self.is_a(other, cand) is True
+                for other in common
+            )
+        ]
+        return minimal[0] if len(minimal) == 1 else OBJECT
+
     def _reaches(self, start, goal):
         unknown, beyond, seen, queue = False, False, set(), [start]
         while queue:

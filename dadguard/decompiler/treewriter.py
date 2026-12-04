@@ -224,7 +224,7 @@ class TreeWriter(Writer):
 
         def collect(form, depth=0):
             if isinstance(form, Variable):
-                if not isinstance(form, Param):
+                if not isinstance(form, Param) and getattr(form, 'param_init', None) is None:
                     found.setdefault(form.v, form)
                 return
             if depth > 60 or not isinstance(form, IRForm):
@@ -445,6 +445,20 @@ class TreeWriter(Writer):
     def write_Leave(self, statement):
         self.body([statement.jump])
 
+    def _emit_param_inits(self):
+        for var in getattr(self.graph, 'param_inits', ()):
+            if var.declared:
+                continue
+            descriptor = var.get_type() or 'Ljava/lang/Object;'
+            p_init = var.param_init
+            pname = 'this' if p_init.this else self.param_name(p_init.v)
+            self.line(
+                '%s v%s = %s; // ASC: parameter register reused for another type'
+                % (self._shown_type(descriptor), var.name, pname),
+                "DECLARATION",
+            )
+            var.declared = True
+
     def _write_body(self):
         tree = self.tree
         if getattr(self.graph, 'try_covers_more', False):
@@ -455,6 +469,7 @@ class TreeWriter(Writer):
         # the variables declared without a value that Java would not see
         # assigned where they are read
         self.unseen = assigned.unseen(tree)
+        has_param_inits = bool(getattr(self.graph, 'param_inits', None))
         if tree and isinstance(tree[-1], structure.Dispatch) and not tree[-1].knot:
             # (in a constructor, what leads up to `super(...)` comes first.
             # The call alone: then the declarations follow it, as Java has
@@ -472,10 +487,14 @@ class TreeWriter(Writer):
                 '// ASC: control flow no Java statement can say, written as a state machine',
                 "COMMENT",
             )
-            self._declare_everything()
-            if not alone and first and self.method.name == '<init>' and self._needs_body_rethrow(tree):
+            if not alone and first and self.method.name == '<init>' and (has_param_inits or self._needs_body_rethrow(tree)):
+                self._declare_everything()
                 self.body(first)
                 tree = tree[-1:]
+                self._emit_param_inits()
+            else:
+                self._emit_param_inits()
+                self._declare_everything()
         else:
             knots = []
 
@@ -500,7 +519,7 @@ class TreeWriter(Writer):
                     if len(first[0].instructions) == 1:
                         self.body(first)
                         tree = tree[1:]
-                    elif self._needs_body_rethrow(tree):
+                    elif has_param_inits or self._needs_body_rethrow(tree):
                         self.statement(first[0].instructions[0])
                         tree = [
                             structure.Basic(first[0].node, first[0].instructions[1:], first[0].cut)
@@ -510,27 +529,30 @@ class TreeWriter(Writer):
                     'statement can say: written as a state machine',
                     "COMMENT",
                 )
+                self._emit_param_inits()
                 self._declare_everything()
                 for dispatch in knots:
                     self.line('int %s = 0;' % dispatch.variable, "DECLARATION")
-            elif (
-                self.method.name == '<init>'
-                and tree
-                and isinstance(tree[0], structure.Basic)
-                and self._needs_body_rethrow(tree)
-            ):
-                call = structure._constructor_call(tree[0].instructions)
-                if call is not None:
-                    for ins in tree[0].instructions[: call + 1]:
-                        if ins not in self.caught:
-                            self.statement(ins)
-                    rest_ins = tree[0].instructions[call + 1 :]
-                    rest_first = (
-                        [structure.Basic(tree[0].node, rest_ins, tree[0].cut)]
-                        if (rest_ins or tree[0].node.var_to_declare)
-                        else []
-                    )
-                    tree = rest_first + tree[1:]
+            else:
+                if (
+                    self.method.name == '<init>'
+                    and tree
+                    and isinstance(tree[0], structure.Basic)
+                    and (has_param_inits or self._needs_body_rethrow(tree))
+                ):
+                    call = structure._constructor_call(tree[0].instructions)
+                    if call is not None:
+                        for ins in tree[0].instructions[: call + 1]:
+                            if ins not in self.caught:
+                                self.statement(ins)
+                        rest_ins = tree[0].instructions[call + 1 :]
+                        rest_first = (
+                            [structure.Basic(tree[0].node, rest_ins, tree[0].cut)]
+                            if (rest_ins or tree[0].node.var_to_declare)
+                            else []
+                        )
+                        tree = rest_first + tree[1:]
+                self._emit_param_inits()
 
         wrap_rethrow = self._needs_body_rethrow(tree)
         if self.method.name == '<clinit>' and tree:

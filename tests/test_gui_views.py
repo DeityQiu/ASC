@@ -1,3 +1,4 @@
+import gc
 from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk
@@ -88,6 +89,11 @@ class TkTestCase(unittest.TestCase):
     def tearDown(self):
         if self.root.winfo_exists():
             self.root.destroy()
+        self.root = None
+
+
+def tearDownModule():
+    gc.collect()
 
 
 class AppViewTests(TkTestCase):

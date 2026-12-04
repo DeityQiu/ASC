@@ -4535,6 +4535,68 @@ class WrittenTwiceTests(unittest.TestCase):
         self.assertEqual(writer.main_buffer[statement[1]], '    int v7;\n')
         self.assertEqual(writer.main_buffer[1], '')
 
+    def test_reassigned_parameter_gets_typed_local_copy_and_compiles(self):
+        import subprocess
+        import tempfile
+
+        r8_jar = Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar'
+        if not r8_jar.exists():
+            return
+        # Compile an R8/Kotlin-style method where parameter p1 (ArrayList) is
+        # copied to a List variable on a conditional path; D8 shares register v1
+        # between the ArrayList parameter and the Collections.nCopies List!
+        java_src = (
+            'package pkg;\n'
+            'import java.util.*;\n'
+            'public class ParamReuse {\n'
+            '    public final List<String> out;\n'
+            '    public ParamReuse(ArrayList<String> list) {\n'
+            '        List<String> cur = list;\n'
+            '        if (list.size() == 0) {\n'
+            '            cur = Collections.nCopies(1, "ASC");\n'
+            '        }\n'
+            '        this.out = cur;\n'
+            '    }\n'
+            '    public static Throwable rootCause(Exception e) {\n'
+            '        Throwable cur = e;\n'
+            '        while (cur.getCause() != null) {\n'
+            '            cur = cur.getCause();\n'
+            '        }\n'
+            '        return cur;\n'
+            '    }\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_f = tmp_path / 'ParamReuse.java'
+            src_f.write_text(java_src, encoding='utf-8')
+            cls_d = tmp_path / 'cls'
+            dex_d = tmp_path / 'dex'
+            cls_d.mkdir()
+            dex_d.mkdir()
+            subprocess.run(['javac', '--release', '17', '-g:none', '-d', str(cls_d), str(src_f)], check=True)
+            subprocess.run(
+                [
+                    'java', '-cp', str(r8_jar), 'com.android.tools.r8.D8',
+                    '--release', '--min-api', '26', '--output', str(dex_d),
+                    str(cls_d / 'pkg' / 'ParamReuse.class'),
+                ],
+                check=True,
+            )
+            dex_bytes = (dex_d / 'classes.dex').read_bytes()
+            decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/ParamReuse;')
+            self.assertIn('// ASC: parameter register reused for another type', decompiled)
+            out_src = tmp_path / 'out' / 'pkg'
+            out_src.mkdir(parents=True)
+            (out_src / 'ParamReuse.java').write_text(decompiled, encoding='utf-8')
+            out_cls = tmp_path / 'out_cls'
+            out_cls.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(out_cls), str(out_src / 'ParamReuse.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + decompiled)
+
     def test_a_class_without_constructors_passes_its_superclasss_on(self):
         from dadguard.decompiler import decompile as dad, enums
 
