@@ -6220,6 +6220,34 @@ class EvaluationOrderPropagationTests(unittest.TestCase):
         self.assertIsNotNone(p)
         self.assertEqual(p.order, ['Trojan'])
 
+    def test_pure_local_expression_propagates_across_side_effects_until_redefined(self):
+        from dadguard.decompiler import dataflow as df, graph as gmod, instruction as ir
+        from dadguard.decompiler.basic_blocks import ReturnBlock, StatementBlock
+
+        # Case 1: `v2 = v0 + 1; call(); return v2` -> `v0` is not redefined, so `v0 + 1` folds
+        # across `call()` into `return (v0 + 1)`.
+        v0 = ir.Param(0, 'I')
+        v1 = ir.Variable(1)
+        v2 = ir.Variable(2)
+        pure = ir.AssignExpression(v2, ir.BinaryExpression('+', v0, ir.Constant(1, 'I', 1), 'I'))
+        call = ir.AssignExpression(
+            v1,
+            ir.InvokeStaticInstruction('p/C', 'step', ir.BaseClass('p.C', 'Lp/C;'), 'I', [], [], ('p/C', 'step', '()I')),
+        )
+        ret = ir.ReturnInstruction(v2)
+        gr = gmod.Graph()
+        b0 = StatementBlock('b0', [pure])
+        b1 = ReturnBlock('b1', [call, ret])
+        gr.add_node(b0)
+        gr.add_node(b1)
+        gr.add_edge(b0, b1)
+        gr.entry = b0
+        gr.compute_rpo()
+        gr.number_ins()
+        ud, du = df.build_def_use(gr, [0])
+        df.register_propagation(gr, du, ud)
+        self.assertIs(ret.var_map[ret.arg], pure.rhs)
+
 
 if __name__ == '__main__':
     unittest.main()

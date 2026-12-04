@@ -202,39 +202,40 @@ def dead_code_elimination(graph, du, ud):
                         graph.remove_ins(i)
 
 
-def clear_path_node(graph, reg, loc1, loc2):
+def clear_path_node(graph, reg, loc1, loc2, check_side_effect=True):
     for loc in range(loc1, loc2):
         ins = graph.get_ins_from_loc(loc)
         if ins is None:
             continue
-        if ins.get_lhs() == reg or ins.has_side_effect():
+        if ins.get_lhs() == reg or (check_side_effect and ins.has_side_effect()):
             return False
     return True
 
 
-def clear_path(graph, reg, loc1, loc2):
+def clear_path(graph, reg, loc1, loc2, check_side_effect=True):
     """
     Check that the path from loc1 to loc2 is clear.
     We have to check that there is no side effect between the two location
-    points. We also have to check that the variable `reg` is not redefined
-    along one of the possible pathes from loc1 to loc2.
+    points (unless ``check_side_effect`` is False for a pure, non-throwing
+    local expression). We also have to check that the variable ``reg`` is not
+    redefined along one of the possible paths from loc1 to loc2.
     """
     node1 = graph.get_node_from_loc(loc1)
     node2 = graph.get_node_from_loc(loc2)
     # If both instructions are in the same node, we only have to check that the
     # path is clear inside the node
     if node1 is node2:
-        return clear_path_node(graph, reg, loc1 + 1, loc2)
+        return clear_path_node(graph, reg, loc1 + 1, loc2, check_side_effect)
 
     # If instructions are in different nodes, we also have to check the nodes
     # in the path between the two locations.
-    if not clear_path_node(graph, reg, loc1 + 1, node1.ins_range[1]):
+    if not clear_path_node(graph, reg, loc1 + 1, node1.ins_range[1], check_side_effect):
         return False
     path = build_path(graph, node1, node2)
     for node in path:
         locs = node.ins_range
         end_loc = loc2 if (locs[0] <= loc2 <= locs[1]) else locs[1]
-        if not clear_path_node(graph, reg, locs[0], end_loc):
+        if not clear_path_node(graph, reg, locs[0], end_loc, check_side_effect):
             return False
     return True
 
@@ -540,11 +541,12 @@ def register_propagation(graph, du, ud):
                         # to its use in the instruction, or if the variable may
                         # be redifined along this path.
                         safe = True
+                        check_se = orig_ins.has_side_effect() or not never_throws(orig_ins)
                         orig_ins_used_vars = orig_ins.get_used_vars()
                         for var2 in orig_ins_used_vars:
                             # loc is the location of the defined variable
                             # i is the location of the current instruction
-                            if not clear_path(graph, var2, loc, i):
+                            if not clear_path(graph, var2, loc, i, check_side_effect=check_se):
                                 safe = False
                                 break
                         if not safe:
