@@ -48,11 +48,12 @@ class RenameTests(unittest.TestCase):
 
     def test_a_class_is_declared_and_referred_to_by_its_other_name(self):
         source = _source(self.names())
-        self.assertTrue(source.startswith('package app.flow;\npublic class Controller {'))
+        self.assertTrue(source.startswith('package app.flow;\n\nimport '))
+        self.assertIn('\npublic class Controller {\n', source)
         self.assertIn('    public Controller()\n', source)
         # a member class keeps its place, under its new simple name
         self.assertIn('public enum Priority {', source)
-        self.assertIn('app.flow.Controller.Priority.valueOf(', source)
+        self.assertIn('Controller.Priority.valueOf(', source)
         self.assertNotIn('corpus.Control', source)
         self.assertNotIn('Level', source)
 
@@ -61,7 +62,7 @@ class RenameTests(unittest.TestCase):
         names.rename(nm.parse_target('corpus.Control'), 'app.flow.Controller')
         source = _source(names)
         self.assertIn('    public enum Level {', source)
-        self.assertIn('app.flow.Controller.Level.valueOf(', source)
+        self.assertIn('Controller.Level.valueOf(', source)
         self.assertNotIn('corpus.Control', source)
 
     def test_a_simple_name_keeps_the_class_where_it_is(self):
@@ -103,14 +104,14 @@ class RenameTests(unittest.TestCase):
         self.assertIn('this.counter', source)
         self.assertIn('this$0.counter', source)            # in an anonymous class
         self.assertNotRegex(source, r'\bcount\b')
-        self.assertIn('String download(int p1) throws java.io.IOException', source)
+        self.assertIn('String download(int p1) throws IOException', source)
         self.assertIn('this.download(p1)', source)
         self.assertNotRegex(source, r'\bfetch\(')
         self.assertIn('final int cost;', source)
         self.assertIn('this.cost = p3;', source)
         # an enum constant: in the header of the enum and where it is used
         self.assertIn('MINOR(1, "l"), MID(5, "m"), HIGH(9, "h");', source)
-        self.assertIn('app.flow.Controller.Priority.MINOR', source)
+        self.assertIn('Controller.Priority.MINOR', source)
 
     def test_other_classes_follow(self):
         # nothing of Basics is renamed, so nothing in it changes
@@ -125,7 +126,7 @@ class RenameTests(unittest.TestCase):
         self.assertIn('abstract int apply(int p1, int p2);', source)
         self.assertEqual(source.count(' ap('), 0)
         self.assertGreaterEqual(source.count('int apply(int p'), 3)
-        self.assertIn('corpus.Flow.Op.ADD.apply(p', source)
+        self.assertIn('Flow.Op.ADD.apply(p', source)
 
     def test_comments(self):
         names = nm.Names()
@@ -187,8 +188,9 @@ class MappingTests(unittest.TestCase):
     def test_the_source_reads_as_before_obfuscation(self):
         control = self.names.original_class('Lcorpus/Control;')
         mapped = _source(self.names, control, 'corpus_obfuscated.dex')
-        self.assertTrue(mapped.startswith('package corpus;\npublic class Control {'))
-        for text in ('int count;', 'String fetch(int p1) throws java.io.IOException',
+        self.assertTrue(mapped.startswith('package corpus;\n\nimport '))
+        self.assertIn('\npublic class Control {\n', mapped)
+        for text in ('int count;', 'String fetch(int p1) throws IOException',
                      'public enum Level {', 'LOW(1, "l"), MID(5, "m"), HIGH(9, "h");',
                      'this.count', 'synchronized ('):
             self.assertIn(text, mapped)
@@ -325,7 +327,7 @@ class MappedNestingTests(unittest.TestCase):
         source = self.handler.getclass(self.dex, control)
         plain = _source(None)
         self.assertIn('    public enum Level {', source)
-        self.assertIn('corpus.Control.Level.', source)
+        self.assertIn('Control.Level.', source)
         self.assertNotIn('Control$', source.replace('Control$$', ''))
         # (as many anonymous classes written in place as without obfuscation)
         self.assertGreater(plain.count(') { // '), 0)
@@ -334,11 +336,9 @@ class MappedNestingTests(unittest.TestCase):
     def test_what_a_lambda_captured_goes_by_its_name(self):
         basics = self.names.original_class('Lcorpus/Basics;')
         source = self.handler.getclass(self.dex, basics)
-        # a lambda held in a captured variable calls a method of the
-        # class: by the name the mapping gives, as its declaration is
-        for line in source.splitlines():
-            if 'final java.util.function.' in line and '->' in line:
-                self.assertRegex(line, r'corpus\.Basics\.\$r8\$lambda\$')
+        # a lambda class calls a synthetic method of the outer class by the
+        # mapped name Basics.$r8$lambda$..., as its declaration is
+        self.assertRegex(source, r'Basics\.\$r8\$lambda\$')
 
     def test_a_record_is_one_again(self):
         flow = self.names.original_class('Lcorpus/Flow;')

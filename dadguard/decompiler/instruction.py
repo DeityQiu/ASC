@@ -836,7 +836,7 @@ class CheckCastExpression(IRForm):
 
     def visit(self, visitor):
         return visitor.visit_check_cast(
-            self.var_map[self.arg], util.get_type(self.type)
+            self.var_map[self.arg], util.get_type(self.type), self.type
         )
 
     def replace_var(self, old, new):

@@ -94,9 +94,9 @@ class FailureVisibilityTests(unittest.TestCase):
         source = decompile('corpus_nodesugar.dex', 'Basics')
         body = method(source, 'lam')
         # captured values are bound first, the lambda's own parameter follows
-        self.assertIn('arg0 -> corpus.Basics.lambda_lam_0(p2, p1, arg0)', body)
-        self.assertIn('java.util.ArrayList::new', body)
-        self.assertIn('() -> corpus.Basics.lambda_lam_1(', body)
+        self.assertIn('arg0 -> Basics.lambda_lam_0(p2, p1, arg0)', body)
+        self.assertIn('ArrayList::new', body)
+        self.assertIn('() -> Basics.lambda_lam_1(', body)
         self.assertIn('return (p0 + p2 + p1);', method(source, 'lambda_lam_0 /* lambda$lam$0 */'))
 
     def test_p1_3_unknown_bootstrap_keeps_the_call_visible(self):
@@ -323,7 +323,7 @@ class FixedBugTests(unittest.TestCase):
 
     def test_p2_14_variables_are_typed_by_their_own_definitions(self):
         body = basics('tryit')
-        self.assertIn('java.io.BufferedReader v1_4 = new java.io.BufferedReader(', body)
+        self.assertIn('BufferedReader v1_4 = new BufferedReader(', body)
         self.assertIn('String v4_4;', body)
         self.assertIn('v4_4 = v1_4.readLine();', body)
         body = basics('arrays')
@@ -356,7 +356,7 @@ class FixedBugTests(unittest.TestCase):
     def test_p4_method_annotations_are_emitted_as_java(self):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn(
-            '    @corpus.Basics.Rt(arr={1, -2}, b=-1, c=\'z\', d=-0.5, e=corpus.Basics.Color.BLUE, '
+            '    @Basics.Rt(arr={1, -2}, b=-1, c=\'z\', d=-0.5, e=Basics.Color.BLUE, '
             'f=2.5f, k=String.class, l=-7L, s="q\\"\\n", sh=-300, z=true)\n'
             '    public void annotated()', source)
 
@@ -374,7 +374,7 @@ class JavaSyntaxTests(unittest.TestCase):
         # invoke-direct/range runs on a copy of the new-instance register
         body = flow('manyArgs')
         self.assertIn(
-            'corpus.Flow.Wide v7_1 = new corpus.Flow.Wide(p9, (p9 + 1), (p9 + 2), '
+            'Flow.Wide v7_1 = new Flow.Wide(p9, (p9 + 1), (p9 + 2), '
             '(p9 + 3), (p9 + 4), (p9 + 5));', body)
         self.assertEqual(body.count('p8.add(v7_1);'), 2)
 
@@ -385,7 +385,7 @@ class JavaSyntaxTests(unittest.TestCase):
             'abstract int ap(int p1, int p2);')
         self.assertEqual(
             method(decompile('corpus.dex', 'Basics$Cb'), 'call').strip(),
-            'public abstract void call(int p1) throws java.io.IOException;')
+            'public abstract void call(int p1) throws IOException;')
 
     def test_p3_6_dex_only_flags_are_comments_not_modifiers(self):
         for class_name in ('Basics', 'Flow$Op', 'Flow$Rec', 'Basics$Color'):
@@ -415,7 +415,7 @@ class JavaSyntaxTests(unittest.TestCase):
             'Basics$Color': 'enum Color {',
             'Flow$Op': 'enum Op {',
             # the body of an enum constant extends its enum, so it is a class
-            'Flow$Op$1': '/* enum */ final static class _1 extends corpus.Flow.Op {',
+            'Flow$Op$1': '/* enum */ final static class _1 extends Flow.Op {',
             'Basics$Ann': '@interface Ann {',
             'Basics$Cb': 'interface Cb {',
             'Flow$Def': 'interface Def {',
@@ -425,8 +425,11 @@ class JavaSyntaxTests(unittest.TestCase):
             with self.subTest(cls=class_name):
                 lines = decompile('corpus.dex', class_name).split('\n')
                 # (a member class shown on its own says where it belongs)
-                lines = [line for line in lines if not line.startswith('// member class of ')]
-                self.assertEqual(lines[1], header)
+                lines = [
+                    line for line in lines
+                    if line and not line.startswith(('package ', 'import ', '// member class of '))
+                ]
+                self.assertEqual(lines[0], header)
         # constants open the body, in declaration order rather than the
         # alphabetical order of the DEX field table
         source = decompile('corpus.dex', 'Basics$Color')
@@ -441,11 +444,16 @@ class JavaSyntaxTests(unittest.TestCase):
         self.assertIn('    public abstract int abs(int p1);', source)
 
     def test_p3_6_class_literals(self):
-        self.assertIn('String[].class, corpus.Basics.class}', basics('arrays'))
+        self.assertIn('String[].class, Basics.class}', basics('arrays'))
 
     def test_p3_6_only_java_lang_itself_is_implicit(self):
-        self.assertIn('java.lang.invoke.MethodHandle p1, String p2', flow('poly'))
-        self.assertIn('java.lang.reflect.Array.newInstance(', basics('arrays'))
+        flow_src = decompile('corpus.dex', 'Flow')
+        self.assertIn('import java.lang.invoke.MethodHandle;\n', flow_src)
+        self.assertNotIn('import java.lang.String;', flow_src)
+        self.assertIn('MethodHandle p1, String p2', flow('poly'))
+        basics_src = decompile('corpus.dex', 'Basics')
+        self.assertIn('import java.lang.reflect.Array;\n', basics_src)
+        self.assertIn('Array.newInstance(', basics('arrays'))
         from dadguard.decompiler.util import get_type
         self.assertEqual(get_type('Ljava/lang/Number;'), 'Number')
         self.assertEqual(get_type('Ljava/lang/annotation/Annotation;'),
@@ -625,17 +633,20 @@ class ClassMetadataTests(unittest.TestCase):
 
     def test_generic_class_header(self):
         source = decompile('corpus.dex', 'Basics')
-        self.assertEqual(source.split('\n')[1],
-                         'public class Basics<E extends Comparable<E>> implements Runnable {')
-        self.assertEqual(decompile('corpus.dex', 'Basics$1').split('\n')[1:3],
-                         ['// member class of corpus.Basics',
-                          'static class _1 implements java.util.Comparator<String> {'])
+        self.assertIn(
+            '\npublic class Basics<E extends Comparable<E>> implements Runnable {\n',
+            source,
+        )
+        b1 = decompile('corpus.dex', 'Basics$1')
+        self.assertIn('// member class of corpus.Basics\n', b1)
+        self.assertIn('import java.util.Comparator;\n', b1)
+        self.assertIn('\nstatic class _1 implements Comparator<String> {\n', b1)
 
     def test_generic_field_and_method(self):
         source = decompile('corpus.dex', 'Basics')
-        self.assertIn('    private java.util.List<java.util.Map<String, E>> generic;', source)
+        self.assertIn('    private List<Map<String, E>> generic;', source)
         self.assertIn(
-            '    public static <X> X gen(java.util.List<? extends X> p1, X p2)', source)
+            '    public static <X> X gen(List<? extends X> p1, X p2)', source)
 
     def test_signature_is_ignored_when_parameter_counts_differ(self):
         # the enum constructor's signature is ()V, its descriptor has the
@@ -646,15 +657,17 @@ class ClassMetadataTests(unittest.TestCase):
 
     def test_throws_clause(self):
         self.assertEqual(basics('tryit').split('\n')[0],
-                         '    public String tryit(String p4) throws java.io.IOException')
+                         '    public String tryit(String p4) throws IOException')
         self.assertIn('throws Throwable', flow('poly').split('\n')[0])
 
     def test_class_and_field_annotations(self):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn('    @Deprecated\n    public transient volatile int flags;', source)
         self.assertTrue(decompile('corpus.dex', 'Basics$Rt').startswith(
-            'package corpus;\n// member class of corpus.Basics\n@java.lang.annotation.Retention('
-            'value=java.lang.annotation.RetentionPolicy.RUNTIME)\n@interface Rt {'))
+            'package corpus;\n// member class of corpus.Basics\n\n'
+            'import java.lang.annotation.Retention;\n'
+            'import java.lang.annotation.RetentionPolicy;\n\n'
+            '@Retention(value=RetentionPolicy.RUNTIME)\n@interface Rt {'))
 
     def test_desugared_functional_interface_demotes_invalid_annotation(self):
         from dadguard.decompiler import decompile as dad
@@ -738,10 +751,10 @@ class ClassMetadataTests(unittest.TestCase):
         self.assertEqual(meta_src, plain)
         expected_sig = (
             'public static String paramAnnotated('
-            '@corpus.Basics.Rt(l=9L, s="first") @Deprecated String p1, '
+            '@Basics.Rt(l=9L, s="first") @Deprecated String p1, '
             'int p2, '
-            '@corpus.Basics.Rt(s="last") java.util.List<String> p3, '
-            '@corpus.Basics.Rt(s="va") int... p4)'
+            '@Basics.Rt(s="last") List<String> p3, '
+            '@Basics.Rt(s="va") int... p4)'
         )
         self.assertIn(expected_sig, plain)
         sig_pos = meta_src.index(expected_sig)
@@ -756,7 +769,7 @@ class ClassMetadataTests(unittest.TestCase):
         # Non-static inner-class constructor leaves synthetic outer this$0
         # unannotated and aligns javac's parameter annotation onto int.
         self.assertIn(
-            'TaggedInner(corpus.Flow p2, @corpus.Basics.Rt(s="innerParam") int p3)',
+            'TaggedInner(Flow p2, @Basics.Rt(s="innerParam") int p3)',
             plain,
         )
         # Rebuilt enum constructor strips (String name, int ordinal) and aligns
@@ -848,7 +861,7 @@ class IdentifierTests(unittest.TestCase):
         # arguments computed with branches between new-instance and <init>
         body = control('lateConstructor')
         self.assertIn('StringBuilder v2_1 = new StringBuilder(v0_1);', body)
-        self.assertIn('java.io.File v0_3 = new java.io.File(p3, v4_1);', body)
+        self.assertIn('File v0_3 = new File(p3, v4_1);', body)
         for class_name in ('Basics', 'Flow', 'Control'):
             source = decompile('corpus.dex', class_name)
             # `new T;` without arguments, or a variable called like a method
@@ -888,7 +901,7 @@ class MemberClassTests(unittest.TestCase):
 
     def test_references_use_the_source_name(self):
         source = decompile('corpus.dex', 'Flow')
-        self.assertIn('new corpus.Flow.Wide(', source)
+        self.assertIn('new Flow.Wide(', source)
         # (comments name the DEX class of a lambda)
         self.assertNotIn('Flow$', re.sub(r'/\*.*?\*/', '', source))
         # a class that only looks like a member (no outer class exists)
@@ -947,8 +960,8 @@ class InlineClassTests(unittest.TestCase):
         body = control('anonymous')
         self.assertIn(
             '        final int val$base = p3;\n'
-            '        final corpus.Control this$0 = this;\n'
-            '        java.util.Comparator<String> v0_1 = new java.util.Comparator<String>() { // Control$1\n'
+            '        final Control this$0 = this;\n'
+            '        Comparator<String> v0_1 = new Comparator<String>() { // Control$1\n'
             '            int calls;\n',
             body,
         )
@@ -968,12 +981,12 @@ class InlineClassTests(unittest.TestCase):
         # one method, one expression: a lambda, with parameters of its own
         self.assertRegex(
             body,
-            r'final java\.util\.function\.Function f\$1 = \(\(java\.util\.function\.Function\) '
-            r'\(arg1\) -> corpus\.Control\.\$r8\$lambda\$\w+\(f\$0_2, f\$1_2, f\$2, \(\(Integer\) arg1\)\) '
+            r'final Function f\$1 = \(\(Function\) '
+            r'\(arg1\) -> Control\.\$r8\$lambda\$\w+\(f\$0_2, f\$1_2, f\$2, \(\(Integer\) arg1\)\) '
             r'/\* Control\$\$ExternalSyntheticLambda0 \*/\);',
         )
         # as the object of a call it needs the cast it always gets
-        self.assertIn('((Runnable) () -> corpus.Control.lambda_lambdas_2(f$0_3, f$1_3, f$2_3) /* Control$$ExternalSyntheticLambda2 */).run();', body)
+        self.assertIn('((Runnable) () -> Control.lambda_lambdas_2(f$0_3, f$1_3, f$2_3) /* Control$$ExternalSyntheticLambda2 */).run();', body)
         # a value captured in a loop: copied to a final local in the loop
         self.assertRegex(body, r'while \(v0_2 < p5\) \{\n\s+final StringBuilder f\$0_3 = v3_5;\n\s+final int f\$1_3 = v0_2;')
 
@@ -1046,14 +1059,14 @@ class InlineClassTests(unittest.TestCase):
     def test_anonymous_class_of_one_expression_is_a_lambda_too(self):
         source = decompile('corpus.dex', 'Basics')
         self.assertIn(
-            '((java.util.Comparator<String>) (arg1, arg2) -> '
+            '((Comparator<String>) (arg1, arg2) -> '
             '((arg1.length() - arg2.length()) + this$0.flags) /* Basics$1 */)',
             source,
         )
 
     def test_class_with_state_or_two_methods_stays_a_class(self):
         body = control('anonymous')
-        self.assertIn('new java.util.Comparator<String>() { // Control$1', body)
+        self.assertIn('new Comparator<String>() { // Control$1', body)
         self.assertNotIn('->', body.split('new Runnable()')[0])
 
     def test_synthetic_lambda_method_names(self):
@@ -1076,8 +1089,8 @@ class InlineClassTests(unittest.TestCase):
             source = handler.getclass(dex, 'Lcorpus/Control;')
         finally:
             AscHandler._signature_types = original
-        self.assertIn('static class _1 implements java.util.Comparator<String> {', source)
-        self.assertIn(' = new corpus.Control._1(', source)
+        self.assertIn('static class _1 implements Comparator<String> {', source)
+        self.assertIn(' = new Control._1(', source)
         self.assertIsNone(inline.named_in_signatures)
 
 
@@ -1102,9 +1115,9 @@ class SugarTests(unittest.TestCase):
                 body = squeeze(method(decompile(dex_name, 'Basics'), 'tryit'))
                 self.assertRegex(
                     body,
-                    r'try \(java\.io\.BufferedReader (\w+) = new java\.io\.BufferedReader\('
-                    r'new java\.io\.FileReader\(\w+\)\)\) \{ (\w+) = \1\.readLine\(\); \} '
-                    r'catch \(java\.io\.FileNotFoundException \| IllegalStateException \w+\) \{',
+                    r'try \(BufferedReader (\w+) = new BufferedReader\('
+                    r'new FileReader\(\w+\)\)\) \{ (\w+) = \1\.readLine\(\); \} '
+                    r'catch \(FileNotFoundException \| IllegalStateException \w+\) \{',
                 )
                 self.assertIn('} finally { System.out.println("fin"); } return ', body)
                 self.assertNotIn('addSuppressed', body)
@@ -1113,8 +1126,8 @@ class SugarTests(unittest.TestCase):
     def test_two_resources_share_a_header(self):
         body = squeeze(flow('resources'))
         self.assertIn(
-            'try (corpus.Flow.Res v0_2 = new corpus.Flow.Res(p4, "a"); '
-            'corpus.Flow.Res v1_3 = new corpus.Flow.Res(p4, "b")) {',
+            'try (Flow.Res v0_2 = new Flow.Res(p4, "a"); '
+            'Flow.Res v1_3 = new Flow.Res(p4, "b")) {',
             body,
         )
         self.assertNotIn('addSuppressed', body)
@@ -1165,7 +1178,7 @@ class SugarTests(unittest.TestCase):
         # and closeFinally(r, null) on the way out
         body = squeeze(flow('useLike'))
         self.assertIn(
-            'try (corpus.Flow.Res v1_1 = new corpus.Flow.Res(p2, "k")) '
+            'try (Flow.Res v1_1 = new Flow.Res(p2, "k")) '
             '{ v2_1 = v1_1.use(p3); } return v2_1;',
             body,
         )
@@ -1174,16 +1187,16 @@ class SugarTests(unittest.TestCase):
     def test_enum_ordinals_are_named(self):
         # the switch became ifs over the ordinal: the constants get their names
         body = squeeze(flow('dir'))
-        self.assertIn('int v0_0 = p1.ordinal(); if (v0_0 == corpus.Flow.Dir.N.ordinal()) { return "n"; }', body)
-        self.assertIn('if (v0_0 == corpus.Flow.Dir.UP.ordinal()) { return "u"; } return "?";', body)
-        self.assertIn('v0_0 == corpus.Basics.Color.BLUE.ordinal()', basics('enumsw'))
+        self.assertIn('int v0_0 = p1.ordinal(); if (v0_0 == Flow.Dir.N.ordinal()) { return "n"; }', body)
+        self.assertIn('if (v0_0 == Flow.Dir.UP.ordinal()) { return "u"; } return "?";', body)
+        self.assertIn('v0_0 == Basics.Color.BLUE.ordinal()', basics('enumsw'))
 
     def test_switch_map_numbers_are_translated(self):
         # Maps.MAP[d.ordinal()] == 1 is d == Dir.S: the map is read from
         # the initialiser of the class that fills it
         body = squeeze(flow('mapped'))
-        self.assertIn('int v0_4 = p1.ordinal(); if (v0_4 == corpus.Flow.Dir.S.ordinal()) { return 10; }', body)
-        self.assertIn('if (v0_4 == corpus.Flow.Dir.N.ordinal()) { return 30; } return 0;', body)
+        self.assertIn('int v0_4 = p1.ordinal(); if (v0_4 == Flow.Dir.S.ordinal()) { return 10; }', body)
+        self.assertIn('if (v0_4 == Flow.Dir.N.ordinal()) { return 30; } return 0;', body)
         self.assertNotIn('Maps.MAP', body)
 
     def test_enum_tables_come_from_the_bytecode(self):
@@ -1301,7 +1314,7 @@ class EnumTests(unittest.TestCase):
 
     def test_enum_this_call_loses_the_compiler_arguments(self):
         source = decompile('corpus.dex', 'Flow$Op')
-        self.assertIn('Op(String p3, corpus.Flow_IA p4)\n    {\n        this(p3);\n', source)
+        self.assertIn('Op(String p3, Flow_IA p4)\n    {\n        this(p3);\n', source)
 
     def test_enum_forwarding_long_consts_r8_body_super_and_stale_varmap(self):
         from dadguard.decompiler import enums
@@ -1740,11 +1753,11 @@ class BridgeAboveTests(unittest.TestCase):
 
     def test_a_bridge_to_the_method_of_a_class_above_is_not_written(self):
         source = decompile('corpus.dex', 'Flow$Makes')
-        self.assertIn('extends corpus.Flow.Made implements corpus.Flow.Maker', source)
+        self.assertIn('extends Flow.Made implements Flow.Maker', source)
         self.assertNotIn(' make(', source)
         # the method itself, and the call through the interface
         self.assertIn('public StringBuilder make(String p1)', decompile('corpus.dex', 'Flow$Made'))
-        self.assertIn('new corpus.Flow.Makes().make(p1)', decompile('corpus.dex', 'Flow'))
+        self.assertIn('new Flow.Makes().make(p1)', decompile('corpus.dex', 'Flow'))
 
 
 class LiteralOverloadTests(unittest.TestCase):
@@ -1882,11 +1895,11 @@ class HiddenFieldTests(unittest.TestCase):
     def test_the_field_of_the_class_above_is_reached_through_a_cast(self):
         source = decompile('corpus.dex', 'Flow$Hides')
         self.assertIn('this.tag = "h";', source)
-        self.assertIn('((corpus.Flow.Base) this).tag = p2;', source)
-        self.assertIn('(((corpus.Flow.Base) this).tag + this.tag.length())', source)
-        self.assertIn('return ((corpus.Flow.Base) p1).tag;', source)
+        self.assertIn('((Flow.Base) this).tag = p2;', source)
+        self.assertIn('(((Flow.Base) this).tag + this.tag.length())', source)
+        self.assertIn('return ((Flow.Base) p1).tag;', source)
         # (nothing where there is nothing to hide it)
-        self.assertNotIn('((corpus.Flow.Base)', decompile('corpus.dex', 'Flow$Base'))
+        self.assertNotIn('((Flow.Base)', decompile('corpus.dex', 'Flow$Base'))
 
     def test_where_a_field_is_found(self):
         known = AscHandler()._constructions((CORPUS / 'corpus.dex').read_bytes())
@@ -2491,7 +2504,7 @@ class EnumBodyElsewhereTests(unittest.TestCase):
         )
         source = handler.getclass(self.bodies[0], 'Lcorpus/Flow$Op$1;')
         self.assertIn('// member class of corpus.Flow$Op\n', source)
-        self.assertIn('class _1 extends corpus.Flow$Op {', source)
+        self.assertIn('class _1 extends Flow$Op {', source)
 
 
 class OtherDexTests(unittest.TestCase):
@@ -2533,7 +2546,7 @@ class OtherDexTests(unittest.TestCase):
         )
         # and is called as one where it is named
         source = handler.getclass(self.bodies, 'Lcorpus/Flow$Op$1;')
-        self.assertIn('extends corpus.Flow.Op {', source)
+        self.assertIn('extends Flow.Op {', source)
 
     def test_what_a_class_of_another_dex_extends(self):
         from droidasc.asc_client.apk.dex_reader import class_table
@@ -2839,7 +2852,7 @@ class ThrowsTests(unittest.TestCase):
         source = handler.getclass(dex, 'Lcorpus/Control;')
         self.assertIn('fetchQuiet(int p1) throws InterruptedException\n', source)
         # (what the DEX says itself stays, once)
-        self.assertIn(' fetch(int p1) throws java.io.IOException\n', source)
+        self.assertIn(' fetch(int p1) throws IOException\n', source)
         self.assertEqual(util.thrown('Lcorpus/Control;', 'fetch', '(I)V'), ())
 
 
@@ -2931,13 +2944,13 @@ class LooseTypeTests(unittest.TestCase):
         cls.known = cls.handler._constructions(cls.buf)
 
     def test_null_says_which_method_it_is_for(self):
-        self.assertIn('corpus.Flow.pick(((String) null))', self.source)
+        self.assertIn('Flow.pick(((String) null))', self.source)
         # (one method of the name: nothing to say)
-        self.assertIn('corpus.Flow.only(null)', self.source)
+        self.assertIn('Flow.only(null)', self.source)
 
     def test_an_argument_says_which_method_where_its_type_would_not(self):
         self.assertIn(
-            'append(corpus.Flow.kind(((Object) p2))).append(corpus.Flow.kind(p2))',
+            'append(Flow.kind(((Object) p2))).append(Flow.kind(p2))',
             self.source,
         )
 
@@ -3032,11 +3045,11 @@ class LooseTypeTests(unittest.TestCase):
         self.assertNotIn('b', found[('compareTo', ('Ljava/lang/Enum;',))])
 
     def test_an_int_literal_is_cast_for_a_byte_parameter(self):
-        self.assertIn('corpus.Flow.narrow(((byte) 6), ((short) 7))', self.source)
+        self.assertIn('Flow.narrow(((byte) 6), ((short) 7))', self.source)
 
     def test_a_final_class_is_tested_as_an_object(self):
         self.assertIn(
-            'return (((Object) p0) instanceof corpus.Flow.Mark);', self.source
+            'return (((Object) p0) instanceof Flow.Mark);', self.source
         )
 
     def test_an_object_is_cast_to_the_class_it_is_used_as(self):
@@ -3054,7 +3067,7 @@ class LooseTypeTests(unittest.TestCase):
         self.assertEqual(buf[start], 0x1F)  # check-cast vAA, type@BBBB
         buf[start : start + 4] = bytes(4)
         source = AscHandler().getclass(bytes(buf), 'Lcorpus/Flow;')
-        self.assertIn('        return ((java.util.List) p0).size();\n', source)
+        self.assertIn('        return ((List) p0).size();\n', source)
 
     def test_what_the_dex_says_of_its_classes(self):
         known = self.known
@@ -3364,13 +3377,13 @@ class ConstructionTests(unittest.TestCase):
         )
         self.assertIn('    Plainer(int p7)\n', source)  # (its own stays)
         self.assertIn(
-            'return new corpus.Flow.Plainer(p7, 2, 3, 4, 5);',
+            'return new Flow.Plainer(p7, 2, 3, 4, 5);',
             method(self.source('Flow'), 'plainer'),
         )
 
     def test_a_constructor_passed_over_is_said(self):
         self.assertIn(
-            'return new corpus.Flow.Wider(p7, 2, 3, 4, 5) /* by the constructor of '
+            'return new Flow.Wider(p7, 2, 3, 4, 5) /* by the constructor of '
             'corpus.Flow.Five: that of corpus.Flow.Wider is not run */;',
             method(self.source('Flow'), 'wider'),
         )
@@ -4238,7 +4251,7 @@ class StateMachineTests(unittest.TestCase):
         body = squeeze(self._dispatched('Flow'))
         self.assertRegex(
             body,
-            r'Op\(String p3, corpus\.Flow_IA p4\) \{ this\(p3\); // ASC: control flow[^\n]*? '
+            r'Op\(String p3, Flow_IA p4\) \{ this\(p3\); // ASC: control flow[^\n]*? '
             r'int asc_pc = \d+; label_1: while \(true\)',
         )
         self.assertNotRegex(body, r'case \d+: (this|super)\(')
@@ -4627,10 +4640,10 @@ class TreeStructureTests(unittest.TestCase):
         body = squeeze(control('retry'))
         self.assertIn(
             'while(true) { try { String v0_1 = this.fetch(p1); return v0_1; } '
-            'catch (java.io.IOException unused1) { p1--; if (p1 < 0) { return null; } } }',
+            'catch (IOException unused1) { p1--; if (p1 < 0) { return null; } } }',
             body,
         )
-        self.assertIn('catch (java.io.FileNotFoundException | IllegalStateException v4_1)',
+        self.assertIn('catch (FileNotFoundException | IllegalStateException v4_1)',
                       basics('tryit'))
 
     def test_small_shared_end_is_repeated_in_each_branch(self):
@@ -4722,7 +4735,7 @@ class ControlFlowTests(unittest.TestCase):
 
     def test_p2_10_multi_catch_keeps_exception_types(self):
         body = basics('tryit')
-        self.assertIn('catch (java.io.FileNotFoundException | IllegalStateException v4_1)', body)
+        self.assertIn('catch (FileNotFoundException | IllegalStateException v4_1)', body)
 
     def test_p2_10_try_covers_all_of_its_statements(self):
         body = squeeze(control('twoStatements'))
@@ -4760,7 +4773,7 @@ class ControlFlowTests(unittest.TestCase):
         body = squeeze(control('retry'))
         self.assertIn(
             'while(true) { try { String v0_1 = this.fetch(p1); return v0_1; } '
-            'catch (java.io.IOException unused1) { p1--; if (p1 < 0) { return null; } } } }',
+            'catch (IOException unused1) { p1--; if (p1 < 0) { return null; } } } }',
             body,
         )
         self.assertNotIn('this =', body)
@@ -4939,8 +4952,8 @@ class HandlerOrderTests(unittest.TestCase):
     def test_undeclared_checked_catch_keeps_its_behaviour_and_compiles(self):
         source = decompile('corpus.dex', 'Flow')
         body = method(source, 'catchSneaky')
-        self.assertIn('AscThrows.<java.io.IOException>declared(); // ASC: keep catch', body)
-        self.assertIn('} catch (java.io.IOException ', body)
+        self.assertIn('AscThrows.<IOException>declared(); // ASC: keep catch', body)
+        self.assertIn('} catch (IOException ', body)
         self.assertIn('static final class AscThrows {', source)
 
         # Multi-catch (A | B) and subtype-before-supertype (EOFException then IOException):
@@ -4989,9 +5002,9 @@ class HandlerOrderTests(unittest.TestCase):
 
     def test_throwing_condition_stays_inside_try_after_split_if_nodes(self):
         body = squeeze(flow('catchCondCall'))
-        self.assertIn('if (corpus.Flow.sneakyIo(p3) == p4)', body)
+        self.assertIn('if (Flow.sneakyIo(p3) == p4)', body)
         self.assertLess(
-            body.index('if (corpus.Flow.sneakyIo(p3) == p4)'),
+            body.index('if (Flow.sneakyIo(p3) == p4)'),
             body.index('} catch (RuntimeException '),
         )
 
@@ -5895,7 +5908,7 @@ class HandlerOrderTests(unittest.TestCase):
         from dadguard.decompiler import inline, util
 
         body = method(decompile('corpus.dex', 'Control'), 'anonymous')
-        self.assertIn('new java.util.Comparator<String>() { // Control$1', body)
+        self.assertIn('new Comparator<String>() { // Control$1', body)
         self.assertNotIn('compare(Object', body)
 
         class _M:
@@ -6247,6 +6260,221 @@ class EvaluationOrderPropagationTests(unittest.TestCase):
         ud, du = df.build_def_use(gr, [0])
         df.register_propagation(gr, du, ud)
         self.assertIs(ret.var_map[ret.arg], pure.rhs)
+
+
+class ImportAndInnerClassTests(unittest.TestCase):
+    def test_imports_are_sorted_and_same_package_prefixes_elided(self):
+        basics_src = decompile('corpus.dex', 'Basics')
+        imp_lines = [l for l in basics_src.splitlines() if l.startswith('import ')]
+        self.assertEqual(imp_lines, sorted(set(imp_lines)))
+        self.assertIn('import java.io.BufferedReader;', imp_lines)
+        self.assertIn('import java.io.IOException;', imp_lines)
+        self.assertIn('import java.util.List;', imp_lines)
+        self.assertIn('import java.util.Map;', imp_lines)
+        for line in imp_lines:
+            self.assertFalse(line.startswith('import corpus.'), line)
+            self.assertFalse(re.match(r'^import java\.lang\.[A-Z]', line), line)
+
+        dex_bytes = (CORPUS / 'corpus.dex').read_bytes()
+        meta_src, refs = AscHandler().getclass_with_metadata(dex_bytes, 'Lcorpus/Basics;')
+        self.assertEqual(meta_src, basics_src)
+        imp_pos = meta_src.index('java.io.IOException')
+        self.assertTrue(
+            any(
+                s == imp_pos
+                and e == imp_pos + len('java.io.IOException')
+                and kind == 'class'
+                and owner == 'Ljava/io/IOException;'
+                for s, e, kind, owner, *_ in refs
+            )
+        )
+        list_pos = meta_src.index('List<Map<String, E>> generic;')
+        self.assertTrue(
+            any(
+                s == list_pos
+                and e == list_pos + len('List<Map<String, E>>')
+                and kind == 'class'
+                and owner == 'Ljava/util/List;'
+                for s, e, kind, owner, *_ in refs
+            )
+        )
+        fnf_pos = meta_src.index('FileNotFoundException | IllegalStateException')
+        self.assertTrue(
+            any(
+                s == fnf_pos
+                and e == fnf_pos + len('FileNotFoundException')
+                and kind == 'class'
+                and owner == 'Ljava/io/FileNotFoundException;'
+                for s, e, kind, owner, *_ in refs
+            )
+        )
+
+    def test_import_collision_and_shadowing_guards(self):
+        from droidasc.asc_core.utils.decompiler import source_of
+        from droidasc.asc_core.utils.imports import simplify_imports
+
+        tree = [
+            ('PACKAGE', [('PACKAGE_START', 'package '), ('NAME_PACKAGE', 'app'), ('PACKAGE_END', ';\n')]),
+            ('PROTOTYPE', [
+                ('PROTOTYPE_ACCESS', 'public class '),
+                ('NAME_PROTOTYPE', 'Host', 'app'),
+                ('TYPE_PARAMETERS', '<T>'),
+                ('IMPLEMENTS', ' implements '),
+                ('NAME_INTERFACE', 'java.util.Map<String, String>', 'java.util.Map'),
+                ('PROTOTYPE_END', ' {\n'),
+            ]),
+            ('FIELD', [
+                ('FIELD_INDENT', '    '),
+                ('FIELD_TYPE', 'int', 'I'),
+                ('SPACE', ' '),
+                ('NAME_FIELD', 'Helper', 'int', None),
+                ('FIELD_END', ';\n'),
+            ]),
+            ('METHOD', [
+                ('PROTOTYPE_ACCESS', '    void '),
+                ('NAME_METHOD_PROTOTYPE', 'm'),
+                ('PARENTHESIS_START', '('),
+                ('ARG_TYPE', 'com.a.Dup', 'Lcom/a/Dup;'),
+                ('SPACE', ' '),
+                ('NAME_ARG', 'p1'),
+                ('COMMA', ', '),
+                ('ARG_TYPE', 'com.b.Dup', 'Lcom/b/Dup;'),
+                ('SPACE', ' '),
+                ('NAME_ARG', 'p2'),
+                ('COMMA', ', '),
+                ('ARG_TYPE', 'android.os.Process', 'Landroid/os/Process;'),
+                ('SPACE', ' '),
+                ('NAME_ARG', 'p3'),
+                ('COMMA', ', '),
+                ('ARG_TYPE', 'ext.T', 'Lext/T;'),
+                ('SPACE', ' '),
+                ('NAME_ARG', 'p4'),
+                ('COMMA', ', '),
+                ('ARG_TYPE', 'ext.Entry', 'Lext/Entry;'),
+                ('SPACE', ' '),
+                ('NAME_ARG', 'p5'),
+                ('COMMA', ', '),
+                ('ARG_TYPE', 'x.b', 'Lx/b;'),
+                ('SPACE', ' '),
+                ('NAME_ARG', 'p6'),
+                ('COMMA', ', '),
+                ('ARG_TYPE', 'b.c.Bar', 'Lb/c/Bar;'),
+                ('SPACE', ' '),
+                ('NAME_ARG', 'p7'),
+                ('PARENTHESIS_END', ')'),
+                ('METHOD_START', '\n    {\n        '),
+                ('NAME_BASE_CLASS', 'ext.Helper', 'Lext/Helper;'),
+                ('INVOKE', '.'),
+                ('NAME_METHOD_INVOKE', 'go'),
+                ('PARAM_START', '('),
+                ('PARAM_END', ')'),
+                ('END_INSTRUCTION', ';\n'),
+                ('METHOD_END', '    }\n'),
+            ]),
+            ('CLASS_END', [('CLASS_END', '}\n')]),
+        ]
+        seen_top = {
+            'java.util.Map': ('Ljava/util/Map;', 'java.util', 'Map'),
+            'com.a.Dup': ('Lcom/a/Dup;', 'com.a', 'Dup'),
+            'com.b.Dup': ('Lcom/b/Dup;', 'com.b', 'Dup'),
+            'android.os.Process': ('Landroid/os/Process;', 'android.os', 'Process'),
+            'ext.T': ('Lext/T;', 'ext', 'T'),
+            'ext.Entry': ('Lext/Entry;', 'ext', 'Entry'),
+            'ext.Helper': ('Lext/Helper;', 'ext', 'Helper'),
+            'x.b': ('Lx/b;', 'x', 'b'),
+            'b.c.Bar': ('Lb/c/Bar;', 'b.c', 'Bar'),
+        }
+        seen_full = {k: {v[0]} for k, v in seen_top.items()}
+        out = source_of(
+            simplify_imports(
+                tree,
+                'Lapp/Host;',
+                seen_top,
+                seen_full,
+                class_exists_fn=lambda _: False,
+                platform_members_fn=lambda d: frozenset({'Entry'}) if d == 'Ljava/util/Map;' else frozenset(),
+            )
+        )
+        # java.util.Map and b.c.Bar import cleanly; every colliding/shadowed type stays qualified!
+        self.assertIn('import java.util.Map;\n', out)
+        self.assertIn('import b.c.Bar;\n', out)
+        self.assertIn('implements Map<String, String>', out)
+        self.assertIn('com.a.Dup p1, com.b.Dup p2', out)
+        self.assertIn('android.os.Process p3', out)
+        self.assertIn('ext.T p4', out)
+        self.assertIn('ext.Entry p5', out)
+        # b.c.Bar was imported -> `b` is no longer an unshortened root, so `x.b` CAN import!
+        # Verify that if `b.c.Dup` were unshortened (colliding with `com.a.Dup`), `x.b` stays `x.b`:
+        seen_top['b.c.Dup'] = ('Lb/c/Dup;', 'b.c', 'Dup')
+        seen_full['b.c.Dup'] = {'Lb/c/Dup;'}
+        tree[3][1].extend([
+            ('COMMA', ', '), ('ARG_TYPE', 'b.c.Dup', 'Lb/c/Dup;'), ('SPACE', ' '), ('NAME_ARG', 'p8'),
+        ])
+        out2 = source_of(
+            simplify_imports(
+                tree,
+                'Lapp/Host;',
+                seen_top,
+                seen_full,
+                class_exists_fn=lambda _: False,
+                platform_members_fn=lambda d: frozenset({'Entry'}) if d == 'Ljava/util/Map;' else frozenset(),
+            )
+        )
+        self.assertNotIn('import x.b;', out2)
+        self.assertIn('x.b p6', out2)
+        self.assertIn('ext.Helper.go();', out2)
+
+    def test_inner_class_metadata_distinguishes_nested_from_literal_dollar(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8 = os.environ.get('R8_JAR')
+        javac_bin = shutil.which('javac')
+        java_bin = shutil.which('java')
+        if not (r8 and os.path.isfile(r8) and javac_bin and java_bin):
+            self.skipTest('needs javac + R8_JAR')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'Top.java').write_text(
+                'package p;\n'
+                'public class Top {\n'
+                '    public static class Nested {}\n'
+                '    public static class Nested$WithDollar {\n'
+                '        public int x;\n'
+                '    }\n'
+                '    public Top$Literal use(Nested$WithDollar a, Top$Literal b) { return b; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (p / 'Top$Literal.java').write_text(
+                'package p;\npublic class Top$Literal { public int y; }\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                [javac_bin, '--release', '17', '-d', tmp, str(p / 'Top.java'), str(p / 'Top$Literal.java')],
+                check=True,
+            )
+            clz = sorted(str(c) for c in p.rglob('*.class'))
+            subprocess.run(
+                [java_bin, '-cp', r8, 'com.android.tools.r8.D8', '--output', tmp] + clz,
+                check=True,
+            )
+            dex = (p / 'classes.dex').read_bytes()
+
+        h = AscHandler()
+        self.assertIsNone(h.member_owner(dex, 'Lp/Top$Literal;'))
+        self.assertEqual(h.member_owner(dex, 'Lp/Top$Nested;'), 'Lp/Top;')
+        self.assertEqual(h.member_owner(dex, 'Lp/Top$Nested$WithDollar;'), 'Lp/Top;')
+
+        top_src = h.getclass(dex, 'Lp/Top;')
+        lit_src = h.getclass(dex, 'Lp/Top$Literal;')
+        self.assertIn('public static class Nested {', top_src)
+        self.assertIn('public static class Nested$WithDollar {', top_src)
+        self.assertNotIn('class Top$Literal', top_src)
+        self.assertIn('Top.Nested$WithDollar', top_src)
+        self.assertIn('public class Top$Literal {', lit_src)
 
 
 if __name__ == '__main__':

@@ -109,7 +109,9 @@ class Coerced(IRForm):
             return visitor.visit_boolean_as_int(self.value)
         if self.type == 'Z':
             return visitor.visit_int_as_boolean(self.value)
-        return visitor.visit_check_cast(self.value, util.get_type(self.type))
+        return visitor.visit_check_cast(
+            self.value, util.get_type(self.type), self.type
+        )
 
 _SHIFTS = ('<<', '>>', '>>>')
 

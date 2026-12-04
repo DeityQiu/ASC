@@ -263,3 +263,184 @@ def class_table(buf, names=None):
         )
         named.discard(name)
     return found, named
+
+
+_U16_FROM = struct.Struct("<H").unpack_from
+_INNER_CLASS_ANN = "Ldalvik/annotation/InnerClass;"
+_ENCLOSING_CLASS_ANN = "Ldalvik/annotation/EnclosingClass;"
+_ENCLOSING_METHOD_ANN = "Ldalvik/annotation/EnclosingMethod;"
+_MEMBER_CLASSES_ANN = "Ldalvik/annotation/MemberClasses;"
+
+
+def inner_class_info(buf):
+    """
+    Extract inner-class metadata from a DEX buffer:
+      (enclosing, children, non_nested, excluded_pairs)
+    - enclosing: {cls_desc: (outer_desc, simple_name)}
+    - children: {outer_desc: [cls_desc, ...]}
+    - non_nested: {cls_desc} definitively top-level despite '$' in name
+    - excluded_pairs: {(cls_desc, candidate_outer_desc)} ruled out by
+      @MemberClasses or differing .java/.kt SourceFile attributes
+    """
+    if len(buf) < 0x70 or buf[:3] != b"dex":
+        return {}, {}, set(), set()
+
+    from droidasc.asc_core.utils.dex_parser import parse_annotation_item
+
+    buf_len = len(buf)
+    string_ids_size = _U32_FROM(buf, 0x38)[0]
+    string_ids_off = _U32_FROM(buf, 0x3C)[0]
+    type_ids_size = _U32_FROM(buf, 0x40)[0]
+    type_ids_off = _U32_FROM(buf, 0x44)[0]
+    method_ids_size = _U32_FROM(buf, 0x58)[0]
+    method_ids_off = _U32_FROM(buf, 0x5C)[0]
+    class_defs_size = _U32_FROM(buf, 0x60)[0]
+    class_defs_off = _U32_FROM(buf, 0x64)[0]
+
+    str_cache = {}
+    type_cache = {}
+
+    def get_str(sidx):
+        res = str_cache.get(sidx)
+        if res is None:
+            if sidx >= string_ids_size:
+                return ""
+            soff = _U32_FROM(buf, string_ids_off + (sidx << 2))[0]
+            res = _decode_name(_read_string_data_bytes(buf, soff))
+            str_cache[sidx] = res
+        return res
+
+    def get_type_desc(tidx):
+        res = type_cache.get(tidx)
+        if res is None:
+            if tidx >= type_ids_size:
+                return ""
+            sidx = _U32_FROM(buf, type_ids_off + (tidx << 2))[0]
+            res = get_str(sidx)
+            type_cache[tidx] = res
+        return res
+
+    dummy = set()
+    ann_cache = {}
+    enclosing = {}
+    children = {}
+    member_classes = {}
+    has_inner_meta = set()
+    cls_flags = {}
+    cls_source = {}
+    seen_in_outer = set()
+
+    try:
+        end_off = class_defs_off + class_defs_size * 32
+        for off in range(class_defs_off, end_off, 32):
+            cidx = _U32_FROM(buf, off)[0]
+            flags = _U32_FROM(buf, off + 4)[0]
+            sidx = _U32_FROM(buf, off + 16)[0]
+            ann_dir_off = _U32_FROM(buf, off + 20)[0]
+            cname = get_type_desc(cidx)
+            if not cname:
+                continue
+            cls_flags[cname] = flags
+            cls_source[cname] = get_str(sidx) if sidx != 0xFFFFFFFF else None
+
+            if not (0 < ann_dir_off + 4 <= buf_len):
+                continue
+            cls_ann_off = _U32_FROM(buf, ann_dir_off)[0]
+            if not (0 < cls_ann_off + 4 <= buf_len):
+                continue
+            cnt = _U32_FROM(buf, cls_ann_off)[0]
+            enc_desc = None
+            from_method = False
+            inner_name = None
+            saw_inner = False
+            for j in range(cnt):
+                aoff = _U32_FROM(buf, cls_ann_off + 4 + (j << 2))[0]
+                if not (0 < aoff < buf_len):
+                    continue
+                parsed = ann_cache.get(aoff)
+                if parsed is None:
+                    ann = parse_annotation_item(
+                        buf, aoff, dummy, dummy, dummy, dummy
+                    )["annotation"]
+                    parsed = (get_type_desc(ann["type_idx"]), ann["elements"])
+                    ann_cache[aoff] = parsed
+                tdesc, elems = parsed
+                if tdesc == _INNER_CLASS_ANN:
+                    saw_inner = True
+                    for n_idx, ev in elems:
+                        if get_str(n_idx) == "name":
+                            inner_name = get_str(ev[-1]) if ev[0] == 0x17 else None
+                elif tdesc == _ENCLOSING_CLASS_ANN:
+                    saw_inner = True
+                    for n_idx, ev in elems:
+                        if get_str(n_idx) == "value" and ev[0] == 0x18:
+                            enc_desc = get_type_desc(ev[-1])
+                elif tdesc == _ENCLOSING_METHOD_ANN:
+                    saw_inner = True
+                    for n_idx, ev in elems:
+                        if get_str(n_idx) == "value" and ev[0] == 0x1A:
+                            midx = ev[-1]
+                            if midx < method_ids_size:
+                                mc_idx = _U16_FROM(buf, method_ids_off + (midx << 3))[0]
+                                enc_desc = get_type_desc(mc_idx)
+                                from_method = True
+                elif tdesc == _MEMBER_CLASSES_ANN:
+                    for n_idx, ev in elems:
+                        if get_str(n_idx) == "value" and ev[0] == 0x1C:
+                            members = frozenset(
+                                get_type_desc(item[-1])
+                                for item in ev[-1]
+                                if item[0] == 0x18
+                            )
+                            member_classes[cname] = members
+
+            if saw_inner:
+                has_inner_meta.add(cname)
+            if enc_desc and enc_desc != cname:
+                simple = None
+                if (
+                    not from_method
+                    and inner_name
+                    and (enc_desc, inner_name) not in seen_in_outer
+                ):
+                    simple = inner_name
+                if not simple:
+                    prefix = enc_desc[:-1] + "$"
+                    if cname.startswith(prefix) and cname[len(prefix) : -1]:
+                        simple = cname[len(prefix) : -1]
+                    else:
+                        simple = inner_name or cname[cname.rfind("/") + 1 : -1]
+                seen_in_outer.add((enc_desc, simple))
+                enclosing[cname] = (enc_desc, simple)
+                children.setdefault(enc_desc, []).append(cname)
+    except Exception:
+        return {}, {}, set(), set()
+
+    non_nested = set()
+    excluded_pairs = set()
+    for cname, flags in cls_flags.items():
+        if cname in has_inner_meta or (flags & 0x1000):
+            continue
+        start = cname.rfind("/") + 1
+        if "$" not in cname[start:-1]:
+            continue
+        short = cname[start:-1]
+        sf = cls_source.get(cname)
+        if sf in (short + ".java", short + ".kt"):
+            non_nested.add(cname)
+            continue
+        sf_is_src = bool(sf and sf.endswith((".java", ".kt")))
+        cut = cname.rfind("$")
+        while cut > start:
+            cand = cname[:cut] + ";"
+            if cand in cls_flags:
+                if cand in member_classes and cname not in member_classes[cand]:
+                    excluded_pairs.add((cname, cand))
+                elif sf_is_src:
+                    cand_sf = cls_source.get(cand)
+                    if cand_sf and cand_sf.endswith((".java", ".kt")) and cand_sf != sf:
+                        excluded_pairs.add((cname, cand))
+            cut = cname.rfind("$", start, cut)
+
+    return enclosing, children, non_nested, excluded_pairs
+

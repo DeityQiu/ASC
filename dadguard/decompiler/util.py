@@ -532,8 +532,11 @@ def _shadows_java_lang(head: str) -> bool:
     return False
 
 # The enum a class is the body of a constant of, where only what it extends
+# The enum a class is the body of a constant of, where only what it extends
 # says so (dex_reader.enum_bodies): descriptor -> descriptor or None.
 _body_owner = None
+_inner_lookup = None
+_type_collector = None
 
 
 def set_body_lookup(owner_of) -> None:
@@ -543,20 +546,57 @@ def set_body_lookup(owner_of) -> None:
     _parents.clear()
 
 
+def set_inner_lookup(lookup) -> None:
+    """
+    `lookup(descriptor)` from dalvik.annotation.InnerClass / EnclosingClass /
+    EnclosingMethod / MemberClasses / SourceFile:
+      - (outer_desc, simple_name): explicit enclosing class and simple name;
+      - False: definitively top-level despite '$' in its name;
+      - ('exclude', excluded_outers_collection): skip those candidate outers;
+      - None: no metadata decision, fall back to '$' prefix lookup.
+    """
+    global _inner_lookup
+    _inner_lookup = lookup
+    _types.clear()
+    _parents.clear()
+
+
+def set_type_collector(collector) -> None:
+    """Record `(atype, formatted)` for every L...; class formatted by get_type."""
+    global _type_collector
+    _type_collector = collector
+
+
 def enum_of_body(atype: str):
     """The enum a class is the body of a constant of, or None."""
     return _body_owner(atype) if _body_owner is not None else None
 
 
-def _dex_parent(atype: str):
+def _dex_parent(atype: str, excluded=()):
     """nested_parent going by the name the DEX has."""
     start = atype.rfind('/') + 1
     cut = atype.rfind('$')
     while cut > start:
         parent = atype[:cut] + ';'
-        if atype[cut + 1 : -1] and _class_exists(parent):
+        if parent not in excluded and atype[cut + 1 : -1] and _class_exists(parent):
             return parent, atype[cut + 1 : -1]
         cut = atype.rfind('$', start, cut)
+    return None
+
+
+def _inner_or_dex_parent(atype: str):
+    excluded = ()
+    if _inner_lookup is not None:
+        info = _inner_lookup(atype)
+        if info is False:
+            return None
+        if isinstance(info, tuple) and len(info) == 2:
+            if info[0] == 'exclude':
+                excluded = info[1]
+            elif _class_exists(info[0]) and info[0] != atype:
+                return info
+    if '$' in atype:
+        return _dex_parent(atype, excluded)
     return None
 
 
@@ -572,7 +612,7 @@ def shown_descriptor(atype: str, depth: int = 0) -> str:
         return alias
     if _class_alias is None or _class_exists is None or depth > 16:
         return atype
-    parent = _dex_parent(atype) if '$' in atype else None
+    parent = _inner_or_dex_parent(atype)
     if parent is None:
         return atype
     return '%s$%s;' % (shown_descriptor(parent[0], depth + 1)[:-1], parent[1])
@@ -625,8 +665,7 @@ def nested_parent(atype: str):
     found = None
     alias = class_alias(atype)
     if alias is None:
-        if '$' in atype:
-            found = _dex_parent(atype)
+        found = _inner_or_dex_parent(atype)
     else:
         start = alias.rfind('/') + 1
         cut = alias.rfind('$')
@@ -680,6 +719,12 @@ def member_name(atype: str) -> str:
     return name
 
 
+def _record_type(atype: str, res: str) -> None:
+    if _type_collector is None or not atype or atype[0] != 'L':
+        return
+    _type_collector(atype, res)
+
+
 def get_type(atype: str, size: int = None) -> str:
     """
     Retrieve the java type of a descriptor (e.g : I)
@@ -688,6 +733,8 @@ def get_type(atype: str, size: int = None) -> str:
         res = _types.get(atype)
         if res is None:
             res = _types[atype] = _get_type(atype, None)
+        if _type_collector is not None and atype and atype[0] == 'L':
+            _record_type(atype, res)
         return res
     return _get_type(atype, size)
 
@@ -696,6 +743,7 @@ def _get_type(atype: str, size: int = None) -> str:
     res = TYPE_DESCRIPTOR.get(atype)
     if res is None:
         if atype[0] == 'L':
+            nested = None
             if atype.startswith('Ljava/lang/') and '/' not in atype[11:]:
                 # Only classes directly in java.lang are implicitly imported,
                 # unless shadowed by a class in the compilation unit or package.
@@ -709,7 +757,12 @@ def _get_type(atype: str, size: int = None) -> str:
                 alias = class_alias(atype)
                 nested = (
                     nested_parent(atype)
-                    if alias or '$' in atype or _body_owner is not None
+                    if (
+                        alias
+                        or '$' in atype
+                        or _body_owner is not None
+                        or _inner_lookup is not None
+                    )
                     else None
                 )
                 if nested is not None:
@@ -724,7 +777,12 @@ def _get_type(atype: str, size: int = None) -> str:
                         atype[1:-1].replace('/', '.'),
                         '/' in atype and not atype.startswith(_PLATFORM),
                     )
-            if '$' in res and atype.startswith(_PLATFORM):
+            if (
+                '$' in res
+                and atype.startswith(_PLATFORM)
+                and nested is None
+                and not (_class_exists is not None and _class_exists(atype))
+            ):
                 # A nested class of the platform by its source name
                 # (Map.Entry). The binary name only works for classes
                 # written out as files of their own, as the app's are.

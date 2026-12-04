@@ -25,6 +25,7 @@ import bisect
 from droidasc.asc_client.apk.dex_reader import (
     class_table,
     enum_classes,
+    inner_class_info,
     list_dex_classes,
     package_roots,
 )
@@ -53,6 +54,7 @@ class Siblings:
         self._parsed = {}  # where a DEX is -> it parsed, the last used
         self._places = {}  # a member class, or a class with members -> where it is
         self._members = []  # the classes with `$` in their name, sorted
+        self._inner = None  # (enclosing, children, non_nested, excluded_pairs)
         self._buffers = {}  # index of a loader -> its buffers, the last used
 
     def _load(self, index):
@@ -76,6 +78,7 @@ class Siblings:
         if self._tables is None:
             tables = []
             every = {}  # (all the names, while the files are read)
+            enclosing, children, non_nested, excluded = {}, {}, set(), set()
             for index in range(len(self.loaders)):
                 for buffer in self._load(index):
                     try:
@@ -84,15 +87,31 @@ class Siblings:
                         packages, classes = package_roots(buffer)
                         self._roots[0].update(packages)
                         self._roots[1].update(classes)
+                        enc, ch, nn, ex = inner_class_info(buffer)
+                        for k, v in enc.items():
+                            enclosing.setdefault(k, v)
+                        for k, vals in ch.items():
+                            lst = children.setdefault(k, [])
+                            for item in vals:
+                                if item not in lst:
+                                    lst.append(item)
+                        non_nested.update(nn)
+                        excluded.update(ex)
                         for name in list_dex_classes(buffer):
                             every.setdefault(name, (index, mark))
                     except Exception:
                         continue
-            # What is kept of the names: the classes called `Outer$...`,
-            # and those that are the `Outer` of one. The rest (most, of
-            # an app with a hundred thousand classes) is never asked for.
+            # What is kept of the names: the classes called `Outer$...`
+            # (or linked by @EnclosingClass/@EnclosingMethod), and those
+            # that are the `Outer` of one. The rest (most, of an app with
+            # a hundred thousand classes) is never asked for.
             places, members = {}, []
             for name, place in every.items():
+                if name in enclosing:
+                    places[name] = place
+                    outer = enclosing[name][0]
+                    if outer in every:
+                        places[outer] = every[outer]
                 start = name.rfind('/') + 1
                 cut = name.find('$', start)
                 if cut < 0:
@@ -106,6 +125,7 @@ class Siblings:
                     cut = name.find('$', cut + 1)
             members.sort()
             self._places, self._members = places, members
+            self._inner = (enclosing, children, non_nested, excluded)
             self._tables = tables
         return self._tables
 
@@ -115,6 +135,11 @@ class Siblings:
         class of one (`buffer` takes what this gives)."""
         self.tables()
         return self._places.get(descriptor)
+
+    def inner_info(self):
+        """Merged (enclosing, children, non_nested, excluded_pairs) over all DEXes."""
+        self.tables()
+        return self._inner
 
     def members(self, prefix):
         """The classes of the app whose descriptor starts with prefix

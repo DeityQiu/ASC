@@ -134,6 +134,22 @@ class PlatformApi:
             self._thrown[descriptor] = found
         return found
 
+    def member_names(self, descriptor):
+        """frozenset of simple member class names declared inside descriptor."""
+        table = getattr(self, '_member_names', None)
+        if table is None:
+            built = {}
+            for raw in self._lines:
+                start = raw.rfind('/') + 1
+                cut = raw.rfind('$')
+                if cut > start and raw[cut + 1 :]:
+                    outer = 'L%s;' % raw[:cut]
+                    built.setdefault(outer, set()).add(raw[cut + 1 :])
+            table = self._member_names = {
+                k: frozenset(v) for k, v in built.items()
+            }
+        return table.get(descriptor, frozenset())
+
 
 _loaded = None
 

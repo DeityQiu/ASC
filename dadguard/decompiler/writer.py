@@ -1068,8 +1068,10 @@ class Writer:
     def visit_switch(self, arg):
         arg.visit(self)
 
-    def visit_check_cast(self, arg, atype):
-        self.write('((%s) ' % atype, data="CHECKCAST")
+    def visit_check_cast(self, arg, atype, raw_type=None):
+        s = '((%s) ' % atype
+        self.write(s)
+        self.write_ext(('CHECKCAST', s, raw_type) if raw_type else ('CHECKCAST', s))
         arg.visit(self)
         self.write(')', data="CHECKCAST_END")
 
@@ -1081,7 +1083,10 @@ class Writer:
 
     def visit_alength(self, array):
         if array.get_type() == 'Ljava/lang/Object;':
-            self.write('java.lang.reflect.Array.getLength(', data="ARRAY_LENGTH")
+            self.write(
+                '%s.getLength(' % get_type('Ljava/lang/reflect/Array;'),
+                data="ARRAY_LENGTH",
+            )
             array.visit(self)
             self.write(')', data="ARRAY_LENGTH")
             return
@@ -1093,12 +1098,16 @@ class Writer:
         # new int[][n]
         element = get_type(atype[1:])
         base = element.rstrip('[]')
-        self.write('new %s[' % base, data="NEW_ARRAY")
+        s = 'new %s[' % base
+        self.write(s)
+        self.write_ext(('NEW_ARRAY', s, atype))
         size.visit(self)
         self.write(']' + element[len(base) :], data="NEW_ARRAY_END")
 
     def visit_filled_new_array(self, atype, size, args):
-        self.write('new %s {' % get_type(atype), data="NEW_ARRAY_FILLED")
+        s = 'new %s {' % get_type(atype)
+        self.write(s)
+        self.write_ext(('NEW_ARRAY_FILLED', s, atype))
         for idx, arg in enumerate(args):
             arg.visit(self)
             if idx + 1 < len(args):

@@ -369,7 +369,7 @@ class ProjectNamesTests(unittest.TestCase):
 
         store.rename("class", "Lcorpus/Flow$Op;", "", "", "Operation")
         self.assertEqual(store.class_label("Lcorpus/Flow$Op;"), "Flow$Operation")
-        self.assertIn("corpus.Flow.Operation.ADD.apply(", store.get_source("Lcorpus/Flow;")[1])
+        self.assertIn("Flow.Operation.ADD.apply(", store.get_source("Lcorpus/Flow;")[1])
         self.assertIn("Lcorpus/Flow$Op;", store.iter_filtered_classes("operation", 5))
         self.assertIn("Lcorpus/Flow$Op;", store.iter_filtered_classes("Flow$Op", 5))
 

@@ -572,7 +572,12 @@ def _source_with_member_references(source_ext):
                 type_end = value.find(") ", type_start) if kind == "CHECKCAST" else value.rfind("[")
                 if kind == "NEW_ARRAY_FILLED":
                     type_end = value.rfind(" {")
-                class_name = _dalvik_reference_class(value[type_start:type_end])
+                raw_type = (
+                    token[2]
+                    if len(token) >= 3 and token[2]
+                    else value[type_start:type_end]
+                )
+                class_name = _dalvik_reference_class(raw_type)
                 if class_name is not None:
                     references.append((
                         start + type_start, start + type_end,
@@ -582,7 +587,7 @@ def _source_with_member_references(source_ext):
                 "VARIABLE_TYPE", "EXCEPTION_TYPE",
                 "FIELD_TYPE", "ARG_TYPE", "PROTOTYPE_TYPE",
                 "NAME_SUPERCLASS", "NAME_INTERFACE", "NAME_PROTOTYPE",
-                "NAME_BASE_CLASS", "NAME_CLASS_NEW",
+                "NAME_BASE_CLASS", "NAME_CLASS_NEW", "NAME_IMPORT",
             ):
                 raw_name = token[2] if len(token) >= 3 else value
                 declaration = kind == "NAME_PROTOTYPE"

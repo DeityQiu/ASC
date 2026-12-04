@@ -262,6 +262,54 @@ class AscHandler:
             cache[key] = (owners, bodies, elsewhere)
         return cache[key]
 
+    def _inner_info(self, dex_buf):
+        """
+        (lookup_fn, children_dict, enclosing_dict) from InnerClass / EnclosingClass /
+        EnclosingMethod / MemberClasses / SourceFile of this DEX (and siblings).
+        """
+        cache = self.__dict__.setdefault("_inner_tables", {})
+        app = getattr(self, "siblings", None)
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]), id(app))
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.clear()
+            from droidasc.asc_client.apk.dex_reader import inner_class_info
+
+            try:
+                enc, children, non_nested, excluded = inner_class_info(dex_buf)
+                if app is not None:
+                    s_enc, s_ch, s_nn, s_ex = app.inner_info()
+                    enc = dict(s_enc, **enc)
+                    merged_ch = {k: list(v) for k, v in s_ch.items()}
+                    for k, vals in children.items():
+                        lst = merged_ch.setdefault(k, [])
+                        for item in vals:
+                            if item not in lst:
+                                lst.append(item)
+                    children = merged_ch
+                    non_nested = non_nested | s_nn
+                    excluded = excluded | s_ex
+            except Exception:
+                enc, children, non_nested, excluded = {}, {}, set(), set()
+
+            excl_by_cls = {}
+            for c_desc, p_desc in excluded:
+                excl_by_cls.setdefault(c_desc, set()).add(p_desc)
+
+            def lookup(descriptor):
+                found = enc.get(descriptor)
+                if found is not None:
+                    return found
+                if descriptor in non_nested:
+                    return False
+                ex = excl_by_cls.get(descriptor)
+                if ex:
+                    return ("exclude", ex)
+                return None
+
+            cache[key] = (lookup, children, enc)
+        return cache[key]
+
     def member_owner(self, dex_buf : bytes, dalvik_class : str):
         """The class this one is written inside of, or None."""
         from dadguard.decompiler import util
@@ -270,8 +318,13 @@ class AscHandler:
         defined = self._names_of[2]
         names = getattr(self, "names", None)
         owners, _, elsewhere = self._enum_bodies(dex_buf)
+        inner_lookup, _, inner_enc = self._inner_info(dex_buf)
         if not (names and names.classes):
-            if "$" not in dalvik_class and dalvik_class not in owners:
+            if (
+                "$" not in dalvik_class
+                and dalvik_class not in owners
+                and dalvik_class not in inner_enc
+            ):
                 return None
             names = None
         # (by the names the classes go by, as when they are written)
@@ -282,6 +335,7 @@ class AscHandler:
             or (app is not None and app.place(descriptor) is not None)
         )
         util.set_body_lookup(owners.get)
+        util.set_inner_lookup(inner_lookup)
         if names:
             util.set_class_names(names.cls, names.original_class)
         try:
@@ -289,6 +343,7 @@ class AscHandler:
         finally:
             util.set_class_lookup(None)
             util.set_body_lookup(None)
+            util.set_inner_lookup(None)
             util.set_class_names(None)
         return found[0] if found else None
 
@@ -348,6 +403,7 @@ class AscHandler:
             return known[descriptor]
 
         owners, bodies, elsewhere = self._enum_bodies(dex_buf)
+        inner_lookup, inner_children, _ = self._inner_info(dex_buf)
 
         app = getattr(self, "siblings", None)
 
@@ -393,6 +449,9 @@ class AscHandler:
             # called)
             candidates = candidates + [
                 name for name in bodies.get(descriptor, ()) if name not in candidates
+            ]
+            candidates = candidates + [
+                name for name in inner_children.get(descriptor, ()) if name not in candidates
             ]
             if app is not None:
                 # (and its members in the other DEX files of the app)
@@ -442,6 +501,7 @@ class AscHandler:
         inline.named_in_signatures = named_in_signatures
         util.set_class_lookup(named)
         util.set_body_lookup(owners.get)
+        util.set_inner_lookup(inner_lookup)
         constructions = self._constructions(dex_buf)
         if constructions is not None:
             constructions.app = app
@@ -475,8 +535,55 @@ class AscHandler:
             util.set_class_names(names.cls, names.original_class)
             util.set_method_names(names.method)
             util.set_field_names(names.field)
+        seen_top_info = {}
+        seen_full_types = {}
+        in_collector = [False]
+
+        def collect_type(atype, res):
+            if in_collector[0]:
+                return
+            seen_full_types.setdefault(res, set()).add(atype)
+            if atype.startswith("Ljava/lang/") and "/" not in atype[11:]:
+                return
+            in_collector[0] = True
+            try:
+                top_d = atype
+                while True:
+                    parent = util.nested_parent(top_d)
+                    if parent is None:
+                        break
+                    top_d = parent[0]
+                if top_d != atype:
+                    top_full = util.get_type(top_d)
+                    if "." in top_full:
+                        pkg, simple = top_full.rsplit(".", 1)
+                        seen_top_info.setdefault(top_full, (top_d, pkg, simple))
+                else:
+                    shown = util.class_alias(atype) or atype
+                    if "/" not in shown:
+                        return
+                    raw_pkg = shown[1 : shown.rfind("/")]
+                    pkg = ".".join(util.java_name(seg) for seg in raw_pkg.split("/"))
+                    if not res.startswith(pkg + "."):
+                        return
+                    rem = res[len(pkg) + 1 :]
+                    if "." in rem:
+                        simple = rem.split(".", 1)[0]
+                        top_full = f"{pkg}.{simple}"
+                        raw_head = shown[shown.rfind("/") + 1 : -1].split("$", 1)[0]
+                        top_desc = f"L{raw_pkg}/{raw_head};"
+                    else:
+                        simple = rem
+                        top_full = res
+                        top_desc = atype
+                    seen_top_info.setdefault(top_full, (top_desc, pkg, simple))
+            finally:
+                in_collector[0] = False
+
         try:
+            util.set_type_collector(collect_type)
             tree = decompiler.decompile_class_tree(rebuild, dalvik_class, members_of)
+            util.set_type_collector(None)
             if tree is not None and names:
                 from droidasc.asc_client import names as names_module
 
@@ -489,9 +596,71 @@ class AscHandler:
                 note = ("COMMENT", [("COMMENT", "// member class of %s\n" % util.get_type(outer[0]))])
                 position = 1 if tree and tree[0][0] == "PACKAGE" else 0
                 tree = tree[:position] + [note] + tree[position:]
+            if tree is not None and seen_top_info:
+                from droidasc.asc_client import platform_api
+                from droidasc.asc_core.utils.imports import simplify_imports
+
+                plat = platform_api.get()
+
+                def outline_any(desc):
+                    found = enums.outline(desc)
+                    if found is None and constructions is not None:
+                        try:
+                            found = constructions.outline(desc)
+                        except Exception:
+                            found = None
+                    if found is not None:
+                        return found
+                    pcls = plat.cls(desc)
+                    if pcls is not None:
+                        return (pcls[1], pcls[2], ())
+                    return None
+
+                def can_import_external(top_desc, cu_pkg_dot, simple):
+                    if cu_pkg_dot:
+                        same_cand = "L%s/%s;" % (cu_pkg_dot.replace(".", "/"), simple)
+                        orig_same = (
+                            util._class_shown_as(same_cand) if names else None
+                        ) or same_cand
+                        if named(orig_same):
+                            return False
+                    orig = (
+                        util._class_shown_as(top_desc) if names else None
+                    ) or top_desc
+                    if exists(orig):
+                        if constructions is not None:
+                            tidx = constructions._type_index(orig)
+                            if tidx is not None:
+                                return bool(constructions.flags.get(tidx, 0) & 0x1)
+                        return True
+                    if app is not None:
+                        scls = app.cls(orig)
+                        if scls is not None:
+                            return bool(scls[2] & 0x1)
+                        if abroad(orig) is not None:
+                            return True
+                    return bool(
+                        plat.cls(top_desc) is not None
+                        or top_desc.startswith(util._PLATFORM)
+                    )
+
+                tree = simplify_imports(
+                    tree,
+                    dalvik_class,
+                    seen_top_info,
+                    seen_full_types,
+                    outline_fn=outline_any,
+                    field_names_fn=constructions.field_names if constructions is not None else None,
+                    members_of_fn=members_of,
+                    class_exists_fn=named,
+                    platform_members_fn=plat.member_names,
+                    external_importable_fn=can_import_external,
+                )
         finally:
+            util.set_type_collector(None)
             util.set_class_lookup(None)
             util.set_body_lookup(None)
+            util.set_inner_lookup(None)
             util.set_package_roots(None)
             util.set_thrown(None)
             util.set_field_lookup(None)

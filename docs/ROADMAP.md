@@ -175,10 +175,7 @@ try 的多个 catch 子句；节点集互相包含的是嵌套 try。每组节�
 | 注解元素默认值 ✅ | `int[] nums() default {};`，来自 `AnnotationDefault` |
 | 编译器注解不再原样打印 ✅ | `dalvik.annotation.*` 只作为数据使用 |
 | 静态初值与注解字符串搜索 ✅ | `ClassDefItemScan.scan_string_metadata` / `AscHandler.findrefs` 在方法指令扫描之外，覆盖 `static_values_off`（静态常量初值与数组）、非 `dalvik.annotation.*` 的类/字段/方法/参数注解字符串值以及 `dalvik.annotation.AnnotationDefault` 注解元素默认字符串值（跳过 `dalvik.annotation.Signature` 描述符切片与注解属性名），同步适配 CLI 与 GUI 搜索跳转 |
-
-未完成：
-
-- import 简化，`$` 内部类名转成 `.`（需要 `InnerClass` 信息判断哪些 `$` 是嵌套关系）。
+| `import` 简化与 `$` 内部类名转 `.` ✅ | 结合 `dalvik.annotation.EnclosingClass` / `EnclosingMethod` / `InnerClass` / `MemberClasses` 与 `SourceFile` 精确区分嵌套成员类（含名称本身含 `$` 的 `Outer.Nested$WithDollar` 与混淆无 `$` 成员类）和顶层字面 `$` 类名（`Top$Literal`）；在编译单元级按 JLS §6.4/§6.5/§7.5 收集无歧义顶层类型，排序输出 `import pkg.Outer;` 并省略同包前缀，遇到简单名冲突、`java.lang.*` 同名、类型参数/继承成员类型遮蔽、表达式位置字段/局部变量遮蔽或未简化包根冲突时自动保留全限定名，同步对齐 GUI token 跨度与引用跳转 |
 
 ## P5 相对 jadx 的能力缺口
 
