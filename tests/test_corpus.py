@@ -3311,6 +3311,52 @@ class ConstructionTests(unittest.TestCase):
             self.assertNotIn('is not run', source)
             self.assertNotIn('has no such constructor', source)
 
+    def test_constructors_above_resolves_platform_and_cross_dex_superclasses(self):
+        from dadguard.decompiler import decompile as dad, enums, util
+        from droidasc.asc_client import platform_api
+
+        class _FakeKnown:
+            platform = platform_api.get()
+
+            def defines(self, desc):
+                return False
+
+            def missing(self, desc):
+                return ()
+
+            def outline(self, desc):
+                if desc == 'Lp/CrossSuper;':
+                    return ('Ljava/lang/Object;', (), [('<init>', '(I)V', 0x1)])
+                return None
+
+        cls = dad.DvClass.__new__(dad.DvClass)
+        cls.thisclass = 'Lp/SubView;'
+        cls.superclass = 'Landroid/content/ContextWrapper;'
+        cls.access = ['public']
+        cls.methods = []
+
+        old_cons = util.constructions
+        enums._tables.clear()
+        try:
+            util.set_constructions(_FakeKnown())
+            # 1) Platform superclass without ()V (ContextWrapper(Context)) synthesizes ctor:
+            secs = cls._missing_constructors(False)
+            self.assertEqual(len(secs), 1)
+            self.assertIn('super(p1);', secs[0][1][0][1])
+
+            # 2) Platform superclass WITH ()V (java.util.ArrayList) synthesizes nothing:
+            cls.superclass = 'Ljava/util/ArrayList;'
+            self.assertEqual(cls._missing_constructors(False), [])
+
+            # 3) Sibling-DEX superclass via constructions.outline synthesizes ctor:
+            cls.superclass = 'Lp/CrossSuper;'
+            secs_cross = cls._missing_constructors(False)
+            self.assertEqual(len(secs_cross), 1)
+            self.assertIn('public SubView(int p1)', secs_cross[0][1][0][1])
+        finally:
+            util.set_constructions(old_cons)
+            enums._tables.clear()
+
     def test_new_instance_checks_subclass_and_synthesized_constructor_overloads(self):
         from dadguard.decompiler import basic_blocks, consttype, graph as cfg, instruction as ir, util
 

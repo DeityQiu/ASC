@@ -1092,18 +1092,19 @@ class DvClass:
             written.add(enums.key(descriptor))
             sections.append(('METHOD', [('ASC_CONSTRUCTOR', text)]))
 
+        found = util.constructions
+        raw_wanted = found.missing(self.thisclass) if found is not None else ()
         if not own:
-            for method, above in self._constructors_above():
-                flags = method.get_access_flags()
+            for descriptor, flags, above in self._constructors_above(
+                allow_platform=not raw_wanted
+            ):
                 access = 'public ' if flags & 0x1 else 'protected ' if flags & 0x4 else ''
-                forward(method.get_descriptor(), access, above)
+                forward(descriptor, access, above)
         # Constructors of classes further up that are run on objects of
         # this class somewhere in the program (constructions.py): of a
         # platform class too, and where the class has kept others.
-        found = util.constructions
-        wanted = found.missing(self.thisclass) if found is not None else ()
         wanted = [
-            (descriptor, above) for descriptor, above in wanted
+            (descriptor, above) for descriptor, above in raw_wanted
             if enums.key(descriptor) not in own | written
         ]
         if not own and not sections and [d for d, _ in wanted] == ['()V']:
@@ -1385,32 +1386,92 @@ class DvClass:
             sections.append(('METHOD', [('ASC_CONSTRUCTOR', text)]))
         return sections
 
-    def _constructors_above(self):
-        """[(constructor, its class)] of the nearest superclass in the DEX
-        that has constructors, for a class that has none."""
-        if enums.load_class is None:
+    def _constructors_above(self, allow_platform=True):
+        """[(descriptor, access_flags, owner_class)] of the nearest superclass
+        (across DEX, sibling DEXes, or platform API) that declares constructors,
+        for a class that has none of its own."""
+        if enums.load_class is None and util.constructions is None:
             return []
-        found, above, seen = None, self.superclass, 0
+
+        def pkg(desc):
+            body = desc[1:-1] if desc[:1] == 'L' else desc
+            return body.rsplit('/', 1)[0] if '/' in body else ''
+
+        own_pkg = pkg(self.thisclass)
+        known = util.constructions
+        found, above, seen, from_platform = None, self.superclass, 0, False
         while above and above != 'Ljava/lang/Object;' and seen < 32:
             seen += 1
-            try:
-                loaded = enums.load_class(above)
-            except Exception:
-                loaded = None
+            loaded = None
+            if known is not None:
+                try:
+                    loaded = known.outline(above)
+                except Exception:
+                    loaded = None
+            if loaded is None and enums.load_class is not None:
+                try:
+                    cls_obj = enums.load_class(above)
+                except Exception:
+                    cls_obj = None
+                if cls_obj is not None:
+                    loaded = (
+                        cls_obj.get_superclassname(),
+                        (),
+                        tuple(
+                            (m.get_name(), m.get_descriptor(), m.get_access_flags())
+                            for m in cls_obj.get_methods()
+                        ),
+                    )
+            is_plat = False
+            if (
+                loaded is None
+                and allow_platform
+                and known is not None
+                and not known.defines(above)
+            ):
+                kind = known.platform.cls(above)
+                pmethods = known.platform.methods(above)
+                if kind is not None and pmethods is not None:
+                    is_plat = True
+                    loaded = (
+                        kind[1],
+                        kind[2],
+                        [
+                            (
+                                mname,
+                                '(%s)%s' % (' '.join(params), ret),
+                                0x1,
+                            )
+                            for mname, params, ret, _ in pmethods
+                        ],
+                    )
             if loaded is None:
                 return []
-            found = [
-                method for method in loaded.get_methods()
-                if method.get_name() == '<init>'
+            ctors = [
+                (desc, flags)
+                for mname, desc, flags in loaded[2]
+                if mname == '<init>'
             ]
-            if found:
+            if ctors:
+                found = ctors
+                from_platform = is_plat
                 break
-            above = loaded.get_superclassname()
+            above = loaded[0]
         if not found:
             return []
-        if len(found) == 1 and enums.key(found[0].get_descriptor()) == '()V':
+        accessible = [
+            (desc, flags, above)
+            for desc, flags in found
+            if not (flags & 0x2) and ((flags & 0x5) or pkg(above) == own_pkg)
+        ]
+        if not accessible:
+            return []
+        if from_platform:
+            if any(enums.key(desc) == '()V' for desc, _, _ in accessible):
+                return []
+        elif len(accessible) == 1 and enums.key(accessible[0][0]) == '()V':
             return []  # what Java gives a class by itself
-        return [(method, above) for method in found if not method.get_access_flags() & 0x2]
+        return accessible
 
     HOLDER = 'AscStatic'
 

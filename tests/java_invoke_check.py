@@ -759,7 +759,7 @@ def build_stubs(model: dict, stubs_dir: Path):
             wanted = cons.missing(desc) if cons is not None else ()
             for w_desc, _ in wanted:
                 add_method('<init>', w_desc.replace(' ', ''), 0x0001)
-            if not own_inits and not wanted:
+            if not own_inits:
                 cur = sup_desc
                 seen_sup = set()
                 added_sup = False
@@ -769,7 +769,7 @@ def build_stubs(model: dict, stubs_dir: Path):
                     sinits = [
                         f"({''.join(p.descriptor for p in sdx.get_prototype(sm.proto_idx).parameters_type)})V"
                         for sm in scd.methods
-                        if sm.name == '<init>'
+                        if sm.name == '<init>' and not (sm.access_flags & 0x0002)
                     ]
                     if sinits:
                         for si in sinits:
@@ -781,7 +781,25 @@ def build_stubs(model: dict, stubs_dir: Path):
                         if scd.superclass_idx != 0xFFFFFFFF
                         else None
                     )
-                if not added_sup:
+                if not added_sup and not wanted and cons is not None:
+                    while cur and cur != 'Ljava/lang/Object;' and cur not in seen_sup:
+                        seen_sup.add(cur)
+                        kind = cons.platform.cls(cur)
+                        pm = cons.platform.methods(cur)
+                        if kind is None or pm is None:
+                            break
+                        pinits = [
+                            f"({''.join(ps)})V"
+                            for mn, ps, _, _ in pm
+                            if mn == '<init>'
+                        ]
+                        if pinits:
+                            for pi in pinits:
+                                add_method('<init>', pi, 0x0001)
+                            added_sup = True
+                            break
+                        cur = kind[1]
+                if not added_sup and not wanted:
                     add_method('<init>', '()V', 0x0001)
 
         cls_attrs = []
