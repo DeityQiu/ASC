@@ -3417,6 +3417,29 @@ class BooleanOrNumberTests(unittest.TestCase):
         number.type = 'Z'
         consttype._Typer('V').visit(assign)
         self.assertNotIsInstance(assign.rhs, consttype.Coerced)
+        # flag << 2 and flag <= flag2 coerce boolean operands to int (0/1)
+        from dadguard.decompiler.instruction import BinaryCompExpression, ConditionalExpression
+
+        flag2 = Variable(2)
+        flag2.type = 'Z'
+        shifted = BinaryExpression('<<', flag, Constant(2, 'I'), 'I')
+        consttype._Typer('V').visit(shifted)
+        self.assertIsInstance(shifted.var_map[shifted.arg1], consttype.Coerced)
+        self.assertEqual(shifted.var_map[shifted.arg1].type, 'I')
+        ordered = ConditionalExpression('<=', flag, flag2)
+        consttype._Typer('V').visit(ordered)
+        self.assertIsInstance(ordered.var_map[ordered.arg1], consttype.Coerced)
+        self.assertIsInstance(ordered.var_map[ordered.arg2], consttype.Coerced)
+        int_var = Variable(3)
+        int_var.type = 'I'
+        int_vs_bool = BinaryCompExpression('>=', int_var, flag, 'I')
+        consttype._Typer('V').visit(int_vs_bool)
+        self.assertNotIsInstance(int_vs_bool.var_map[int_vs_bool.arg1], consttype.Coerced)
+        self.assertIsInstance(int_vs_bool.var_map[int_vs_bool.arg2], consttype.Coerced)
+        self.assertEqual(int_vs_bool.var_map[int_vs_bool.arg2].type, 'I')
+        eq_bool = ConditionalExpression('==', flag, flag2)
+        consttype._Typer('V').visit(eq_bool)
+        self.assertNotIsInstance(eq_bool.var_map[eq_bool.arg1], consttype.Coerced)
 
     def test_corpus(self):
         source = AscHandler().getclass(

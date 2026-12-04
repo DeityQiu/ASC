@@ -25,6 +25,7 @@ from dadguard.decompiler.instruction import (
     ArrayLoadExpression,
     ArrayStoreInstruction,
     AssignExpression,
+    BinaryCompExpression,
     BinaryExpression,
     CastExpression,
     CheckCastExpression,
@@ -436,6 +437,29 @@ class _Typer:
             for key in node.args:
                 self._child(node, key, element)
                 self._narrow(node, key, element)
+        elif isinstance(node, (ConditionalExpression, BinaryCompExpression)) and node.op != 'cmp':
+            # neither side says what is compared; a constant takes the type
+            # of what it is compared with (p == null, flag == false)
+            type1 = self._type_of(node, node.arg1)
+            type2 = self._type_of(node, node.arg2)
+            # (compared, not converted: any two references can be)
+            self._child(node, node.arg1, self._comparable(type2, node.op), True)
+            self._child(node, node.arg2, self._comparable(type1, node.op), True)
+            for mine, other in ((node.arg1, node.arg2), (node.arg2, node.arg1)):
+                # (a boolean against a number, or in an ordering comparison:
+                # the number 0/1 it is to Dalvik)
+                child = node.var_map.get(mine)
+                if (
+                    self._type_of(node, mine) == 'Z'
+                    and (
+                        node.op not in ('==', '!=')
+                        or self._type_of(node, other) in ('I', 'B', 'S', 'C')
+                    )
+                    and not isinstance(child, (Constant, Coerced))
+                ):
+                    node.var_map[mine] = Coerced(child, 'I')
+            if _apart(type1, type2, True) or _apart(type2, type1, True):
+                node.var_map[node.arg1] = Coerced(node.var_map[node.arg1], _OBJECT)
         elif isinstance(node, BinaryExpression):
             operand = node.type if node.type in ('F', 'D', 'J') else None
             operand1 = operand2 = operand
@@ -446,8 +470,9 @@ class _Typer:
                     node.var_map[node.arg1] = Coerced(node.var_map[node.arg1], _OBJECT)
                 return
             if node.op in _SHIFTS:
-                # the shift distance is always an int
-                operand2 = None
+                # shift distance is always an int; 32-bit shift LHS is also an int
+                operand1 = 'J' if node.type == 'J' else 'I'
+                operand2 = 'I'
             elif operand is None and node.get_type() == 'Z':
                 # booleans are ints to Dalvik: `flag ^ 1` is `flag ^ true`
                 operand1 = operand2 = 'Z'
@@ -456,25 +481,6 @@ class _Typer:
                 operand1 = operand2 = 'I'
             self._child(node, node.arg1, operand1)
             self._child(node, node.arg2, operand2)
-        elif isinstance(node, ConditionalExpression):
-            # neither side says what is compared; a constant takes the type
-            # of what it is compared with (p == null, flag == false)
-            type1 = self._type_of(node, node.arg1)
-            type2 = self._type_of(node, node.arg2)
-            # (compared, not converted: any two references can be)
-            self._child(node, node.arg1, self._comparable(type2), True)
-            self._child(node, node.arg2, self._comparable(type1), True)
-            for mine, other in ((node.arg1, node.arg2), (node.arg2, node.arg1)):
-                # (a boolean against a number: the number it is to Dalvik)
-                child = node.var_map.get(mine)
-                if (
-                    self._type_of(node, mine) == 'Z'
-                    and self._type_of(node, other) in ('I', 'B', 'S', 'C')
-                    and not isinstance(child, (Constant, Coerced))
-                ):
-                    node.var_map[mine] = Coerced(child, 'I')
-            if _apart(type1, type2, True) or _apart(type2, type1, True):
-                node.var_map[node.arg1] = Coerced(node.var_map[node.arg1], _OBJECT)
         elif isinstance(node, CheckCastExpression):
             self._child(node, node.arg, _OBJECT)
             if _apart(self._type_of(node, node.arg), node.clsdesc):
@@ -707,11 +713,12 @@ class _Typer:
             node.args[position] = own
 
     @staticmethod
-    def _comparable(other_type):
-        if isinstance(other_type, str) and other_type and (
-            other_type in ('Z', 'C', 'F', 'D', 'J') or other_type[0] in 'L['
-        ):
-            return other_type
+    def _comparable(other_type, op='=='):
+        if isinstance(other_type, str) and other_type:
+            if other_type == 'Z':
+                return 'Z' if op in ('==', '!=') else 'I'
+            if other_type in ('C', 'F', 'D', 'J') or other_type[0] in 'L[':
+                return other_type
         return None
 
     def _generic(self, node):
