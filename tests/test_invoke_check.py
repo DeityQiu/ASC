@@ -927,7 +927,8 @@ class InvokeCheckTests(unittest.TestCase):
         filled_arr = struct.pack('<BBHH', 0x24, 0x20, tidx[b'[I'], 0x0010)  # filled-new-array {v0, v1}, [I
 
         m_bodies = {
-            b'<init>': (1, 1, 1, call_obj_init + b'\x0e\x00', True),
+            # <init>: a(), b(), then Object.<init>() on `this` (v0)
+            b'<init>': (1, 1, 1, call_a + call_b + call_obj_init + b'\x0e\x00', True),
             b'a': (1, 0, 0, b'\x12\x10\x0f\x00', True),
             b'b': (1, 0, 0, b'\x12\x20\x0f\x00', True),
             # straightCalls: a(), b(), add, return
@@ -1012,12 +1013,13 @@ class InvokeCheckTests(unittest.TestCase):
             cls_ok.mkdir()
             cls_bad.mkdir()
 
-            # 1) Exact matching evaluation order (including `new int[]{a(), b()}` array literal) -> 0 shifts
+            # 1) Exact matching evaluation order (including pre-super Object.<init> and `new int[]{a(), b()}`) -> 0 shifts
             (t / 'src' / 'p' / 'Ord.java').write_text(
                 'package p;\n'
                 'public class Ord {\n'
                 '    public static int sf;\n'
                 '    public int f;\n'
+                '    public Ord() { a(); b(); }\n'
                 '    public static int a() { return 1; }\n'
                 '    public static int b() { return 2; }\n'
                 '    public static int straightCalls() { return a() + b(); }\n'
@@ -1039,12 +1041,13 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(ok_res['missing_or_extra'], [])
             self.assertEqual(ok_res['order_shifts'], [])
 
-            # 2) Swapped evaluation order in all 5 methods (with identical call multisets!) -> all 5 caught!
+            # 2) Swapped evaluation order in all 6 methods (with identical call multisets!) -> all 6 caught!
             (t / 'src' / 'p' / 'Ord.java').write_text(
                 'package p;\n'
                 'public class Ord {\n'
                 '    public static int sf;\n'
                 '    public int f;\n'
+                '    public Ord() { b(); a(); }\n'
                 '    public static int a() { return 1; }\n'
                 '    public static int b() { return 2; }\n'
                 '    public static int straightCalls() { return b() + a(); }\n'
@@ -1067,7 +1070,7 @@ class InvokeCheckTests(unittest.TestCase):
             caught_methods = {m_n for _, m_n, _, _ in bad_res['order_shifts']}
             self.assertEqual(
                 caught_methods,
-                {'straightCalls', 'iputVsCall', 'sputVsCall', 'aputVsCall', 'branchCalls'},
+                {'<init>', 'straightCalls', 'iputVsCall', 'sputVsCall', 'aputVsCall', 'branchCalls'},
             )
 
 

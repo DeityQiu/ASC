@@ -216,7 +216,8 @@ checks intra-basic-block evaluation order (`order_shifts`) across side-effecting
 calls (`invoke*`), field writes (`iput*`/`sput*` vs `putfield`/`putstatic`), and
 standalone array writes (`aput*` vs non-array-literal `*astore`), verifying full
 sequence order on straight-line methods and same-block order plus `.class` CFG
-dominance on branching methods.
+dominance on branching methods (both Clash `11,617` methods and MT `140,847`
+methods achieve `order_shifts = 0`).
 
 Each noise/sugar rule is constrained so real shifts cannot be swallowed, and the
 script prints `(sugar_methods / all_methods / call_sites)` per rule (`sugar_methods`

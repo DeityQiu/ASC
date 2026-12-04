@@ -496,6 +496,8 @@ def parse_class_file(data: bytes):
 
         cur_bi = 0
         stk = []
+        slot0_untouched = not (mflags & 0x0008)
+        switch_bis = set()
 
         def pop_n(cnt):
             for _ in range(cnt):
@@ -506,7 +508,10 @@ def parse_class_file(data: bytes):
             if pc in block_of_pc and block_of_pc[pc] != cur_bi:
                 cur_bi = block_of_pc[pc]
                 stk = []
-            if op in (0xBC, 0xBD):
+            if op in (0xAA, 0xAB):
+                switch_bis.add(cur_bi)
+                pop_n(1)
+            elif op in (0xBC, 0xBD):
                 pop_n(1)
                 stk.append('NEW_ARR')
             elif op == 0x59:
@@ -527,11 +532,26 @@ def parse_class_file(data: bytes):
                     }[op]
                     blocks_events[cur_bi].append(('aput', acat))
             elif info is not None and info[0] == 'call':
-                _, kind, _, _, desc = info
+                _, kind, c_own, c_nm, desc = info
                 a_s, r_s = _desc_slots(desc)
+                recv_tag = (
+                    stk[-(a_s + 1)]
+                    if kind != 'static' and len(stk) >= a_s + 1
+                    else 'O'
+                )
                 pop_n(a_s + (0 if kind == 'static' else 1))
                 stk.extend(['O'] * r_s)
-                blocks_events[cur_bi].append(info)
+                if (
+                    mname == '<init>'
+                    and kind == 'special'
+                    and c_own == 'java/lang/Object'
+                    and c_nm == '<init>'
+                    and desc == '()V'
+                    and recv_tag == 'THIS'
+                ):
+                    blocks_events[cur_bi].append(('this_obj_init',))
+                else:
+                    blocks_events[cur_bi].append(info)
             elif info is not None and info[0] == 'indy':
                 _, _, _, dyn_desc, _, _ = info
                 a_s, r_s = _desc_slots(dyn_desc)
@@ -552,7 +572,9 @@ def parse_class_file(data: bytes):
                 else:
                     pop_n(1 + w)
                     blocks_events[cur_bi].append(('fput', 'iput', owner, fname, fdesc))
-            elif 0x01 <= op <= 0x08 or op in (0x0B, 0x0C, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x19) or (0x1A <= op <= 0x1D) or (0x22 <= op <= 0x2D) or op == 0xBB:
+            elif op == 0x2A:
+                stk.append('THIS' if slot0_untouched else 'O')
+            elif 0x01 <= op <= 0x08 or op in (0x0B, 0x0C, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x19) or (0x1A <= op <= 0x1D) or (0x22 <= op <= 0x29) or (0x2B <= op <= 0x2D) or op == 0xBB:
                 stk.append('O')
             elif op in (0x09, 0x0A, 0x0E, 0x0F, 0x14, 0x16, 0x18) or (0x1E <= op <= 0x21):
                 stk.extend(['O', 'O'])
@@ -563,6 +585,8 @@ def parse_class_file(data: bytes):
                 pop_n(2)
                 stk.extend(['O', 'O'])
             elif op in (0x36, 0x38, 0x3A) or (0x3B <= op <= 0x3E) or (0x43 <= op <= 0x4E) or op == 0x57 or op in (0xC2, 0xC3):
+                if op in (0x3B, 0x43, 0x4B) or (op in (0x36, 0x38, 0x3A) and code_bytes[pc + 1] == 0):
+                    slot0_untouched = False
                 pop_n(1)
             elif op in (0x37, 0x39) or (0x3F <= op <= 0x42) or op == 0x58:
                 pop_n(2)
@@ -614,8 +638,33 @@ def parse_class_file(data: bytes):
                     if fb is not None:
                         succs[cur_bi].add(fb)
 
+        switch_loop_nodes = set()
+        if switch_bis and b_ranges:
+            rev_succs = {bi: set() for bi in range(len(b_ranges))}
+            for bi, nxts in succs.items():
+                for nb in nxts:
+                    rev_succs[nb].add(bi)
+            for sw_b in switch_bis:
+                fwd = set()
+                fq = list(succs.get(sw_b, ()))
+                while fq:
+                    x = fq.pop()
+                    if x not in fwd:
+                        fwd.add(x)
+                        fq.extend(succs.get(x, ()))
+                if sw_b not in fwd:
+                    continue
+                bwd = set()
+                bq = list(rev_succs.get(sw_b, ()))
+                while bq:
+                    x = bq.pop()
+                    if x not in bwd:
+                        bwd.add(x)
+                        bq.extend(rev_succs.get(x, ()))
+                switch_loop_nodes.update(fwd & bwd)
+
         methods[(mname, mdesc)] = (mflags, invokes)
-        order_methods[(mname, mdesc)] = (mflags, blocks_events, succs)
+        order_methods[(mname, mdesc)] = (mflags, blocks_events, succs, frozenset(switch_loop_nodes))
     return {
         'this': this_cls,
         'super': sup_cls,
@@ -635,6 +684,9 @@ def scan_dex_method_order(dex, method):
     if off == 0:
         return None
     buf = dex.buf
+    regs_size = _H(buf, off)[0]
+    ins_size = _H(buf, off + 2)[0]
+    this_reg = (regs_size - ins_size) if (method.name == '<init>' and not (method.access_flags & 0x0008)) else -1
     tries_size = _H(buf, off + 6)[0]
     insns_size = _I(buf, off + 12)[0]
     start = off + 16
@@ -727,7 +779,21 @@ def scan_dex_method_order(dex, method):
                 0x71: 'static',  0x77: 'static',
                 0x72: 'interface', 0x78: 'interface',
             }[op]
-            ev = ('call', ikind, owner_int, dm.name, f'({p_str}){r_str}')
+            if (
+                this_reg >= 0
+                and op in (0x70, 0x76)
+                and owner_int == 'java/lang/Object'
+                and dm.name == '<init>'
+                and p_str == ''
+                and r_str == 'V'
+            ):
+                arg0 = (_H(buf, pos + 4)[0] & 0xF) if op == 0x70 else _H(buf, pos + 4)[0]
+                if arg0 == this_reg:
+                    ev = ('this_obj_init',)
+                else:
+                    ev = ('call', ikind, owner_int, dm.name, f'({p_str}){r_str}')
+            else:
+                ev = ('call', ikind, owner_int, dm.name, f'({p_str}){r_str}')
         elif 0x59 <= op <= 0x5F or 0x67 <= op <= 0x6D:
             fidx = _H(buf, pos + 2)[0]
             df = dex.get_field(fidx)
@@ -1385,7 +1451,7 @@ def compile_clean_sources(
 
 
 class _ClasspathLookup:
-    """Lazy .class header reader over --classpath jars for hierarchy & bridge resolution."""
+    """Lazy .class header reader over --classpath jars and JDK jmods."""
 
     def __init__(self, classpath: str):
         self.jars = []
@@ -1394,7 +1460,19 @@ class _ClasspathLookup:
             for part in classpath.split(os.pathsep):
                 p = Path(part)
                 if p.is_file() and zipfile.is_zipfile(p):
-                    self.jars.append(zipfile.ZipFile(p))
+                    self.jars.append((zipfile.ZipFile(p), ''))
+        try:
+            jc_bin = shutil.which('javac')
+            if jc_bin:
+                jmods = Path(jc_bin).resolve().parent.parent / 'jmods'
+                if jmods.is_dir():
+                    for jm in sorted(jmods.glob('java.*.jmod')):
+                        try:
+                            self.jars.append((zipfile.ZipFile(jm), 'classes/'))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
 
     def get(self, desc: str):
         if desc in self.cache:
@@ -1402,11 +1480,11 @@ class _ClasspathLookup:
         if not (desc.startswith('L') and desc.endswith(';')):
             self.cache[desc] = None
             return None
-        entry = desc[1:-1] + '.class'
+        rel = desc[1:-1] + '.class'
         parsed = None
-        for zf in self.jars:
+        for zf, prefix in self.jars:
             try:
-                data = zf.read(entry)
+                data = zf.read(prefix + rel)
             except KeyError:
                 continue
             hdr = parse_class_header(data)
@@ -1420,7 +1498,7 @@ class _ClasspathLookup:
         return parsed
 
     def close(self):
-        for zf in self.jars:
+        for zf, _ in self.jars:
             zf.close()
 
 
@@ -1727,7 +1805,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
             seen.add(cur)
             if cur in dex_fields_map:
                 for dfn, dfd, dfl in dex_fields_map[cur]:
-                    shown = util.field_alias(cur, dfn, dfd)
+                    shown = util.field_name(util.field_alias(cur, dfn, dfd))
                     match_n = (
                         (shown == fname or util.java_name(dfn) == fname)
                         if is_cls_side
@@ -1758,7 +1836,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 q.append(itf)
             if sup:
                 q.append(sup)
-        res = (start_d, util.java_name(fname) if not is_cls_side else fname, fdesc, 0)
+        res = (start_d, util.field_name(fname) if not is_cls_side else fname, fdesc, 0)
         f_resolve_cache[key] = res
         return res
 
@@ -2041,7 +2119,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     c_order_entry = cinfo.get('order_methods', {}).get((cmname, cmdesc))
                     if c_order_entry is None:
                         return
-                    _, c_blocks_raw, c_succs = c_order_entry
+                    _, c_blocks_raw, c_succs, c_sw_loop_nodes = c_order_entry
                     d_blocks_raw = scan_dex_method_order(dex, dm)
                     if d_blocks_raw is None:
                         return
@@ -2062,11 +2140,14 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         for ev in b
                     )
                     o_has_dex_super_init = any(
-                        ev[0] == 'call'
-                        and ev[3] == '<init>'
-                        and (
-                            same_hierarchy(ev[2], desc[1:-1])
-                            or (cinfo['super'] and ev[2] == unmap_bin(cinfo['super']))
+                        ev[0] == 'this_obj_init'
+                        or (
+                            ev[0] == 'call'
+                            and ev[3] == '<init>'
+                            and (
+                                same_hierarchy(ev[2], desc[1:-1])
+                                or (cinfo['super'] and ev[2] == unmap_bin(cinfo['super']))
+                            )
                         )
                         for b in d_blocks_raw
                         for ev in b
@@ -2126,6 +2207,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         return False
 
                     def _norm_d_ev(ev):
+                        if ev[0] == 'this_obj_init':
+                            if sup_desc == 'Ljava/lang/Object;':
+                                return None
+                            return ('call', True, False, 'java/lang/Object', '<init>', '()V')
                         if ev[0] == 'aput':
                             return ev
                         if ev[0] == 'fput':
@@ -2154,6 +2239,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         return ('call', n == '<init>', dk == 'static', o, jn, d)
 
                     def _norm_c_ev(ev):
+                        if ev[0] == 'this_obj_init':
+                            if sup_desc == 'Ljava/lang/Object;':
+                                return None
+                            return ('call', True, False, 'java/lang/Object', '<init>', '()V')
                         if ev[0] == 'aput':
                             return ev
                         if ev[0] == 'fput':
@@ -2220,6 +2309,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if as_m is not None and as_m[1]:
                             c_blocks = [[x for ev in sb for x in (_norm_c_ev(ev),) if x is not None] for sb in as_m[1]]
                             c_cfg = {bi: set(nxts) for bi, nxts in as_m[2].items()}
+                            c_sw_loop_nodes = as_m[3]
 
                     if cmname == '<init>' and d_blocks and c_blocks and d_blocks[0] and c_blocks[0]:
                         # JLS 8.8.7: super(...)/this(...) must be the first statement in <init>.
@@ -2298,7 +2388,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 if ci1 > ci2:
                                     found_shift = ('same_block_swap', s1, s2)
                                     break
-                            elif _entry_reaches_without(cb2, cb1):
+                            elif not (cb1 in c_sw_loop_nodes and cb2 in c_sw_loop_nodes) and _entry_reaches_without(cb2, cb1):
                                 found_shift = ('dominance_broken', s1, s2)
                                 break
                         if found_shift:
