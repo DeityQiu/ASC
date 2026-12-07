@@ -1541,3 +1541,43 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
 | **合计（14 个 APK 全集）** | **773,254** | **`5`***（均跨块常量折叠） | **`0`** | **`0`** | **`5`***（均纯条件相关分支） | **2,793 (`25,100`)** | **`0 / 25,100` (`100.00%`)** |
 
   - 注：14 个应用全集 `773,254` 个静态 CFG 方法中仅有的 `5` 处 `cond_shifts`（`Clash` `Util.<clinit>`、`KernelSU` `u3/b_.<clinit>`、`MT` `l/_ۗۙۨ._ۢ`、`meituan` `richtext.f.d` `if (((float) 0) != 0.0f)`、`rednote` `swipeback.a_.d` `if (((float) 1) < 1.0f)`）全部为跨块/跨方法常量传播后 `javac` 编译期常量折叠；仅有的 `5` 处 `path_shifts`（`Clash` `StringsKt.contains`、`MT` 3 处、`weixin8080` `jsapi.v_.invoke` `!(v9_6 instanceof Number)` / `v9_6 instanceof Number` 短路守卫）全部为同一局部纯谓词在路径不敏感静态 CFG 上的表面边；`TinyDexInterpreter` 同时经 `tests/test_cfg_check.py` 独立 `javac -> D8 (--debug/--release) -> OpenJDK` 前向预言机套件校准（零 `dadguard` 参与，`120+` 组边界/异常优先级用例 `0` 偏移）——**14 个应用 `773,254` 个方法 `switch_shifts = 0`、`loop_shifts = 0`，且 `2,793` 个纯静态方法 `25,100` 组 Dalvik-vs-JVM 差分执行 `100.00%` 逐位零偏移（`diff_shifts = 0`）**。
+
+## 阶段 3：Agent 原生接口——确定性 `--json` CLI 与内置无头 stdio MCP Server（2026-12-07）
+
+### 1. 对照 `jadx-ai-mcp`（v6.x + `jadx-gui`）的缺口对标矩阵
+
+| 维度 | `jadx-ai-mcp`（v6.x + `jadx-gui`） | Droid ASC（`droidasc mcp` & `--json` CLI） |
+| --- | --- | --- |
+| **运行形态与部署依赖** | 双进程桥接：Python FastMCP 包装器通过 HTTP 轮询运行在桌面 Swing **`jadx-gui` 窗口插件**内的接口（强依赖 GUI 显示环境或 Xvfb，无法在纯无头 SSH/CI 容器中独立启动） | **单进程纯 Python 标准库无头 stdio MCP Server**（`droidasc mcp <apk>`，零第三方依赖，自动兼容 `Content-Length` 与换行分隔两种 JSON-RPC 2.0 帧）+ 全子命令确定性 `--json` CLI |
+| **25 万～31 万类超大型应用冷启动** | `jadx-gui` 启动即全量急切加载所有 DEX 建索引（数 GB JVM 堆内存、数十秒预热，未建完索引前无法稳定查询） | **零全量预导出、按需 mmap 惰性加载**：MCP 会话初始化 **`0.9～11.0 ms`**，`weixin8080`（25.5 万类 18 DEX）冷 `get_apk_summary` **`280.0 ms`**、冷 CLI `listclass --json` **`253.4 ms`**、18-DEX 全局交叉引用 **`145.5 ms`** |
+| **方法粒度源码与被省略桥方法可见性** | `get_class_source` / `get_method_by_name`；被反编译器吞掉的 `Method not decompiled`（MT 中 3,923 处）及被隐藏的合成桥方法无法做完整调用链闭环 | `get_method_source`（按 `Lpkg/Cls;->m(desc)ret` 精确消歧重载，返回 1-based 行号区间、被调方法/字段/字符串列表）+ `get_dalvik_bytecode` 原始字节码；**被源码省略的泛型擦除桥与默认接口兼容转发桥（`ACC_BRIDGE \| ACC_SYNTHETIC`）在 `list_methods` / `get_method_source` / `find_xrefs` 中完整保留**（标注 `omitted_in_source=true`、`omitted_reason` 与精确转发目标 `forwards_to`） |
+| **稳定符号标识与 Frida/JNI 运行时对齐** | 默认 `--rename-flags` 改写非 ASCII/关键字标识符，返回源码名与 ART 运行时真实描述符脱节 | 每个类/字段/方法同时输出 Java 渲染名（`java_name`）与原始 Dalvik 运行时描述符（`class_id`、`method_id`、`field_id`、`dex_name`），Agent 无需猜测可直接用于 Frida `Java.use(...)` |
+| **跨 DEX 交叉引用与调用点源码行定位** | 拆分为 `get_xrefs_to_class/method/field`，缺少字符串/继承实现统一分页及单次返回调用点源码行片段 | 统一 `find_xrefs` 覆盖 `method` / `field` / `type` / `string` / `extends` / `impl` 六类目标（顺带修复 `scan_string_metadata` `annotations_off == 0` 误扫 DEX 头部的性能缺陷，提速 `>10,000x`），支持 `offset`/`limit` 分页及 `include_source_lines=true` 一步返回调用者 1-based 行号与代码行 |
+| **结果可信度三轴元信息（Confidence）** | 无结构化可信度标注，`Method not decompiled` 与静默语义失真混杂在普通源码中 | 每个类与方法返回结构化 `confidence`：(1) **反编译与编译状态**（`decompiled_cleanly`、`compile_status`）；(2) **ASC 合成构造清单**（`has_asc_synthetic`、`is_state_machine`、`asc_markers`）；(3) **九道字节码+静态 CFG 等价门禁状态**（`verify_compile=true` 时自动编译并实跑九道门禁，输出 `gate_status="verified_zero_shifts"\|"shifts_detected"`、`has_gate_shifts` 与 `gate_shifts` 明细） |
+| **Agent 分析记忆持久化** | GUI 内存态临时改名，重启或跨命令即丢 | `rename_symbol` / `set_comment` 持久写入 `<apk>.asc.json`（与 `--mapping` 叠加），立即失效 LRU AST 缓存并在后续 MCP/CLI/GUI 查询中全局生效 |
+
+### 2. 交付组件与文件清单
+
+- `droidasc/mcp_server.py`：`AgentSession` 常驻内存分析引擎与 `StdioMcpServer`（14 个 MCP 工具：`get_apk_summary`、`get_package_tree`、`list_classes`、`list_methods`、`list_fields`、`get_method_source`、`get_class_source`、`get_dalvik_bytecode`、`find_xrefs`、`get_manifest`、`get_resources`、`search_source`、`rename_symbol`、`set_comment`，以及内置 `droidasc://guide/asc-comments` 文档资源）。
+- `droidasc/cli.py`：新增 `droidasc mcp <apk>` 子命令；为 `listclass`、`getclass`（新增 `--method`、`--dalvik`、`--start-line`、`--max-lines`、`--verify-compile`）、`findrefs`（新增 `--source-lines`、`--offset`、`--limit`）、`getmanifest`（新增 `--component`、`--exported`）、`getres`（新增 `--id`、`--type`、`--name`、`--file`、`--list-files`）、`grep`（新增 `--scope class|method|field|code`）、`rename`、`comment`、`names` 全面补齐确定性 `--json` 输出。
+- `docs/AGENT_GUIDE.md`：面向 Agent 的完整接入指南、稳定符号 ID 规范、`confidence` 三轴 Schema、全部 16 类 `// ASC:` 合成构造精确语义参考及与 `jadx-ai-mcp` 的对比说明。
+- `tests/test_mcp_and_json.py`：覆盖 `Content-Length` 与换行 JSON-RPC 双帧协议、14 个 MCP 工具、被省略桥方法转发追踪（`omitted_in_source` + `forwards_to`）、`--verify-compile` 九道门禁实时校验（`gate_status="verified_zero_shifts"`）、跨 DEX 调用点行号定位及 `--json` CLI 子进程的端到端单测。
+
+### 3. 冷启动与单次查询延迟实测（含 25.5 万类微信 `weixin8080` 与 31.5 万类 `BNApp64`，零预导出）
+
+| 指标（单位：`ms`） | `Clash.apk`（1 DEX, `2,613` 类） | `MT2.26.4.apk`（4 DEX, `28,523` 类） | **`weixin8080`（18 DEX, `255,001` 类）** | `BNApp64.apk`（28 DEX, `315,309` 类） |
+| --- | ---: | ---: | ---: | ---: |
+| `jadx 1.5.5 -r --single-class` 冷启动单类耗时 | `1,611.9` | `10,482.8` | `19,091.1` | `29,945.7` |
+| CLI `droidasc listclass --limit 50 --json` 冷启动 | **`42.3`** | **`77.9`** | **`253.4`** | **`237.5`** |
+| MCP `AgentSession` 启动初始化（惰性 mmap） | **`11.0`** | **`1.0`** | **`7.6`** | **`0.9`** |
+| MCP `get_apk_summary` 首次冷查询（全包类数 + Manifest 解析） | **`53.0`** | **`56.9`** | **`280.0`** | **`297.8`** |
+| MCP `list_classes` 热查询（分页 50 条） | **`0.02`** | **`0.13`** | **`1.68`** | **`2.43`** |
+| MCP `get_package_tree` 热查询（包聚合 + 库识别） | **`0.70`** | **`5.55`** | **`55.50`** | **`72.03`** |
+| MCP `find_xrefs` 全包跨 DEX 索引查询（不含反编译行号） | **`33.3`**（93 命中） | **`85.9`**（170 命中） | **`145.5`**（10 命中） | **`484.6`**（16 命中） |
+| MCP `find_xrefs(..., include_source_lines=true, limit=3)` | **`225.5`** | **`1,533.7`** | **`717.6`** | **`4,461.0`** |
+| MCP `get_dalvik_bytecode` 单方法原始字节码反汇编 | **`5.94`** | **`47.40`** | **`27.27`** | **`27.82`** |
+| MCP 首次跨 DEX 表构建 + 首类单方法反编译（全会话仅一次） | `770.8` | `7,857.9` | `28,590.4`* | `36,389.2`* |
+| **MCP 会话预热后反编译全新未缓存类（Agent 常态跨类跳转）** | **`144.1`** | **`32.6`** | **`4,581.1`**（4,660 行 `m0`） | **`1,519.0`** |
+| **MCP 已缓存类内单方法读取（`get_method_source` 命中 LRU）** | **`0.031`** | **`0.038`** | **`0.012`** | **`0.018`** |
+
+- *注：超大型多 DEX 应用首次方法反编译的一次性耗时（微信 `28.6s`、币安 `36.4s`）集中于 `Siblings.tables()` 与 `Siblings._hierarchy()` 单线程全包跨 DEX 元数据扫描（会话生命周期内仅执行一次，且无需全量导出即可立即在 `280 ms` 内查询包树、类列表、Manifest、资源、原始 Dalvik 字节码与 `145 ms` 全包交叉引用）；该一次性跨 DEX 表构建将在阶段 5 通过并行化与指纹缓存进一步压降至秒级。

@@ -64,7 +64,93 @@ def _get_find_query(args) -> tuple:
     return "field", _build_member_find("field", args.class_name, args.fuzzy_class, args.name, exact)
 
 
+def _emit_json(payload: dict, output_path: str = None):
+    import json
+
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if output_path:
+        with open(output_path, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+            fp.write(text)
+    sys.stdout.write(text)
+
+
+def _make_agent_session(args):
+    from droidasc.mcp_server import AgentSession
+
+    return AgentSession(
+        args.apk_path,
+        input_path=getattr(args, "input_path", args.apk_path),
+        mapping=getattr(args, "mapping", None),
+        project=getattr(args, "project", None),
+        threads=getattr(args, "threads", 8),
+    )
+
+
+def _handle_mcp(args):
+    from droidasc.mcp_server import StdioMcpServer
+
+    session = _make_agent_session(args)
+    StdioMcpServer(session).serve_stdio()
+
+
 def _handle_getclass(args):
+    want_json = getattr(args, "json", False)
+    method_sel = getattr(args, "method", None)
+    start_line = getattr(args, "start_line", None)
+    max_lines = getattr(args, "max_lines", None)
+    verify_compile = getattr(args, "verify_compile", False)
+    want_dalvik = getattr(args, "dalvik", False)
+
+    if want_json or method_sel or start_line is not None or max_lines is not None or verify_compile or want_dalvik:
+        session = _make_agent_session(args)
+        if want_dalvik:
+            payload = session.get_dalvik_bytecode(
+                class_name=args.dalvik_class, method=method_sel
+            )
+            if want_json:
+                return _emit_json(payload, getattr(args, "output", None))
+            blocks = []
+            for m in payload["methods"]:
+                hdr = f"// {m['access']} {m['method_id']} (regs={m['registers']}, ins={m['ins_size']})"
+                blocks.append("\n".join([hdr] + ["  " + ins for ins in m["instructions"]]))
+            text = "\n\n".join(blocks) + "\n"
+            if args.output:
+                with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                    fp.write(text)
+            sys.stdout.write(text)
+            return
+        if method_sel:
+            payload = session.get_method_source(
+                class_name=args.dalvik_class,
+                method=method_sel,
+                verify_compile=verify_compile,
+            )
+            if want_json:
+                return _emit_json(payload, getattr(args, "output", None))
+            text = "\n\n".join(m["source"].rstrip("\n") for m in payload["matches"]) + "\n"
+            if args.output:
+                with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                    fp.write(text)
+            sys.stdout.write(text)
+            return
+        payload = session.get_class_source(
+            class_name=args.dalvik_class,
+            start_line=start_line or 1,
+            max_lines=max_lines or 0,
+            include_methods=True,
+            verify_compile=verify_compile,
+        )
+        if want_json:
+            return _emit_json(payload, getattr(args, "output", None))
+        source_code = payload["source"]
+        if args.output:
+            with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                fp.write(source_code)
+                if not source_code.endswith("\n"):
+                    fp.write("\n")
+        sys.stdout.write(source_code if source_code.endswith("\n") else source_code + "\n")
+        return
+
     from droidasc.asc_client.apk_handler import ApkHandler
 
     dalvik_class = _format_class_name(args.dalvik_class)
@@ -144,6 +230,14 @@ def _open_project(args):
 
 
 def _handle_rename(args):
+    if getattr(args, "json", False):
+        session = _make_agent_session(args)
+        if args.import_mapping:
+            return _emit_json(session.rename_symbol(import_mapping=args.import_mapping))
+        if not args.target:
+            raise ValueError("what to rename: a class, Lcls;->field:type or Lcls;->method(...)type")
+        return _emit_json(session.rename_symbol(args.target, args.new_name or ""))
+
     from droidasc.asc_client import names
 
     path, known = _open_project(args)
@@ -165,6 +259,10 @@ def _handle_rename(args):
 
 
 def _handle_comment(args):
+    if getattr(args, "json", False):
+        session = _make_agent_session(args)
+        return _emit_json(session.set_comment(args.target, args.text or ""))
+
     from droidasc.asc_client import names
 
     path, known = _open_project(args)
@@ -183,6 +281,10 @@ def _handle_comment(args):
 
 
 def _handle_names(args):
+    if getattr(args, "json", False):
+        session = _make_agent_session(args)
+        return _emit_json(session.list_names(), getattr(args, "output", None))
+
     path, known = _open_project(args)
     if getattr(args, "mapping", None):
         from droidasc.asc_client import names
@@ -204,6 +306,29 @@ def _handle_names(args):
 
 
 def _handle_listclass(args):
+    want_json = getattr(args, "json", False)
+    query = getattr(args, "query", None)
+    offset = getattr(args, "offset", None)
+    limit = getattr(args, "limit", None)
+    if want_json or query or offset is not None or limit is not None:
+        session = _make_agent_session(args)
+        payload = session.list_classes(
+            prefix=args.prefix,
+            query=query,
+            regex=getattr(args, "regex", False),
+            offset=offset or 0,
+            limit=limit or (200 if want_json else 5000),
+        )
+        if want_json:
+            return _emit_json(payload, getattr(args, "output", None))
+        text = "".join(item["class_id"] + "\n" for item in payload["classes"])
+        if args.output:
+            with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                fp.write(text)
+        else:
+            sys.stdout.write(text)
+        return
+
     from droidasc.asc_client.apk_handler import ApkHandler
 
     names = ApkHandler(args.apk_path, debug=args.debug, max_workers=args.threads).list_classes(
@@ -230,6 +355,35 @@ def _handle_listclass(args):
 
 
 def _handle_getmanifest(args):
+    want_json = getattr(args, "json", False)
+    comp_type = getattr(args, "component", None)
+    only_exp = getattr(args, "exported", False)
+    max_lines = getattr(args, "max_lines", None)
+    if want_json or comp_type or max_lines:
+        session = _make_agent_session(args)
+        payload = session.get_manifest(
+            max_lines=max_lines,
+            component_type=comp_type,
+            only_exported=only_exp,
+        )
+        if want_json:
+            return _emit_json(payload, getattr(args, "output", None))
+        if comp_type:
+            lines = [
+                f"{c['type']}\t{c['name']}\texported={c['exported']}"
+                for c in payload["components"]
+            ]
+            text = "\n".join(lines) + ("\n" if lines else "")
+        else:
+            text = payload["xml"]
+            if not text.endswith("\n"):
+                text += "\n"
+        if args.output:
+            with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                fp.write(text)
+        sys.stdout.write(text)
+        return
+
     from droidasc.asc_client.manifest_handler import get_manifest_xml
 
     xml = get_manifest_xml(args.apk_path, pretty=True)
@@ -246,6 +400,44 @@ def _handle_getmanifest(args):
 
 
 def _handle_getres(args):
+    want_json = getattr(args, "json", False)
+    list_files = getattr(args, "list_files", False)
+    file_path = getattr(args, "file", None)
+    offset = getattr(args, "offset", None)
+    limit = getattr(args, "limit", None)
+    if want_json or list_files or file_path or offset is not None or limit is not None:
+        session = _make_agent_session(args)
+        payload = session.get_resources(
+            ids=args.id,
+            res_type=args.type,
+            name=args.name,
+            list_files=list_files,
+            file_path=file_path,
+            offset=offset or 0,
+            limit=limit or (100 if want_json else 2000),
+        )
+        if want_json:
+            return _emit_json(payload, getattr(args, "output", None))
+        if file_path:
+            text = payload["content"]
+            if not text.endswith("\n"):
+                text += "\n"
+        elif list_files:
+            text = "".join(f + "\n" for f in payload["files"])
+        else:
+            lines = [
+                f"{r['id']}\t{r.get('type','')}/{r.get('name','')}"
+                + (f"\t{r['value']}" if r.get("value") is not None else "")
+                for r in payload["resources"]
+            ]
+            text = "\n".join(lines) + ("\n" if lines else "")
+        if args.output:
+            with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                fp.write(text)
+        else:
+            sys.stdout.write(text)
+        return
+
     from droidasc.asc_client import resources
 
     table = resources.load(args.apk_path)
@@ -338,6 +530,43 @@ def _handle_export(args):
 
 
 def _handle_grep(args):
+    want_json = getattr(args, "json", False)
+    scope = getattr(args, "scope", "code")
+    offset = getattr(args, "offset", None)
+    limit = getattr(args, "limit", None)
+    if want_json or scope != "code" or offset is not None or limit is not None:
+        session = _make_agent_session(args)
+        payload = session.search_source(
+            pattern=args.pattern,
+            scope=scope,
+            prefix=args.prefix,
+            regex=args.regex,
+            ignore_case=args.ignore_case,
+            context=args.context,
+            names_only=args.names,
+            offset=offset or 0,
+            limit=limit or 50,
+        )
+        if want_json:
+            return _emit_json(payload, getattr(args, "output", None))
+        if scope in ("class", "method", "field"):
+            key = "class_id" if scope == "class" else "member_id"
+            text = "".join(m[key] + "\n" for m in payload["matches"])
+        elif args.names:
+            text = "".join(m["class_id"] + "\n" for m in payload["matches"])
+        else:
+            chunks = []
+            for m in payload["matches"]:
+                for ln in m["lines"]:
+                    sep = ":" if ln["is_match"] else "-"
+                    chunks.append(f"{m['class_id']}{sep}{ln['line']}{sep}{ln['text']}\n")
+            text = "".join(chunks)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                fp.write(text)
+        sys.stdout.write(text)
+        return
+
     from droidasc.asc_client import export
 
     output_fp = (
@@ -382,6 +611,48 @@ def _handle_grep(args):
 
 
 def _handle_findrefs(args):
+    want_json = getattr(args, "json", False)
+    source_lines = getattr(args, "source_lines", False)
+    offset = getattr(args, "offset", None)
+    limit = getattr(args, "limit", None)
+    if want_json or source_lines or offset is not None or limit is not None:
+        session = _make_agent_session(args)
+        val = getattr(args, "value", None)
+        if args.find_type in ("method", "field"):
+            val = getattr(args, "name", None)
+        payload = session.find_xrefs(
+            find_type=args.find_type,
+            value=val,
+            class_name=getattr(args, "class_name", None),
+            fuzzy_class=getattr(args, "fuzzy_class", False),
+            exact=getattr(args, "exact", False),
+            regex=getattr(args, "regex", False),
+            offset=offset or 0,
+            limit=limit or 50,
+            include_source_lines=source_lines,
+        )
+        if want_json:
+            return _emit_json(payload, getattr(args, "output", None))
+        lines = []
+        for item in payload["results"]:
+            if args.find_type in ("extends", "impl"):
+                lines.append(f"{item['dex_entry']} | {item['class_id']}")
+            else:
+                loc = (
+                    f" | line={item['line']} | {item.get('line_text', '')}"
+                    if item.get("line")
+                    else ""
+                )
+                lines.append(
+                    f"{item['dex_entry']} | {item['owner']} | matched=({item['matched']}){loc}"
+                )
+        text = "\n".join(lines) + ("\n" if lines else "")
+        if getattr(args, "output", None):
+            with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
+                fp.write(text)
+        sys.stdout.write(text)
+        return
+
     from droidasc.asc_client.apk_handler import ApkHandler
 
     apk_handler = ApkHandler(args.apk_path, debug=args.debug, max_workers=args.threads)
@@ -498,7 +769,12 @@ def main():
             _handle_names(args)
         elif args.command == "findrefs":
             _handle_findrefs(args)
+        elif args.command == "mcp":
+            _handle_mcp(args)
     except Exception as e:
+        if getattr(args, "json", False):
+            _emit_json({"error": f"{type(e).__name__}: {e}"})
+            sys.exit(1)
         print(f"Error: {e}", file=sys.stderr)
         if args.debug:
             import traceback
@@ -544,6 +820,12 @@ def _build_main_parser():
     )
     getclass_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
     getclass_parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker thread count.")
+    getclass_parser.add_argument("--method", help="Extract only the matching method or overload (e.g. 'onCreate' or 'a(Ljava/lang/String;)Z').")
+    getclass_parser.add_argument("--start-line", type=int, default=None, help="1-based start line slice.")
+    getclass_parser.add_argument("--max-lines", type=int, default=None, help="Maximum lines to return from --start-line.")
+    getclass_parser.add_argument("--dalvik", action="store_true", help="Disassemble raw Dalvik bytecode instead of Java source.")
+    getclass_parser.add_argument("--verify-compile", action="store_true", help="Verify output with javac (uses ASC_CLASSPATH/CP if set, else syntax check).")
+    getclass_parser.add_argument("--json", action="store_true", help="Emit structured JSON with canonical IDs, line ranges, and confidence metadata.")
     getclass_parser.add_argument("-o", "--output", help="Also write decompiled output to this file.")
     getclass_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
     getclass_parser.add_argument("dalvik_class", help="The Dalvik format class name to extract (e.g., Lcom/poc/Main;).")
@@ -555,6 +837,7 @@ def _build_main_parser():
         epilog="""examples:
   droidasc listclass app.apk
   droidasc listclass app.apk --prefix com.poc
+  droidasc listclass app.apk --prefix com.poc --limit 50 --json
   droidasc listclass app.apk -o classes.txt
   droidasc listclass app.apk --threads 16 --debug
 """,
@@ -565,6 +848,11 @@ def _build_main_parser():
         "--prefix",
         help="Only list classes with this package/class prefix (e.g., com.poc or Lcom/poc).",
     )
+    listclass_parser.add_argument("--query", help="Substring (or --regex) filter on class names.")
+    listclass_parser.add_argument("--regex", action="store_true", help="Treat --query as a regular expression.")
+    listclass_parser.add_argument("--offset", type=int, default=None, help="0-based pagination offset.")
+    listclass_parser.add_argument("--limit", type=int, default=None, help="Maximum classes to return.")
+    listclass_parser.add_argument("--json", action="store_true", help="Emit structured JSON with pagination metadata.")
     listclass_parser.add_argument("-o", "--output", help="Write class names to this file instead of stdout.")
     listclass_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
 
@@ -574,10 +862,15 @@ def _build_main_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
   droidasc getmanifest app.apk
+  droidasc getmanifest app.apk --component activity --exported --json
   droidasc getmanifest app.apk -o AndroidManifest.xml
 """,
     )
     getmanifest_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
+    getmanifest_parser.add_argument("--component", choices=("activity", "service", "receiver", "provider"), help="Filter manifest components by type.")
+    getmanifest_parser.add_argument("--exported", action="store_true", help="With --component, include only exported components.")
+    getmanifest_parser.add_argument("--max-lines", type=int, default=None, help="Truncate manifest XML output to N lines.")
+    getmanifest_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
     getmanifest_parser.add_argument("-o", "--output", help="Also write decoded manifest to this file.")
     getmanifest_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
 
@@ -587,14 +880,20 @@ def _build_main_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""examples:
   droidasc getres app.apk --id 0x7f0a0012 2131296760
-  droidasc getres app.apk --type string
-  droidasc getres app.apk --name toolbar -o ids.txt
+  droidasc getres app.apk --type string --limit 50 --json
+  droidasc getres app.apk --list-files --json
+  droidasc getres app.apk --file res/xml/network_security_config.xml
 """,
     )
     getres_parser.add_argument("--debug", action="store_true", help="Enable debug profiling output.")
     getres_parser.add_argument("--id", nargs="+", help="Look up these ids (hex with 0x, or decimal).")
     getres_parser.add_argument("--type", help="Only this resource type (string, id, layout, ...).")
     getres_parser.add_argument("--name", help="Only names containing this text.")
+    getres_parser.add_argument("--list-files", action="store_true", help="List packaged res/ and assets/ files.")
+    getres_parser.add_argument("--file", help="Read and decode a specific res/ or assets/ entry.")
+    getres_parser.add_argument("--offset", type=int, default=None, help="0-based pagination offset.")
+    getres_parser.add_argument("--limit", type=int, default=None, help="Maximum entries to return.")
+    getres_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
     getres_parser.add_argument("-o", "--output", help="Write the list to this file instead of stdout.")
     getres_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
 
@@ -634,11 +933,30 @@ def _build_main_parser():
     grep_parser.add_argument("-i", "--ignore-case", action="store_true", help="Ignore case.")
     grep_parser.add_argument("-C", "--context", type=int, default=0, help="Lines of context around a match.")
     grep_parser.add_argument("--names", action="store_true", help="Print only the names of the classes that match.")
+    grep_parser.add_argument("--scope", choices=("code", "class", "method", "field"), default="code", help="Search decompiled Java ('code') or fast binary DEX symbol tables ('class'/'method'/'field').")
+    grep_parser.add_argument("--offset", type=int, default=None, help="0-based pagination offset.")
+    grep_parser.add_argument("--limit", type=int, default=None, help="Maximum matching classes/members to return.")
+    grep_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
     grep_parser.add_argument("-o", "--output", help="Also write the matches to this file.")
     grep_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
     grep_parser.add_argument("pattern", help="Text to look for (a regular expression with --regex).")
 
-    for with_names in (getclass_parser, export_parser, grep_parser):
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="Start a persistent headless JSON-RPC 2.0 MCP server over stdio for AI agents.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc mcp app.apk
+  droidasc mcp app.apk --mapping mapping.txt --project app.apk.asc.json
+""",
+    )
+    mcp_parser.add_argument("--debug", action="store_true", help="Enable debug logging on stderr.")
+    mcp_parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker thread count.")
+    mcp_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
+
+    for with_names in (getclass_parser, listclass_parser, export_parser, grep_parser, findrefs_parser if "findrefs_parser" in locals() else mcp_parser, mcp_parser):
+        if with_names is mcp_parser:
+            continue
         with_names.add_argument(
             "--mapping", help="A ProGuard/R8 mapping.txt: show the original names."
         )
@@ -646,6 +964,13 @@ def _build_main_parser():
             "--project",
             help="The file with names and comments (default: <input>.asc.json, if it exists).",
         )
+    mcp_parser.add_argument(
+        "--mapping", help="A ProGuard/R8 mapping.txt: show the original names."
+    )
+    mcp_parser.add_argument(
+        "--project",
+        help="The file with names and comments (default: <input>.asc.json, if it exists).",
+    )
 
     rename_parser = subparsers.add_parser(
         "rename",
@@ -662,6 +987,7 @@ def _build_main_parser():
     rename_parser.add_argument("--debug", action="store_true", help="Enable debug output.")
     rename_parser.add_argument("--project", help="The file to keep names in (default: <input>.asc.json).")
     rename_parser.add_argument("--import-mapping", help="Copy the names of a mapping.txt into the project file.")
+    rename_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
     rename_parser.add_argument("apk_path", help="Path to the input APK file.")
     rename_parser.add_argument("target", nargs="?", help="A class (com.a.B or La/B;), Lcls;->field:type or Lcls;->method(args)type.")
     rename_parser.add_argument("new_name", nargs="?", help="The new name; empty to take it back.")
@@ -678,6 +1004,7 @@ def _build_main_parser():
     )
     comment_parser.add_argument("--debug", action="store_true", help="Enable debug output.")
     comment_parser.add_argument("--project", help="The file to keep comments in (default: <input>.asc.json).")
+    comment_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
     comment_parser.add_argument("apk_path", help="Path to the input APK file.")
     comment_parser.add_argument("target", help="A class, Lcls;->field:type or Lcls;->method(args)type.")
     comment_parser.add_argument("text", help="The comment; empty to remove it.")
@@ -694,6 +1021,7 @@ def _build_main_parser():
     names_parser.add_argument("--debug", action="store_true", help="Enable debug output.")
     names_parser.add_argument("--project", help="The project file (default: <input>.asc.json).")
     names_parser.add_argument("--mapping", help="Also list what a mapping.txt says.")
+    names_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
     names_parser.add_argument("-o", "--output", help="Write the list to this file instead of stdout.")
     names_parser.add_argument("apk_path", help="Path to the input APK file.")
 
@@ -719,6 +1047,15 @@ def _build_main_parser():
         "--signatures", action="store_true",
         help="Print method and field descriptors so overloads can be told apart.",
     )
+    findrefs_parser.add_argument(
+        "--source-lines", action="store_true",
+        help="Decompile matching caller classes and include 1-based source line numbers and snippets.",
+    )
+    findrefs_parser.add_argument("--offset", type=int, default=None, help="0-based pagination offset.")
+    findrefs_parser.add_argument("--limit", type=int, default=None, help="Maximum references to return.")
+    findrefs_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
+    findrefs_parser.add_argument("--mapping", help="A ProGuard/R8 mapping.txt: show the original names.")
+    findrefs_parser.add_argument("--project", help="The project file (default: <input>.asc.json).")
     findrefs_parser.add_argument("apk_path", help="An APK; also a .dex file, a bundle of APKs (.xapk, .apks, .apkm), or a .jar, .aar or .class (needs d8).")
     find_subparsers = findrefs_parser.add_subparsers(dest="find_type", required=True)
 
@@ -793,6 +1130,16 @@ def _build_main_parser():
     field_parser.add_argument("--class", dest="class_name", default=None, help="Dalvik class or fuzzy class pattern.")
     field_parser.add_argument("--fuzzy-class", action="store_true", help="Treat --class as fuzzy match.")
     field_parser.add_argument("--exact", action="store_true", help="Match the field name exactly instead of as a substring.")
+
+    for sub_p in (string_parser, type_parser, method_parser, field_parser):
+        sub_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON.")
+        sub_p.add_argument("--source-lines", action="store_true", default=argparse.SUPPRESS, help="Include caller 1-based source line numbers and snippets.")
+        sub_p.add_argument("--offset", type=int, default=argparse.SUPPRESS, help="0-based pagination offset.")
+        sub_p.add_argument("--limit", type=int, default=argparse.SUPPRESS, help="Maximum references to return.")
+    for sub_h in (find_subparsers.choices["extends"], find_subparsers.choices["impl"]):
+        sub_h.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON.")
+        sub_h.add_argument("--offset", type=int, default=argparse.SUPPRESS, help="0-based pagination offset.")
+        sub_h.add_argument("--limit", type=int, default=argparse.SUPPRESS, help="Maximum classes to return.")
     return parser
 
 
