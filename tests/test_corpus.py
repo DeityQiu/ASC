@@ -10279,6 +10279,77 @@ class RoadmapCoverageTests(unittest.TestCase):
             run_out = subprocess.run(['java', '-cp', str(cls_out), 'pkg.Main'], capture_output=True, text=True, check=True)
             self.assertEqual(run_out.stdout, '7:4:1')
 
+    def test_impure_then_condition_does_not_fold_into_duplicated_or_guard(self):
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_in = p / 'in' / 'pkg'
+            src_in.mkdir(parents=True)
+            (src_in / 'GuardMut.java').write_text(
+                'package pkg;\n'
+                'public class GuardMut {\n'
+                '    static boolean flag = true;\n'
+                '    static String log = "";\n'
+                '    static boolean stepA() { flag = false; log += "A"; return true; }\n'
+                '    static boolean stepB() { log += "B"; return false; }\n'
+                '    public static String run() {\n'
+                '        flag = true; log = "";\n'
+                '        boolean ok = true;\n'
+                '        L: {\n'
+                '            if (flag) {\n'
+                '                if (stepA()) break L;\n'
+                '            } else {\n'
+                '                if (stepB()) break L;\n'
+                '            }\n'
+                '            ok = false;\n'
+                '        }\n'
+                '        return log + ":" + ok;\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_in = p / 'cls_in'
+            cls_in.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in), str(src_in / 'GuardMut.java')],
+                check=True, capture_output=True, text=True,
+            )
+            dex_dir = p / 'dex'
+            dex_dir.mkdir()
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir), str(cls_in / 'pkg' / 'GuardMut.class')],
+                check=True, capture_output=True, text=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/GuardMut;')
+
+            src_out = p / 'out_src' / 'pkg'
+            src_out.mkdir(parents=True)
+            (src_out / 'GuardMut.java').write_text(decompiled, encoding='utf-8')
+            (p / 'out_src' / 'Main.java').write_text(
+                'public class Main { public static void main(String[] a) { System.out.print(pkg.GuardMut.run()); } }\n',
+                encoding='utf-8',
+            )
+            cls_out = p / 'cls_out'
+            cls_out.mkdir()
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_out), str(src_out / 'GuardMut.java'), str(p / 'out_src' / 'Main.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{decompiled}')
+            out = subprocess.run(['java', '-cp', str(cls_out), 'Main'], capture_output=True, text=True, check=True)
+            # If folded into `(flag && !stepA()) || (!flag && !stepB())`, `stepA()` sets `flag=false`
+            # and returns `true`, causing the RHS of `||` to see `!flag == true`, run `stepB()`, and set `ok=false` ("AB:false")!
+            self.assertEqual(out.stdout, 'A:true')
+
 
 if __name__ == '__main__':
     unittest.main()

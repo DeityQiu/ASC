@@ -1943,7 +1943,10 @@ def _falls(statements, label):
         return first
     if then is True and orelse is True:
         return True if _pure_cond_tree(cond) else None
-    if not _pure_cond_tree(cond):
+    # If `first` (`cond && then`) is impure (e.g. calls a method that may mutate
+    # state read by `cond`), re-evaluating `!cond` on the RHS of `||` after `then`
+    # runs can enter the opposite branch and leaks a cross-branch CFG edge.
+    if not (_pure_cond_tree(cond) and _pure_cond_tree(first)):
         return None
     return ('or', first, second)
 
