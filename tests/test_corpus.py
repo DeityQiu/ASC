@@ -8561,6 +8561,97 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '3,-3')
 
+    def test_late_constructor_mixed_statement_and_nested_branches_and_diamond_self_move(self):
+        """Mixed statement+nested late <init> branches (musically) and diamond copies with loop self-move (weixin) must join."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Method 1 (mixed_branches): v0 = new StringBuilder; if (p0 == 0) { v0.<init>(); return ""; } else { return String.valueOf(v0.<init>("hi")); }
+        def mixed_branches(c):
+            sb_t = c['t'][b'Ljava/lang/StringBuilder;']
+            sb_init0 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            sb_init1 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',))]
+            val_of = c['m'][(b'Ljava/lang/String;', b'valueOf', b'Ljava/lang/String;', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, sb_t)  # 0000: new-instance v0, StringBuilder
+                + b'\x39\x02\x07\x00'  # 0002: if-nez v2 (p0), +7 -> 0009
+                + struct.pack('<BBHH', 0x70, 0x10, sb_init0, 0x0000)  # 0004: invoke-direct {v0}, StringBuilder.<init>()V
+                + b'\x12\x01'  # 0007: const/4 v1, 0
+                + b'\x11\x01'  # 0008: return-object v1
+                + b'\x12\x51'  # 0009: const/4 v1, 5
+                + struct.pack('<BBHH', 0x70, 0x20, sb_init1, 0x0010)  # 000a: invoke-direct {v0, v1}, StringBuilder.<init>(I)V
+                + struct.pack('<BBHH', 0x71, 0x10, val_of, 0x0000)  # 000d: invoke-static {v0}, String.valueOf(Object)
+                + b'\x0c\x01'  # 0010: move-result-object v1
+                + b'\x11\x01'  # 0011: return-object v1
+            )
+
+        # Method 2 (diamond_self_move): v0 = new StringBuilder; if (p0 > 0) { v0 = v0; v1 = v0; } else { v1 = v0; } return String.valueOf(v1.<init>(3));
+        def diamond_self_move(c):
+            sb_t = c['t'][b'Ljava/lang/StringBuilder;']
+            sb_init1 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',))]
+            val_of = c['m'][(b'Ljava/lang/String;', b'valueOf', b'Ljava/lang/String;', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, sb_t)  # 0000: new-instance v0, StringBuilder
+                + b'\x3d\x03\x05\x00'  # 0002: if-lez v3 (p0), +5 -> 0007
+                + b'\x07\x00'  # 0004: move-object v0, v0 (self-move!)
+                + b'\x07\x01'  # 0005: move-object v1, v0
+                + b'\x28\x02'  # 0006: goto +2 -> 0008
+                + b'\x07\x01'  # 0007: move-object v1, v0
+                + b'\x12\x32'  # 0008: const/4 v2, 3
+                + struct.pack('<BBHH', 0x70, 0x20, sb_init1, 0x0021)  # 0009: invoke-direct {v1, v2}, StringBuilder.<init>(I)V
+                + struct.pack('<BBHH', 0x71, 0x10, val_of, 0x0001)  # 000c: invoke-static {v1}, String.valueOf(Object)
+                + b'\x0c\x01'  # 000f: move-result-object v1
+                + b'\x11\x01'  # 0010: return-object v1
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/MixedLate;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'mixed', b'Ljava/lang/String;', (b'I',), 0x0009, (3, 1, 2, mixed_branches)),
+                        (b'diamond', b'Ljava/lang/String;', (b'I',), 0x0009, (4, 1, 2, diamond_self_move)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', ()),
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',)),
+                (b'Ljava/lang/String;', b'valueOf', b'Ljava/lang/String;', (b'Ljava/lang/Object;',)),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/MixedLate;')
+        self.assertNotIn('new StringBuilder;', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'MixedLate.java').write_text(src, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(pkg.MixedLate.mixed(0) + "," + pkg.MixedLate.mixed(1).length() + "," + pkg.MixedLate.diamond(1).length());\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'MixedLate.java'), str(p / 'Runner.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'null,0,0')
+
 
 if __name__ == '__main__':
     unittest.main()

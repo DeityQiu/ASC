@@ -1947,7 +1947,7 @@ def _ok_ternary_pair(expr_a, expr_b, expected, generic_target=False):
 
 
 def _extract_assign(ins, caught):
-    if ins in caught or getattr(ins, 'followers', None):
+    if ins in caught or getattr(ins, 'silent', False) or getattr(ins, 'followers', None):
         return None
     if isinstance(ins, AssignExpression) and ins.lhs is not None:
         var = ins.var_map.get(ins.lhs)

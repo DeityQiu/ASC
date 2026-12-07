@@ -339,7 +339,7 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             ins = graph.get_ins_from_loc(use)
             if isinstance(ins, MoveExpression) and ins.rhs == var:
                 if ins.lhs == var:
-                    self_moves.append(ins)
+                    self_moves.append((use, ins))
                     continue
                 copies.append((use, ins))
             call = getattr(ins, 'rhs', None)
@@ -358,7 +358,7 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             # moved to where it is used: `use(v.<init>(a))`.
             nested = _constructor_calls_in(ins, var)
             if nested:
-                inside.extend(nested)
+                inside.extend((ins, ch) for ch in nested)
             else:
                 others += 1
         # Diamond / multi-branch copy before `<init>`:
@@ -369,26 +369,36 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             and not calls
             and not inside
             and copies
-            and len(copies) == len(uses)
+            and len(copies) + len(self_moves) == len(uses)
         ):
             copy_lhs_set = {ins.lhs for _, ins in copies}
             if len(copy_lhs_set) == 1:
                 cvar = next(iter(copy_lhs_set))
                 copy_locs = {u for u, _ in copies}
+                self_move_locs = {u for u, _ in self_moves}
                 c_uses = sorted(
                     {cu for cl in copy_locs for cu in def_uses.get((cvar, cl), ())}
                 )
+                c_self_locs = {
+                    cu
+                    for cu in c_uses
+                    if isinstance(graph.get_ins_from_loc(cu), MoveExpression)
+                    and graph.get_ins_from_loc(cu).rhs == cvar
+                    and graph.get_ins_from_loc(cu).lhs == cvar
+                }
                 if c_uses and all(
-                    set(use_defs.get((cvar, cu), ())) <= copy_locs for cu in c_uses
+                    set(use_defs.get((cvar, cu), ())) <= (copy_locs | c_self_locs)
+                    for cu in c_uses
                 ) and all(
-                    set(use_defs.get((var, cl), ())) == {loc} for cl in copy_locs
+                    set(use_defs.get((var, cl), ())) <= ({loc} | self_move_locs)
+                    for cl in copy_locs
                 ):
                     c_calls, c_inside, c_others, c_copies, c_self_moves = [], [], 0, [], []
                     for cu in c_uses:
                         cins = graph.get_ins_from_loc(cu)
                         if isinstance(cins, MoveExpression) and cins.rhs == cvar:
                             if cins.lhs == cvar:
-                                c_self_moves.append(cins)
+                                c_self_moves.append((cu, cins))
                                 continue
                             c_copies.append((cu, cins))
                         ccall = getattr(cins, 'rhs', None)
@@ -405,7 +415,7 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                             continue
                         cnested = _constructor_calls_in(cins, cvar)
                         if cnested:
-                            c_inside.extend(cnested)
+                            c_inside.extend((cins, ch) for ch in cnested)
                         else:
                             c_others += 1
                     if c_calls is not None and (c_calls or c_inside):
@@ -420,15 +430,15 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                             c_copies,
                         )
         if calls is not None and inside and not calls:
-            if any(target_var in call.args for call in inside):
+            if any(target_var in call.args for _, call in inside):
                 continue
             created.silent = True
             for bc in branch_copies:
                 bc.silent = True
-            for sm in self_moves:
+            for _, sm in self_moves:
                 sm.silent = True
             need_assign = bool(others) or len(inside) > 1
-            for call in inside:
+            for _, call in inside:
                 call.late_new = created.rhs
                 # (read elsewhere as well: the variable gets its value
                 # where the object is made, `use(v = new T(a))`)
@@ -437,6 +447,37 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                 _drop_var_declaration(graph, var)
                 if not need_assign:
                     _drop_var_declaration(graph, target_var)
+            continue
+        if calls and inside:
+            if any(target_var in call.args for _, call in inside):
+                continue
+            if not _apart(graph, [ins for ins, _ in calls] + [ins for ins, _ in inside]):
+                continue
+            if others and any(
+                ins.lhs is not None and ins.lhs != target_var for ins, _ in calls
+            ):
+                continue
+            created.silent = True
+            for bc in branch_copies:
+                bc.silent = True
+            for _, sm in self_moves:
+                sm.silent = True
+            for _, call in inside:
+                call.late_new = created.rhs
+                call.late_assign = bool(others)
+            for ins, call in calls:
+                call.late_new = created.rhs
+                if others:
+                    ins.lhs = target_var
+                    ins.var_map[target_var] = call.var_map[target_var]
+            if branch_copies:
+                _drop_var_declaration(graph, var)
+            if (
+                not others
+                and not copies
+                and all(ins.lhs is None or ins.lhs != target_var for ins, _ in calls)
+            ):
+                _drop_var_declaration(graph, target_var)
             continue
         if not calls or inside:
             continue
@@ -448,7 +489,7 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
         created.silent = True
         for bc in branch_copies:
             bc.silent = True
-        for sm in self_moves:
+        for _, sm in self_moves:
             sm.silent = True
         if len(calls) == 1 and copies:
             # `new-instance v1; move-object v2, v1; invoke-direct {v1, ...}`:
