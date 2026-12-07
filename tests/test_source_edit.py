@@ -507,6 +507,20 @@ class SourceEditTests(unittest.TestCase):
             "field": ["SECOND", True],
         }), {1})
 
+    def test_scan_string_metadata_skips_zero_annotations_off(self):
+        from unittest import mock
+        from dex_fixture import make_dex
+        from droidasc.asc_core.findrefs.scan import class_def_item_scan as cscan
+
+        dex = DEX.parse(memoryview(make_dex()), "fixture.dex")
+        rm = FindRefManager(dex)
+        s_idxs = rm._get_str_locator(True).locate("example")
+        self.assertTrue(s_idxs)
+        with mock.patch.object(cscan, "parse_annotation_item", wraps=cscan.parse_annotation_item) as spy:
+            hits = rm.find_string_metadata_refs(s_idxs)
+            self.assertEqual(hits, [])
+            spy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

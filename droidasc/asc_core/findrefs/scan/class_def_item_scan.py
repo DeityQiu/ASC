@@ -89,15 +89,22 @@ class ClassDefItemScan:
             cached = ann_cache.get(ann_off)
             if cached is not None:
                 return cached
+            # Fast-skip compiler-internal dalvik.annotation.* items (Signature, Throws,
+            # InnerClass, MemberClasses, EnclosingMethod) before parsing element trees.
+            t_idx, _ = read_uleb128_fast(buf, ann_off + 1)
+            tdesc = dex.get_type(t_idx).descriptor
+            if tdesc.startswith('Ldalvik/annotation/') and tdesc != _ANNOTATION_DEFAULT:
+                res = (tdesc, ())
+                ann_cache[ann_off] = res
+                return res
             item = parse_annotation_item(buf, ann_off, dummy, dummy, dummy, dummy)
             ann = item['annotation']
-            tdesc = dex.get_type(ann['type_idx']).descriptor
             res = (tdesc, ann['elements'])
             ann_cache[ann_off] = res
             return res
 
         def scan_ann_set(set_off, owner_kind, owner_idx, clazz=None):
-            if not (0 < set_off + 4 <= buf_len):
+            if set_off <= 0 or set_off + 4 > buf_len:
                 return
             cnt = _STRUCT_I.unpack_from(buf, set_off)[0]
             for k in range(cnt):
@@ -168,12 +175,11 @@ class ClassDefItemScan:
                 except Exception:
                     pass
 
-            if 0 < annotations_off + 16 <= buf_len:
+            if annotations_off > 0 and annotations_off + 16 <= buf_len:
                 try:
-                    clazz = dex.classes[class_index]
                     cls_ann_off, f_sz, m_sz, p_sz = _STRUCT_4I.unpack_from(buf, annotations_off)
                     if cls_ann_off:
-                        scan_ann_set(cls_ann_off, 'class', class_idx, clazz=clazz)
+                        scan_ann_set(cls_ann_off, 'class', class_idx, clazz=dex.classes[class_index])
                     p = annotations_off + 16
                     for _ in range(f_sz):
                         fidx, set_off = _STRUCT_2I.unpack_from(buf, p)
@@ -186,7 +192,7 @@ class ClassDefItemScan:
                     for _ in range(p_sz):
                         midx, ref_off = _STRUCT_2I.unpack_from(buf, p)
                         p += 8
-                        if 0 < ref_off + 4 <= buf_len:
+                        if ref_off > 0 and ref_off + 4 <= buf_len:
                             rcnt = _STRUCT_I.unpack_from(buf, ref_off)[0]
                             for rk in range(rcnt):
                                 set_off = _STRUCT_I.unpack_from(buf, ref_off + 4 + 4 * rk)[0]
