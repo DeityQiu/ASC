@@ -98,26 +98,60 @@ def source_path(root : str, descriptor : str) -> str:
     return os.path.join(root, "sources", *parts[:-1], parts[-1] + ".java")
 
 
-def _write_new(path : str, data, name : str) -> bool:
+def _exact_case_exists(path: str, root: str = None) -> bool:
+    """Whether every path component from `path` up to `root` matches on-disk case."""
+    cur = os.path.abspath(path)
+    stop = os.path.abspath(root) if root else os.path.dirname(cur)
+    while True:
+        parent, base = os.path.split(cur)
+        if not base or parent == cur:
+            break
+        try:
+            if base not in os.listdir(parent):
+                return False
+        except OSError:
+            return False
+        if cur == stop or parent == stop:
+            break
+        cur = parent
+    return True
+
+
+def _write_new(path : str, data, name : str, root : str = None) -> bool:
     """
     Write a file that is not there yet (text or bytes). A second one of
     the same name (the same class in another DEX file) is left out: False.
-    Two whose names differ only in case cannot both have their name on a
-    file system that ignores case: the later one gets a suffix made of
-    its full name.
+    Two whose names (or package directories) differ only in case cannot both
+    have their name on a file system that ignores case: the later one gets a
+    suffix made of its full name.
     """
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
     if isinstance(data, str):
         if not data.endswith("\n"):
             data += "\n"
         data = data.encode("utf-8", "replace")
+    # If an ancestor directory already exists on disk with different case
+    # (e.g. `sources/a0` exists when writing `sources/A0/a.java`), reserve
+    # the unsuffixed filename inside `a0/` for package `a0` and suffix `A0`
+    # immediately so `LA0/a;` never squats on `La0/a;`'s slot.
+    if root and not _exact_case_exists(parent, root):
+        digest = hashlib.sha1(name.encode("utf-8", "replace")).hexdigest()[:6]
+        stem, extension = os.path.splitext(path)
+        suffixed = stem + "~" + digest + extension
+        try:
+            with open(suffixed, "xb") as fp:
+                fp.write(data)
+            return True
+        except FileExistsError:
+            return False
     for attempt in range(2):
         try:
             with open(path, "xb") as fp:
                 fp.write(data)
             return True
         except FileExistsError:
-            if attempt or os.path.basename(path) in os.listdir(os.path.dirname(path)):
+            if attempt or _exact_case_exists(path, root):
                 return False
             digest = hashlib.sha1(name.encode("utf-8", "replace")).hexdigest()[:6]
             stem, extension = os.path.splitext(path)
@@ -136,7 +170,7 @@ def _export_worker(apk_path, entry, out_dir, prefix, share, shares, names=None):
             source = "%s%s\n// %s\n" % (FAILED, name, error)
         # (the file is called what the class is called in it)
         shown = (known.cls(name) if known else None) or name
-        if _write_new(source_path(out_dir, shown), source, name):
+        if _write_new(source_path(out_dir, shown), source, name, root=out_dir):
             written += 1
     return written, failed
 
@@ -156,7 +190,7 @@ def _resource_worker(apk_path, entries, out_dir):
             if name.endswith(".xml") and data[:2] == b"\x03\x00":
                 data = decode_xml(data, table).encode("utf-8")
             target = os.path.join(out_dir, *[_safe(part) for part in name.split("/")])
-            if _write_new(target, data, name):
+            if _write_new(target, data, name, root=out_dir):
                 written += 1
         except Exception as error:
             failed.append((name, "%s: %s" % (type(error).__name__, error)))

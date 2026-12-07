@@ -91,6 +91,34 @@ class ExportTests(unittest.TestCase):
         self.assertFalse(export._write_new(target, 'second', 'La;'))
         self.assertEqual(Path(target).read_text(), 'first\n')
 
+    def test_case_colliding_package_directories_preserve_all_files(self):
+        root = self.dir / 'case_pkg'
+        # Reproduce the exact race order: La/b; creates lowercase `sources/a/`,
+        # then LA/a; writes into `sources/A/a.java`, then La/a; writes `sources/a/a.java`.
+        cases = [
+            ('La/b;', 'class b in a'),
+            ('LA/a;', 'class a in A'),
+            ('La/a;', 'class a in a'),
+            ('LA/A;', 'class A in A'),
+            ('La/A;', 'class A in a'),
+        ]
+        for desc, body in cases:
+            self.assertTrue(
+                export._write_new(export.source_path(str(root), desc), body, desc, root=str(root)),
+                desc,
+            )
+        for desc, body in cases:
+            self.assertFalse(
+                export._write_new(export.source_path(str(root), desc), 'dup', desc, root=str(root)),
+                desc,
+            )
+        java_files = list((root / 'sources').rglob('*.java'))
+        self.assertEqual(len(java_files), 5)
+        self.assertEqual(
+            sorted(f.read_text() for f in java_files),
+            sorted(body + '\n' for _, body in cases),
+        )
+
     def test_grep(self):
         found = list(export.grep(self.apk, 'synchronized (', threads=3))
         self.assertEqual(found[-1], (None, []))
