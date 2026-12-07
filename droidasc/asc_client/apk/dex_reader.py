@@ -272,6 +272,14 @@ _INNER_CLASS_ANN = "Ldalvik/annotation/InnerClass;"
 _ENCLOSING_CLASS_ANN = "Ldalvik/annotation/EnclosingClass;"
 _ENCLOSING_METHOD_ANN = "Ldalvik/annotation/EnclosingMethod;"
 _MEMBER_CLASSES_ANN = "Ldalvik/annotation/MemberClasses;"
+_WANTED_INNER_ANNS = frozenset(
+    (
+        _INNER_CLASS_ANN,
+        _ENCLOSING_CLASS_ANN,
+        _ENCLOSING_METHOD_ANN,
+        _MEMBER_CLASSES_ANN,
+    )
+)
 
 
 def inner_class_info(buf):
@@ -288,6 +296,7 @@ def inner_class_info(buf):
         return {}, {}, set(), set()
 
     from droidasc.asc_core.utils.dex_parser import parse_annotation_item
+    from droidasc.asc_core.utils.leb128 import read_uleb128_fast
 
     buf_len = len(buf)
     string_ids_size = _U32_FROM(buf, 0x38)[0]
@@ -361,10 +370,18 @@ def inner_class_info(buf):
                     continue
                 parsed = ann_cache.get(aoff)
                 if parsed is None:
-                    ann = parse_annotation_item(
-                        buf, aoff, dummy, dummy, dummy, dummy
-                    )["annotation"]
-                    parsed = (get_type_desc(ann["type_idx"]), ann["elements"])
+                    if aoff + 2 <= buf_len:
+                        tidx, _ = read_uleb128_fast(buf, aoff + 1)
+                        tdesc = get_type_desc(tidx)
+                    else:
+                        tdesc = ""
+                    if tdesc in _WANTED_INNER_ANNS:
+                        ann = parse_annotation_item(
+                            buf, aoff, dummy, dummy, dummy, dummy
+                        )["annotation"]
+                        parsed = (tdesc, ann["elements"])
+                    else:
+                        parsed = ("", ())
                     ann_cache[aoff] = parsed
                 tdesc, elems = parsed
                 if tdesc == _INNER_CLASS_ANN:

@@ -62,6 +62,12 @@ class AscHandler:
     def __init__(self, debug : bool = False):
         self.debug = debug
 
+    def evict_dex_caches(self):
+        for attr in ("_ref_managers", "_constructed", "_elsewhere_sets", "_elsewhere", "_enum_tables"):
+            d = self.__dict__.get(attr)
+            if isinstance(d, dict):
+                d.clear()
+
     @staticmethod
     def _warning_header(warnings : list) -> str:
         # Problems found while rebuilding the class (e.g. an undecodable
@@ -82,6 +88,8 @@ class AscHandler:
             names = sorted(list_dex_classes(dex_buf))
             cls._names_of = (key, names, frozenset(names))
         names = cls._names_of[1]
+        if not prefix:
+            return names
         start = bisect.bisect_left(names, prefix)
         end = start
         while end < len(names) and names[end].startswith(prefix):
@@ -131,6 +139,72 @@ class AscHandler:
             cache[key] = (dex, _FindRefManager(dex))
         return cache[key]
 
+    def _elsewhere_set(self, dex_buf) -> frozenset:
+        """Precompute the set of `$`-member classes in ``dex_buf`` referenced outside their outermost home."""
+        cache = self.__dict__.setdefault("_elsewhere_sets", {})
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        if len(cache) >= 8:
+            cache.clear()
+        self._classes_with_prefix(dex_buf, "")
+        defined_set = self._names_of[2]
+        defined_members = {}
+        for d in defined_set:
+            start = max(1, d.rfind("/") + 1)
+            cut = d.find("$", start)
+            if cut > 0:
+                defined_members[d] = d[:cut]
+        if not defined_members:
+            cache[key] = frozenset()
+            return cache[key]
+        found_elsewhere = set()
+        try:
+            dex, refs = self._ref_manager(dex_buf)
+            tidx_targets = {}
+            n_types = dex.header.types[1]
+            for tidx in range(n_types):
+                tdesc = dex.get_type(tidx).descriptor
+                if "$" not in tdesc:
+                    continue
+                core = tdesc.lstrip("[")
+                if core in defined_members:
+                    tidx_targets.setdefault(tidx, []).append(core)
+                pos = core.find("L", 1)
+                while pos != -1:
+                    sub = core[pos:]
+                    if sub in defined_members and sub != core:
+                        tidx_targets.setdefault(tidx, []).append(sub)
+                    pos = core.find("L", pos + 1)
+            if tidx_targets:
+                scanner = refs._get_code_scanner()
+                offsets, marks = [], []
+                scanner._scan_code_item_dense(
+                    b"\x1c\x1f\x20\x22\x23\x24\x25",
+                    set(tidx_targets),
+                    True,
+                    offsets,
+                    marks,
+                )
+                for mids, tidx in zip(refs.insn_locator.locate(offsets), marks):
+                    if mids is None:
+                        continue
+                    targets = [d for d in tidx_targets[tidx] if d not in found_elsewhere]
+                    if not targets:
+                        continue
+                    for mid in mids if isinstance(mids, list) else [mids]:
+                        owner = dex.methods[mid].cls.fullname
+                        for d in targets:
+                            home = defined_members[d]
+                            if owner[:-1] != home and not owner.startswith(home + "$"):
+                                found_elsewhere.add(d)
+        except Exception:
+            pass
+        res = frozenset(found_elsewhere)
+        cache[key] = res
+        return res
+
     def _named_elsewhere(self, dex_buf, descriptor : str) -> bool:
         """
         Whether code outside the class a member class is written in refers
@@ -138,6 +212,11 @@ class AscHandler:
         where it is created, as an anonymous class or a lambda: the other
         class would name something that is not there.
         """
+        self._classes_with_prefix(dex_buf, "")
+        start = max(1, descriptor.rfind("/") + 1)
+        cut = descriptor.find("$", start)
+        if cut > 0 and descriptor in self._names_of[2]:
+            return descriptor in self._elsewhere_set(dex_buf)
         cache = self.__dict__.setdefault("_elsewhere", {})
         key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
         if cache.get("dex") != key:
@@ -150,8 +229,6 @@ class AscHandler:
             dex, refs = self._ref_manager(dex_buf)
             query = {"type": descriptor}
             refs.find_ref(query, True)
-            start = max(1, descriptor.rfind("/") + 1)
-            cut = descriptor.find("$", start)
             # (the outermost class it is written in, and that one's members)
             home = descriptor[: cut if cut > 0 else -1]
             for methods in query.get("type") or ():
@@ -285,25 +362,45 @@ class AscHandler:
             from droidasc.asc_client.apk.dex_reader import inner_class_info
 
             try:
-                enc, children, non_nested, excluded = inner_class_info(dex_buf)
-                if app is not None:
+                if app is not None and hasattr(app, "has_dex") and app.has_dex(dex_buf):
                     s_enc, s_ch, s_nn, s_ex = app.inner_info()
-                    enc = dict(s_enc, **enc)
-                    merged_ch = {k: list(v) for k, v in s_ch.items()}
-                    for k, vals in children.items():
-                        lst = merged_ch.setdefault(k, [])
-                        for item in vals:
-                            if item not in lst:
-                                lst.append(item)
-                    children = merged_ch
-                    non_nested = non_nested | s_nn
-                    excluded = excluded | s_ex
+                    if len(app.tables()) <= 1:
+                        enc, children, non_nested, excluded = s_enc, s_ch, s_nn, s_ex
+                    else:
+                        own_enc, _, _, _ = inner_class_info(dex_buf)
+                        if all(s_enc.get(k) == v for k, v in own_enc.items()):
+                            enc = s_enc
+                        else:
+                            enc = dict(s_enc, **own_enc)
+                        children, non_nested, excluded = s_ch, s_nn, s_ex
+                    excl_by_cls = getattr(app, "_excl_by_cls", None)
+                    if excl_by_cls is None:
+                        excl_by_cls = {}
+                        for c_desc, p_desc in excluded:
+                            excl_by_cls.setdefault(c_desc, set()).add(p_desc)
+                        app._excl_by_cls = excl_by_cls
+                else:
+                    enc, children, non_nested, excluded = inner_class_info(dex_buf)
+                    if app is not None:
+                        s_enc, s_ch, s_nn, s_ex = app.inner_info()
+                        enc = dict(s_enc, **enc)
+                        merged_ch = {k: list(v) for k, v in s_ch.items()}
+                        for k, vals in children.items():
+                            lst = merged_ch.setdefault(k, [])
+                            seen_items = set(lst)
+                            for item in vals:
+                                if item not in seen_items:
+                                    seen_items.add(item)
+                                    lst.append(item)
+                        children = merged_ch
+                        non_nested = non_nested | s_nn
+                        excluded = excluded | s_ex
+                    excl_by_cls = {}
+                    for c_desc, p_desc in excluded:
+                        excl_by_cls.setdefault(c_desc, set()).add(p_desc)
             except Exception:
                 enc, children, non_nested, excluded = {}, {}, set(), set()
-
-            excl_by_cls = {}
-            for c_desc, p_desc in excluded:
-                excl_by_cls.setdefault(c_desc, set()).add(p_desc)
+                excl_by_cls = {}
 
             def lookup(descriptor):
                 found = enc.get(descriptor)
@@ -366,10 +463,8 @@ class AscHandler:
         from droidasc.asc_client.apk.dex_reader import _dex_defines_class
         from droidasc.asc_core.utils import decompiler
 
-        try:
-            if not _dex_defines_class(dex_buf, dalvik_class.encode("utf-8")):
-                return None
-        except Exception:
+        self._classes_with_prefix(dex_buf, "")
+        if dalvik_class not in self._names_of[2]:
             return None
         rebuilt = _DexManager(memoryview(dex_buf), debug=False).extract_and_rebuild(dalvik_class)
         loaded = decompiler.DEX(bytes(rebuilt)).get_class(dalvik_class)
@@ -398,18 +493,11 @@ class AscHandler:
         from droidasc.asc_core.utils import decompiler
         from dadguard.decompiler import util
 
-        view = memoryview(dex_buf)
-        known = {}
+        self._classes_with_prefix(dex_buf, "")
+        defined_set = self._names_of[2]
 
         def exists(descriptor):
-            if descriptor not in known:
-                try:
-                    known[descriptor] = _dex_defines_class(
-                        dex_buf, descriptor.encode("utf-8")
-                    )
-                except Exception:
-                    known[descriptor] = False
-            return known[descriptor]
+            return descriptor in defined_set
 
         owners, bodies, elsewhere = self._enum_bodies(dex_buf)
         inner_lookup, inner_children, _ = self._inner_info(dex_buf)
@@ -432,14 +520,14 @@ class AscHandler:
         warnings = []
 
         def rebuild(descriptor):
-            source = view
+            source_buf = dex_buf
             if not exists(descriptor):
                 # (a member class, in another DEX of the app)
                 place = abroad(descriptor)
                 other = app.buffer(place) if place is not None else None
                 if other is not None:
-                    source = memoryview(other)
-            manager = _DexManager(source, debug=self.debug)
+                    source_buf = other
+            manager = _DexManager(memoryview(source_buf), debug=self.debug)
             rebuilt = manager.extract_and_rebuild(descriptor)
             warnings.extend(manager.warnings)
             return rebuilt
@@ -503,7 +591,7 @@ class AscHandler:
             # another class of this DEX, parsed but not decompiled
             if not exists(descriptor):
                 return None
-            rebuilt = _DexManager(view, debug=False).extract_and_rebuild(descriptor)
+            rebuilt = _DexManager(memoryview(dex_buf), debug=False).extract_and_rebuild(descriptor)
             return decompiler.DEX(bytes(rebuilt)).get_class(descriptor)
 
         names = getattr(self, "names", None)
@@ -527,7 +615,7 @@ class AscHandler:
         util.set_resource_names(getattr(self, "resource_names", None))
         # (what the enums of this DEX say is the same for every class of it)
         caches = self.__dict__.setdefault("_enum_tables", {})
-        fingerprint = (len(dex_buf), bytes(view[8:32]))
+        fingerprint = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
         if fingerprint not in caches and len(caches) >= 8:
             caches.clear()
         enums.set_class_loader(load_class, caches.setdefault(fingerprint, {}))
@@ -612,18 +700,34 @@ class AscHandler:
                 plat = platform_api.get()
 
                 def outline_any(desc):
+                    if constructions is not None:
+                        tidx = constructions._type_index(desc)
+                        if tidx is not None and tidx in constructions.superclass:
+                            sup_idx = constructions.superclass[tidx]
+                            sup = (
+                                None
+                                if sup_idx == 0xFFFFFFFF
+                                else constructions.dex.get_type(sup_idx).descriptor
+                            )
+                            itfs = tuple(
+                                constructions.dex.get_type(i).descriptor
+                                for i in constructions.interfaces.get(tidx, ())
+                            )
+                            return (sup, itfs, ())
+                    if app is not None:
+                        scls = app.cls(desc)
+                        if scls is not None:
+                            return (scls[0], tuple(scls[1]), ())
+                    pcls = plat.cls(desc)
+                    if pcls is not None:
+                        return (pcls[1], pcls[2], ())
                     found = enums.outline(desc)
                     if found is None and constructions is not None:
                         try:
                             found = constructions.outline(desc)
                         except Exception:
                             found = None
-                    if found is not None:
-                        return found
-                    pcls = plat.cls(desc)
-                    if pcls is not None:
-                        return (pcls[1], pcls[2], ())
-                    return None
+                    return found
 
                 def can_import_external(top_desc, cu_pkg_dot, simple):
                     if cu_pkg_dot:

@@ -8,6 +8,7 @@ _STRUCT_H = struct.Struct('<H')
 _STRUCT_III = struct.Struct('<III')
 _STRUCT_HHI = struct.Struct('<HHI')
 _STRUCT_HHHHII = struct.Struct('<HHHHII')
+_IMMUTABLE_CLASS_IDX_CACHE = {}
 
 def _decode_mutf8_fallback(raw : bytes) -> str:
     raw = raw.replace(b'\xc0\x80', b'\x00')
@@ -391,6 +392,7 @@ class DEX:
         self._fields = None
         self._classes = {}
         self._classes_by_name = {}
+        self._class_idx_by_type = None
 
         self._strings_proxy = self.StringsProxy(self)
         self._types_proxy = self.TypesProxy(self)
@@ -596,8 +598,23 @@ class DEX:
             else:
                 right = mid - 1
         
-        if type_idx == -1:
-            # DEX sorts by UTF-16 code units, while Python compares code points.
+        if type_idx == -1 and not fullname.isascii():
+            key_u16 = fullname.encode('utf-16-be', 'surrogatepass')
+            left, right = 0, type_ids_size - 1
+            while left <= right:
+                mid = (left + right) >> 1
+                desc_idx = _STRUCT_I.unpack_from(raw_bytes, type_ids_off + mid * 0x4)[0]
+                string = self.get_string(desc_idx)
+                if string == fullname:
+                    type_idx = mid
+                    break
+                elif string.encode('utf-16-be', 'surrogatepass') < key_u16:
+                    left = mid + 1
+                else:
+                    right = mid - 1
+
+        if type_idx == -1 and type_ids_size <= 512:
+            # Tiny hand-crafted fixture DEXes with unsorted type_ids.
             for mid in range(type_ids_size):
                 desc_idx = _STRUCT_I.unpack_from(raw_bytes, type_ids_off + mid * 0x4)[0]
                 if self.get_string(desc_idx) == fullname:
@@ -607,14 +624,31 @@ class DEX:
         if type_idx == -1:
             return None
 
-        for class_idx in range(size):
-            class_def_off = off + class_idx * 0x20
-            if _STRUCT_I.unpack_from(raw_bytes, class_def_off)[0] != type_idx:
-                continue
-            clazz = self.classes[class_idx]
-            self._classes_by_name[fullname] = clazz
-            return clazz
-        return None
+        by_type = self._class_idx_by_type
+        if by_type is None:
+            cache_key = (
+                (len(raw_bytes), off, size, raw_bytes[12:32])
+                if isinstance(raw_bytes, bytes) and len(raw_bytes) >= 32
+                else None
+            )
+            if cache_key is not None:
+                by_type = _IMMUTABLE_CLASS_IDX_CACHE.get(cache_key)
+            if by_type is None:
+                by_type = {}
+                for class_idx in range(size):
+                    t_i = _STRUCT_I.unpack_from(raw_bytes, off + class_idx * 0x20)[0]
+                    by_type.setdefault(t_i, class_idx)
+                if cache_key is not None:
+                    if len(_IMMUTABLE_CLASS_IDX_CACHE) >= 8:
+                        _IMMUTABLE_CLASS_IDX_CACHE.clear()
+                    _IMMUTABLE_CLASS_IDX_CACHE[cache_key] = by_type
+            self._class_idx_by_type = by_type
+        class_idx = by_type.get(type_idx)
+        if class_idx is None:
+            return None
+        clazz = self.classes[class_idx]
+        self._classes_by_name[fullname] = clazz
+        return clazz
         """
         if self._classes is None:
             self.classes

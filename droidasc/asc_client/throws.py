@@ -437,17 +437,22 @@ def scan(dex_buf, _intern=None):
                             pass
                         pc += ulen
 
-                    if not ranges:
-                        final_sites = [(what, val, empty_handlers) for _, what, val in sites]
+                    if not sites:
+                        final_sites = empty_handlers
+                        rethrown = {}
+                    elif not ranges:
+                        final_sites = tuple(
+                            dict.fromkeys((what, val, None) for _, what, val in sites)
+                        )
                         rethrown = {}
                     else:
                         def around(off):
-                            return [
+                            return tuple(
                                 h
                                 for s_b, e_b, hs in ranges
                                 if s_b <= off <= e_b
                                 for h in hs
-                            ]
+                            ) or None
 
                         rethrown = {}
                         for _, _, hs in ranges:
@@ -458,13 +463,12 @@ def scan(dex_buf, _intern=None):
                                     except Exception:
                                         th = [UNKNOWN]
                                     rethrown[addr] = [
-                                        None if one == UNKNOWN else around(one)
+                                        None if one == UNKNOWN else (around(one) or ())
                                         for one in th
                                     ]
-                        final_sites = [
-                            (what, val, around(off) or empty_handlers)
-                            for off, what, val in sites
-                        ]
+                        final_sites = tuple(
+                            dict.fromkeys((what, val, around(off)) for off, what, val in sites)
+                        )
                     methods[key] = (m_flags, final_sites, rethrown)
                 except Exception:
                     methods[key] = (m_flags, empty_handlers, {})
@@ -481,16 +485,31 @@ def solve(scans, platform):
     """{(class, name, descriptor): the exceptions it is to declare} for the
     methods of the DEX files scanned that are to declare any."""
     classes, methods, handles = {}, {}, set()
-    for found in scans:
-        for name, value in found['classes'].items():
-            classes.setdefault(name, value)
-        for key, value in found['methods'].items():
-            methods.setdefault(key, value)
-        handles |= found['handles']
+    if isinstance(scans, list):
+        while scans:
+            found = scans.pop(0)
+            for name, value in found['classes'].items():
+                classes.setdefault(name, value)
+            for key, value in found['methods'].items():
+                methods.setdefault(key, value)
+            handles |= found['handles']
+            found.clear()
+    else:
+        for found in scans:
+            for name, value in found['classes'].items():
+                classes.setdefault(name, value)
+            for key, value in found['methods'].items():
+                methods.setdefault(key, value)
+            handles |= found['handles']
 
-    declared_in = {}
-    for cls, name, descriptor in methods:
-        declared_in.setdefault(cls, set()).add((name, descriptor))
+    keys = list(methods)
+    n_methods = len(keys)
+    method_by_cls = {}
+    for m_id, (cls, name, descriptor) in enumerate(keys):
+        cls_map = method_by_cls.get(cls)
+        if cls_map is None:
+            cls_map = method_by_cls[cls] = {}
+        cls_map[(name, descriptor)] = (m_id, methods[(cls, name, descriptor)][0])
 
     above_cache = {}
 
@@ -559,16 +578,114 @@ def solve(scans, platform):
             p = param_cache[descriptor] = _parameters(descriptor)
         return p
 
+    plat_method_map = {}
+
+    def platform_maps(cls):
+        by_cls = plat_method_map.get(cls)
+        if by_cls is None:
+            known = platform.methods(cls)
+            if known is None:
+                plat_method_map[cls] = False
+                return None
+            th_map = platform.thrown(cls) or {}
+            any_map, inst_map = {}, {}
+            inst_names = set()
+            for method, taken, _, flags in known:
+                mkey = (method, taken)
+                th = th_map.get(mkey, ())
+                any_map.setdefault(mkey, th)
+                if 's' not in flags:
+                    inst_map.setdefault(mkey, th)
+                    inst_names.add(method)
+            by_cls = plat_method_map[cls] = (any_map, inst_map, frozenset(inst_names))
+        elif by_cls is False:
+            return None
+        return by_cls
+
     def platform_method(cls, name, parameters, instance=False):
         """What the method is declared to throw if the class of the
         platform declares it, else None."""
-        known = platform.methods(cls)
-        if known is None:
+        by_cls = platform_maps(cls)
+        if by_cls is None:
             return None
-        for method, taken, _, flags in known:
-            if method == name and taken == parameters and not (instance and 's' in flags):
-                return (platform.thrown(cls) or {}).get((name, parameters), ())
-        return None
+        return by_cls[1 if instance else 0].get((name, parameters))
+
+    ancestors_cache = {}
+    override_anc_cache = {}
+
+    def ancestors_of(cls):
+        cached = ancestors_cache.get(cls)
+        if cached is not None:
+            return cached
+        ab = above(cls)
+        if not ab:
+            ancestors_cache[cls] = ()
+            return ()
+        if len(ab) == 1:
+            sup = ab[0]
+            if sup != cls:
+                sup_ancs = ancestors_of(sup)
+                if cls not in sup_ancs:
+                    res = (sup,) + sup_ancs
+                    ancestors_cache[cls] = res
+                    return res
+        seen = {cls}
+        queue = list(ab)
+        order = []
+        q_idx = 0
+        while q_idx < len(queue):
+            current = queue[q_idx]
+            q_idx += 1
+            if current in seen:
+                continue
+            seen.add(current)
+            order.append(current)
+            queue.extend(above(current) or ())
+        res = tuple(order)
+        ancestors_cache[cls] = res
+        return res
+
+    def override_ancestors_of(cls):
+        cached = override_anc_cache.get(cls)
+        if cached is not None:
+            return cached
+        ab = above(cls)
+        if not ab:
+            res = ((), (), frozenset())
+            override_anc_cache[cls] = res
+            return res
+        if len(ab) == 1:
+            sup = ab[0]
+            if sup != cls and cls not in ancestors_of(sup):
+                s_app, s_plat, s_names = override_ancestors_of(sup)
+                if sup in classes:
+                    cm = method_by_cls.get(sup)
+                    res = ((cm,) + s_app if cm is not None else s_app, s_plat, s_names)
+                else:
+                    pm = platform_maps(sup)
+                    if pm is not None and pm[1]:
+                        res = (s_app, (pm[1],) + s_plat, pm[2] | s_names)
+                    else:
+                        res = (s_app, s_plat, s_names)
+                override_anc_cache[cls] = res
+                return res
+        ancs = ancestors_of(cls)
+        app_maps = []
+        plat_inst_maps = []
+        plat_names = set()
+        for current in ancs:
+            if current in classes:
+                cm = method_by_cls.get(current)
+                if cm is not None:
+                    app_maps.append(cm)
+            else:
+                pm = platform_maps(current)
+                if pm is not None and pm[1]:
+                    plat_inst_maps.append(pm[1])
+                    plat_names |= pm[2]
+        res = (tuple(app_maps), tuple(plat_inst_maps), frozenset(plat_names))
+        override_anc_cache[cls] = res
+        return res
 
     resolved = {}
 
@@ -579,76 +696,80 @@ def solve(scans, platform):
         if res is not False:
             return res
         cls, name, descriptor = named
+        m_sig = (name, descriptor)
         parameters, found = None, None
-        seen, queue = set(), [cls]
-        q_idx = 0
-        while q_idx < len(queue) and found is None:
-            current = queue[q_idx]
-            q_idx += 1
-            if current in seen:
-                continue
-            seen.add(current)
-            if current in classes:
-                if (name, descriptor) in declared_in.get(current, ()):
-                    found = ('app', (current, name, descriptor))
+        if cls in classes:
+            cm = method_by_cls.get(cls)
+            if cm is not None and m_sig in cm:
+                found = ('app', m_id_of_hit := cm[m_sig][0])
+        else:
+            parameters = get_params(descriptor)
+            thrown = platform_method(cls, name, parameters)
+            if thrown is not None:
+                found = ('platform', thrown)
+        if found is None:
+            for current in ancestors_of(cls):
+                if current in classes:
+                    cm = method_by_cls.get(current)
+                    if cm is not None and m_sig in cm:
+                        found = ('app', cm[m_sig][0])
+                        break
                 else:
-                    queue.extend(above(current) or ())
-            else:
-                if parameters is None:
-                    parameters = get_params(descriptor)
-                thrown = platform_method(current, name, parameters)
-                if thrown is not None:
-                    found = ('platform', thrown)
-                else:
-                    queue.extend(above(current) or ())
+                    if parameters is None:
+                        parameters = get_params(descriptor)
+                    thrown = platform_method(current, name, parameters)
+                    if thrown is not None:
+                        found = ('platform', thrown)
+                        break
         resolved[named] = found
         return found
 
-    keys = list(methods)
-    n_methods = len(keys)
-    id_of = {k: i for i, k in enumerate(keys)}
     obj_methods = {m[0] for m in (platform.methods('Ljava/lang/Object;') or ())}
 
-    over_app = [() for _ in range(n_methods)]
+    plain_up_sets = [None] * n_methods
     over_plat = [None] * n_methods
     overriders = {}
 
-    for m_id, key in enumerate(keys):
-        cls, name, descriptor = key
-        if name.startswith('<') or (methods[key][0] & 0xA):  # private, static
-            continue
+    for cls, cls_map in method_by_cls.items():
         ab = above(cls)
         if not ab:
             continue
-        if ab == ['Ljava/lang/Object;'] and name not in obj_methods:
+        if ab == ['Ljava/lang/Object;']:
+            for (name, descriptor), (m_id, m_flags) in cls_map.items():
+                if name in obj_methods and not (m_flags & 0xA) and not name.startswith('<'):
+                    thrown = platform_method('Ljava/lang/Object;', name, get_params(descriptor), True)
+                    if thrown is not None:
+                        over_plat[m_id] = [thrown]
             continue
-        seen, queue = {cls}, list(ab)
-        q_idx = 0
-        parameters = None
-        app_list, plat_list = [], []
-        while q_idx < len(queue):
-            current = queue[q_idx]
-            q_idx += 1
-            if current in seen:
+        app_maps, plat_inst_maps, plat_names = override_ancestors_of(cls)
+        if not app_maps and not plat_names:
+            continue
+        for m_sig, (m_id, m_flags) in cls_map.items():
+            if m_flags & 0xA:
                 continue
-            seen.add(current)
-            if current in classes:
-                other = (current, name, descriptor)
-                other_id = id_of.get(other)
-                if other_id is not None and not (methods[other][0] & 0xA):
-                    app_list.append(other_id)
-                    overriders.setdefault(other_id, []).append(m_id)
-            else:
-                if parameters is None:
-                    parameters = get_params(descriptor)
-                thrown = platform_method(current, name, parameters, True)
-                if thrown is not None:
-                    plat_list.append(thrown)
-            queue.extend(above(current) or ())
-        if app_list:
-            over_app[m_id] = tuple(app_list)
-        if plat_list:
-            over_plat[m_id] = plat_list
+            name, descriptor = m_sig
+            if name.startswith('<'):
+                continue
+            if app_maps:
+                for cm in app_maps:
+                    hit = cm.get(m_sig)
+                    if hit is not None and not (hit[1] & 0xA):
+                        other_id = hit[0]
+                        s = plain_up_sets[m_id]
+                        if s is None:
+                            plain_up_sets[m_id] = [other_id]
+                        else:
+                            s.append(other_id)
+                        overriders.setdefault(other_id, []).append(m_id)
+            if name in plat_names:
+                mkey = (name, get_params(descriptor))
+                plat_list = []
+                for p_inst in plat_inst_maps:
+                    thrown = p_inst.get(mkey)
+                    if thrown is not None:
+                        plat_list.append(thrown)
+                if plat_list:
+                    over_plat[m_id] = plat_list
 
     def gets_out(rethrown, exception, handlers, depth=0):
         """Whether an exception thrown where these handlers are gets out
@@ -677,7 +798,7 @@ def solve(scans, platform):
 
     seed_mask = [0] * n_methods
     rethrown_of = [None] * n_methods
-    callers_of = {}
+    caught_callers = {}
     app_calls_of = {}
     init_super_calls = []
 
@@ -689,27 +810,49 @@ def solve(scans, platform):
         is_init = (key[1] == '<init>') and (key not in handles)
         smask = 0
         seen_edges = set()
-        for what, value, handlers in sites:
-            h_tup = tuple(handlers) if handlers else None
+        for site in sites:
+            if len(site) == 2:
+                (what, value), handlers = site
+            else:
+                what, value, handlers = site
+            h_tup = (
+                None
+                if not handlers
+                else (handlers if isinstance(handlers, tuple) else tuple(handlers))
+            )
             if what == 'throw':
                 if checked(value) and (h_tup is None or gets_out(rethrown, value, h_tup)):
                     smask |= get_exc_bit(value)
             elif what in ('call', 'call_super'):
-                target = resolve(value)
+                target = resolved.get(value, False)
+                if target is False:
+                    target = resolve(value)
                 if target is None:
                     continue
                 if target[0] == 'platform':
+                    pmask = 0
                     for exc in target[1]:
-                        if checked(exc) and (h_tup is None or gets_out(rethrown, exc, h_tup)):
-                            smask |= get_exc_bit(exc)
-                    if is_init and what == 'call_super' and target[1]:
-                        init_super_calls.append((m_id, 'platform', target[1], h_tup))
+                        if checked(exc):
+                            bit = get_exc_bit(exc)
+                            if h_tup is None or gets_out(rethrown, exc, h_tup):
+                                smask |= bit
+                            if is_init and what == 'call_super':
+                                pmask |= bit
+                    if pmask:
+                        init_super_calls.append((m_id, 'platform', pmask, h_tup))
                 else:
-                    t_id = id_of[target[1]]
+                    t_id = target[1]
                     edge_key = (t_id, h_tup)
                     if edge_key not in seen_edges:
                         seen_edges.add(edge_key)
-                        callers_of.setdefault(t_id, []).append((m_id, h_tup))
+                        if h_tup is None:
+                            s = plain_up_sets[t_id]
+                            if s is None:
+                                plain_up_sets[t_id] = [m_id]
+                            else:
+                                s.append(m_id)
+                        else:
+                            caught_callers.setdefault(t_id, []).append((m_id, h_tup))
                         app_calls_of.setdefault(m_id, []).append((t_id, h_tup))
                     if is_init and what == 'call_super':
                         init_super_calls.append((m_id, 'app', t_id, h_tup))
@@ -717,70 +860,134 @@ def solve(scans, platform):
 
     # Release large temporary resolution tables before fixpoint propagation
     resolved.clear()
-    declared_in.clear()
+    method_by_cls.clear()
     param_cache.clear()
-    id_of.clear()
+    ancestors_cache.clear()
+    override_anc_cache.clear()
+    plat_method_map.clear()
 
     if not exc_list:
         return {}
 
-    bit_to_idx = {1 << i: i for i in range(len(exc_list))}
+    plain_up = [
+        () if s is None else (tuple(s) if len(s) <= 2 else tuple(dict.fromkeys(s)))
+        for s in plain_up_sets
+    ]
+    plain_up_sets.clear()
+
+    n_exc = len(exc_list)
+    all_exc_bits = (1 << n_exc) - 1
+    bit_to_idx = {1 << i: i for i in range(n_exc)}
+    empty_known = {}
+    empty_esc = {}
+    method_known = {}
+    method_esc = {}
 
     def filter_handlers_mask(m_id, mask, h_tup):
         if h_tup is None or mask == 0:
             return mask
         rethrown = rethrown_of[m_id]
-        out = 0
-        rem = mask
-        while rem:
-            lsb = rem & -rem
-            rem ^= lsb
-            exc = exc_list[bit_to_idx[lsb]]
-            if gets_out(rethrown, exc, h_tup):
-                out |= lsb
-        return out
+        if not rethrown:
+            kn = empty_known.get(h_tup, 0)
+            unk = mask & ~kn
+            if unk:
+                em = empty_esc.get(h_tup, 0)
+                rem = unk
+                while rem:
+                    lsb = rem & -rem
+                    rem ^= lsb
+                    if gets_out(rethrown, exc_list[bit_to_idx[lsb]], h_tup):
+                        em |= lsb
+                empty_known[h_tup] = kn | unk
+                empty_esc[h_tup] = em
+                return mask & em
+            return mask & empty_esc.get(h_tup, 0)
+        mh_key = (m_id, h_tup)
+        kn = method_known.get(mh_key, 0)
+        unk = mask & ~kn
+        if unk:
+            em = method_esc.get(mh_key, 0)
+            rem = unk
+            while rem:
+                lsb = rem & -rem
+                rem ^= lsb
+                if gets_out(rethrown, exc_list[bit_to_idx[lsb]], h_tup):
+                    em |= lsb
+            method_known[mh_key] = kn | unk
+            method_esc[mh_key] = em
+            return mask & em
+        return mask & method_esc.get(mh_key, 0)
 
     def spread(allowed=None):
         """The least bitmasks that hold: a method throws what gets out of
         it and what the methods overriding it throw."""
-        if allowed is None:
-            thrown = list(seed_mask)
-        else:
-            thrown = [seed_mask[i] & allowed[i] for i in range(n_methods)]
         pushed = [0] * n_methods
         in_work = bytearray(n_methods)
         work = collections.deque()
+        append = work.append
+        popleft = work.popleft
+        if allowed is None:
+            thrown = list(seed_mask)
+            for i, m in enumerate(thrown):
+                if m:
+                    append(i)
+                    in_work[i] = 1
+            while work:
+                u = popleft()
+                in_work[u] = 0
+                delta = thrown[u] & ~pushed[u]
+                if not delta:
+                    continue
+                pushed[u] = thrown[u]
+                for v in plain_up[u]:
+                    if delta & ~thrown[v]:
+                        thrown[v] |= delta
+                        if not in_work[v]:
+                            in_work[v] = 1
+                            append(v)
+                c_list = caught_callers.get(u)
+                if c_list is not None:
+                    for caller_id, h_tup in c_list:
+                        cand = delta & ~thrown[caller_id]
+                        if cand:
+                            uncaught = filter_handlers_mask(caller_id, cand, h_tup)
+                            if uncaught:
+                                thrown[caller_id] |= uncaught
+                                if not in_work[caller_id]:
+                                    in_work[caller_id] = 1
+                                    append(caller_id)
+            return thrown
+
+        thrown = [seed_mask[i] & allowed[i] for i in range(n_methods)]
         for i, m in enumerate(thrown):
             if m:
-                work.append(i)
+                append(i)
                 in_work[i] = 1
         while work:
-            u = work.popleft()
+            u = popleft()
             in_work[u] = 0
             delta = thrown[u] & ~pushed[u]
             if not delta:
                 continue
             pushed[u] = thrown[u]
-            for sup_id in over_app[u]:
-                add = delta if allowed is None else (delta & allowed[sup_id])
-                new_b = add & ~thrown[sup_id]
+            for v in plain_up[u]:
+                new_b = delta & allowed[v] & ~thrown[v]
                 if new_b:
-                    thrown[sup_id] |= new_b
-                    if not in_work[sup_id]:
-                        in_work[sup_id] = 1
-                        work.append(sup_id)
-            for caller_id, h_tup in callers_of.get(u, ()):
-                cand = delta & ~thrown[caller_id]
-                if allowed is not None:
-                    cand &= allowed[caller_id]
-                if not cand:
-                    continue
-                uncaught = filter_handlers_mask(caller_id, cand, h_tup)
-                if uncaught:
-                    thrown[caller_id] |= uncaught
-                    if not in_work[caller_id]:
-                        in_work[caller_id] = 1
-                        work.append(caller_id)
+                    thrown[v] |= new_b
+                    if not in_work[v]:
+                        in_work[v] = 1
+                        append(v)
+            c_list = caught_callers.get(u)
+            if c_list is not None:
+                for caller_id, h_tup in c_list:
+                    cand = delta & allowed[caller_id] & ~thrown[caller_id]
+                    if cand:
+                        uncaught = filter_handlers_mask(caller_id, cand, h_tup)
+                        if uncaught:
+                            thrown[caller_id] |= uncaught
+                            if not in_work[caller_id]:
+                                in_work[caller_id] = 1
+                                append(caller_id)
         return thrown
 
     # 1. were every method to declare what gets out of it
@@ -788,6 +995,18 @@ def solve(scans, platform):
     # 2. what cannot be declared: by a static initialiser, by what a
     #    lambda is made of, by a method overriding one of the platform
     #    that is not declared to throw it
+    limit_allow_cache = {(): 0}
+
+    def allow_mask_of_limit(limit):
+        am = limit_allow_cache.get(limit)
+        if am is None:
+            am = 0
+            for i, exc in enumerate(exc_list):
+                if any(is_a(exc, alw) is True for alw in limit):
+                    am |= 1 << i
+            limit_allow_cache[limit] = am
+        return am
+
     refused = [0] * n_methods
     for m_id, emask in enumerate(everything):
         if not emask:
@@ -798,18 +1017,12 @@ def solve(scans, platform):
             continue
         limits = over_plat[m_id]
         if limits:
-            rmask = 0
-            rem = emask
-            while rem:
-                lsb = rem & -rem
-                rem ^= lsb
-                exc = exc_list[bit_to_idx[lsb]]
-                if any(
-                    not any(is_a(exc, alw) is True for alw in limit)
-                    for limit in limits
-                ):
-                    rmask |= lsb
-            refused[m_id] = rmask
+            allow = all_exc_bits
+            for limit in limits:
+                allow &= allow_mask_of_limit(limit)
+                if not allow:
+                    break
+            refused[m_id] = emask & ~allow
 
     # 3. and what would have to be declared by one of those: a method
     #    called there with the exception getting out, a method overriding.
@@ -823,11 +1036,7 @@ def solve(scans, platform):
         init_work = collections.deque()
         for m_id, t_kind, t_val, h_tup in init_super_calls:
             if t_kind == 'platform':
-                pmask = 0
-                for exc in t_val:
-                    if checked(exc):
-                        pmask |= get_exc_bit(exc)
-                pmask = filter_handlers_mask(m_id, pmask, h_tup)
+                pmask = filter_handlers_mask(m_id, t_val, h_tup)
                 if pmask & ~must_declare[m_id]:
                     must_declare[m_id] |= pmask
                     init_work.append(m_id)
@@ -867,7 +1076,7 @@ def solve(scans, platform):
             )
             if not cand:
                 continue
-            passed = filter_handlers_mask(u, cand, h_tup)
+            passed = cand if h_tup is None else filter_handlers_mask(u, cand, h_tup)
             if passed:
                 refused[callee_id] |= passed
                 if not in_rq[callee_id]:
@@ -936,34 +1145,33 @@ def _cache_path(fingerprints):
     return os.path.join(tempfile.gettempdir(), 'asc-throws-%s.json' % digest[:20])
 
 
-def for_buffers(buffers, fingerprints=None):
-    """
-    The Thrown of the DEX files of an app. buffers: a function giving
-    them one after the other. fingerprints: what tells this app from
-    another, where the answer may be kept in a file for the next process
-    (an export has a dozen, and each would work it out again).
-    """
+def load_cached(fingerprints):
+    """Return cached ``Thrown`` for ``fingerprints`` if already on disk, else ``None``."""
+    if not fingerprints:
+        return None
+    path = _cache_path(fingerprints)
+    try:
+        with open(path, encoding='utf-8') as kept:
+            return Thrown(json.load(kept))
+    except (OSError, ValueError):
+        return None
+
+
+def from_scans(scans, fingerprints=None):
+    """Solve pre-scanned DEX dicts (in deterministic DEX order) and atomically cache ``Thrown``."""
     from droidasc.asc_client import platform_api
 
+    cached = load_cached(fingerprints)
+    if cached is not None:
+        return cached
     path = _cache_path(fingerprints) if fingerprints else None
-    if path is not None:
-        try:
-            with open(path, encoding='utf-8') as kept:
-                return Thrown(json.load(kept))
-        except (OSError, ValueError):
-            pass
     table = {}
     ok = False
-    intern_pool = {}
     try:
-        solved = solve(
-            (scan(buffer, intern_pool) for buffer in buffers()),
-            platform_api.get(),
-        )
+        solved = solve(scans, platform_api.get())
         ok = True
     except Exception:
         solved = {}
-    intern_pool.clear()
     for (cls, name, descriptor), exceptions in solved.items():
         table.setdefault(cls, {})[name + descriptor] = list(exceptions)
     if ok and path is not None:
@@ -975,3 +1183,20 @@ def for_buffers(buffers, fingerprints=None):
         except OSError:
             pass
     return Thrown(table)
+
+
+def for_buffers(buffers, fingerprints=None):
+    """
+    The Thrown of the DEX files of an app. buffers: a function giving
+    them one after the other. fingerprints: what tells this app from
+    another, where the answer may be kept in a file for the next process
+    (an export has a dozen, and each would work it out again).
+    """
+    cached = load_cached(fingerprints)
+    if cached is not None:
+        return cached
+    intern_pool = {}
+    try:
+        return from_scans((scan(buffer, intern_pool) for buffer in buffers()), fingerprints)
+    finally:
+        intern_pool.clear()

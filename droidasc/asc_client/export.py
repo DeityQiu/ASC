@@ -33,6 +33,8 @@ def _top_level_classes(handler, dex_buf, prefix, share, shares):
 
 
 _WORKER_NAMES = {}
+_WORKER_HANDLERS = {}
+_WORKER_DEX_BUFS = {}
 
 
 def _names(spec):
@@ -54,18 +56,33 @@ def _sources(apk_path, entry, prefix, share, shares, names=None):
     from droidasc.asc_client import resources, siblings
     from droidasc.asc_client.asc_handler import AscHandler
 
-    mm = _get_worker_apk_mm(apk_path)
-    data = _inflate_dex(mm, entry)
-    handler = AscHandler(False)
-    handler.resource_names = resources.names_for(apk_path)
-    handler.names = _names(names)
-    # (an enum is written with the bodies of its constants, which may be
-    # in another DEX of the app; and such a body is not a file of its own)
-    handler.siblings = siblings.of_apk(apk_path)
-    for dex_name, dex_buf in iter_logical_dex_buffers(entry[0], data):
-        if not is_dex(dex_buf):
-            continue
-        dex_buf = bytes(dex_buf)
+    siblings._IN_WORKER = True
+    d_key = (apk_path, entry)
+    logical_bufs = _WORKER_DEX_BUFS.get(d_key)
+    if logical_bufs is None:
+        _WORKER_DEX_BUFS.clear()
+        for existing_handler in _WORKER_HANDLERS.values():
+            existing_handler.evict_dex_caches()
+        mm = _get_worker_apk_mm(apk_path)
+        data = _inflate_dex(mm, entry)
+        logical_bufs = [
+            (dex_name, bytes(dex_buf))
+            for dex_name, dex_buf in iter_logical_dex_buffers(entry[0], data)
+            if is_dex(dex_buf)
+        ]
+        _WORKER_DEX_BUFS[d_key] = logical_bufs
+    h_key = (apk_path, names)
+    handler = _WORKER_HANDLERS.get(h_key)
+    if handler is None:
+        _WORKER_HANDLERS.clear()
+        handler = AscHandler(False)
+        handler.resource_names = resources.names_for(apk_path)
+        handler.names = _names(names)
+        # (an enum is written with the bodies of its constants, which may be
+        # in another DEX of the app; and such a body is not a file of its own)
+        handler.siblings = siblings.of_apk(apk_path)
+        _WORKER_HANDLERS[h_key] = handler
+    for dex_name, dex_buf in logical_bufs:
         for name in _top_level_classes(handler, dex_buf, prefix, share, shares):
             try:
                 yield dex_name, name, handler.getclass(dex_buf, name), None
@@ -209,9 +226,13 @@ def _tasks(apk_path, threads):
             other = [] if is_dex(mm) else [entry for _, entry in _iter_entries(mm)]
         finally:
             mm.close()
-    # big DEX files first; each in as many shares as there are workers left
+    # big DEX files first; multiple fine-grained shares per worker prevent
+    # giant straggler classes from idling 7/8 cores while workers reuse warm state
     dex.sort(key=lambda entry: -entry[1])
-    shares = max(1, min(threads, 16) // max(1, min(len(dex), threads)))
+    if threads <= 1:
+        shares = 1
+    else:
+        shares = max(1, (min(threads, 16) * 4) // max(1, min(len(dex), threads)))
     return dex, shares, other
 
 
@@ -240,9 +261,12 @@ def export(
     dex, shares, other = _tasks(apk_path, threads)
     if sources and dex and threads > 1:
         try:
+            import gc
             from droidasc.asc_client import siblings
 
-            siblings.of_apk(apk_path).thrown()
+            siblings.of_apk(apk_path).prewarm()
+            siblings._OF_APK.clear()
+            gc.collect()
         except Exception:
             pass
     result = {"classes": 0, "resources": 0, "failed": []}
@@ -363,9 +387,12 @@ def grep(
             shares = max(1, min(threads, 16) // max(1, min(len(dex), threads)))
     if dex and threads > 1:
         try:
+            import gc
             from droidasc.asc_client import siblings
 
-            siblings.of_apk(apk_path).thrown()
+            siblings.of_apk(apk_path).prewarm()
+            siblings._OF_APK.clear()
+            gc.collect()
         except Exception:
             pass
     failures = []

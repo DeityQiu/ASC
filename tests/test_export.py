@@ -144,6 +144,53 @@ class ExportTests(unittest.TestCase):
             list(export.grep(self.apk, '(', regex=True))
         self.assertEqual(list(export.grep(self.apk, 'no such text anywhere', threads=2)), [(None, [])])
 
+    def test_multi_dex_siblings_parallel_and_disk_cache_equivalence(self):
+        from droidasc.asc_client import siblings
+
+        dex1 = (CORPUS / 'corpus.dex').read_bytes()
+        dex2 = (CORPUS / 'corpus_enum.dex').read_bytes()
+        dex3 = (CORPUS / 'corpus_enum_bodies.dex').read_bytes()
+        multi_apk = str(self.dir / 'multi3.apk')
+        with zipfile.ZipFile(multi_apk, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('classes.dex', dex1)
+            zf.writestr('classes2.dex', dex2)
+            zf.writestr('classes3.dex', dex3)
+
+        ref = siblings.Siblings([lambda: [dex1], lambda: [dex2], lambda: [dex3]])
+        ref_tables = ref.tables()
+        ref_roots = ref.roots()
+        ref_inner = ref.inner_info()
+        ref_classes = dict(ref._hierarchy())
+        ref_wanted = dict(ref._constructions())
+
+        siblings._OF_APK.clear()
+        cold = siblings.of_apk(multi_apk)
+        self.assertEqual(cold.tables(), ref_tables)
+        self.assertEqual(cold.roots(), ref_roots)
+        self.assertEqual(cold.inner_info(), ref_inner)
+        self.assertEqual(cold._classes, ref_classes)
+        self.assertEqual(cold._wanted, ref_wanted)
+
+        # Warm reload from asc-siblings-*.pkl must succeed with zero DEX loader calls
+        siblings._OF_APK.clear()
+        warm = siblings.of_apk(multi_apk)
+        warm.loaders = [lambda: (_ for _ in ()).throw(AssertionError('loader called on warm cache'))] * 3
+        self.assertEqual(warm.tables(), ref_tables)
+        self.assertEqual(warm.roots(), ref_roots)
+        self.assertEqual(warm.inner_info(), ref_inner)
+        self.assertEqual(warm._classes, ref_classes)
+        self.assertEqual(warm._wanted, ref_wanted)
+
+        # Mutating DEX content at a new APK produces a distinct fingerprint digest
+        multi_apk2 = str(self.dir / 'multi2.apk')
+        with zipfile.ZipFile(multi_apk2, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('classes.dex', dex1)
+            zf.writestr('classes2.dex', dex2)
+        siblings._OF_APK.clear()
+        other = siblings.of_apk(multi_apk2)
+        self.assertNotEqual(other._apk_info[2], warm._apk_info[2])
+        self.assertEqual(len(other.tables()), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
