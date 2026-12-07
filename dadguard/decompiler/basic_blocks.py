@@ -185,7 +185,7 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
             base = call.base
             root = aliases.get(base)
             if root is None and base not in uninit:
-                root = _copied_from_earlier_block(lins, base)
+                root = _copied_from_earlier_block(lins, base, vmap)
                 if root is not None:
                     uninit.add(root)
             if root is not None and root in vmap:
@@ -208,6 +208,11 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
             deferred.pop(('new', base), None)
             lins.extend(deferred.pop(base, ()))
             return
+    if aliases:
+        for used in list(ir.get_used_vars()):
+            root = aliases.get(used)
+            if root is not None and root in vmap:
+                ir.replace_var(used, vmap[root])
     # any other write ends whatever the register held before
     try:
         written = ir.get_lhs()
@@ -256,7 +261,7 @@ def _is_this(variable, call) -> bool:
     return 'L%s;' % call.triple[0] not in variable.new_types
 
 
-def _copied_from_earlier_block(lins, base):
+def _copied_from_earlier_block(lins, base, vmap=None):
     """
     The constructor (the last of lins) runs on a register that got the
     reference by a copy earlier in this block, while the new-instance is in
@@ -282,6 +287,10 @@ def _copied_from_earlier_block(lins, base):
                     return None
             except Exception:
                 return None
+        if vmap is not None and source in vmap:
+            for later in lins[position + 1 : -1]:
+                if base in later.get_used_vars():
+                    later.replace_var(base, vmap[source])
         call = lins.pop()
         del lins[position]
         lins.append(call)

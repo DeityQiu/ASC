@@ -7618,6 +7618,80 @@ class RoadmapCoverageTests(unittest.TestCase):
             run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
             self.assertEqual(run.stdout, '77')
 
+    def test_early_field_write_via_this_alias_before_super_init(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def init_insns(c):
+            # regs=4, ins=2 -> v2=this, v3=p1(int)
+            # 1) move-object v0, v2 (copy uninitialized this to v0)
+            # 2) const/4 v1, 4
+            # 3) iput v1, v0, Lpkg/EarlyThis;->x I (field write via alias v0 BEFORE Object.<init>!)
+            # 4) invoke-direct {v0}, Object.<init>()V
+            # 5) iput v3, v0, Lpkg/EarlyThis;->y I (v0 used as ref after <init>)
+            # 6) add-int v0, v3, v1                (v0 reused as int to exercise mixed-category split!)
+            # 7) iput v0, v2, Lpkg/EarlyThis;->z I
+            # 8) return-void
+            return (
+                b'\x07\x20'
+                + b'\x12\x41'
+                + struct.pack('<BBH', 0x59, 0x01, c['f'][(b'Lpkg/EarlyThis;', b'x', b'I')])
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + struct.pack('<BBH', 0x59, 0x03, c['f'][(b'Lpkg/EarlyThis;', b'y', b'I')])
+                + b'\x90\x00\x03\x01'
+                + struct.pack('<BBH', 0x59, 0x20, c['f'][(b'Lpkg/EarlyThis;', b'z', b'I')])
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/EarlyThis;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [
+                        (b'x', b'I', 0x0001),
+                        (b'y', b'I', 0x0001),
+                        (b'z', b'I', 0x0001),
+                    ],
+                    'directs': [(b'<init>', b'V', (b'I',), 0x10001, (4, 2, 1, init_insns))],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/EarlyThis;')
+        self.assertNotIn('// ASC: decompile failed', src)
+        self.assertIn('this.x = 4;', src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pkg').mkdir()
+            (p / 'pkg' / 'EarlyThis.java').write_text(src, encoding='utf-8')
+            (p / 'Runner.java').write_text(
+                'import pkg.EarlyThis;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        EarlyThis e = new EarlyThis(10);\n'
+                '        System.out.print(e.x + "," + e.y + "," + e.z);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'EarlyThis.java'), str(p / 'Runner.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + src)
+            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, '4,10,14')
+
 
 if __name__ == '__main__':
     unittest.main()
