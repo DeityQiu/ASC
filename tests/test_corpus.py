@@ -10124,7 +10124,10 @@ class RoadmapCoverageTests(unittest.TestCase):
             )
             dex_bytes = (dex_dir / 'classes.dex').read_bytes()
             decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/OutlineStub;')
-            self.assertIn('if (true)', decompiled)
+            self.assertIn(
+                'if (true) { // ASC: unconditional <clinit> throw wrapped for javac (JLS 14.21)',
+                decompiled,
+            )
             self.assertIn('NoClassDefFoundError', decompiled)
 
             src_out = p / 'out_src' / 'pkg'

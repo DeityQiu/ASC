@@ -953,7 +953,10 @@ class TreeWriter(Writer):
                         if prefix:
                             self.body(prefix)
                         self._open_compound('if')
-                        self.line('if (true) {', "IF")
+                        self.line(
+                            'if (true) { // ASC: unconditional <clinit> throw wrapped for javac (JLS 14.21)',
+                            "IF",
+                        )
                         self.compound_ids += 1
                         self.compounds.append([self.compound_ids, None, None, None, [], 'branch'])
                         self.inc_ind()
@@ -966,7 +969,10 @@ class TreeWriter(Writer):
                         if len(tree) > 1:
                             self.body(tree[:-1])
                         self._open_compound('if')
-                        self.line('if (true) {', "IF")
+                        self.line(
+                            'if (true) { // ASC: unconditional <clinit> throw wrapped for javac (JLS 14.21)',
+                            "IF",
+                        )
                         self.block([last_stmt])
                         self.line('}', "IF_END")
                         self._close_compound()

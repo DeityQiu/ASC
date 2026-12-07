@@ -534,6 +534,42 @@ class McpAndJsonTests(unittest.TestCase):
         self.assertTrue(bm["omitted_in_source"])
         self.assertEqual(bm["forwards_to"], "Lpkg/Itf;->m()I")
 
+    def test_clinit_if_true_marker_reported_in_mcp_asc_markers(self):
+        import struct
+        from droidasc.mcp_server import AgentSession
+        from test_corpus import _build_custom_dex
+
+        def clinit_throw(c):
+            t_err = c["t"][b"Ljava/lang/NoClassDefFoundError;"]
+            m_init = c["m"][(b"Ljava/lang/NoClassDefFoundError;", b"<init>", b"V", ())]
+            return (
+                struct.pack("<BBH", 0x22, 0x00, t_err)
+                + struct.pack("<BBHH", 0x70, 0x10, m_init, 0x0000)
+                + b"\x27\x00"
+            )
+
+        stub_dex = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lpkg/ApiOutline;",
+                    "access": 0x0011,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [(b"<clinit>", b"V", (), 0x10008, (1, 0, 1, clinit_throw))],
+                }
+            ],
+            extra_methods=[(b"Ljava/lang/NoClassDefFoundError;", b"<init>", b"V", ())],
+        )
+        stub_apk = self.tmp / "outline.apk"
+        with zipfile.ZipFile(stub_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("classes.dex", stub_dex)
+
+        osess = AgentSession(str(stub_apk), threads=1)
+        m_info = osess.get_method_source(target="Lpkg/ApiOutline;-><clinit>()V")["matches"][0]
+        expected_marker = "// ASC: unconditional <clinit> throw wrapped for javac (JLS 14.21)"
+        self.assertIn(expected_marker, m_info["source"])
+        self.assertTrue(m_info["confidence"].get("has_asc_synthetic"))
+        self.assertIn(expected_marker, m_info["confidence"].get("asc_markers", []))
+
 
 if __name__ == "__main__":
     unittest.main()

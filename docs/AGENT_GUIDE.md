@@ -166,6 +166,12 @@ DEX bytecode (especially after Kotlin coroutines, R8 whole-program optimization,
 16. **`<DirectItf>.super.m(...)`**
     - **Meaning**: Exact Java 8 default-interface method invocation (`invoke-super {this}, LItf;->m(...)`), qualified with the most specific non-redundant direct superinterface per JLS §15.12.1 / §15.12.3 so `javac` and human/AI readers never confuse it with superclass `super.m(...)`.
 
+17. **`if (true) { // ASC: unconditional <clinit> throw wrapped for javac (JLS 14.21)`**
+    - **Meaning**: D8 synthetic API-outline stub classes (`ULocale`, `LocaleList`, `PrecomputedText`, etc.) often have a `<clinit>` consisting solely of `throw new NoClassDefFoundError()`, which Java rejects under JLS §14.21 (`initializer must be able to complete normally`). Wrapping the terminal `throw` in `if (true) { ... }` satisfies JLS §14.21 while `javac` constant-folds `if (true)` to **zero branch instructions**, producing instruction-identical `.class` bytecode.
+
+18. **Uncommented Zero-Bytecode Type-Variable Casts `((T) expr)`**
+    - **Meaning**: Because Dalvik bytecode erases type variables (`T`) to their upper bound (e.g. `Object`), erased values assigned back to a generic parameter (`p_i = ((T) rhs)`), stored into `this.field = ((T) rhs)`, or passed to a generic receiver method (`this.m(((T) arg))`, `map.put(((K) k), ((V) v))`) may carry a synthesized `((T) expr)` cast without a per-site `// ASC:` comment (omitted inline to avoid clutter on high-frequency generic code). ASC synthesizes `((T) expr)` **only** when `expr`'s DEX erased type already satisfies `erasure(T)` (`|expr| <: |T|`), so `javac` (`TransTypes`) erases the cast completely at compile time and **emits zero `checkcast` bytecode instructions** (unlike real runtime `(ConcreteClass)` casts, which correspond to DEX `check-cast` or erased-interface specialization).
+
 ---
 
 ## 5. Head-to-Head Comparison with `jadx-ai-mcp`
