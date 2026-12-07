@@ -2722,6 +2722,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 cname == 'asc_rethrow'
                                 or (cowner.endswith('$AscThrows') and cname == 'declared')
                                 or (cowner.endswith('$AscCmp') and cname in ('cmpl', 'cmpg'))
+                                or (cowner.endswith('$AscClass') and cname == 'of' and cdesc == '(Ljava/lang/String;)Ljava/lang/Class;')
                             ):
                                 m_noise['asc_helper'] += 1
                                 continue
@@ -2959,6 +2960,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             n == 'asc_rethrow'
                             or (o.endswith('$AscThrows') and n == 'declared')
                             or (o.endswith('$AscCmp') and n in ('cmpl', 'cmpg'))
+                            or (o.endswith('$AscClass') and n == 'of' and d == '(Ljava/lang/String;)Ljava/lang/Class;')
                         ):
                             return True
                         if is_string_builder(o, n) and (o_has_sb_c if side == 'dex' else o_has_sb_d):

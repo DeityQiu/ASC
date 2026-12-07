@@ -175,6 +175,52 @@ JAVA_KEYWORDS = frozenset(
     'true false null'.split()
 )
 
+# All top-level class names in `java.lang` across Android SDK and JDK 17-25.
+JAVA_LANG_NAMES = frozenset({
+    'AbstractMethodError', 'AbstractStringBuilder', 'AndroidHardcodedSystemProperties',
+    'Appendable', 'ApplicationShutdownHooks', 'ArithmeticException',
+    'ArrayIndexOutOfBoundsException', 'ArrayStoreException', 'AssertionError',
+    'AssertionStatusDirectives', 'AutoCloseable', 'BaseVirtualThread', 'Boolean',
+    'BootstrapMethodError', 'Byte', 'CaseMapper', 'CharSequence', 'Character',
+    'CharacterData', 'CharacterData00', 'CharacterData01', 'CharacterData02',
+    'CharacterData03', 'CharacterData0E', 'CharacterDataLatin1',
+    'CharacterDataPrivateUse', 'CharacterDataUndefined', 'CharacterName', 'Class',
+    'ClassCastException', 'ClassCircularityError', 'ClassFormatError',
+    'ClassFrameInfo', 'ClassLoader', 'ClassNotFoundException', 'ClassValue',
+    'CloneNotSupportedException', 'Cloneable', 'Comparable', 'Compiler',
+    'CompoundEnumeration', 'ConditionalSpecialCasing', 'Daemons', 'Deprecated',
+    'DexCache', 'Double', 'Enum', 'EnumConstantNotPresentException', 'Error',
+    'Exception', 'ExceptionInInitializerError', 'FdLibm', 'FindBugsSuppressWarnings',
+    'Float', 'FunctionalInterface', 'IO', 'IllegalAccessError',
+    'IllegalAccessException', 'IllegalArgumentException', 'IllegalCallerException',
+    'IllegalMonitorStateException', 'IllegalStateException',
+    'IllegalThreadStateException', 'IncompatibleClassChangeError',
+    'IndexOutOfBoundsException', 'InheritableThreadLocal', 'InstantiationError',
+    'InstantiationException', 'Integer', 'InternalError', 'InterruptedException',
+    'Iterable', 'LayerInstantiationException', 'LazyConstant', 'LinkageError',
+    'LiveStackFrame', 'LiveStackFrameInfo', 'Long', 'MatchException', 'Math',
+    'Module', 'ModuleLayer', 'NamedPackage', 'NegativeArraySizeException',
+    'NoClassDefFoundError', 'NoSuchFieldError', 'NoSuchFieldException',
+    'NoSuchMethodError', 'NoSuchMethodException', 'NullPointerException', 'Number',
+    'NumberFormatException', 'Object', 'OutOfMemoryError', 'Override', 'Package',
+    'Process', 'ProcessBuilder', 'ProcessEnvironment', 'ProcessHandle',
+    'ProcessHandleImpl', 'ProcessImpl', 'PublicMethods', 'Readable', 'Record',
+    'ReflectiveOperationException', 'Runnable', 'Runtime', 'RuntimeException',
+    'RuntimePermission', 'SafeVarargs', 'ScopedValue', 'SecurityException',
+    'SecurityManager', 'Short', 'Shutdown', 'StackFrameInfo', 'StackOverflowError',
+    'StackStreamFactory', 'StackTraceElement', 'StackWalker', 'StrictMath',
+    'String', 'StringBuffer', 'StringBuilder', 'StringCoding',
+    'StringConcatHelper', 'StringFactory', 'StringIndexOutOfBoundsException',
+    'StringLatin1', 'StringUTF16', 'SuppressWarnings', 'System', 'Terminator',
+    'Thread', 'ThreadBuilders', 'ThreadDeath', 'ThreadGroup', 'ThreadLocal',
+    'Throwable', 'TypeNotPresentException', 'UnknownError', 'UnsatisfiedLinkError',
+    'UnsupportedClassVersionError', 'UnsupportedOperationException',
+    'VMClassLoader', 'VerifyError', 'VersionProps', 'VirtualMachineError',
+    'VirtualThread', 'Void', 'WeakPairMap', 'WrongThreadException',
+})
+
+UNNAMED_PKG_QUALIFIER = 'asc_unnamed'
+
 _NOT_IDENTIFIER = re.compile(r'[^\w$]')
 _names = {}
 
@@ -531,6 +577,55 @@ def _shadows_java_lang(head: str) -> bool:
             return True
     return False
 
+
+def _shadows_unnamed(raw_head: str, formatted_head: str) -> bool:
+    """Whether an unnamed-package class `L<raw_head>;` written as `formatted_head`
+    inside a named package `_current_pkg` would silently resolve to an in-scope
+    class, member type, or `java.lang.*` type instead of the default package."""
+    if not _current_pkg:
+        return False
+    if formatted_head in _local_names or formatted_head in JAVA_LANG_NAMES:
+        return True
+    if _class_exists is not None:
+        cands = (
+            (raw_head, formatted_head)
+            if formatted_head != raw_head
+            else (raw_head,)
+        )
+        for cand_head in cands:
+            cand = 'L%s/%s;' % (_current_pkg, cand_head)
+            found = _class_shown_as(cand)
+            if (
+                found is not None
+                and nested_parent(found) is None
+                and member_name(found) == formatted_head
+            ):
+                return True
+    return False
+
+
+def unnamed_forname(cls_desc: str) -> str | None:
+    """Return the JVM `Class.forName` binary name when `cls_desc` is an
+    unnamed-package class or an array of an unnamed-package class, else None."""
+    if not cls_desc:
+        return None
+    dims = len(cls_desc) - len(cls_desc.lstrip('['))
+    elem = cls_desc[dims:]
+    if not (elem.startswith('L') and elem.endswith(';')):
+        return None
+    shown_elem = shown_descriptor(elem)
+    if '/' in shown_elem:
+        return None
+
+    def _bin(d: str) -> str:
+        parent = nested_parent(d)
+        if parent is not None:
+            return '%s$%s' % (_bin(parent[0]), member_name(d))
+        return member_name(d)
+
+    bname = _bin(elem)
+    return ('%sL%s;' % ('[' * dims, bname)) if dims else bname
+
 # The enum a class is the body of a constant of, where only what it extends
 # The enum a class is the body of a constant of, where only what it extends
 # says so (dex_reader.enum_bodies): descriptor -> descriptor or None.
@@ -786,11 +881,15 @@ def _get_type(atype: str, size: int = None) -> str:
                     # (called something else, and no class goes by the
                     # name of an outer one: the name as it is)
                     res = _java_class_name(alias[1:-1].replace('/', '.'), True)
+                    if '/' not in alias and _shadows_unnamed(alias[1:-1], res):
+                        res = '%s.%s' % (UNNAMED_PKG_QUALIFIER, res)
                 else:
                     res = _java_class_name(
                         atype[1:-1].replace('/', '.'),
                         not atype.startswith(_PLATFORM),
                     )
+                    if '/' not in atype and _shadows_unnamed(atype[1:-1], res):
+                        res = '%s.%s' % (UNNAMED_PKG_QUALIFIER, res)
             if (
                 '$' in res
                 and atype.startswith(_PLATFORM)

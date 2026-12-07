@@ -687,6 +687,8 @@ def decompile_class_tree(rebuild, dalvik_class_fmt: str, members_of):
                 helpers.append(("ASC_HELPER", [("COMMENT", treewriter.throws_source())]))
             if treewriter.CMP_HELPER + ".cmp" in text:
                 helpers.append(("ASC_HELPER", [("COMMENT", treewriter.cmp_source())]))
+            if treewriter.CLASS_HELPER + ".of(" in text:
+                helpers.append(("ASC_HELPER", [("COMMENT", treewriter.class_helper_source())]))
             if helpers:
                 tree = tree[:-1] + helpers + tree[-1:]
         return tree

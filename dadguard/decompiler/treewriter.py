@@ -82,6 +82,7 @@ def throws_source() -> str:
 
 
 CMP_HELPER = 'AscCmp'
+CLASS_HELPER = 'AscClass'
 
 
 def cmp_source() -> str:
@@ -94,6 +95,26 @@ def cmp_source() -> str:
         '        static int cmpl(double a, double b) { return (a > b) ? 1 : ((a == b) ? 0 : -1); }\n'
         '        static int cmpg(double a, double b) { return (a < b) ? -1 : ((a == b) ? 0 : 1); }\n'
         '    }\n' % CMP_HELPER
+    )
+
+
+def class_helper_source() -> str:
+    cls_t = get_type('Ljava/lang/Class;')
+    str_t = get_type('Ljava/lang/String;')
+    cnfe_t = get_type('Ljava/lang/ClassNotFoundException;')
+    ncdfe_t = get_type('Ljava/lang/NoClassDefFoundError;')
+    return (
+        '\n'
+        '    // ASC: not in the DEX. Resolves an unnamed-package class literal from a packaged class (JLS 7.5).\n'
+        '    static final class %s {\n'
+        '        static %s<?> of(%s name) {\n'
+        '            try {\n'
+        '                return %s.forName(name, false, %s.class.getClassLoader());\n'
+        '            } catch (%s e) {\n'
+        '                throw new %s(name);\n'
+        '            }\n'
+        '        }\n'
+        '    }\n' % (CLASS_HELPER, cls_t, str_t, cls_t, CLASS_HELPER, cnfe_t, ncdfe_t)
     )
 
 

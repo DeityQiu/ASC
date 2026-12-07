@@ -1200,6 +1200,7 @@ def compare_cfg(model: dict, out_dir: Path, classpath: str = None):
                             n == 'asc_rethrow'
                             or (uo.endswith('$AscThrows') and n == 'declared')
                             or (uo.endswith('$AscCmp') and n in ('cmpl', 'cmpg'))
+                            or (uo.endswith('$AscClass') and n == 'of' and ud == '(Ljava/lang/String;)Ljava/lang/Class;')
                         ):
                             return None
                         if is_string_builder(uo, n) and (has_sb_c if not is_cls else has_sb_d):

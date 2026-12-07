@@ -125,6 +125,8 @@ class Constant(IRForm):
             else:
                 return visitor.visit_constant('true')
         elif self.type == 'Ljava/lang/Class;':
+            if hasattr(visitor, 'visit_class_constant'):
+                return visitor.visit_class_constant(self.cst, self.clsdesc)
             visitor.visit_base_class(self.cst, data=self.cst)
             # a class constant is the literal `T.class`, not the bare name
             return visitor.visit_class_literal_suffix()

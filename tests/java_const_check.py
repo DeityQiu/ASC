@@ -254,6 +254,7 @@ def scan_dex_method_consts(dex, method, str_cache: dict = None):
     consts = []
     invokes = []
     sgets = []
+    unnamed_cls_consts = []
     arr_types = {}
     last_reg_int = {}
     max_arr_len = 0
@@ -307,6 +308,10 @@ def scan_dex_method_consts(dex, method, str_cache: dict = None):
             consts.append(('S', get_dex_raw_u16(dex, _H(buf, pos + 2)[0], str_cache), 'const'))
         elif op == 0x1B:
             consts.append(('S', get_dex_raw_u16(dex, _I(buf, pos + 2)[0], str_cache), 'const'))
+        elif op == 0x1C:
+            tdesc = dex.get_type(_H(buf, pos + 2)[0]).descriptor
+            if '/' not in tdesc and tdesc.lstrip('[').startswith('L'):
+                unnamed_cls_consts.append(tdesc)
         elif op == 0x23:
             va = buf[pos + 1] & 0xF
             vb = (buf[pos + 1] >> 4) & 0xF
@@ -398,6 +403,7 @@ def scan_dex_method_consts(dex, method, str_cache: dict = None):
         'consts': consts,
         'invokes': invokes,
         'sgets': sgets,
+        'unnamed_cls_consts': unnamed_cls_consts,
         'max_arr_len': max_arr_len,
         'has_switch': has_switch,
     }
@@ -575,14 +581,24 @@ def parse_class_consts(data: bytes):
                     pc += 3
                 elif op == 0x12:
                     c = cp_const(code_bytes[pc + 1])
-                    if c is not None:
-                        consts.append((c[0], c[1], 'const'))
                     pc += 2
+                    if c is not None:
+                        src = 'const'
+                        if c[0] == 'S' and '/' in this_cls and pc + 3 <= n and code_bytes[pc] == 0xB8:
+                            mo, mn, md = resolve_ref(struct.unpack_from('>H', code_bytes, pc + 1)[0])
+                            if mo.endswith('$AscClass') and mn == 'of' and md == '(Ljava/lang/String;)Ljava/lang/Class;':
+                                src = 'asc_class'
+                        consts.append((c[0], c[1], src))
                 elif op in (0x13, 0x14):
                     c = cp_const(struct.unpack_from('>H', code_bytes, pc + 1)[0])
-                    if c is not None:
-                        consts.append((c[0], c[1], 'const'))
                     pc += 3
+                    if c is not None:
+                        src = 'const'
+                        if c[0] == 'S' and '/' in this_cls and pc + 3 <= n and code_bytes[pc] == 0xB8:
+                            mo, mn, md = resolve_ref(struct.unpack_from('>H', code_bytes, pc + 1)[0])
+                            if mo.endswith('$AscClass') and mn == 'of' and md == '(Ljava/lang/String;)Ljava/lang/Class;':
+                                src = 'asc_class'
+                        consts.append((c[0], c[1], src))
                 elif op == 0x84:
                     consts.append(('I', struct.unpack_from('>b', code_bytes, pc + 2)[0] & 0xFFFFFFFF, 'iinc'))
                     pc += 3
@@ -1523,6 +1539,7 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
             d_sgets = list(d_scan['sgets'])
             max_arr_len = d_scan['max_arr_len']
             has_dex_switch = d_scan['has_switch']
+            d_unnamed_cls = list(d_scan.get('unnamed_cls_consts', ()))
 
             def expand_dex(d_invs, depth=0):
                 nonlocal max_arr_len, has_dex_switch
@@ -1544,6 +1561,7 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                             if sub:
                                 d_consts.extend(sub['consts'])
                                 d_sgets.extend(sub['sgets'])
+                                d_unnamed_cls.extend(sub.get('unnamed_cls_consts', ()))
                                 if sub['max_arr_len'] > max_arr_len:
                                     max_arr_len = sub['max_arr_len']
                                 if sub['has_switch']:
@@ -1597,6 +1615,27 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                         if amn.startswith('lambda$') and (amf & 0x1000)
                     }
                     expand_cls(as_cl[1], as_cl[2], asc_static_bin, al, 1)
+
+            if d_unnamed_cls and '/' in bin_name:
+                allowed_asc_cls = collections.Counter()
+                for utd in d_unnamed_cls:
+                    udims = len(utd) - len(utd.lstrip('['))
+                    uelem = utd[udims:]
+                    ub = bin_name_of.get(uelem, uelem[1:-1])
+                    ufn = (f"{'[' * udims}L{ub};" if udims else ub).encode('utf-16-be')
+                    allowed_asc_cls[ufn] += 1
+                filtered_cc = []
+                matched_asc_cls = 0
+                for ck, cv, csrc in c_consts:
+                    if ck == 'S' and csrc == 'asc_class' and allowed_asc_cls[cv] > 0:
+                        allowed_asc_cls[cv] -= 1
+                        matched_asc_cls += 1
+                        continue
+                    filtered_cc.append((ck, cv, csrc))
+                if matched_asc_cls:
+                    sugar_rules['asc_class_literal'] += matched_asc_cls
+                    sugar_rule_methods['asc_class_literal'] += 1
+                c_consts = filtered_cc
 
             stats['total_dex_consts'] += len(d_consts)
             stats['total_javac_consts'] += len(c_consts)

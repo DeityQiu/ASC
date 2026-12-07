@@ -15,48 +15,7 @@ from dadguard.decompiler import util as dadguard_util
 # External classes sharing one of these simple names (e.g. `android.os.Process`,
 # `kotlin.Deprecated`, `kotlin.Error`) stay qualified so `java.lang.*` never
 # collides with a single-type import.
-JAVA_LANG_NAMES = frozenset({
-    "AbstractMethodError", "AbstractStringBuilder", "AndroidHardcodedSystemProperties",
-    "Appendable", "ApplicationShutdownHooks", "ArithmeticException",
-    "ArrayIndexOutOfBoundsException", "ArrayStoreException", "AssertionError",
-    "AssertionStatusDirectives", "AutoCloseable", "BaseVirtualThread", "Boolean",
-    "BootstrapMethodError", "Byte", "CaseMapper", "CharSequence", "Character",
-    "CharacterData", "CharacterData00", "CharacterData01", "CharacterData02",
-    "CharacterData03", "CharacterData0E", "CharacterDataLatin1",
-    "CharacterDataPrivateUse", "CharacterDataUndefined", "CharacterName", "Class",
-    "ClassCastException", "ClassCircularityError", "ClassFormatError",
-    "ClassFrameInfo", "ClassLoader", "ClassNotFoundException", "ClassValue",
-    "CloneNotSupportedException", "Cloneable", "Comparable", "Compiler",
-    "CompoundEnumeration", "ConditionalSpecialCasing", "Daemons", "Deprecated",
-    "DexCache", "Double", "Enum", "EnumConstantNotPresentException", "Error",
-    "Exception", "ExceptionInInitializerError", "FdLibm", "FindBugsSuppressWarnings",
-    "Float", "FunctionalInterface", "IO", "IllegalAccessError",
-    "IllegalAccessException", "IllegalArgumentException", "IllegalCallerException",
-    "IllegalMonitorStateException", "IllegalStateException",
-    "IllegalThreadStateException", "IncompatibleClassChangeError",
-    "IndexOutOfBoundsException", "InheritableThreadLocal", "InstantiationError",
-    "InstantiationException", "Integer", "InternalError", "InterruptedException",
-    "Iterable", "LayerInstantiationException", "LazyConstant", "LinkageError",
-    "LiveStackFrame", "LiveStackFrameInfo", "Long", "MatchException", "Math",
-    "Module", "ModuleLayer", "NamedPackage", "NegativeArraySizeException",
-    "NoClassDefFoundError", "NoSuchFieldError", "NoSuchFieldException",
-    "NoSuchMethodError", "NoSuchMethodException", "NullPointerException", "Number",
-    "NumberFormatException", "Object", "OutOfMemoryError", "Override", "Package",
-    "Process", "ProcessBuilder", "ProcessEnvironment", "ProcessHandle",
-    "ProcessHandleImpl", "ProcessImpl", "PublicMethods", "Readable", "Record",
-    "ReflectiveOperationException", "Runnable", "Runtime", "RuntimeException",
-    "RuntimePermission", "SafeVarargs", "ScopedValue", "SecurityException",
-    "SecurityManager", "Short", "Shutdown", "StackFrameInfo", "StackOverflowError",
-    "StackStreamFactory", "StackTraceElement", "StackWalker", "StrictMath",
-    "String", "StringBuffer", "StringBuilder", "StringCoding",
-    "StringConcatHelper", "StringFactory", "StringIndexOutOfBoundsException",
-    "StringLatin1", "StringUTF16", "SuppressWarnings", "System", "Terminator",
-    "Thread", "ThreadBuilders", "ThreadDeath", "ThreadGroup", "ThreadLocal",
-    "Throwable", "TypeNotPresentException", "UnknownError", "UnsatisfiedLinkError",
-    "UnsupportedClassVersionError", "UnsupportedOperationException",
-    "VMClassLoader", "VerifyError", "VersionProps", "VirtualMachineError",
-    "VirtualThread", "Void", "WeakPairMap", "WrongThreadException",
-})
+JAVA_LANG_NAMES = dadguard_util.JAVA_LANG_NAMES
 
 # Non-final PascalCase public/protected field names in Android SDK classes.
 # Guards AmbiguousName qualification (`Outer.member`) when a class extends an
@@ -242,7 +201,7 @@ def simplify_imports(
                 if len(tok) >= 4 and tok[3]:
                     declared_descriptors.add(tok[3])
             elif kind == "ASC_HELPER":
-                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp"))
+                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp", "AscClass"))
             elif kind == "TYPE_PARAMETERS":
                 _extract_type_params(sval, cu_type_params)
             elif kind in (
@@ -276,14 +235,14 @@ def simplify_imports(
                 inner = sval[4:-1].split("<", 1)[0].strip() if sval.startswith("new ") else ""
                 for d in seen_full_types.get(inner, ()):
                     supertypes.add(d)
-            elif kind == "COMMENT" and ("AscRethrow" in sval or "AscThrows" in sval):
-                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp"))
+            elif kind == "COMMENT" and ("AscRethrow" in sval or "AscThrows" in sval or "AscClass" in sval):
+                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp", "AscClass"))
 
     for sec in tree:
         if sec[0] == "PACKAGE":
             continue
         if sec[0] == "ASC_HELPER":
-            nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp"))
+            nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp", "AscClass"))
         if isinstance(sec[1], list):
             scan_declarations(sec[1], sec[0] == "NESTED_CLASS")
 

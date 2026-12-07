@@ -349,6 +349,23 @@ def parse_class_fields_and_types(data: bytes):
                     if entry and entry[0] == 7:
                         cname = cp[entry[1]][1]
                         tops.append(('const_class', cname if cname.startswith('[') else f'L{cname};'))
+                    elif (
+                        entry
+                        and entry[0] == 8
+                        and '/' in this_cls
+                        and pc + 3 <= n
+                        and code_bytes[pc] == 0xB8
+                    ):
+                        c_str = cp[entry[1]][1]
+                        mo, mn, md = resolve_ref(struct.unpack_from('>H', code_bytes, pc + 1)[0])
+                        if (
+                            mo.endswith('$AscClass')
+                            and mn == 'of'
+                            and md == '(Ljava/lang/String;)Ljava/lang/Class;'
+                            and '/' not in c_str
+                            and '.' not in c_str
+                        ):
+                            tops.append(('const_class', c_str if c_str.startswith('[') else f'L{c_str};'))
                 elif op in (0xB6, 0xB7, 0xB8, 0xB9):
                     idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
                     owner, cname, cdesc = resolve_ref(idx)

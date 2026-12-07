@@ -9301,6 +9301,162 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '111,22')
 
+    def test_unnamed_package_shadowing_and_const_class(self):
+        """Named-package classes referencing unnamed-package types must:
+        1. Resolve `const-class LFoo;` via `AscClass.of("Foo")` instead of binding to a shadowing
+           member/same-package class (`pkg.Outer$Foo.class`).
+        2. Qualify shadowed non-`const-class` unnamed-package type tokens as `asc_unnamed.Foo`
+           so `javac` never silently misbinds them to `pkg.Foo` (`Ly34/l;` vs `Ll;`).
+        """
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def sup_init(ctx):
+            return struct.pack('<BBHH', 0x70, 0x10, ctx['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000) + struct.pack('<BB', 0x0E, 0x00)
+
+        def target_name_fn(ctx):
+            # const-class v0, LShadowComp; invoke-virtual {v0}, Class.getName()Ljava/lang/String;; move-result-object v0; return-object v0
+            return (
+                struct.pack('<BBH', 0x1C, 0x00, ctx['t'][b'LShadowComp;'])
+                + struct.pack('<BBHH', 0x6E, 0x10, ctx['m'][(b'Ljava/lang/Class;', b'getName', b'Ljava/lang/String;', ())], 0x0000)
+                + struct.pack('<BB', 0x0C, 0x00)
+                + struct.pack('<BB', 0x11, 0x00)
+            )
+
+        dex = _build_custom_dex(
+            [
+                # Unnamed-package classes `LShadowComp;` and `Ll;`
+                {
+                    'desc': b'LShadowComp;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))],
+                },
+                {
+                    'desc': b'Ll;',
+                    'access': 0x1011,
+                    'super': b'Ljava/lang/Object;',
+                },
+                # Same-package shadowing class `Lpkg/l;`
+                {
+                    'desc': b'Lpkg/l;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))],
+                },
+                # Named-package class `Lpkg/Holder;` with member class `Lpkg/Holder$ShadowComp;`
+                {
+                    'desc': b'Lpkg/Holder;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))],
+                    'virtuals': [
+                        (b'targetName', b'Ljava/lang/String;', (), 0x0001, (1, 1, 1, target_name_fn)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/Holder$ShadowComp;',
+                    'access': 0x0009,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))],
+                },
+                # Named-package class `Lpkg/CtorTarget;` whose 2-arg ctor takes unnamed `Ll;`, NOT `Lpkg/l;`
+                {
+                    'desc': b'Lpkg/CtorTarget;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (b'Ljava/lang/Object;', b'Ll;'), 0x10001, (3, 3, 1, sup_init)),
+                    ],
+                },
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Class;', b'getName', b'Ljava/lang/String;', ()),
+            ],
+        )
+
+        h = AscHandler()
+        src_holder = h.getclass(dex, 'Lpkg/Holder;')
+        src_shadow = h.getclass(dex, 'LShadowComp;')
+        src_ctor = h.getclass(dex, 'Lpkg/CtorTarget;')
+
+        self.assertIn('AscClass.of("ShadowComp").getName()', src_holder)
+        self.assertIn('static final class AscClass {', src_holder)
+        self.assertIn('asc_unnamed.l p2', src_ctor)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                f_shadow = p / 'ShadowComp.java'
+                f_holder = p / 'pkg' / 'Holder.java'
+                f_runner = p / 'Runner.java'
+                f_shadow.write_text(src_shadow, encoding='utf-8')
+                f_holder.write_text(src_holder, encoding='utf-8')
+                f_runner.write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(new pkg.Holder().targetName());\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(f_shadow), str(f_holder), str(f_runner)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src_holder}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'ShadowComp')
+
+                # All 4 bytecode/CFG gate modules must verify 0 shifts on the valid AscClass.of("ShadowComp")
+                # and catch a tampered AscClass.of("WrongComp") in both const_shifts and type_shifts.
+                from tests.java_invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
+                from tests.java_const_check import compare_consts
+                from tests.java_field_type_check import compare_fields_and_types
+                from tests.java_cfg_check import compare_cfg
+
+                dex_file = p / 'classes.dex'
+                dex_file.write_bytes(dex)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    r_inv = compare_invokes(model, cls_d)
+                    r_cst = compare_consts(model, cls_d)
+                    r_ft = compare_fields_and_types(model, cls_d)
+                    r_cfg = compare_cfg(model, cls_d)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual(r_inv['overload_shifts'], [])
+                self.assertEqual(r_inv['order_shifts'], [])
+                self.assertEqual(r_cst['const_shifts'], [])
+                self.assertEqual(r_ft['type_shifts'], [])
+                self.assertEqual(r_cfg['cond_shifts'], [])
+                self.assertEqual(r_cfg['path_shifts'], [])
+
+                cls_bad = p / 'cls_bad'
+                cls_bad.mkdir()
+                f_bad = p / 'pkg' / 'Holder.java'
+                f_bad.write_text(src_holder.replace('"ShadowComp"', '"OtherComp"'), encoding='utf-8')
+                subprocess.run(
+                    ['javac', '-d', str(cls_bad), str(f_shadow), str(f_bad)],
+                    check=True,
+                )
+                model2 = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    bad_cst = compare_consts(model2, cls_bad)
+                    bad_ft = compare_fields_and_types(model2, cls_bad)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual(len(bad_cst['const_shifts']), 1)
+                self.assertEqual(len(bad_ft['type_shifts']), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

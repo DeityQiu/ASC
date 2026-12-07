@@ -1085,6 +1085,19 @@ class Writer:
                 data="COMMENT_CONSTRUCTOR",
             )
 
+    def visit_class_constant(self, cls_text, cls_desc=None):
+        own_cls = getattr(self.method, 'cls_name', None)
+        own_shown = util.shown_descriptor(own_cls) if own_cls else ''
+        if '/' in own_shown and cls_desc:
+            forname = util.unnamed_forname(cls_desc)
+            if forname is not None:
+                self.write('AscClass.of(', data="CLASS_LITERAL")
+                self.visit_constant(forname)
+                self.write(')', data="CLASS_LITERAL")
+                return
+        self.visit_base_class(cls_text, data=cls_text)
+        self.visit_class_literal_suffix()
+
     def visit_class_literal_suffix(self):
         self.write('.class', data="CLASS_LITERAL")
 
