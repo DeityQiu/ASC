@@ -350,6 +350,130 @@ def parse_class_signature(text):
     return _parse(text, production)
 
 
+def parse_formal_bounds(text):
+    """For a ``ClassSignature``, return ``[(tv_name, (bound_class_desc, ...)), ...]``
+    of its formal type parameters (excluding ``Ljava/lang/Object;``), or ``None``."""
+    if not text:
+        return []
+    if not text.startswith('<'):
+        return []
+
+    def production(parser):
+        parser.take('<')
+        raw_defs = []
+        prescanned, _ = _prescan_formal_type_params(parser.text, 0)
+        for tv_name in prescanned:
+            parser.bounds[tv_name] = (0, None)
+        while parser.peek() != '>':
+            name = parser.until(':')
+            b_infos = []
+            while parser.peek() == ':':
+                parser.take(':')
+                if parser.peek() == ':':
+                    continue
+                b_infos.append(parser.reference_type_info())
+            raw_defs.append((name, b_infos))
+        parser.take('>')
+        # Resolve type-variable chains (`<U:TT;T:Landroid/view/View;>`)
+        first_map = {}
+        for name, b_infos in raw_defs:
+            kept = [bi for bi in b_infos if bi[1] != (0, 'Ljava/lang/Object;')]
+            first_map[name] = kept[0][1] if kept else (0, 'Ljava/lang/Object;')
+        for _ in range(len(raw_defs)):
+            for name, b_infos in raw_defs:
+                kept = [bi for bi in b_infos if bi[1] != (0, 'Ljava/lang/Object;')]
+                if kept and first_map[name][1] is None:
+                    ref_tv = kept[0][0].rstrip('[]')
+                    if ref_tv in first_map and first_map[ref_tv][1] is not None:
+                        d0, b0 = first_map[ref_tv]
+                        first_map[name] = (d0 + kept[0][1][0], b0)
+        out = []
+        for name, b_infos in raw_defs:
+            descs = []
+            for bt, (dims, base) in b_infos:
+                if dims == 0 and base is None:
+                    ref_tv = bt.rstrip('[]')
+                    dims, base = first_map.get(ref_tv, (0, None))
+                if dims == 0 and base and base.startswith('L') and base != 'Ljava/lang/Object;':
+                    if base not in descs:
+                        descs.append(base)
+            out.append((name, tuple(descs)))
+        # Consume trailing supertypes so `_parse` reaches `at_end()`
+        while not parser.at_end():
+            parser.class_type_info()
+        return out
+
+    return _parse(text, production)
+
+
+def parse_class_super_type_args(text, declared=None):
+    """Return ``{sup_desc: [(kind, info), ...]}`` for each supertype's final
+    type-argument list in ``ClassSignature`` ``text``.
+
+    ``kind`` is ``'wildcard'``, ``'tvar'`` (``info = (tv_name, erased_info)``),
+    or ``'concrete'`` (``info = erased_info``).
+    """
+    if not text:
+        return {}
+
+    def read_targs(parser):
+        if parser.peek() != '<':
+            return []
+        parser.take('<')
+        items = []
+        while parser.peek() != '>':
+            ch = parser.peek()
+            if ch == '*':
+                parser.take()
+                items.append(('wildcard', (0, None)))
+            elif ch in ('+', '-'):
+                parser.take()
+                parser.reference_type_info()
+                items.append(('wildcard', (0, None)))
+            elif ch == 'T':
+                parser.take()
+                tv = parser.until(';')
+                parser.take(';')
+                items.append(('tvar', (tv, parser.bounds.get(tv, (0, None)))))
+            else:
+                _, er = parser.reference_type_info()
+                items.append(('concrete', er))
+        parser.take('>')
+        return items
+
+    def read_class_with_last_targs(parser):
+        parser.take('L')
+        name = parser.until('<;.')
+        last_targs = read_targs(parser)
+        while parser.peek() == '.':
+            parser.take('.')
+            inner = parser.until('<;.')
+            name += '$' + inner
+            last_targs = read_targs(parser)
+        parser.take(';')
+        return 'L%s;' % name, last_targs
+
+    def production(parser):
+        parser.type_parameters()
+        supers = []
+        while not parser.at_end():
+            supers.append(read_class_with_last_targs(parser))
+        return supers
+
+    parsed = _parse(text, production)
+    if not parsed:
+        return {}
+    if declared is None:
+        return dict(parsed)
+    if len(parsed) != len(declared):
+        return {}
+    out = {}
+    for expected, (desc, targs) in zip(declared, parsed):
+        if expected is not None and desc == expected:
+            out[expected] = targs
+    return out
+
+
 def parse_class_signature_checked(text, declared=None, type_bounds=None):
     """(type_parameters, generic_supers_dict, bounds_dict) validated against DEX supertypes."""
     if not text:

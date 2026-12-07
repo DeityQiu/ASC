@@ -63,7 +63,9 @@ from dadguard.decompiler.node import reset_node_ids
 from dadguard.decompiler.signature import (
     parse_class_signature,
     parse_class_signature_checked,
+    parse_class_super_type_args,
     parse_field_signature,
+    parse_formal_bounds,
     parse_method_signature,
     returns_type_variable,
 )
@@ -848,14 +850,226 @@ class DvClass:
                             names[encoded.get_method_idx()] = shown
         return names
 
+    def _reconcile_generic_supers(self, generic_supers):
+        if not generic_supers or not any('<' in s for s in generic_supers.values()):
+            return generic_supers
+        known = util.constructions
+        if known is None or not hasattr(known, 'apk_signatures'):
+            return generic_supers
+        generic_supers = dict(generic_supers)
+        declared = [self.superclass] + list(self.interfaces)
+        declared_supers = [d for d in declared if d and d != 'Ljava/lang/Object;']
+
+        # 1. Arity and formal upper-bound check against APK generic supertypes
+        super_targs = parse_class_super_type_args(self.class_signature, declared=declared)
+        own_formals = dict(parse_formal_bounds(self.class_signature) or ())
+        for sup_desc in list(generic_supers):
+            if '<' not in generic_supers[sup_desc]:
+                continue
+            apk_sig = known.apk_signatures(sup_desc)
+            if not apk_sig or not apk_sig[0]:
+                continue
+            sup_formals = parse_formal_bounds(apk_sig[0])
+            targs = super_targs.get(sup_desc)
+            if sup_formals is None or targs is None:
+                continue
+            if len(targs) != len(sup_formals):
+                del generic_supers[sup_desc]
+                continue
+            bad_bound = False
+            for (arg_kind, arg_info), (_, f_bounds) in zip(targs, sup_formals):
+                if not f_bounds:
+                    continue
+                if arg_kind == 'concrete':
+                    dims, base = arg_info
+                    arg_desc = ('[' * dims + base) if base else None
+                    if arg_desc and any(known.is_a(arg_desc, fb) is False for fb in f_bounds):
+                        bad_bound = True
+                        break
+                elif arg_kind == 'tvar':
+                    tv_name, (dims, base) = arg_info
+                    if dims == 0:
+                        tv_bounds = own_formals.get(tv_name) or ((base,) if base else ('Ljava/lang/Object;',))
+                        if any(all(known.is_a(tb, fb) is False for tb in tv_bounds) for fb in f_bounds):
+                            bad_bound = True
+                            break
+            if bad_bound:
+                del generic_supers[sup_desc]
+
+        if not any('<' in s for s in generic_supers.values()):
+            return generic_supers
+
+        # 2. JLS §4.8 / §8.1.5: raw generic supertype + parameterized supertype sharing a generic ancestor
+        def ancestors_and_mentions(root_descs):
+            seen_a, mentions = set(), set()
+            todo = list(root_descs)
+            while todo and len(seen_a) < 128:
+                cur = todo.pop()
+                if not cur or cur == 'Ljava/lang/Object;' or cur in seen_a:
+                    continue
+                seen_a.add(cur)
+                csig = (known.apk_signatures(cur) or (None, {}))[0]
+                if csig:
+                    p_idx = csig.find('<')
+                    # Collect any `Lpkg/Cls<` parameterized supertype mentions
+                    scan = 0
+                    while True:
+                        l_pos = csig.find('L', scan)
+                        if l_pos < 0:
+                            break
+                        end_p = l_pos + 1
+                        while end_p < len(csig) and csig[end_p] not in '<;.':
+                            end_p += 1
+                        if end_p < len(csig) and csig[end_p] == '<':
+                            mentions.add(csig[l_pos : end_p + 1])
+                        scan = end_p + 1
+                    _ = p_idx
+                todo.extend(known.above(cur) or ())
+            return seen_a, mentions
+
+        raw_generic_supers = []
+        for d in declared_supers:
+            if '<' not in generic_supers.get(d, ''):
+                d_sig = known.apk_signatures(d)
+                if d_sig and d_sig[0] and d_sig[0].startswith('<'):
+                    raw_generic_supers.append(d)
+        if raw_generic_supers:
+            raw_ancs, raw_mentions = ancestors_and_mentions(raw_generic_supers)
+            for sup_desc in list(generic_supers):
+                if '<' not in generic_supers[sup_desc]:
+                    continue
+                sup_ancs, sup_mentions = ancestors_and_mentions([sup_desc])
+                all_mentions = raw_mentions | sup_mentions
+                for anc in raw_ancs & sup_ancs:
+                    anc_sig = known.apk_signatures(anc)
+                    if (anc_sig and anc_sig[0] and anc_sig[0].startswith('<')) or ((anc[:-1] + '<') in all_mentions):
+                        del generic_supers[sup_desc]
+                        break
+
+        if not any('<' in s for s in generic_supers.values()):
+            return generic_supers
+
+        # 3. Unsuppressed erased ACC_BRIDGE method clashing with a parameterized supertype
+        renames = getattr(self, '_method_names', None)
+        every = [m.method if isinstance(m, DvMethod) else m for m in self.methods]
+        renamed_objs = {id(m) for m, _ in enums.twin_names(every, self.thisclass)} if renames is None else None
+        decl_names = self._declared_names()
+
+        unsuppressed_bridges = []
+        for encoded in every:
+            flags = encoded.get_access_flags()
+            if not (flags & 0x40) or (flags & 0x8):
+                continue
+            desc = encoded.get_descriptor()
+            if enums.instance_twin_name(self.thisclass, encoded.get_name(), desc) is not None:
+                continue
+            if decl_names.get(encoded.get_method_idx()) is not None:
+                continue
+            if (encoded.get_method_idx() in renames) if renames is not None else (id(encoded) in renamed_objs):
+                continue
+            shown_name = util.method_alias(self.thisclass, encoded.get_name(), desc)
+            enc_ret = enums.key(desc).rsplit(')', 1)[1]
+            count = len(util.get_params_type(desc))
+            has_twin = False
+            for twin in every:
+                if twin is encoded or (twin.get_access_flags() & 0x48):
+                    continue
+                if (twin.get_method_idx() in renames) if renames is not None else (id(twin) in renamed_objs):
+                    continue
+                if decl_names.get(twin.get_method_idx()) is not None:
+                    continue
+                twin_desc = twin.get_descriptor()
+                if util.method_alias(self.thisclass, twin.get_name(), twin_desc) != shown_name:
+                    continue
+                if len(util.get_params_type(twin_desc)) != count:
+                    continue
+                if enums._incompatible_return(known, enums.key(twin_desc).rsplit(')', 1)[1], enc_ret):
+                    continue
+                if (flags & 0x400) or self._calls(encoded, twin):
+                    has_twin = True
+                    break
+            if not has_twin and not self._bridge_to_above(encoded):
+                unsuppressed_bridges.append((encoded.get_name(), tuple(enums._parameter_types(desc))))
+
+        if unsuppressed_bridges and hasattr(known, '_declared_instance_methods'):
+            for sup_desc in list(generic_supers):
+                if '<' not in generic_supers[sup_desc]:
+                    continue
+                sup_ancs, _ = ancestors_and_mentions([sup_desc])
+                drop_sup = False
+                for anc in sup_ancs:
+                    decl_m = known._declared_instance_methods(anc)
+                    if not decl_m:
+                        continue
+                    apk_sig = known.apk_signatures(anc)
+                    for b_name, b_params in unsuppressed_bridges:
+                        for mn, mp, mr, is_br in decl_m:
+                            if is_br or mn != b_name or mp != b_params:
+                                continue
+                            if apk_sig is not None:
+                                if (mn, mp, mr) in apk_sig[1]:
+                                    drop_sup = True
+                                    break
+                            elif 'Ljava/lang/Object;' in mp or mr.lstrip('[') == 'Ljava/lang/Object;':
+                                drop_sup = True
+                                break
+                        if drop_sup:
+                            break
+                    if drop_sup:
+                        break
+                if drop_sup:
+                    del generic_supers[sup_desc]
+
+        return generic_supers
+
     def _class_signature_info(self):
         info = getattr(self, '_cached_class_sig_info', None)
         if info is None:
             declared = [self.superclass] + list(self.interfaces)
-            info = self._cached_class_sig_info = parse_class_signature_checked(
+            parameters, generic_supers, bounds = parse_class_signature_checked(
                 self.class_signature, declared=declared
             )
+            self._orig_generic_supers = dict(generic_supers)
+            generic_supers = self._reconcile_generic_supers(generic_supers)
+            info = self._cached_class_sig_info = (parameters, generic_supers, bounds)
         return info
+
+    def _reconcile_method_generic(self, method, generic):
+        """JLS §8.4.8.1: a subclass method with generic parameters or type variables
+        cannot override an APK supertype method whose `@Signature` was stripped (raw)."""
+        if generic is None:
+            return None
+        m_tparams, m_args, m_ret, m_thrown = generic
+        if not m_tparams and not any('<' in a for a in m_args):
+            return generic
+        known = util.constructions
+        if known is None or not hasattr(known, 'nonprivate_apk_methods'):
+            return generic
+        dex_params = tuple(enums._parameter_types(method.get_descriptor()))
+        m_name = method.get_name()
+        seen = {self.thisclass}
+        todo = list(known.above(self.thisclass) or ())
+        while todo and len(seen) < 128:
+            anc = todo.pop(0)
+            if not anc or anc == 'Ljava/lang/Object;' or anc in seen:
+                continue
+            seen.add(anc)
+            np_m = known.nonprivate_apk_methods(anc)
+            if np_m is not None:
+                apk_sig = known.apk_signatures(anc)
+                if apk_sig is not None:
+                    for mn, mp, mr, is_br, _ in np_m:
+                        if not is_br and mn == m_name and mp == dex_params:
+                            if (mn, mp, mr) not in apk_sig[1]:
+                                if m_tparams:
+                                    return None
+                                erased_args = [
+                                    util.get_type(p)
+                                    for p in util.get_params_type(method.get_descriptor())
+                                ]
+                                return ('', erased_args, m_ret, m_thrown)
+            todo.extend(known.above(anc) or ())
+        return generic
 
     def process_method(self, num: int) -> None:
         method = self.methods[num]
@@ -875,6 +1089,13 @@ class DvClass:
                 if raw_signature
                 else None
             )
+            if (
+                dvmethod.generic is not None
+                and not is_static_method
+                and not (method.get_access_flags() & 0x2)
+                and method.get_name() != '<init>'
+            ):
+                dvmethod.generic = self._reconcile_method_generic(method, dvmethod.generic)
             dvmethod.returns_type_var = (
                 returns_type_variable(raw_signature)
                 if dvmethod.generic
@@ -2064,21 +2285,20 @@ class DvClass:
             if util.method_alias(owner, twin.get_name(), twin_descriptor) != name:
                 continue
             same_params = enums.key(twin_descriptor[: twin_descriptor.index(')') + 1]) == parameters
-            if same_params and enums._incompatible_return(
+            if enums._incompatible_return(
                 util.constructions,
                 enums.key(twin_descriptor).rsplit(')', 1)[1],
                 enc_ret,
             ):
+                continue
+            if not same_params and self._needs_explicit_raw_bridge(encoded):
                 continue
             if not (
                 same_params
                 or (
                     len(util.get_params_type(twin_descriptor)) == count
                     and (
-                        bool(
-                            self._class_signature_info()[0]
-                            or self._class_signature_info()[1]
-                        )
+                        any('<' in s for s in self._class_signature_info()[1].values())
                         # (or a class of the platform above has the typed
                         # method as well: `setAdapter(ListAdapter)` of an
                         # AdapterView<ListAdapter>. The compiler knows the
@@ -2099,6 +2319,58 @@ class DvClass:
             if flags & 0x400 or self._calls(encoded, twin):
                 return True
         return self._bridge_to_above(encoded)
+
+    def _needs_explicit_raw_bridge(self, encoded) -> bool:
+        """Whether a cross-parameter bridge `encoded` implements a method of a
+        direct generic supertype that is emitted raw (e.g. after raw-super diamond
+        reconciliation), so `javac` would not synthesize the bridge on its own."""
+        known = util.constructions
+        if known is None or not hasattr(known, '_declared_instance_methods'):
+            return False
+        _, generic_supers, _ = self._class_signature_info()
+        orig_supers = getattr(self, '_orig_generic_supers', {})
+        declared_supers = [
+            d for d in ([self.superclass] + list(self.interfaces))
+            if d and d != 'Ljava/lang/Object;'
+        ]
+        raw_generic_direct = []
+        for d in declared_supers:
+            if '<' in generic_supers.get(d, ''):
+                continue
+            if '<' in orig_supers.get(d, ''):
+                raw_generic_direct.append(d)
+            elif hasattr(known, 'apk_signatures'):
+                d_sig = known.apk_signatures(d)
+                if d_sig and d_sig[0] and d_sig[0].startswith('<'):
+                    raw_generic_direct.append(d)
+        if not raw_generic_direct:
+            return False
+        m_name = encoded.get_name()
+        enc_params = tuple(enums._parameter_types(encoded.get_descriptor()))
+        # Do not force-keep if a superclass has a final method of the exact signature
+        cur = self.superclass
+        seen_sup = set()
+        while cur and cur != 'Ljava/lang/Object;' and cur not in seen_sup:
+            seen_sup.add(cur)
+            if hasattr(known, 'nonprivate_apk_methods'):
+                np_m = known.nonprivate_apk_methods(cur)
+                if np_m and any(mn == m_name and mp == enc_params and is_fin for mn, mp, _, _, is_fin in np_m):
+                    return False
+            ab = known.above(cur)
+            cur = ab[0] if ab else None
+
+        seen = set()
+        todo = list(raw_generic_direct)
+        while todo and len(seen) < 128:
+            anc = todo.pop(0)
+            if not anc or anc == 'Ljava/lang/Object;' or anc in seen:
+                continue
+            seen.add(anc)
+            decl_m = known._declared_instance_methods(anc)
+            if decl_m and any(not is_br and mn == m_name and mp == enc_params for mn, mp, _, is_br in decl_m):
+                return True
+            todo.extend(known.above(anc) or ())
+        return False
 
     def _bridge_to_above(self, encoded) -> bool:
         """

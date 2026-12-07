@@ -70,15 +70,53 @@ def methods_of(dex, descriptor):
     return tuple(methods)
 
 
-def dex_poly_methods(dex, index_or_desc):
-    """Return ``frozenset((name, param_tuple, ret_desc), ...)`` of methods on
-    ``index_or_desc`` (type_idx int or descriptor str) in ``dex`` whose
-    ``@dalvik.annotation.Signature`` returns an unconstrained ``<T ...> T``."""
-    from dadguard.decompiler import signature as sig_mod
-    from droidasc.asc_client.apk.dex_reader import _find_type_idx
+def _read_signature_from_ann_set(dex, buf, ann_set_off):
+    """Return joined ``@dalvik.annotation.Signature`` string from ``ann_set_off``, or ``None``."""
+    if not ann_set_off:
+        return None
     from droidasc.asc_core.utils.leb128 import read_uleb128_fast
 
-    poly = set()
+    set_sz = struct.unpack_from('<I', buf, ann_set_off)[0]
+    for si in range(set_sz):
+        item_off = struct.unpack_from('<I', buf, ann_set_off + 4 + 4 * si)[0]
+        pos = item_off + 1
+        type_idx, step = read_uleb128_fast(buf, pos)
+        pos += step
+        if dex.get_type(type_idx).descriptor != 'Ldalvik/annotation/Signature;':
+            continue
+        nelems, step = read_uleb128_fast(buf, pos)
+        pos += step
+        if nelems < 1:
+            continue
+        _, step = read_uleb128_fast(buf, pos)
+        pos += step
+        if buf[pos] != 0x1C:
+            continue
+        arr_len, step = read_uleb128_fast(buf, pos + 1)
+        pos += 1 + step
+        parts = []
+        ok = True
+        for _ in range(arr_len):
+            hdr = buf[pos]
+            if (hdr & 0x1F) != 0x17:
+                ok = False
+                break
+            bcnt = (hdr >> 5) + 1
+            s_idx = int.from_bytes(buf[pos + 1 : pos + 1 + bcnt], 'little')
+            pos += 1 + bcnt
+            parts.append(dex.get_string(s_idx))
+        if ok and parts:
+            return ''.join(parts)
+    return None
+
+
+def dex_signatures(dex, index_or_desc):
+    """Return ``(class_sig_or_None, {(m_name, param_tuple, ret_desc): method_sig})``
+    for ``index_or_desc`` in ``dex``."""
+    from droidasc.asc_client.apk.dex_reader import _find_type_idx
+
+    cls_sig = None
+    m_sigs = {}
     try:
         buf = dex.buf.obj if isinstance(dex.buf, memoryview) else dex.buf
         if isinstance(index_or_desc, str):
@@ -91,7 +129,7 @@ def dex_poly_methods(dex, index_or_desc):
                         index = tid
                         break
             if index < 0:
-                return frozenset()
+                return None, {}
         else:
             index = index_or_desc
 
@@ -107,51 +145,38 @@ def dex_poly_methods(dex, index_or_desc):
             pos_cd = buf.find(needle, pos_cd + 1, cdefs_end)
 
         if ann_dir_off:
-            _, f_sz, m_sz, _ = struct.unpack_from('<IIII', buf, ann_dir_off)
-            m_table = ann_dir_off + 16 + 8 * f_sz
-            methods_off, _ = dex.header.methods
-            for mi in range(m_sz):
-                m_idx, m_ann_off = struct.unpack_from('<II', buf, m_table + 8 * mi)
-                set_sz = struct.unpack_from('<I', buf, m_ann_off)[0]
-                for si in range(set_sz):
-                    item_off = struct.unpack_from('<I', buf, m_ann_off + 4 + 4 * si)[0]
-                    pos = item_off + 1
-                    type_idx, step = read_uleb128_fast(buf, pos)
-                    pos += step
-                    if dex.get_type(type_idx).descriptor != 'Ldalvik/annotation/Signature;':
-                        continue
-                    nelems, step = read_uleb128_fast(buf, pos)
-                    pos += step
-                    if nelems < 1:
-                        continue
-                    _, step = read_uleb128_fast(buf, pos)
-                    pos += step
-                    if buf[pos] != 0x1C:
-                        continue
-                    arr_len, step = read_uleb128_fast(buf, pos + 1)
-                    pos += 1 + step
-                    parts = []
-                    ok = True
-                    for _ in range(arr_len):
-                        hdr = buf[pos]
-                        if (hdr & 0x1F) != 0x17:
-                            ok = False
-                            break
-                        bcnt = (hdr >> 5) + 1
-                        s_idx = int.from_bytes(buf[pos + 1 : pos + 1 + bcnt], 'little')
-                        pos += 1 + bcnt
-                        parts.append(dex.get_string(s_idx))
-                    if ok and parts and sig_mod.returns_unconstrained_type_variable(''.join(parts)):
+            cls_ann_off, f_sz, m_sz, _ = struct.unpack_from('<IIII', buf, ann_dir_off)
+            if cls_ann_off:
+                cls_sig = _read_signature_from_ann_set(dex, buf, cls_ann_off)
+            if m_sz:
+                m_table = ann_dir_off + 16 + 8 * f_sz
+                methods_off, _ = dex.header.methods
+                for mi in range(m_sz):
+                    m_idx, m_ann_off = struct.unpack_from('<II', buf, m_table + 8 * mi)
+                    msig = _read_signature_from_ann_set(dex, buf, m_ann_off)
+                    if msig:
                         _, proto_idx, name_idx = struct.unpack_from('<HHI', buf, methods_off + 8 * m_idx)
                         proto = dex.get_prototype(proto_idx)
-                        poly.add((
+                        m_sigs[(
                             dex.get_string(name_idx),
                             tuple(p.descriptor for p in proto.parameters_type),
                             dex.get_type(proto.return_type_idx).descriptor,
-                        ))
+                        )] = msig
     except Exception:
         pass
-    return frozenset(poly)
+    return cls_sig, m_sigs
+
+
+def dex_poly_methods(dex, index_or_desc):
+    """Return ``frozenset((name, param_tuple, ret_desc), ...)`` of methods on
+    ``index_or_desc`` (type_idx int or descriptor str) in ``dex`` whose
+    ``@dalvik.annotation.Signature`` returns an unconstrained ``<T ...> T``."""
+    from dadguard.decompiler import signature as sig_mod
+
+    _, m_sigs = dex_signatures(dex, index_or_desc)
+    return frozenset(
+        key for key, msig in m_sigs.items() if sig_mod.returns_unconstrained_type_variable(msig)
+    )
 
 
 class Constructions:
@@ -1175,6 +1200,70 @@ class Constructions:
                                 bool(mfl & 0x0040),
                             )
                         )
+        cache[descriptor] = found
+        return found
+
+    def apk_signatures(self, descriptor):
+        """Return ``(class_sig_or_None, {(m_name, param_tuple, ret_desc): method_sig})``
+        for an APK-defined class ``descriptor`` (same DEX or sibling DEX), or ``None``."""
+        cache = self.__dict__.setdefault('_apk_sigs', {})
+        if descriptor in cache:
+            return cache[descriptor]
+        found = None
+        index = self._type_index(descriptor)
+        if index is not None:
+            found = dex_signatures(self.dex, index)
+        elif self.platform.cls(descriptor) is None and self.app is not None and hasattr(self.app, 'signatures'):
+            if self.app.cls(descriptor) is not None:
+                found = self.app.signatures(descriptor)
+        cache[descriptor] = found
+        return found
+
+    def nonprivate_apk_methods(self, descriptor):
+        """Return ``[(name, param_tuple, ret_desc, is_bridge, is_final)]`` of non-static,
+        non-private methods declared on an APK class ``descriptor``, or ``None``."""
+        cache = self.__dict__.setdefault('_np_apk_methods', {})
+        if descriptor in cache:
+            return cache[descriptor]
+        from droidasc.asc_client.platform_api import parameters as parse_params
+
+        found = None
+        index = self._type_index(descriptor)
+        if index is not None:
+            cls_obj = self.dex.get_class(descriptor)
+            found = []
+            if cls_obj is not None:
+                for m in cls_obj.methods:
+                    if m.access_flags & 0x000A:  # static or private
+                        continue
+                    pr = self.dex.get_prototype(m.proto_idx)
+                    ps = tuple(one.descriptor for one in pr.parameters_type)
+                    rs = self.dex.get_type(pr.return_type_idx).descriptor
+                    found.append((
+                        m.name,
+                        ps,
+                        rs,
+                        bool(m.access_flags & 0x0040),
+                        bool(m.access_flags & 0x0010),
+                    ))
+        elif self.platform.cls(descriptor) is None and self.app is not None:
+            try:
+                out = self.app.outline(descriptor)
+            except Exception:
+                out = None
+            if out is not None:
+                found = []
+                for mn, msig, mfl in out[2]:
+                    if mfl & 0x000A:
+                        continue
+                    clean = msig.replace(' ', '')
+                    found.append((
+                        mn,
+                        parse_params(clean),
+                        clean[clean.index(')') + 1 :],
+                        bool(mfl & 0x0040),
+                        bool(mfl & 0x0010),
+                    ))
         cache[descriptor] = found
         return found
 

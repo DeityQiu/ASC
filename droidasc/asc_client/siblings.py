@@ -193,17 +193,17 @@ class Siblings:
             self._outlines[descriptor] = found
         return self._outlines[descriptor]
 
-    def poly_methods(self, descriptor):
-        """frozenset of `(name, param_tuple, ret_desc)` unconstrained `<T> T`
-        polymorphic-return methods declared on a known sibling-DEX class."""
+    def signatures(self, descriptor):
+        """Return ``(class_sig_or_None, {(m_name, param_tuple, ret_desc): method_sig})``
+        for a known sibling-DEX class ``descriptor``."""
         if self.cls(descriptor) is None:
-            return frozenset()
-        cache = self.__dict__.setdefault('_poly_methods', {})
+            return None, {}
+        cache = self.__dict__.setdefault('_dex_sigs', {})
         if descriptor not in cache:
-            found = frozenset()
+            found = (None, {})
             try:
                 from droidasc.asc_client import asc_handler
-                from droidasc.asc_client.constructions import dex_poly_methods
+                from droidasc.asc_client.constructions import dex_signatures
 
                 asc_handler._lazy_import()
                 place = self._where[descriptor]
@@ -214,10 +214,23 @@ class Siblings:
                     while len(self._parsed) >= self.kept:
                         del self._parsed[next(iter(self._parsed))]
                     self._parsed[place] = dex
-                found = dex_poly_methods(dex, descriptor)
+                found = dex_signatures(dex, descriptor)
             except Exception:
-                found = frozenset()
+                found = (None, {})
             cache[descriptor] = found
+        return cache[descriptor]
+
+    def poly_methods(self, descriptor):
+        """frozenset of `(name, param_tuple, ret_desc)` unconstrained `<T> T`
+        polymorphic-return methods declared on a known sibling-DEX class."""
+        cache = self.__dict__.setdefault('_poly_methods', {})
+        if descriptor not in cache:
+            from dadguard.decompiler import signature as sig_mod
+
+            _, m_sigs = self.signatures(descriptor)
+            cache[descriptor] = frozenset(
+                key for key, msig in m_sigs.items() if sig_mod.returns_unconstrained_type_variable(msig)
+            )
         return cache[descriptor]
 
     def field_names(self, descriptor):

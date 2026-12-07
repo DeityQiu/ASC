@@ -176,10 +176,13 @@ def info_for(dvclass, source_ext):
     # what it is an instance of, with type arguments when the class has them
     from dadguard.decompiler.signature import parse_class_signature_checked
 
-    declared = [dvclass.superclass] + list(dvclass.interfaces)
-    _, generic, _ = parse_class_signature_checked(
-        dvclass.class_signature, declared=declared
-    )
+    if hasattr(dvclass, '_class_signature_info'):
+        _, generic, _ = dvclass._class_signature_info()
+    else:
+        declared = [dvclass.superclass] + list(dvclass.interfaces)
+        _, generic, _ = parse_class_signature_checked(
+            dvclass.class_signature, declared=declared
+        )
     if dvclass.superclass == OBJECT and len(dvclass.interfaces) == 1:
         if info.super_args:
             return None

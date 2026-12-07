@@ -10149,6 +10149,136 @@ class RoadmapCoverageTests(unittest.TestCase):
             out = subprocess.run(['java', '-cp', str(cls_out), 'Main'], capture_output=True, text=True, check=True)
             self.assertEqual(out.stdout, 'api-outline')
 
+    def test_stale_generic_signature_inheritance_and_override_reconciliation(self):
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_a = p / 'src_a' / 'pkg'
+            src_a.mkdir(parents=True)
+            # Compile base types cleanly, then compile sub-types against altered/raw/generic versions
+            # to reproduce R8 / kotlinc stale @Signature combinations in a single merged DEX.
+            (src_a / 'Base.java').write_text(
+                'package pkg;\n'
+                'import java.util.List;\n'
+                'public class Base<V extends CharSequence> { public int tag() { return 7; } }\n'
+                'interface FuncBase<R> {}\n'
+                'abstract class RawLambda<R> implements FuncBase<R> {}\n'
+                'interface Func1<P, R> extends FuncBase<R> { R invoke(P p); }\n'
+                'interface RawFactory { String make(List items); }\n',
+                encoding='utf-8',
+            )
+            cls_a = p / 'cls_a'
+            cls_a.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_a), str(src_a / 'Base.java')],
+                check=True, capture_output=True, text=True,
+            )
+
+            # Compile callers/impls against permissive compile-time stubs that mirror pre-R8/kotlinc headers
+            src_b = p / 'src_b' / 'pkg'
+            src_b.mkdir(parents=True)
+            (src_b / 'Stubs.java').write_text(
+                'package pkg;\n'
+                'import java.util.List;\n'
+                'class Base<V> { public int tag() { return 7; } }\n'
+                'interface FuncBase<R> {}\n'
+                'abstract class RawLambda {}\n'
+                'interface Func1<P, R> extends FuncBase<R> { R invoke(P p); }\n'
+                'interface RawFactory { String make(List<? extends CharSequence> items); }\n',
+                encoding='utf-8',
+            )
+            (src_b / 'Impls.java').write_text(
+                'package pkg;\n'
+                'import java.util.List;\n'
+                'class BadBoundSub extends Base<Object> {}\n'
+                'final class KtLambda extends RawLambda implements Func1<String, Integer> {\n'
+                '    @Override public Integer invoke(String s) { return s.length(); }\n'
+                '}\n'
+                'final class SubFactory implements RawFactory {\n'
+                '    @Override public String make(List<? extends CharSequence> items) {\n'
+                '        return String.valueOf(items.size());\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_b = p / 'cls_b'
+            cls_b.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_b), str(src_b / 'Stubs.java'), str(src_b / 'Impls.java')],
+                check=True, capture_output=True, text=True,
+            )
+
+            # Merge Base.java's true runtime classes + Impls.java's subclasses into one DEX
+            dex_dir = p / 'dex'
+            dex_dir.mkdir()
+            merged_classes = [
+                cls_a / 'pkg' / 'Base.class',
+                cls_a / 'pkg' / 'FuncBase.class',
+                cls_a / 'pkg' / 'RawLambda.class',
+                cls_a / 'pkg' / 'Func1.class',
+                cls_a / 'pkg' / 'RawFactory.class',
+                cls_b / 'pkg' / 'BadBoundSub.class',
+                cls_b / 'pkg' / 'KtLambda.class',
+                cls_b / 'pkg' / 'SubFactory.class',
+            ]
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir)]
+                + [str(c) for c in merged_classes],
+                check=True, capture_output=True, text=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            h = AscHandler()
+            src_out = p / 'out_src' / 'pkg'
+            src_out.mkdir(parents=True)
+            out_files = []
+            for cname in ('Base', 'FuncBase', 'RawLambda', 'Func1', 'RawFactory', 'BadBoundSub', 'KtLambda', 'SubFactory'):
+                code = h.getclass(dex_bytes, f'Lpkg/{cname};')
+                fp = src_out / f'{cname}.java'
+                fp.write_text(code, encoding='utf-8')
+                out_files.append(str(fp))
+
+            bad_code = (src_out / 'BadBoundSub.java').read_text(encoding='utf-8')
+            self.assertNotIn('Base<Object>', bad_code)
+            kt_code = (src_out / 'KtLambda.java').read_text(encoding='utf-8')
+            self.assertNotIn('Func1<String, Integer>', kt_code)
+            self.assertIn('Object invoke(Object', kt_code)
+            fac_code = (src_out / 'SubFactory.java').read_text(encoding='utf-8')
+            self.assertNotIn('List<? extends CharSequence>', fac_code)
+
+            main_fp = p / 'out_src' / 'Main.java'
+            main_fp.write_text(
+                'package pkg;\n'
+                'import java.util.Collections;\n'
+                'public class Main {\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    public static void main(String[] a) {\n'
+                '        int x = new BadBoundSub().tag();\n'
+                '        Func1 f = new KtLambda();\n'
+                '        Object y = f.invoke("abcd");\n'
+                '        String z = new SubFactory().make(Collections.singletonList("hi"));\n'
+                '        System.out.print(x + ":" + y + ":" + z);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_out = p / 'cls_out'
+            cls_out.mkdir()
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_out)] + out_files + [str(main_fp)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{kt_code}\n---\n{fac_code}')
+            run_out = subprocess.run(['java', '-cp', str(cls_out), 'pkg.Main'], capture_output=True, text=True, check=True)
+            self.assertEqual(run_out.stdout, '7:4:1')
+
 
 if __name__ == '__main__':
     unittest.main()
