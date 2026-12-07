@@ -179,7 +179,7 @@ def dead_code_elimination(graph, du, ud):
     instructions.
     """
     for node in graph.rpo:
-        for i, ins in node.get_loc_with_ins():
+        for i, ins in list(node.get_loc_with_ins()):
             reg = ins.get_lhs()
             if reg is not None:
                 # If the definition is not used, we check that the instruction
@@ -191,7 +191,14 @@ def dead_code_elimination(graph, du, ud):
                 if (reg, i) not in du:
                     if ins.is_call():
                         ins.remove_defined_var()
-                    elif ins.has_side_effect():
+                    elif isinstance(ins, AssignExpression) and isinstance(
+                        ins.rhs, NewInstance
+                    ):
+                        # R8 lowers InitClass(T) to an unused `new-instance v, T`
+                        # without `<init>` to trigger `T.<clinit>()`.
+                        ins.rhs.init_only = True
+                        ins.remove_defined_var()
+                    elif ins.has_side_effect() or may_throw(ins):
                         continue
                     else:
                         # We can delete the instruction. First update the DU

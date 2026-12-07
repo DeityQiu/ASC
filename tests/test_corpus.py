@@ -7692,6 +7692,146 @@ class RoadmapCoverageTests(unittest.TestCase):
             run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
             self.assertEqual(run.stdout, '4,10,14')
 
+    def test_diamond_branch_late_constructor_and_r8_initclass_new_instance(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def box_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0001)
+                + struct.pack('<BBH', 0x59, 0x12, c['f'][(b'Lpkg/Box;', b'val', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def make_diamond(c):
+            # regs=4, ins=1 (v3=p0 boolean)
+            # 0000: new-instance v0, Lpkg/Box;          (2 units)
+            # 0002: if-eqz v3, +6 (to 0008)             (2 units)
+            # 0004: move-object v1, v0                  (1 unit)
+            # 0005: const/16 v2, 10                     (2 units)
+            # 0007: goto +3 (to 000a)                   (1 unit)
+            # 0008: move-object v1, v0                  (1 unit)
+            # 0009: const/4 v2, 5                       (1 unit)
+            # 000a: invoke-direct {v1, v2}, Box.<init>(I)V (3 units)
+            # 000d: return-object v1                    (1 unit)
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Box;'])
+                + struct.pack('<BBh', 0x38, 0x03, 6)
+                + b'\x07\x01'
+                + struct.pack('<BBh', 0x13, 0x02, 10)
+                + struct.pack('<Bb', 0x28, 3)
+                + b'\x07\x01'
+                + b'\x12\x52'
+                + struct.pack('<BBHH', 0x70, 0x20, c['m'][(b'Lpkg/Box;', b'<init>', b'V', (b'I',))], 0x0021)
+                + b'\x11\x01'
+            )
+
+        def sub1_clinit(c):
+            return (
+                struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/Base;', b'LOG', b'I')])
+                + b'\xda\x00\x00\x0a'
+                + b'\xd8\x00\x00\x01'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/Base;', b'LOG', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def sub2_clinit(c):
+            return (
+                struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/Base;', b'LOG', b'I')])
+                + b'\xda\x00\x00\x0a'
+                + b'\xd8\x00\x00\x02'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/Base;', b'LOG', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def base_clinit(c):
+            # Two consecutive R8 InitClass `new-instance` opcodes without `<init>`
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Sub1;'])
+                + struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Sub2;'])
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Box;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'val', b'I', 0x0001)],
+                    'directs': [
+                        (b'<init>', b'V', (b'I',), 0x10001, (3, 2, 1, box_init)),
+                        (b'make', b'Lpkg/Box;', (b'Z',), 0x0009, (4, 1, 2, make_diamond)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/Base;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'LOG', b'I', 0x0009)],
+                    'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, base_clinit))],
+                },
+                {
+                    'desc': b'Lpkg/Sub1;',
+                    'access': 0x0001,
+                    'super': b'Lpkg/Base;',
+                    'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, sub1_clinit))],
+                },
+                {
+                    'desc': b'Lpkg/Sub2;',
+                    'access': 0x0001,
+                    'super': b'Lpkg/Base;',
+                    'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, sub2_clinit))],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        h = AscHandler()
+        s_box = h.getclass(dex, 'Lpkg/Box;')
+        s_base = h.getclass(dex, 'Lpkg/Base;')
+        s_sub1 = h.getclass(dex, 'Lpkg/Sub1;')
+        s_sub2 = h.getclass(dex, 'Lpkg/Sub2;')
+        self.assertIn('new Box(', s_box)
+        self.assertIn('new Sub1() /* ASC: class initialization */;', s_base)
+        self.assertIn('new Sub2() /* ASC: class initialization */;', s_base)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pkg').mkdir()
+            (p / 'pkg' / 'Box.java').write_text(s_box, encoding='utf-8')
+            (p / 'pkg' / 'Base.java').write_text(s_base, encoding='utf-8')
+            (p / 'pkg' / 'Sub1.java').write_text(s_sub1, encoding='utf-8')
+            (p / 'pkg' / 'Sub2.java').write_text(s_sub2, encoding='utf-8')
+            (p / 'Runner.java').write_text(
+                'import pkg.Base;\n'
+                'import pkg.Box;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        System.out.print(Box.make(true).val + "," + Box.make(false).val + "," + Base.LOG);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                [
+                    'javac', '--release', '17', '-d', str(cls_d),
+                    str(p / 'pkg' / 'Box.java'), str(p / 'pkg' / 'Base.java'),
+                    str(p / 'pkg' / 'Sub1.java'), str(p / 'pkg' / 'Sub2.java'),
+                    str(p / 'Runner.java'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + s_box + '\n' + s_base)
+            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, '10,5,12')
+
 
 if __name__ == '__main__':
     unittest.main()

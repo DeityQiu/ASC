@@ -899,6 +899,34 @@ class Constructions:
             for proto in self.own.get(index, ())
         )
 
+    def can_new_noarg(self, descriptor):
+        """Whether `new T()` is valid for R8 InitClass `new-instance T`."""
+        cur = descriptor
+        seen = set()
+        while cur and cur not in seen and cur != 'Ljava/lang/Object;':
+            seen.add(cur)
+            index = self._type_index(cur)
+            if index is not None:
+                own_ctors = self.own.get(index, ())
+                if own_ctors:
+                    return any(
+                        self._descriptor(p).replace(' ', '') == '()V'
+                        for p in own_ctors
+                    )
+                out = self.outline(cur)
+                cur = out[0] if out else None
+            elif self.app is not None:
+                out = self.app.outline(cur)
+                if not out:
+                    return False
+                ctors = self.app.constructors_of(cur)
+                if ctors:
+                    return any(d.replace(' ', '') == '()V' for d, _ in ctors)
+                cur = out[0]
+            else:
+                return False
+        return True
+
     def declared_throws(self, owner, name, descriptor):
         """The checked exception descriptors javac sees declared on the
         method `(owner, name, descriptor)` resolves to; `('Ljava/lang/Throwable;',)`
