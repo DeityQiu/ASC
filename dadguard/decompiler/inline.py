@@ -174,15 +174,12 @@ def info_for(dvclass, source_ext):
     info.captures, info.super_args = shape[:2]
     info.super_ptype = shape[2] if len(shape) > 2 else ()
     # what it is an instance of, with type arguments when the class has them
-    from dadguard.decompiler.signature import parse_class_signature
+    from dadguard.decompiler.signature import parse_class_signature_checked
 
-    parsed = (
-        parse_class_signature(dvclass.class_signature)
-        if dvclass.class_signature
-        else None
-    )
     declared = [dvclass.superclass] + list(dvclass.interfaces)
-    generic = dict(zip(declared, parsed[1])) if parsed and len(parsed[1]) == len(declared) else {}
+    _, generic, _ = parse_class_signature_checked(
+        dvclass.class_signature, declared=declared
+    )
     if dvclass.superclass == OBJECT and len(dvclass.interfaces) == 1:
         if info.super_args:
             return None

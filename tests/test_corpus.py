@@ -821,6 +821,76 @@ class ClassMetadataTests(unittest.TestCase):
                 self.assertIsNone(parse_field_signature(malformed))
                 self.assertIsNone(parse_method_signature(malformed))
 
+    def test_stale_r8_signature_rejected_when_erased_descriptor_mismatches_dex(self):
+        from dadguard.decompiler.signature import (
+            parse_class_signature_checked,
+            parse_field_signature,
+            parse_method_signature,
+        )
+
+        # Matching erased descriptor keeps generic signature
+        self.assertEqual(
+            parse_field_signature(
+                'Ljava/util/List<Ljava/lang/String;>;',
+                descriptor='Ljava/util/List;',
+            ),
+            'java.util.List<String>',
+        )
+        # R8-narrowed field descriptor (List -> ArrayList, Set -> ArraySet) rejects stale Signature
+        self.assertIsNone(
+            parse_field_signature(
+                'Ljava/util/List<Ljava/lang/String;>;',
+                descriptor='Ljava/util/ArrayList;',
+            )
+        )
+        self.assertIsNone(
+            parse_field_signature(
+                'Ljava/util/Set<Ljava/lang/Runnable;>;',
+                descriptor='Landroidx/collection/c;',
+            )
+        )
+        # Class type parameter bound validation (TT; erases to Object vs narrowed String)
+        tp, supers, bounds = parse_class_signature_checked(
+            '<T:Ljava/lang/Object;U::Ljava/lang/Runnable;>Ljava/lang/Object;Ljava/util/List<TT;>;',
+            declared=['Ljava/lang/Object;', 'Ljava/util/List;'],
+        )
+        self.assertEqual(tp, '<T, U extends Runnable>')
+        self.assertEqual(supers['Ljava/util/List;'], 'java.util.List<T>')
+        self.assertEqual(
+            parse_field_signature('TT;', descriptor='Ljava/lang/Object;', type_bounds=bounds),
+            'T',
+        )
+        self.assertIsNone(
+            parse_field_signature('TT;', descriptor='Ljava/lang/String;', type_bounds=bounds)
+        )
+        self.assertEqual(
+            parse_field_signature('TU;', descriptor='Ljava/lang/Runnable;', type_bounds=bounds),
+            'U',
+        )
+        # Method signature return/parameter erasure validation
+        self.assertEqual(
+            parse_method_signature(
+                '(Ljava/util/List<Ljava/lang/String;>;)TT;',
+                descriptor='(Ljava/util/List;)Ljava/lang/Object;',
+                type_bounds=bounds,
+            ),
+            ('', ['java.util.List<String>'], 'T', []),
+        )
+        self.assertIsNone(
+            parse_method_signature(
+                '(Ljava/util/List<Ljava/lang/String;>;)Ljava/util/List<Ljava/lang/String;>;',
+                descriptor='(Ljava/util/List;)Ljava/util/ArrayList;',
+                type_bounds=bounds,
+            )
+        )
+        self.assertIsNone(
+            parse_method_signature(
+                '(Ljava/util/List<Ljava/lang/String;>;)V',
+                descriptor='(Ljava/util/ArrayList;)V',
+                type_bounds=bounds,
+            )
+        )
+
 
 class IdentifierTests(unittest.TestCase):
     """3.13: names DEX allows and Java does not."""

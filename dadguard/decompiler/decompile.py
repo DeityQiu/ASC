@@ -62,6 +62,7 @@ from dadguard.decompiler.consttype import type_constants
 from dadguard.decompiler.node import reset_node_ids
 from dadguard.decompiler.signature import (
     parse_class_signature,
+    parse_class_signature_checked,
     parse_field_signature,
     parse_method_signature,
     returns_type_variable,
@@ -684,6 +685,15 @@ class DvClass:
                             names[encoded.get_method_idx()] = shown
         return names
 
+    def _class_signature_info(self):
+        info = getattr(self, '_cached_class_sig_info', None)
+        if info is None:
+            declared = [self.superclass] + list(self.interfaces)
+            info = self._cached_class_sig_info = parse_class_signature_checked(
+                self.class_signature, declared=declared
+            )
+        return info
+
     def process_method(self, num: int) -> None:
         method = self.methods[num]
         if not isinstance(method, DvMethod):
@@ -691,11 +701,20 @@ class DvClass:
             dvmethod.in_interface = 'interface' in self.access
             method_idx = method.get_method_idx()
             raw_signature = self.method_signatures.get(method_idx)
+            class_bounds = self._class_signature_info()[2]
             dvmethod.generic = (
-                parse_method_signature(raw_signature) if raw_signature else None
+                parse_method_signature(
+                    raw_signature,
+                    descriptor=method.get_descriptor(),
+                    type_bounds=class_bounds,
+                )
+                if raw_signature
+                else None
             )
             dvmethod.returns_type_var = (
-                returns_type_variable(raw_signature) if raw_signature else False
+                returns_type_variable(raw_signature)
+                if dvmethod.generic
+                else False
             )
             # (what the DEX says, and what was worked out where it says
             # nothing: R8 takes the annotation out)
@@ -906,16 +925,7 @@ class DvClass:
             self._class_header()
         )
         # generic forms of the type parameters, superclass and interfaces
-        type_parameters, generic_supers = '', {}
-        parsed = (
-            parse_class_signature(self.class_signature)
-            if self.class_signature
-            else None
-        )
-        declared = [self.superclass] + list(self.interfaces)
-        if parsed and len(parsed[1]) == len(declared):
-            type_parameters = parsed[0]
-            generic_supers = dict(zip(declared, parsed[1]))
+        type_parameters, generic_supers, class_bounds = self._class_signature_info()
 
         list_proto = []
         for annotation in self.class_annotations:
@@ -1071,7 +1081,13 @@ class DvClass:
             descriptor = field.get_descriptor()
             raw_signature = self.field_signatures.get(field.get_field_idx())
             f_type = (
-                parse_field_signature(raw_signature) if raw_signature else None
+                parse_field_signature(
+                    raw_signature,
+                    descriptor=descriptor,
+                    type_bounds=class_bounds,
+                )
+                if raw_signature
+                else None
             ) or util.get_type(descriptor)
             name = util.field_name(field.get_name())
             if name != field.get_name():
@@ -1819,9 +1835,16 @@ class DvClass:
             if {name for _, name, _ in captures} != set(fields):
                 continue
             components = []
+            class_bounds = self._class_signature_info()[2]
             for _, name, descriptor in captures:
                 raw = self.field_signatures.get(fields[name].get_field_idx())
-                shown = (parse_field_signature(raw) if raw else None) or util.get_type(
+                shown = (
+                    parse_field_signature(
+                        raw, descriptor=descriptor, type_bounds=class_bounds
+                    )
+                    if raw
+                    else None
+                ) or util.get_type(
                     descriptor
                 )
                 components.append((shown, name))
