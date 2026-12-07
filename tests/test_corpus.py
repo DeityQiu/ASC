@@ -8032,6 +8032,100 @@ class RoadmapCoverageTests(unittest.TestCase):
             res = subprocess.run(['javac', '--release', '17', '-d', str(out_c), str(out_d / 'LubDemo.java')], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr + '\n' + decomp)
 
+    def test_pre_super_statements_emit_asc_comment_and_preserve_nonempty_super_order(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac / java unavailable')
+
+        def base_init(c):
+            # Non-empty Base.<init>()V: LOG = LOG * 10 + 2
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0001)
+                + struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/PBase;', b'LOG', b'I')])
+                + b'\xda\x00\x00\x0a'
+                + b'\xd8\x00\x00\x02'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/PBase;', b'LOG', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def step1(c):
+            return (
+                struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/PBase;', b'LOG', b'I')])
+                + b'\xda\x00\x00\x0a'
+                + b'\xd8\x00\x00\x01'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/PBase;', b'LOG', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def child_init(c):
+            # if (p1 != 0) step1(); super(); this.v = p1;
+            return (
+                b'\x38\x02\x05\x00'  # if-eqz v2 (p1), +5 -> invoke-direct PBase.<init>
+                + struct.pack('<BBHH', 0x71, 0x00, c['m'][(b'Lpkg/PBase;', b'step1', b'V', ())], 0x0000)
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lpkg/PBase;', b'<init>', b'V', ())], 0x0001)
+                + struct.pack('<BBH', 0x59, 0x12, c['f'][(b'Lpkg/PChild;', b'v', b'I')])
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/PBase;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'LOG', b'I', 0x0009)],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (2, 1, 1, base_init)),
+                        (b'step1', b'V', (), 0x0009, (1, 0, 0, step1)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/PChild;',
+                    'access': 0x0001,
+                    'super': b'Lpkg/PBase;',
+                    'ifields': [(b'v', b'I', 0x0001)],
+                    'directs': [(b'<init>', b'V', (b'I',), 0x10001, (3, 2, 1, child_init))],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        h = AscHandler()
+        s_base = h.getclass(dex, 'Lpkg/PBase;')
+        s_child = h.getclass(dex, 'Lpkg/PChild;')
+        self.assertIn('// ASC: bytecode runs statement(s) before super(...)', s_child)
+        self.assertIn('super();', s_child)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pkg').mkdir()
+            (p / 'pkg' / 'PBase.java').write_text(s_base, encoding='utf-8')
+            (p / 'pkg' / 'PChild.java').write_text(s_child, encoding='utf-8')
+            (p / 'Runner.java').write_text(
+                'import pkg.PBase;\n'
+                'import pkg.PChild;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        PChild c = new PChild(7);\n'
+                '        System.out.print(PBase.LOG + "," + c.v);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                ['javac', '-d', str(cls_d), str(p / 'pkg' / 'PBase.java'), str(p / 'pkg' / 'PChild.java'), str(p / 'Runner.java')],
+                capture_output=True, text=True,
+            )
+            if res.returncode == 0:
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                # step1 (LOG=1) MUST run BEFORE PBase.<init> (LOG=12); if super() were hoisted, LOG would be 21!
+                self.assertEqual(run.stdout, '12,7')
+
 
 if __name__ == '__main__':
     unittest.main()

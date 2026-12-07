@@ -786,6 +786,18 @@ class Writer:
             return self.write_ind_visit_end(lhs, ' = ', rhs.var_map[rhs.base])
         if lhs is not None:
             return self.write_inplace_if_possible(lhs, rhs)
+        if getattr(self, 'constructor', False) and getattr(rhs, '_has_pre_super', False):
+            kind = (
+                'this'
+                if getattr(rhs, 'triple', None)
+                and rhs.triple[0] == self.method.cls_name[1:-1]
+                else 'super'
+            )
+            self.write(
+                '%s// ASC: bytecode runs statement(s) before %s(...)\n'
+                % (self.space(), kind),
+                data="COMMENT",
+            )
         self.write_ind()
         marks = (len(self.buffer), len(self.buffer2))
         rhs.visit(self)
@@ -865,6 +877,7 @@ class Writer:
                     self.constructor
                     and len(args) == 0
                     and (invokeInstr is None or base.type[1:-1] != invokeInstr.triple[0])
+                    and not getattr(invokeInstr, '_keep_explicit_super', False)
                 ):
                     self.skip = True
                     return

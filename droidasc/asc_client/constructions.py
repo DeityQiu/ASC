@@ -926,6 +926,94 @@ class Constructions:
                 break
         return False
 
+    def has_empty_super_init(self, descriptor):
+        """Whether the entire zero-arg superclass `<init>()V` chain of
+        `descriptor` up to `Ljava/lang/Object;` is side-effect-free."""
+        from droidasc.asc_core.models.dvm_opcode import opcodes
+
+        out = self.outline(descriptor)
+        cur = out[0] if out else None
+        seen = set()
+        while cur and cur != OBJECT:
+            if cur in seen:
+                return False
+            seen.add(cur)
+            cdef = self.dex.get_class(cur)
+            if cdef is None:
+                return False
+            ctors = [m for m in cdef.methods if m.name == '<init>']
+            if not ctors:
+                nxt_out = self.outline(cur)
+                cur = nxt_out[0] if nxt_out else None
+                continue
+            zero_ctor = None
+            for m in ctors:
+                if not self.dex.get_prototype(m.proto_idx).parameters_type:
+                    zero_ctor = m
+                    break
+            if zero_ctor is None or not zero_ctor._code_off:
+                return False
+            off = zero_ctor._code_off
+            buf = self.buf
+            registers, ins = _H(buf, off)[0], _H(buf, off + 2)[0]
+            this_reg = registers - ins
+            pos = off + 16
+            end = pos + _I(buf, off + 12)[0] * 2
+            copies = {this_reg: this_reg}
+            delegated = None
+            while pos < end:
+                op = buf[pos]
+                if op == 0x00 and buf[pos + 1] == 0:
+                    pos += 2
+                    continue
+                if op == 0x07:
+                    dst, src = buf[pos + 1] & 0xF, buf[pos + 1] >> 4
+                    if src not in copies:
+                        return False
+                    copies[dst] = this_reg
+                    pos += 2
+                    continue
+                if op == 0x08:
+                    dst, src = buf[pos + 1], _H(buf, pos + 2)[0]
+                    if src not in copies:
+                        return False
+                    copies[dst] = this_reg
+                    pos += 4
+                    continue
+                if op == 0x09:
+                    dst, src = _H(buf, pos + 2)[0], _H(buf, pos + 4)[0]
+                    if src not in copies:
+                        return False
+                    copies[dst] = this_reg
+                    pos += 6
+                    continue
+                if op in (0x70, 0x76):
+                    if delegated is not None:
+                        return False
+                    arg_cnt = (buf[pos + 1] >> 4) if op == 0x70 else buf[pos + 1]
+                    recv = (buf[pos + 4] & 0xF) if op == 0x70 else _H(buf, pos + 4)[0]
+                    if arg_cnt != 1 or recv not in copies:
+                        return False
+                    dm = self.dex.get_method(_H(buf, pos + 2)[0])
+                    if (
+                        dm.name != '<init>'
+                        or self.dex.get_prototype(dm.proto_idx).parameters_type
+                        or self.is_a(cur, dm.cls.fullname) is not True
+                        or dm.cls.fullname == cur
+                    ):
+                        return False
+                    delegated = dm.cls.fullname
+                    pos += 6
+                    continue
+                if op == 0x0E:
+                    pos += 2
+                    continue
+                return False
+            if delegated is None:
+                return False
+            cur = delegated
+        return cur == OBJECT
+
     def declared_throws(self, owner, name, descriptor):
         """The checked exception descriptors javac sees declared on the
         method `(owner, name, descriptor)` resolves to; `('Ljava/lang/Throwable;',)`

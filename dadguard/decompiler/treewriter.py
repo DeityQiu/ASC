@@ -11,12 +11,14 @@ from dadguard.decompiler.instruction import (
     BaseClass,
     Constant,
     IRForm,
+    InstanceInstruction,
     InvokeCustomExpression,
     InvokeInstruction,
     InvokeStaticInstruction,
     MonitorEnterExpression,
     MonitorExitExpression,
     ReturnInstruction,
+    ThisParam,
     ThrowExpression,
     Variable,
 )
@@ -476,10 +478,174 @@ class TreeWriter(Writer):
                 collect(ins)
         return found
 
-    def _emit_param_inits(self, has_dispatch=False):
+    def _find_top_super_call(self, statements):
+        for idx, stmt in enumerate(statements):
+            if isinstance(stmt, structure.Basic):
+                call = structure._constructor_call(stmt.instructions)
+                if call is not None:
+                    return idx, call
+        return None
+
+    def _pre_super_allows_explicit(self, statements):
+        if getattr(self.method, 'enum_rebuilt', False):
+            return False
+
+        def has_this(form, depth=0):
+            if isinstance(form, ThisParam):
+                return True
+            if depth > 60 or not isinstance(form, IRForm):
+                return False
+            for value in list(vars(form).values()):
+                if isinstance(value, dict):
+                    value = list(value.values())
+                if isinstance(value, (list, tuple)):
+                    if any(has_this(item, depth + 1) for item in value):
+                        return True
+                elif has_this(value, depth + 1):
+                    return True
+            return False
+
+        def cond_has_this(cond):
+            if cond[0] == 'ins':
+                ins = cond[1].get_ins()
+                return bool(ins) and has_this(ins[-1])
+            return any(cond_has_this(part) for part in cond[1:])
+
+        ok = True
+
+        def check_list(body):
+            nonlocal ok
+            for stmt in body:
+                if not ok:
+                    return
+                if isinstance(stmt, structure.If) and cond_has_this(stmt.cond):
+                    ok = False
+                    return
+                if isinstance(stmt, structure.Loop) and stmt.cond and cond_has_this(stmt.cond):
+                    ok = False
+                    return
+                if isinstance(stmt, structure.Switch):
+                    subj = stmt.subject if stmt.subject is not None else stmt.node.get_ins()[-1]
+                    if has_this(subj):
+                        ok = False
+                        return
+                if isinstance(stmt, structure.Sync) and has_this(stmt.enter):
+                    ok = False
+                    return
+                if isinstance(stmt, structure.Basic):
+                    for ins in stmt.instructions:
+                        if ins in self.caught:
+                            continue
+                        if isinstance(ins, ReturnInstruction):
+                            ok = False
+                            return
+                        if (
+                            isinstance(ins, InstanceInstruction)
+                            and isinstance(ins.var_map.get(ins.lhs), ThisParam)
+                            and ins.clsdesc == self.method.cls_name
+                            and self._hidden_field(ins.var_map[ins.lhs], ins) is None
+                        ):
+                            if has_this(ins.var_map.get(ins.rhs)):
+                                ok = False
+                                return
+                        elif has_this(ins):
+                            ok = False
+                            return
+                for inner in structure._bodies(stmt):
+                    check_list(inner)
+
+        check_list(statements)
+        return ok
+
+    def _pre_super_has_external_effect(self, statements):
+        found = False
+
+        def walk(body):
+            nonlocal found
+            for stmt in body:
+                if found:
+                    return
+                if isinstance(stmt, structure.Basic):
+                    for ins in stmt.instructions:
+                        if ins in self.caught:
+                            continue
+                        if (
+                            isinstance(ins, InstanceInstruction)
+                            and isinstance(ins.var_map.get(ins.lhs), ThisParam)
+                            and ins.clsdesc == self.method.cls_name
+                        ):
+                            rhs = ins.var_map.get(ins.rhs)
+                            if rhs is not None and rhs.has_side_effect():
+                                found = True
+                                return
+                        elif ins.has_side_effect() or isinstance(ins, ThrowExpression):
+                            found = True
+                            return
+                for inner in structure._bodies(stmt):
+                    walk(inner)
+
+        walk(statements)
+        return found
+
+    def _collect_vars_in_tree(self, statements):
+        found = {}
+
+        def collect_form(form, depth=0):
+            if isinstance(form, Variable):
+                if (
+                    getattr(form, 'param_init', None) is None
+                    and not getattr(form, 'default_init', False)
+                    and not isinstance(form, ThisParam)
+                    and type(form) is Variable
+                ):
+                    found.setdefault(form.v, form)
+                return
+            if depth > 60 or not isinstance(form, IRForm):
+                return
+            for value in list(vars(form).values()):
+                if isinstance(value, dict):
+                    value = list(value.values())
+                if isinstance(value, (list, tuple)):
+                    for item in value:
+                        collect_form(item, depth + 1)
+                else:
+                    collect_form(value, depth + 1)
+
+        def collect_cond(cond):
+            if cond[0] == 'ins':
+                ins = cond[1].get_ins()
+                if ins:
+                    collect_form(ins[-1])
+                return
+            for part in cond[1:]:
+                collect_cond(part)
+
+        def walk(body):
+            for stmt in body:
+                if isinstance(stmt, structure.Basic):
+                    for ins in stmt.instructions:
+                        if ins not in self.caught:
+                            collect_form(ins)
+                elif isinstance(stmt, structure.If):
+                    collect_cond(stmt.cond)
+                elif isinstance(stmt, structure.Loop) and stmt.cond:
+                    collect_cond(stmt.cond)
+                elif isinstance(stmt, structure.Switch):
+                    collect_form(stmt.subject if stmt.subject is not None else stmt.node.get_ins()[-1])
+                elif isinstance(stmt, structure.Sync):
+                    collect_form(stmt.enter)
+                for inner in structure._bodies(stmt):
+                    walk(inner)
+
+        walk(statements)
+        return found
+
+    def _emit_param_inits(self, has_dispatch=False, non_this_only=False):
         live = None
         for var in getattr(self.graph, 'param_inits', ()):
             if var.declared:
+                continue
+            if non_this_only and var.param_init.this:
                 continue
             if live is None:
                 live = self._live_var_keys()
@@ -494,6 +660,8 @@ class TreeWriter(Writer):
                 "DECLARATION",
             )
             var.declared = True
+        if non_this_only:
+            return
         for var in getattr(self.graph, 'default_inits', ()):
             if var.declared:
                 continue
@@ -592,24 +760,80 @@ class TreeWriter(Writer):
                 for dispatch in knots:
                     self.line('int %s = 0;' % dispatch.variable, "DECLARATION")
             else:
-                if (
-                    self.method.name == '<init>'
-                    and tree
-                    and isinstance(tree[0], structure.Basic)
-                    and (has_param_inits or self._needs_body_rethrow(tree))
-                ):
-                    call = structure._constructor_call(tree[0].instructions)
-                    if call is not None:
-                        for ins in tree[0].instructions[: call + 1]:
-                            if ins not in self.caught:
-                                self.statement(ins)
-                        rest_ins = tree[0].instructions[call + 1 :]
-                        rest_first = (
-                            [structure.Basic(tree[0].node, rest_ins, tree[0].cut)]
-                            if (rest_ins or tree[0].node.var_to_declare)
-                            else []
+                top_super = self._find_top_super_call(tree) if self.method.name == '<init>' else None
+                if top_super is not None:
+                    sk, scall = top_super
+                    s_stmt = tree[sk]
+                    ctor_ins = s_stmt.instructions[scall]
+                    inv = getattr(ctor_ins, 'rhs', ctor_ins)
+                    pre_ins = [ins for ins in s_stmt.instructions[:scall] if ins not in self.caught]
+                    pre_tree = list(tree[:sk]) + (
+                        [structure.Basic(s_stmt.node, pre_ins, False)] if pre_ins else []
+                    )
+                    if pre_tree:
+                        inv._has_pre_super = True
+                        is_zero_super = (
+                            len(inv.args) == 0
+                            and inv.triple[0] != self.method.cls_name[1:-1]
+                            and not getattr(self.method, 'enum_rebuilt', False)
                         )
-                        tree = rest_first + tree[1:]
+                        if is_zero_super:
+                            empty_chain = (
+                                util.constructions is None
+                                or not hasattr(util.constructions, 'has_empty_super_init')
+                                or util.constructions.has_empty_super_init(self.method.cls_name)
+                            )
+                            if (
+                                not empty_chain
+                                and self._pre_super_allows_explicit(pre_tree)
+                                and self._pre_super_has_external_effect(pre_tree)
+                            ):
+                                inv._keep_explicit_super = True
+                    is_enum_super = (
+                        getattr(self.method, 'enum_rebuilt', False)
+                        and inv.triple[0] == 'java/lang/Enum'
+                    )
+                    is_omitted_zero_super = (
+                        not is_enum_super
+                        and len(inv.args) == 0
+                        and inv.triple[0] != self.method.cls_name[1:-1]
+                        and not getattr(inv, '_keep_explicit_super', False)
+                    )
+                    will_emit_ctor = not is_enum_super and not is_omitted_zero_super
+                    if (
+                        will_emit_ctor
+                        and (has_param_inits or self._needs_body_rethrow(tree))
+                        and (not pre_tree or self._pre_super_allows_explicit(pre_tree))
+                    ):
+                        rest_ins = s_stmt.instructions[scall + 1 :]
+                        post_tree = (
+                            [structure.Basic(s_stmt.node, rest_ins, s_stmt.cut)]
+                            if (rest_ins or s_stmt.node.var_to_declare)
+                            else []
+                        ) + list(tree[sk + 1 :])
+                        if pre_tree:
+                            self._emit_param_inits(non_this_only=True)
+                            pre_rethrow = self._needs_body_rethrow(pre_tree)
+                            if pre_rethrow:
+                                pre_vars = self._collect_vars_in_tree(pre_tree)
+                                post_vars = self._collect_vars_in_tree(
+                                    [structure.Basic(s_stmt.node, [ctor_ins], False)] + post_tree
+                                )
+                                for vk in sorted(set(pre_vars) & set(post_vars), key=lambda k: str(pre_vars[k].name)):
+                                    var = pre_vars[vk]
+                                    if not var.declared and vk not in self.escaping:
+                                        vdesc = var.get_type() or 'unknownType'
+                                        init_s = (' = %s' % default_value(vdesc)) if vk in self.unseen else ''
+                                        self.line(
+                                            '%s v%s%s;' % (self._shown_type(vdesc), var.name, init_s),
+                                            "DECLARATION",
+                                        )
+                                        var.declared = True
+                                self._emit_with_body_rethrow(lambda: self.body(pre_tree))
+                            else:
+                                self.body(pre_tree)
+                        self.statement(ctor_ins)
+                        tree = post_tree
                 self._emit_param_inits()
 
         wrap_rethrow = self._needs_body_rethrow(tree)
