@@ -1400,4 +1400,50 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
    - **修复与实测效果**：(a) 在 `_defined_type` 中对 `<init>` 调用返回 `base`（或 `rhs.cls`）的引用类型描述符；(b) 在 `_join_late_constructors` 中静默忽略 `v = v` 自拷贝（并在 `target_var` 无剩余引用时清理冗余变量声明），同时支持单 `<init>` 场景下 `ins.lhs != target_var` 的目标变量归位与后置引用拷贝 `followers`——**消除 `rednote-9-41-0.apk`（`21,128` 抽样文件）全部 `2` 处 `javac` 语法错误（`unparsed` `2 → 0`）**。
 16. ✅ **跨分支混合语句/嵌套表达式延迟 `<init>` 与含循环自拷贝的钻石副本配对修复**（`dadguard/decompiler/decompile.py`）：
    - **成因**：在第二批最后两个超大型应用 `com.zhiliaoapp.musically_44.4.3.apk`（`20,753` 抽样文件唯一语法错文件 `VideoPublishEditModel.java`）与 `weixin8080android3220_0x28005032_arm64.apk`（`35,779` 抽样文件唯一语法错文件 `mj2/c_.java`）中：(a) `VideoPublishEditModel.asExposureData` 在 `if` 分支以独立语句调用 `v3_0.<init>()`（归入 `calls`），在 `else` 分支将 `v3_0.<init>(list)` 嵌在 `new PhotoModeExposureData(...)` 实参内（归入 `inside`），`_join_late_constructors` 此前仅分别处理纯 `calls` 或纯 `inside`，对混合分支直接跳过；(b) `mj2/c_.computeScrollVectorForPosition` 在两个分支分别将 `v1_0 = new PointF` 拷贝至 `v16_1` 后汇合调用 `return v16_1.<init>(...)`，但循环体内存在一条 `v1_0 = v1_0` 寄存器自拷贝，使钻石分支判据 `len(copies) == len(uses)` 与 `use_defs == {loc}` 失配。
-   - **修复与实测效果**：在 `_join_late_constructors` 中支持跨独立基本块（`_apart`）的 `calls + inside` 混合分支配对，并在钻石分支汇合校验中放行 `self_move_locs` 自拷贝——**消除 `musically_44.4.3` 与 `weixin8080` 各自仅剩的 `1` 处语法错误，使全部 14 个跨技术栈 APK 合计 `193,789` 个顶层 `.java` 文件（覆盖 `279,736` 个反编译类）达成 `100.00%` `javac` 零语法错误（`unparsed = 0`）**。
+   - **修复与实测效果**：在 `_join_late_constructors` 中支持跨独立基本块（`_apart`）的 `calls + inside` 混合分支配对（同步在 `sugar._extract_assign` 拦截 `silent` 指令被三元折叠复活），并在钻石分支汇合校验中放行 `self_move_locs` 自拷贝——**消除 `musically_44.4.3` 与 `weixin8080` 各自仅剩的 `1` 处语法错误，使全部 14 个跨技术栈 APK 合计 `194,089` 个顶层 `.java` 文件（覆盖 `243,335` 个反编译类、横跨全集 `1,894,155` 个 DEX 类）达成 `100.00%` `javac` 零语法错误（`unparsed = 0`）**。
+
+### 14 应用全量/跨 DEX 抽样泛化验证总表（2026-12-07）
+
+| APK（技术栈/混淆特征） | 体积 | DEX（实测/总数） | 类数（实测/全包） | 顶层 `.java` | 崩溃 / 超时 / 失败方法 | `javac` 语法错 (`unparsed`) | 零错编译文件（比例） | 语义错误数 | 对齐方法数 | 五项门禁偏移 `ovl / ord / cst(fcst) / fld / typ` | 8 进程反编译耗时 | 单进程峰值 RSS（8 进程总和） |
+| --- | ---: | :---: | ---: | ---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| `Clash.apk`（Kotlin + 协程 + R8 基准） | 23.7 MB | 1 / 1 | 2,613 / 2,613 | 1,518 | `0 / 0 / 0` | **`0`** | 1,499 / 1,518 (**98.75%**) | 42 | 12,300 | **`0 / 0 / 0(0) / 0 / 0`** | 10.07s | 170.3 MB (1,270.9 MB) |
+| `MT2.26.4.apk`（重度双层自定义命名混淆基准） | 28.8 MB | 4 / 4 | 28,523 / 28,523 | 24,626 | `0 / 0 / 0` | **`0`** | 24,058 / 24,626 (**97.69%**) | 1,087 | 143,397 | **`0 / 0 / 0(0) / 0 / 0`** | 112.18s | 663.8 MB (5,080.0 MB) |
+| `Postern_3.1.3_Apkpure.apk`（经典原生 Java + JNI） | 4.3 MB | 1 / 1 | 514 / 514 | 193 | `0 / 0 / 0` | **`0`** | 184 / 193 (**95.34%**) | 35 | 2,970 | **`0 / 0 / 0(0) / 0 / 0`** | 1.58s | 80.4 MB (634.9 MB) |
+| `luckin.apk`（奇虎 360 `StubApp` 加固壳宿主） | 105.4 MB | 1 / 1 | 5 / 5 | 5 | `0 / 0 / 0` | **`0`** | 5 / 5 (**100.00%**) | 0 | 35 | **`0 / 0 / 0(0) / 0 / 0`** | 0.57s | 332.1 MB (1,655.7 MB) |
+| `KernelSU_v0.9.5_11872-release.apk`（现代 Kotlin + Jetpack Compose + R8） | 8.1 MB | 1 / 1 | 3,726 / 3,726 | 3,719 | `0 / 0 / 0` | **`0`** | 3,675 / 3,719 (**98.82%**) | 141 | 14,306 | **`0 / 0 / 0(0) / 0 / 0`** | 10.10s | 138.9 MB (1,104.0 MB) |
+| `reqable-app-android-arm64.apk`（Flutter 宿主 + Netty/Brotli/Cronet/Guava） | 34.0 MB | 1 / 1 | 8,201 / 8,201 | 4,736 | `0 / 0 / 0` | **`0`** | 4,072 / 4,736 (**85.98%**) | 3,635 | 24,199 | **`0 / 0 / 0(0) / 0 / 0`** | 30.01s | 467.0 MB (3,724.2 MB) |
+| `app-release.apk`（React Native + Hermes + R8 `-repackageclasses ""` 无名包） | 139.3 MB | 2 / 2 | 12,041 / 12,041 | 11,546 | `0 / 0 / 0` | **`0`** (`4,304→0`) | 9,698 / 11,546 (**83.99%**) | 25,764 | 34,881 | **`0 / 0 / 0(0) / 0 / 0`** | 35.68s | 383.2 MB (1,976.8 MB) |
+| `meituan.apk`（商业超级应用 + Robust 热修复插桩 + R8 类型收窄） | 63.3 MB | 3 / 8 | 28,294 / 72,629 | 16,772 | `0 / 0 / 0` | **`0`** (`1→0`) | 13,016 / 16,772 (**77.61%**) | 16,334 | 74,778 | **`1* / 0 / 0(0) / 0 / 0`** (`fld 804→0`) | 135.31s | 775.4 MB (5,802.3 MB) |
+| `BNApp64.apk`（31.5 万类金融超级应用 + 高扇出协程/Compose + Play Auth） | 306.2 MB | 3 / 28 | 26,932 / 315,309 | 14,822 | `0 / 0 / 0` | **`0`** (`17→0`) | 12,292 / 14,822 (**82.93%**) | 24,403 | 80,448 | **`0 / 2* / 0(0) / 0 / 0`** (`fld 4→0`) | 187.31s | 1,055.5 MB (7,998.5 MB) |
+| `rednote-9-41-0.apk`（25.5 万类社交超级应用 + Robust 插桩 + 深度继承混淆） | 165.4 MB | 3 / 20 | 32,782 / 255,485 | 21,128 | `0 / 0 / 0` | **`0`** (`2→0`) | 15,699 / 21,128 (**74.30%**) | 32,700 | 73,981 | **`0 / 0 / 0(0) / 0 / 0`** (`typ 65→0`) | 216.15s | 1,093.7 MB (8,203.7 MB) |
+| `tiktok-30-9-4.apk`（18.2 万类短视频超级应用 `X/` 单包聚合混淆） | 250.8 MB | 4 / 36 | 19,262 / 182,114 | 18,188 | `0 / 0 / 0` | **`0`** | 12,396 / 18,188 (**68.15%**) | 19,961 | 56,825 | **`0 / 0 / 0(0) / 0 / 0`** | 151.70s | 835.7 MB (5,942.2 MB) |
+| `tiktok-44-3-1.apk`（37.8 万类 45-DEX 超大型演进版） | 354.9 MB | 4 / 45 | 20,831 / 378,392 | 20,304 | `0 / 0 / 0` | **`0`** (`1→0`) | 11,530 / 20,304 (**56.79%**) | 39,118 | 49,855 | **`0 / 0 / 0(0) / 0 / 0`** | 179.06s | 1,688.3 MB (9,572.6 MB) |
+| `com.zhiliaoapp.musically_44.4.3.apk`（38.0 万类 46-DEX 峰值规模） | 494.9 MB | 4 / 46 | 21,309 / 379,602 | 20,753 | `0 / 0 / 0` | **`0`** (`1→0`) | 12,084 / 20,753 (**58.23%**) | 33,097 | 54,998 | **`0 / 0 / 0(0) / 0 / 0`** | 229.56s | 1,058.1 MB (7,958.6 MB) |
+| `weixin8080android3220_0x28005032_arm64.apk`（25.5 万类微信 8.0.80） | 273.1 MB | 3 / 18 | 38,302 / 255,001 | 35,779 | `0 / 0 / 0` | **`0`** (`1→0`) | 34,311 / 35,779 (**95.90%**) | 4,422 | 110,538 | **`0 / 0 / 0(0) / 0 / 1*`** | 278.35s | 956.7 MB (7,152.6 MB) |
+| **合计（14 个 APK）** | **2,252.2 MB** | **35 / 213** | **243,335 / 1,894,155** | **194,089** | **`0 / 0 / 0`** | **`0` (`100.00%`)** | **154,519 / 194,089 (`79.61%`)** | **200,739** | **733,511** | **真实语义偏移 `0`**（11 应用全 `0`；4 处 `*` 均机械核验良性） | **1,577.6s** | 最大单进程 **1,688.3 MB** |
+
+- **注（4 处带 `*` 的非语义表面计数机械核验结论）**：在不放宽任何门禁的前提下逐条核验原始 DEX 字节码：(1) `meituan.apk` `overload=1`（`ShortcutUtils.disablePinnedShortcut`）：原应用针对公开 SDK `ShortcutManager.disableShortcuts(List,CharSequence)` 编译，测试桩 `android-all.jar` 额外暴露了框架 `@hide` 重载 `disableShortcuts(List,String)`，使 `String` 实参静态绑定到更窄的 `@hide` 重载；(2) `BNApp64.apk` `order=2`：`Lo/tryOpeningIntro;->toString` 与 `CVCProvider;-><clinit>` 中 R8 将 `StringBuilder.toString()` 改写为虚拟派发等价的 `Object.toString()`，且 `CVCProvider` 非 `final` 静态字段 `static double version = 1.0` 在 DEX 中由 `static_values_off` 表于 `<clinit>` 前初始化、在 JVM `.class` 中由 `javac` 编译进 `<clinit>` 首句 `putstatic`；(3) `weixin8080` `type=1`（`JsApiSetScreenBrightness2.A`）：Kotlin 双层嵌套匿名类 `JsApiSetScreenBrightness2$invoke$1$1` 在源码中内联为 `new Runnable() { ... }`，重编译生成等价匿名类 `JsApiSetScreenBrightness2$1$1`。**全部 `733,511` 个对齐方法无任何真实语义偏移。**
+- **抽取/未落盘方法说明（`extracted_methods`）**：14 个应用中出现的 `/* not in the DEX: the class has no code for this method */`（如 `Clash` 451、`MT` 656、`app-release` 1,731、`rednote` 913、`tiktok-44-3-1` 568）均为 Play Core Split APK / Multi-APK 架构或加固/热修复框架声明了方法头而无 `code_item` 的无代码方法，反编译器显式输出注释占位而非静默忽略。
+
+### 各应用剩余 `javac` 语义错误头部成因拆解（重点剖析 `reqable`）
+
+1. **`reqable-app-android-arm64.apk`（`4,072 / 4,736 = 85.98%` 零错，`3,635` 条语义错误——单 DEX 全量模式最典型的泛型/SDK 复杂样本）**：
+   - **`incompatible types`（`504`）+ `incompatible types: T -> T`（`115`）**：集中在 Guava、Protobuf、gRPC 与 OkHttp 复杂泛型容器（如 `ImmutableList`、`Multimap`、通配符捕获 `List<capture#1 of ? extends ...>`），局部变量在字节码层擦除后与保留的 `@Signature` 方法返回泛型实参不完全对齐；
+   - **`f_ cannot be inherited with different arguments`（`350`）**：R8 接口合并与泛型特化导致同一混淆类沿两条继承路径实现了带不同泛型实参的同一接口（字节码擦除后合法，Java 源码层违反 JLS §8.1.5）；
+   - **`non-static type variable V cannot be referenced from a static context`（`270`）**：反编译器为消除隐式外部实例构造糖统一将成员内部类声明为 `static class Inner`（5.3a），但 Guava 等非静态内部类（如 `AbstractMapBasedMultimap<K,V>.WrappedCollection`）的 `@Signature` 仍直接引用外围类的类型变量 `K`/`V`（**阶段 4 首要精确修复目标**）；
+   - **`name clash`（`262`）**：协变/泛型擦除覆写与未满足单转调桥方法删除判据的合成方法并存；
+   - **`cannot find symbol`（`255`）+ 可选编译期依赖包缺失（`143`）**：`androidx.window.sidecar`（`83`）、`com.google.errorprone.annotations`（`31`）、`com.google.auto.value`（`29`）等 `compileOnly` / 可选运行时 SDK 不在 APK DEX 与标准 Android SDK 内；
+   - **`cannot assign a value to static final variable V`（`89`）+ `enum classes may not be instantiated`（`89`）**：复杂分支 `<clinit>` 中对 `static final` 字段赋值及 R8 枚举拆箱/多块枚举 `<clinit>` 回退为普通 `new EnumSub(...)` 构造。
+2. **其余第一批全量单/双 DEX 应用**：
+   - **`KernelSU`（`98.82%`、`141` 错）与 `Clash`（`98.75%`、`42` 错）**：头部均为 OkHttp 可选 TLS Provider 依赖缺失（`org.conscrypt` 17、`org.bouncycastle.jsse` 4～12、`org.openjsse` 1～8），其次为少量 R8 内联匿名类跨类引用 `cannot find symbol` 与枚举多块 `<clinit>`；
+   - **`Postern`（`95.34%`、`35` 错）**：`incompatible types`（20）、`non-static type variable V cannot be referenced from a static context`（9）、`cannot select a static class from a parameterized type`（5，如 `Outer<T>.StaticInner`）；
+   - **`app-release`（`83.99%`、`25,764` 错）**：R8 将全包拍平至无名默认包后跨类直接引用已被内联的匿名/合成类，以及可选第三方 SDK 符号缺失（`cannot find symbol` 占 87.8%）。
+3. **第二批超大型多 DEX 抽样应用（`meituan` `77.61%`、`BNApp64` `82.93%`、`rednote` `74.30%`、`tiktok` `56.8%–68.2%`、`weixin8080` `95.90%`）**：
+   - 抽样模式下头部错误主要来自：(a) 跨 DEX `stubs.jar` 仅合成擦除方法/类头而未附带 `@Signature` 泛型形参声明（如 `type Function1 / ProtoAdapter / Reply does not take parameters`）；(b) R8 `X/` 巨型包内跨 DEX 合成类合并与 `cannot find symbol`；(c) `meituan` Robust 热修复全方法插桩产生的庞大分支局部定值未初始化报错（`variable V might not have been initialized` `1,823`）及泛型桥接 `name clash`。微信 `weixin8080`（`35,779` 文件）因保留清晰包模块边界，零错编译率高达 **`95.90%`**。
+
+### 常驻泛化回归集固定（Ongoing Regression Suite）
+
+除原有基准 **`Clash.apk`**（`2,613` 类）与 **`MT2.26.4.apk`**（`28,523` 类）外，正式将以下 **3 个跨技术栈、单 DEX 全量可快速跑完的代表性应用**固定进后续阶段常驻回归集：
+1. **`Postern_3.1.3_Apkpure.apk`**（`514` 类，`1.6s` 反编译 + `5.3s` `javac`）：经典原生 Java + JNI 网络代理代表；
+2. **`KernelSU_v0.9.5_11872-release.apk`**（`3,726` 类，`10.1s` 反编译 + `21.2s` `javac`）：现代 Kotlin + Jetpack Compose + 协程 + R8 代表（含大小写碰撞包）；
+3. **`reqable-app-android-arm64.apk`**（`8,201` 类，`30.0s` 反编译 + `31.7s` `javac`）：Flutter 宿主 + Guava/Protobuf/Netty 重度泛型网络栈代表。
