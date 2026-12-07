@@ -10082,6 +10082,73 @@ class RoadmapCoverageTests(unittest.TestCase):
             out = subprocess.run(['java', '-cp', str(cls_out), 'Main'], capture_output=True, text=True, check=True)
             self.assertEqual(out.stdout, 'OBJ:ok')
 
+    def test_clinit_unconditional_throw_completes_normally_for_javac(self):
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_in = p / 'in' / 'pkg'
+            src_in.mkdir(parents=True)
+            # javac compiles `if (true) throw ...;` to an unconditional `<clinit>` athrow with zero branch opcodes,
+            # matching D8 synthetic API-outline classes (`static { throw new NoClassDefFoundError(); }`).
+            (src_in / 'OutlineStub.java').write_text(
+                'package pkg;\n'
+                'public final class OutlineStub {\n'
+                '    static {\n'
+                '        if (true) {\n'
+                '            throw new NoClassDefFoundError("api-outline");\n'
+                '        }\n'
+                '    }\n'
+                '    public static void ping() {}\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_in = p / 'cls_in'
+            cls_in.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in), str(src_in / 'OutlineStub.java')],
+                check=True, capture_output=True, text=True,
+            )
+            dex_dir = p / 'dex'
+            dex_dir.mkdir()
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir), str(cls_in / 'pkg' / 'OutlineStub.class')],
+                check=True, capture_output=True, text=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/OutlineStub;')
+            self.assertIn('if (true)', decompiled)
+            self.assertIn('NoClassDefFoundError', decompiled)
+
+            src_out = p / 'out_src' / 'pkg'
+            src_out.mkdir(parents=True)
+            (src_out / 'OutlineStub.java').write_text(decompiled, encoding='utf-8')
+            (p / 'out_src' / 'Main.java').write_text(
+                'public class Main {\n'
+                '    public static void main(String[] a) {\n'
+                '        try { pkg.OutlineStub.ping(); }\n'
+                '        catch (NoClassDefFoundError e) { System.out.print(e.getMessage()); }\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_out = p / 'cls_out'
+            cls_out.mkdir()
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_out), str(src_out / 'OutlineStub.java'), str(p / 'out_src' / 'Main.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{decompiled}')
+            out = subprocess.run(['java', '-cp', str(cls_out), 'Main'], capture_output=True, text=True, check=True)
+            self.assertEqual(out.stdout, 'api-outline')
+
 
 if __name__ == '__main__':
     unittest.main()

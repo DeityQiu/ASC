@@ -253,3 +253,11 @@ def unseen(tree):
         return flow.unseen
     except Exception:
         return set()
+
+
+def completes_normally(tree) -> bool:
+    """Whether ``tree`` can complete normally under JLS §14.21."""
+    try:
+        return _Flow(frozenset()).body(tree, frozenset()) is not None
+    except Exception:
+        return True

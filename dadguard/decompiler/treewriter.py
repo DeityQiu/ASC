@@ -933,6 +933,49 @@ class TreeWriter(Writer):
                 else:
                     emit_clinit()
                 return
+            if tree and self.leave is None and not assigned.completes_normally(tree):
+                def emit_noncompleting_clinit():
+                    last_stmt = tree[-1]
+                    if (
+                        isinstance(last_stmt, structure.Basic)
+                        and last_stmt.instructions
+                        and isinstance(last_stmt.instructions[-1], ThrowExpression)
+                    ):
+                        prefix = list(tree[:-1])
+                        if len(last_stmt.instructions) > 1 or last_stmt.node.var_to_declare:
+                            prefix.append(
+                                structure.Basic(
+                                    last_stmt.node,
+                                    last_stmt.instructions[:-1],
+                                    False,
+                                )
+                            )
+                        if prefix:
+                            self.body(prefix)
+                        self._open_compound('if')
+                        self.line('if (true) {', "IF")
+                        self.compound_ids += 1
+                        self.compounds.append([self.compound_ids, None, None, None, [], 'branch'])
+                        self.inc_ind()
+                        self.statement(last_stmt.instructions[-1])
+                        self.dec_ind()
+                        self.compounds.pop()
+                        self.line('}', "IF_END")
+                        self._close_compound()
+                    else:
+                        if len(tree) > 1:
+                            self.body(tree[:-1])
+                        self._open_compound('if')
+                        self.line('if (true) {', "IF")
+                        self.block([last_stmt])
+                        self.line('}', "IF_END")
+                        self._close_compound()
+
+                if wrap_rethrow:
+                    self._emit_with_body_rethrow(emit_noncompleting_clinit)
+                else:
+                    emit_noncompleting_clinit()
+                return
         if wrap_rethrow:
             self._emit_with_body_rethrow(lambda: self.body(tree))
             return
