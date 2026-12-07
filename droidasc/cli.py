@@ -137,7 +137,7 @@ def _handle_getclass(args):
             class_name=args.dalvik_class,
             start_line=start_line or 1,
             max_lines=max_lines or 0,
-            include_methods=True,
+            include_methods=False,
             verify_compile=verify_compile,
         )
         if want_json:
@@ -321,7 +321,10 @@ def _handle_listclass(args):
         )
         if want_json:
             return _emit_json(payload, getattr(args, "output", None))
-        text = "".join(item["class_id"] + "\n" for item in payload["classes"])
+        text = "".join(
+            (item["class_id"] if isinstance(item, dict) else item) + "\n"
+            for item in payload["classes"]
+        )
         if args.output:
             with open(args.output, "w", encoding="utf-8", errors="replace", newline="\n") as fp:
                 fp.write(text)
@@ -551,14 +554,17 @@ def _handle_grep(args):
             return _emit_json(payload, getattr(args, "output", None))
         if scope in ("class", "method", "field"):
             key = "class_id" if scope == "class" else "member_id"
-            text = "".join(m[key] + "\n" for m in payload["matches"])
+            text = "".join(
+                (m[key] if isinstance(m, dict) else m) + "\n"
+                for m in payload["matches"]
+            )
         elif args.names:
             text = "".join(m["class_id"] + "\n" for m in payload["matches"])
         else:
             chunks = []
             for m in payload["matches"]:
                 for ln in m["lines"]:
-                    sep = ":" if ln["is_match"] else "-"
+                    sep = ":" if ln.get("is_match", True) else "-"
                     chunks.append(f"{m['class_id']}{sep}{ln['line']}{sep}{ln['text']}\n")
             text = "".join(chunks)
         if args.output:

@@ -1581,3 +1581,32 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
 | **MCP 已缓存类内单方法读取（`get_method_source` 命中 LRU）** | **`0.031`** | **`0.038`** | **`0.012`** | **`0.018`** |
 
 - *注：超大型多 DEX 应用首次方法反编译的一次性耗时（微信 `28.6s`、币安 `36.4s`）集中于 `Siblings.tables()` 与 `Siblings._hierarchy()` 单线程全包跨 DEX 元数据扫描（会话生命周期内仅执行一次，且无需全量导出即可立即在 `280 ms` 内查询包树、类列表、Manifest、资源、原始 Dalvik 字节码与 `145 ms` 全包交叉引用）；该一次性跨 DEX 表构建将在阶段 5 通过并行化与指纹缓存进一步压降至秒级。
+
+### 4. MCP 上下文成本压缩、超大型应用 `search_source` 治理与独立安装兼容（复核 8 项闭环）
+
+- **单份载荷与全协议兼容**：移除 `tools/call` 中重复携带同一份 JSON 的 `structuredContent`，仅在 `result.content[0].text` 输出单份紧凑 JSON（`separators=(",", ":")`），全量兼容 MCP `2024-11-05`～`2025-06-18` 客户端且彻底消除 2x Token 翻倍；`tools/list` 全包 JSON-RPC 字节数压至 **`5,988 B`（`< 6 KB`）**。
+- **紧凑默认结构 + 按 `class_id` 归属分组 + `verbose=true`**：`list_methods` 默认将外层类与内部类/Lambda 类按 `class_id` 分组（外层类置顶，嵌套类标注 `nested="inner"|"lambda"`），每方法单行 `'name(desc)ret Lstart-end [flags]'`，省略全为默认值的 `confidence` 字段与可由 ID 推出的冗余字段，支持 `offset`/`limit`/`include_nested`/`verbose`；`get_class_source` 默认 `include_methods=false`；缺失方法报错改为最多给出 **5 个最相近的 `method_id` 候选**并提示调用 `list_methods`。
+- **`Clash.apk` 全工具典型调用 JSON-RPC 响应字节数（改前 vs 改后）**：
+
+| 调用项（`Clash.apk`） | 改前 JSON-RPC 字节数 | **改后 JSON-RPC 字节数**（`text` 净载荷） | 压缩比 |
+| --- | ---: | ---: | ---: |
+| `tools/list`（14 个工具完整定义） | `6,752 B` | **`5,988 B`** | `1.13x`（**< 6 KB**） |
+| `get_apk_summary` | `3,155 B` | **`1,603 B`** (`1,392 B`) | `1.97x` |
+| `get_package_tree (limit=50)` | `9,831 B` | **`4,557 B`** (`4,072 B`) | `2.16x` |
+| `list_classes (prefix=..., limit=50)` | `14,445 B` | **`3,048 B`** (`2,845 B`) | **`4.74x`** |
+| **`list_methods (MainActivity, 49 方法 / 14 类)`** | **`82,437 B`** | **`5,949 B`** (`5,606 B`) | **`13.86x`（< 6 KB）** |
+| `list_fields (MainActivity)` | `945 B` | **`342 B`** (`231 B`) | `2.76x` |
+| `get_method_source (main)` | `13,358 B` | **`6,182 B`** (`5,912 B`) | `2.16x` |
+| `get_method_source (main, verify_compile=true)` | `13,482 B` | **`6,287 B`** (`6,007 B`) | `2.14x` |
+| **`get_class_source (MainActivity, 1..120 行)`** | **`84,071 B`** | **`6,307 B`** (`6,048 B`) | **`13.33x`** |
+| `get_dalvik_bytecode (main)` | `18,017 B` | **`9,033 B`** (`8,690 B`) | `1.99x` |
+| `find_xrefs (string 'clash', limit=20)` | `13,103 B` | **`4,303 B`** (`3,956 B`) | **`3.05x`** |
+| `get_manifest (component_type=activity)` | `6,053 B` | **`2,998 B`** (`2,619 B`) | `2.02x` |
+| `get_resources (res_type=string, limit=30)` | `6,215 B` | **`3,099 B`** (`2,576 B`) | `2.01x` |
+| `search_source (scope=method, limit=20)` | `12,535 B` | **`2,938 B`** (`2,745 B`) | **`4.27x`** |
+| `search_source (scope=code, limit=20)` | `22,459 B` | **`9,694 B`** (`9,029 B`) | `2.32x` |
+| `rename_symbol` / `set_comment` | `625 B` / `631 B` | **`459 B`** / **`462 B`** | `1.36x` / `1.37x` |
+| 方法不存在报错（`MainActivity` `onCrete`） | `1,525 B`（倾倒 20 条无归属签名） | **`937 B`**（Top-5 带 `class_id` 候选 + 提示） | `1.63x` |
+
+- **微信（`weixin8080`，18 DEX / `255,001` 类）`search_source(scope="code")` 实测与加速**：全包无前缀全量反编译约需 **`11～15 分钟`（`10^2～10^3` 秒级**，实测单核每秒反编译约 `58` 个顶层类、8 核约 `350` 类/秒，共 `237,918` 个顶层文件；即便此前带小包前缀 `com.tencent.mm.booter.` 199 类也因全 DEX 派生子进程且不按 `limit` 停机而耗时 **`16.67 s`**）。治理后：工具描述强制引导优先使用 **`145～190 ms` 的 `find_xrefs` DEX 二进制索引**；`search_source(scope="code")` 支持按 `prefix` 精准定位所属 DEX、**达到 `offset + limit` 立即停机**、超出 `max_seconds`（MCP 默认 `15 s`）中途返回已命中结果并保留可续扫游标缓存——在预热会话上 `prefix="com.tencent.mm.booter.", limit=5` 从 **`16,670 ms` 降至 `1,641 ms`（仅扫描 `30/199` 类即停，提速 `10.2x`）**，重复/分页命中缓存耗时 **`0.010 ms`**。
+- **`verify_compile` 独立 `pip` 安装兼容与 `<apk>.asc.json` 持久化闭环**：内置平台内部类 `$` 重写与 `$ASC_CLASSPATH` / `$ANDROID_HOME` `android.jar` 自动发现（零 `~/.cache` 依赖）；缺 `javac`、缺 `android.jar` 或 `pip` 轮子未附带仓库 `tests/java_*_check.py` 时绝不抛错，统一返回 `"unavailable"` 与明确原因（详见 `docs/AGENT_GUIDE.md` 第 2–3 节）。`rename_symbol` / `set_comment` 原子落盘 `<apk>.asc.json`，跨会话与 `droidasc export` 全局体现重命名及注释，且稳定标识 `class_id` / `field_id` / `method_id` 永久锁定原始 DEX 描述符。

@@ -2,6 +2,7 @@
 
 import bisect
 from collections import Counter, OrderedDict
+import difflib
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,18 @@ _DECLARED_TYPE_RE = re.compile(
     r"(?m)^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|final\s+|static\s+|strictfp\s+)*"
     r"(?:class|interface|@interface|enum)\s+([A-Za-z_$][\w$]*)\b"
 )
+_NESTED_PLATFORM_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/'
+    r"|(?<![\w.$])((?:android|java|javax|dalvik)\.[\w.]*[A-Z]\w*(?:\$[A-Z]\w*)+)(?![\w$])"
+)
+_ANDROID_IMPORT_RE = re.compile(r"(?m)^\s*import\s+(?:static\s+)?(?:android|dalvik)\.")
+
+
+def _rewrite_nested_platform_names(source: str) -> str:
+    """Rewrite platform binary '$' nested names (e.g. Map$Entry) to '.' outside literals/comments."""
+    return _NESTED_PLATFORM_RE.sub(
+        lambda m: m.group(1).replace("$", ".") if m.group(1) else m.group(0), source
+    )
 _LIBRARY_PREFIXES = (
     "android.",
     "androidx.",
@@ -122,13 +135,69 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
     }
     if compile_info is not None:
         conf["compile_status"] = compile_info["status"]
-        conf["compile_diagnostics"] = compile_info["diagnostics"]
+        if compile_info.get("diagnostics"):
+            conf["compile_diagnostics"] = compile_info["diagnostics"]
+        elif "diagnostics" in compile_info:
+            conf["compile_diagnostics"] = compile_info["diagnostics"]
+        if compile_info.get("syntax_status"):
+            conf["syntax_status"] = compile_info["syntax_status"]
+        if compile_info.get("compile_unavailable_reason"):
+            conf["compile_unavailable_reason"] = compile_info["compile_unavailable_reason"]
         if "gate_status" in compile_info:
             conf["gate_status"] = compile_info["gate_status"]
             conf["has_gate_shifts"] = compile_info.get("has_gate_shifts")
             if "gate_shifts" in compile_info:
                 conf["gate_shifts"] = compile_info["gate_shifts"]
+            if compile_info.get("gate_unavailable_reason"):
+                conf["gate_unavailable_reason"] = compile_info["gate_unavailable_reason"]
     return conf
+
+
+_SPECIFIC_SYNTHETIC_FLAGS = (
+    "is_missing_abstract_stub",
+    "is_state_machine",
+    "is_partial_state_machine",
+    "has_overbroad_try",
+    "has_unstructured_locks",
+    "has_pre_super_statements",
+)
+
+
+def _compact_confidence(conf: dict, include_markers: bool = True) -> dict:
+    """Strip default/unremarkable fields from `conf` so clean methods carry zero boilerplate."""
+    out = {}
+    if not conf.get("decompiled_cleanly", True):
+        out["decompiled_cleanly"] = False
+    has_specific = False
+    for flag in _SPECIFIC_SYNTHETIC_FLAGS:
+        if conf.get(flag):
+            out[flag] = True
+            has_specific = True
+    if conf.get("has_asc_synthetic") and not has_specific:
+        out["has_asc_synthetic"] = True
+    cs = conf.get("compile_status", "not_checked")
+    if cs and cs != "not_checked":
+        out["compile_status"] = cs
+    if conf.get("syntax_status"):
+        out["syntax_status"] = conf["syntax_status"]
+    if conf.get("compile_unavailable_reason"):
+        out["compile_unavailable_reason"] = conf["compile_unavailable_reason"]
+    if conf.get("compile_diagnostics"):
+        out["compile_diagnostics"] = conf["compile_diagnostics"]
+    gs = conf.get("gate_status", "not_checked")
+    if gs and gs != "not_checked":
+        out["gate_status"] = gs
+    if conf.get("has_gate_shifts") is not None:
+        out["has_gate_shifts"] = conf["has_gate_shifts"]
+    if conf.get("gate_unavailable_reason"):
+        out["gate_unavailable_reason"] = conf["gate_unavailable_reason"]
+    if conf.get("gate_shifts"):
+        out["gate_shifts"] = conf["gate_shifts"]
+    if "gate_compared_methods" in conf:
+        out["gate_compared_methods"] = conf["gate_compared_methods"]
+    if include_markers and conf.get("asc_markers"):
+        out["asc_markers"] = conf["asc_markers"]
+    return out
 
 
 def _decode_bridge_forward_target(dex, dm) -> tuple:
@@ -264,10 +333,65 @@ def _collect_omitted_dex_methods(asc_handler, dex_buf: bytes, top_desc: str, emi
 def _find_javac() -> str:
     java_home = os.environ.get("JAVA_HOME")
     if java_home:
-        cand = os.path.join(java_home, "bin", "javac")
+        cand = os.path.join(java_home, "bin", "javac" + (".exe" if os.name == "nt" else ""))
         if os.path.isfile(cand):
             return cand
     return shutil.which("javac")
+
+
+def _find_android_classpath() -> str:
+    cp = os.environ.get("ASC_CLASSPATH") or os.environ.get("CP")
+    if cp:
+        return cp
+    sdk_roots = [
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        os.path.expanduser("~/Library/Android/sdk"),
+        os.path.expanduser("~/Android/Sdk"),
+        "/opt/android-sdk",
+    ]
+    for root in sdk_roots:
+        if not root:
+            continue
+        platforms = os.path.join(root, "platforms")
+        if not os.path.isdir(platforms):
+            continue
+        jars = []
+        for entry in os.listdir(platforms):
+            jar = os.path.join(platforms, entry, "android.jar")
+            if os.path.isfile(jar):
+                m = re.search(r"(\d+)", entry)
+                jars.append((int(m.group(1)) if m else 0, entry, jar))
+        if jars:
+            jars.sort()
+            return jars[-1][2]
+    return ""
+
+
+def _suggest_methods(selector: str, candidates: list, max_items: int = 5) -> list:
+    """Return up to `max_items` closest `method_id` strings for a missing method query."""
+    q_raw = selector.strip()
+    q_base = q_raw.split("(", 1)[0].strip().lower()
+    scored = []
+    seen = set()
+    for mid, d_name, j_name, d_desc, is_primary in candidates:
+        if mid in seen:
+            continue
+        seen.add(mid)
+        dn = (d_name or "").lower()
+        jn = (j_name or "").lower()
+        ratio = max(
+            difflib.SequenceMatcher(None, q_base, dn).ratio(),
+            difflib.SequenceMatcher(None, q_base, jn).ratio() if jn else 0.0,
+            difflib.SequenceMatcher(None, q_raw.lower(), f"{dn}{d_desc.lower()}").ratio(),
+        )
+        if q_base and (q_base in dn or q_base in jn or dn in q_base):
+            ratio += 0.35
+        if is_primary:
+            ratio += 0.05
+        scored.append((-ratio, 0 if is_primary else 1, len(mid), mid))
+    scored.sort()
+    return [item[3] for item in scored[:max_items]]
 
 
 def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Path, full_cp: str) -> dict:
@@ -277,8 +401,21 @@ def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Pa
         import tests.java_const_check as cc
         import tests.java_field_type_check as ft
         import tests.java_invoke_check as ic
-    except Exception:
-        return {"gate_status": "gate_checker_unavailable", "has_gate_shifts": None}
+    except ImportError:
+        return {
+            "gate_status": "unavailable",
+            "has_gate_shifts": None,
+            "gate_unavailable_reason": (
+                "9-gate bytecode equivalence checkers (tests/java_*_check.py) are part of the "
+                "Droid ASC source repository test harness and are not bundled in the pip wheel."
+            ),
+        }
+    except Exception as exc:
+        return {
+            "gate_status": "unavailable",
+            "has_gate_shifts": None,
+            "gate_unavailable_reason": f"Failed to load gate checkers: {type(exc).__name__}: {exc}",
+        }
 
     dex_arg = dex_entry or "all"
     model = ic._load_dex_model(apk_path, dex_arg)
@@ -337,31 +474,27 @@ def _verify_java_compile(
     class_desc: str = None,
     stubs_cache: dict = None,
 ) -> dict:
-    """Run `javac` on `full_source` (generating `.class` + running 9 equivalence gates if classpath available, else `PARSE`)."""
+    """Run `javac` on `full_source` (generating `.class` + running 9 equivalence gates when dependencies are available)."""
     compiler = _find_javac()
     if not compiler:
         return {
-            "status": "javac_unavailable",
+            "status": "unavailable",
+            "compile_unavailable_reason": (
+                "javac not found; install a JDK (11+) and set JAVA_HOME or add javac to PATH."
+            ),
             "diagnostics": [],
-            "gate_status": "compile_unavailable",
+            "gate_status": "unavailable",
+            "gate_unavailable_reason": "Requires compiled .class output from javac.",
             "has_gate_shifts": None,
         }
 
-    src_to_compile = full_source
-    try:
-        from tests.java_semantic_stats import rewrite_nested
-
-        src_to_compile = rewrite_nested(full_source)
-    except Exception:
-        pass
-
+    src_to_compile = _rewrite_nested_platform_names(full_source)
     pkg_match = re.search(r"(?m)^\s*package\s+([A-Za-z0-9_.$]+)\s*;", src_to_compile)
     pkg_rel = pkg_match.group(1).replace(".", "/") if pkg_match else ""
     cls_match = _DECLARED_TYPE_RE.search(src_to_compile)
     short_name = cls_match.group(1) if cls_match else "Decompiled"
 
-    cp = os.environ.get("ASC_CLASSPATH") or os.environ.get("CP")
-    # For self-contained pure-Java classes (e.g. corpus.dex), even without ASC_CLASSPATH we can try standard JDK compilation!
+    cp = _find_android_classpath()
     try_full_compile = bool(cp or apk_path)
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / pkg_rel / f"{short_name}.java"
@@ -381,6 +514,25 @@ def _verify_java_compile(
             "-d",
             str(out_dir),
         ]
+
+        def run_parse_only():
+            p_parse = subprocess.run(
+                base_cmd
+                + [
+                    "--should-stop=ifError=PARSE",
+                    "--should-stop=ifNoError=PARSE",
+                    str(src_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return [
+                {"line": int(m.group(2)), "message": m.group(3).strip()}
+                for m in _JAVAC_ERR_RE.finditer(p_parse.stderr)
+                if line_range is None or (line_range[0] <= int(m.group(2)) <= line_range[1])
+            ]
+
         effective_cp = cp or ""
         if try_full_compile:
             cmd = list(base_cmd)
@@ -389,24 +541,33 @@ def _verify_java_compile(
             cmd.append(str(src_path))
             ok_label, err_label = "compiled_ok", "compile_error"
         else:
-            cmd = base_cmd + [
-                "--should-stop=ifError=PARSE",
-                "--should-stop=ifNoError=PARSE",
-                str(src_path),
-            ]
-            ok_label, err_label = "syntax_ok", "syntax_error"
+            diags_p = run_parse_only()
+            return {
+                "status": "syntax_error" if diags_p else "unavailable",
+                "syntax_status": "syntax_error" if diags_p else "syntax_ok",
+                "compile_unavailable_reason": (
+                    "Android framework classpath (android.jar) not configured; set ASC_CLASSPATH "
+                    "or ANDROID_HOME for full type-checked compilation."
+                ),
+                "diagnostics": diags_p[:50],
+                "gate_status": "unavailable",
+                "gate_unavailable_reason": "Requires full javac compilation with android.jar.",
+                "has_gate_shifts": None,
+            }
 
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         except Exception as exc:
             return {
-                "status": "compile_check_failed",
-                "diagnostics": [{"line": 0, "message": str(exc)}],
-                "gate_status": "compile_failed",
+                "status": "unavailable",
+                "compile_unavailable_reason": f"javac execution failed: {type(exc).__name__}: {exc}",
+                "diagnostics": [],
+                "gate_status": "unavailable",
+                "gate_unavailable_reason": "javac execution failed.",
                 "has_gate_shifts": None,
             }
 
-        # Fallback: if sibling APK symbols were needed, lazily build/reuse DEX stubs.jar once for this session
+        stubs_unavailable = False
         if try_full_compile and proc.returncode != 0 and apk_path:
             try:
                 import tests.java_invoke_check as ic
@@ -422,7 +583,7 @@ def _verify_java_compile(
                     finally:
                         ic._reset_util_hooks()
                     cache["jar"] = stubs_jar
-                effective_cp = f"{effective_cp}:{stubs_jar}" if effective_cp else stubs_jar
+                effective_cp = f"{effective_cp}{os.pathsep}{stubs_jar}" if effective_cp else stubs_jar
                 shutil.rmtree(out_dir, ignore_errors=True)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 proc = subprocess.run(
@@ -431,31 +592,40 @@ def _verify_java_compile(
                     text=True,
                     timeout=60,
                 )
+            except ImportError:
+                stubs_unavailable = True
             except Exception:
                 pass
 
-        # If no ASC_CLASSPATH was set and full compile hit missing Android SDK types, fall back cleanly to PARSE check
         if not cp and try_full_compile and proc.returncode != 0:
-            p_parse = subprocess.run(
-                base_cmd
-                + [
-                    "--should-stop=ifError=PARSE",
-                    "--should-stop=ifNoError=PARSE",
-                    str(src_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            diags_p = [
-                {"line": int(m.group(2)), "message": m.group(3).strip()}
-                for m in _JAVAC_ERR_RE.finditer(p_parse.stderr)
-                if line_range is None or (line_range[0] <= int(m.group(2)) <= line_range[1])
-            ]
+            diags_p = run_parse_only()
             return {
-                "status": "syntax_ok" if not diags_p else "syntax_error",
+                "status": "syntax_error" if diags_p else "unavailable",
+                "syntax_status": "syntax_error" if diags_p else "syntax_ok",
+                "compile_unavailable_reason": (
+                    "Android framework classpath (android.jar) not found; set ASC_CLASSPATH=/path/to/android.jar "
+                    "or ANDROID_HOME to enable full type-checked compilation (javac syntax PARSE check ran)."
+                ),
                 "diagnostics": diags_p[:50],
-                "gate_status": "syntax_only_no_classpath",
+                "gate_status": "unavailable",
+                "gate_unavailable_reason": "Full javac compilation requires android.jar (set ASC_CLASSPATH or ANDROID_HOME).",
+                "has_gate_shifts": None,
+            }
+
+        if stubs_unavailable and proc.returncode != 0 and (
+            "does not exist" in proc.stderr or "cannot find symbol" in proc.stderr
+        ):
+            diags_p = run_parse_only()
+            return {
+                "status": "syntax_error" if diags_p else "unavailable",
+                "syntax_status": "syntax_error" if diags_p else "syntax_ok",
+                "compile_unavailable_reason": (
+                    "Class references sibling APK classes and APK stub generator (tests/java_invoke_check.py) "
+                    "is not bundled in the pip wheel; run from a source checkout or add APK classes to ASC_CLASSPATH."
+                ),
+                "diagnostics": diags_p[:50],
+                "gate_status": "unavailable",
+                "gate_unavailable_reason": "9-gate checkers (tests/java_*_check.py) are only included in the source repository.",
                 "has_gate_shifts": None,
             }
 
@@ -725,6 +895,9 @@ class AgentSession:
         self._all_classes = None
         self._class_cache = OrderedDict()
         self._member_index = {}
+        self._search_cache = OrderedDict()
+        self._dex_catalog = None
+        self._dex_buf_cache = OrderedDict()
 
     def _names_spec(self):
         if self.mapping_path or os.path.exists(self.project_file):
@@ -742,6 +915,7 @@ class AgentSession:
 
     def invalidate_cache(self):
         self._class_cache.clear()
+        self._search_cache.clear()
         self._reload_names()
 
     def _ensure_classes(self) -> list:
@@ -861,27 +1035,26 @@ class AgentSession:
         limit = max(1, min(2000, int(limit)))
         total_pkgs = len(ranked)
         page = ranked[offset : offset + limit]
-        items = [
-            {
-                "package": pkg,
-                "class_count": cnt,
-                "is_likely_library": any(
-                    pkg == lp[:-1] or pkg.startswith(lp) for lp in _LIBRARY_PREFIXES
-                ),
-            }
-            for pkg, cnt in page
-        ]
+        items = []
+        for pkg, cnt in page:
+            is_lib = any(pkg == lp[:-1] or pkg.startswith(lp) for lp in _LIBRARY_PREFIXES)
+            ent = {"package": pkg, "class_count": cnt}
+            if is_lib:
+                ent["is_likely_library"] = True
+            items.append(ent)
         next_off = offset + len(items)
-        return {
+        res = {
             "total_classes": len(classes),
             "total_packages": total_pkgs,
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total_pkgs,
-            "next_offset": next_off if next_off < total_pkgs else None,
             "packages": items,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if next_off < total_pkgs:
+            res["next_offset"] = next_off
+        return res
 
     def list_classes(
         self,
@@ -890,6 +1063,7 @@ class AgentSession:
         regex: bool = False,
         offset: int = 0,
         limit: int = 200,
+        verbose: bool = False,
     ) -> dict:
         t0 = time.perf_counter()
         offset = max(0, int(offset))
@@ -899,11 +1073,19 @@ class AgentSession:
             p = prefix.strip()
             norm_prefix = p if p.startswith("L") else ("L" + p.replace(".", "/"))
         all_cls = self._ensure_classes()
-        matched = (
-            [c for c in all_cls if c.startswith(norm_prefix)]
-            if norm_prefix
-            else list(all_cls)
-        )
+        if norm_prefix:
+            matched = [
+                c
+                for c in all_cls
+                if c.startswith(norm_prefix)
+                or (
+                    self.names
+                    and self.names.cls(c)
+                    and self.names.cls(c).startswith(norm_prefix)
+                )
+            ]
+        else:
+            matched = list(all_cls)
         if query:
             if regex:
                 rx = re.compile(query)
@@ -927,25 +1109,38 @@ class AgentSession:
                 ]
         total = len(matched)
         page = matched[offset : offset + limit]
-        items = []
-        for desc in page:
-            shown = (self.names.cls(desc) if self.names else None) or desc
-            items.append(
-                {
-                    "class_id": desc,
-                    "java_name": shown[1:-1].replace("/", "."),
-                }
-            )
+        renamed_map = {}
+        if verbose:
+            items = []
+            for desc in page:
+                shown = (self.names.cls(desc) if self.names else None) or desc
+                items.append(
+                    {
+                        "class_id": desc,
+                        "java_name": shown[1:-1].replace("/", "."),
+                    }
+                )
+        else:
+            items = list(page)
+            if self.names:
+                for desc in page:
+                    alias = self.names.cls(desc)
+                    if alias and alias != desc:
+                        renamed_map[desc] = alias[1:-1].replace("/", ".")
         next_off = offset + len(items)
-        return {
+        res = {
             "total": total,
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
-            "next_offset": next_off if next_off < total else None,
             "classes": items,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if next_off < total:
+            res["next_offset"] = next_off
+        if renamed_map:
+            res["renamed"] = renamed_map
+        return res
 
     def _resolve_and_load_class(self, class_name: str) -> dict:
         cand_desc = _format_class_descriptor(class_name)
@@ -976,37 +1171,139 @@ class AgentSession:
             self._class_cache.popitem(last=False)
         return parsed
 
-    def list_methods(self, class_name: str) -> dict:
+    def _format_method_groups(
+        self,
+        info: dict,
+        offset: int = 0,
+        limit: int = 100,
+        include_nested: bool = True,
+        verbose: bool = False,
+    ) -> tuple:
+        primary_cid = info["class_id"]
+        by_cid = OrderedDict()
+        by_cid[primary_cid] = []
+        for m in info["methods"]:
+            cid = m["class_id"]
+            if not include_nested and cid != primary_cid:
+                continue
+            by_cid.setdefault(cid, []).append(m)
+        if not by_cid[primary_cid]:
+            by_cid.pop(primary_cid, None)
+
+        ordered = [m for grp_ms in by_cid.values() for m in grp_ms]
+        total = len(ordered)
+        omitted_total = sum(1 for m in ordered if m.get("omitted_in_source"))
+        offset = max(0, int(offset))
+        limit = max(1, min(1000, int(limit)))
+        page = ordered[offset : offset + limit]
+
+        paged_groups = OrderedDict()
+        for m in page:
+            paged_groups.setdefault(m["class_id"], []).append(m)
+
+        groups = []
+        for cid, gms in paged_groups.items():
+            grp = {"class_id": cid}
+            if self.names:
+                alias = self.names.cls(cid)
+                if alias and alias != cid:
+                    grp["java_name"] = alias[1:-1].replace("/", ".")
+            if cid != primary_cid:
+                grp["nested"] = (
+                    "lambda" if "ExternalSyntheticLambda" in cid else "inner"
+                )
+            formatted_ms = []
+            for m in gms:
+                if verbose:
+                    entry = {
+                        "method_id": m["method_id"],
+                        "class_id": m["class_id"],
+                        "dex_name": m["dex_name"],
+                        "java_name": m["java_name"],
+                        "descriptor": m["descriptor"],
+                        "omitted_in_source": bool(m.get("omitted_in_source")),
+                        "start_line": m["start_line"],
+                        "end_line": m["end_line"],
+                        "line_count": m["line_count"],
+                        "confidence": m["confidence"],
+                    }
+                    if m.get("omitted_in_source"):
+                        entry["omitted_reason"] = m.get("omitted_reason")
+                        entry["is_bridge"] = m.get("is_bridge", False)
+                        entry["is_synthetic"] = m.get("is_synthetic", False)
+                        entry["forwards_to"] = m.get("forwards_to")
+                    formatted_ms.append(entry)
+                else:
+                    parts = [f"{m['dex_name']}{m['descriptor']}"]
+                    if m["start_line"] is not None:
+                        parts.append(f"L{m['start_line']}-{m['end_line']}")
+                    tags = []
+                    jname = m.get("java_name")
+                    dname = m["dex_name"]
+                    if jname and jname != dname and dname not in ("<init>", "<clinit>"):
+                        tags.append(f"java_name={jname}")
+                    if m.get("omitted_in_source"):
+                        reason = m.get("omitted_reason") or "true"
+                        tags.append(f"omitted:{reason}")
+                        if m.get("is_bridge"):
+                            tags.append("bridge")
+                        if m.get("is_synthetic"):
+                            tags.append("synthetic")
+                        if m.get("forwards_to"):
+                            tags.append(f"->{m['forwards_to']}")
+                    _SHORT_FLAGS = {
+                        "has_pre_super_statements": "pre_super",
+                        "is_missing_abstract_stub": "missing_abstract",
+                        "is_partial_state_machine": "partial_sm",
+                        "is_state_machine": "state_machine",
+                        "has_overbroad_try": "overbroad_try",
+                        "has_unstructured_locks": "unstructured_locks",
+                        "has_asc_synthetic": "asc_synthetic",
+                    }
+                    c_comp = _compact_confidence(m["confidence"], include_markers=False)
+                    for fk, fv in c_comp.items():
+                        short_fk = _SHORT_FLAGS.get(fk, fk)
+                        tags.append(short_fk if fv is True else f"{short_fk}={fv}")
+                    if tags:
+                        parts.append("[" + ",".join(tags) + "]")
+                    formatted_ms.append(" ".join(parts))
+            grp["methods"] = formatted_ms
+            groups.append(grp)
+        return groups, total, omitted_total, offset, limit, len(page)
+
+    def list_methods(
+        self,
+        class_name: str,
+        offset: int = 0,
+        limit: int = 100,
+        include_nested: bool = True,
+        verbose: bool = False,
+    ) -> dict:
         t0 = time.perf_counter()
         info = self._resolve_and_load_class(class_name)
-        items = []
-        for m in info["methods"]:
-            entry = {
-                "method_id": m["method_id"],
-                "class_id": m["class_id"],
-                "dex_name": m["dex_name"],
-                "java_name": m["java_name"],
-                "descriptor": m["descriptor"],
-                "omitted_in_source": bool(m.get("omitted_in_source")),
-                "start_line": m["start_line"],
-                "end_line": m["end_line"],
-                "line_count": m["line_count"],
-                "confidence": m["confidence"],
-            }
-            if m.get("omitted_in_source"):
-                entry["omitted_reason"] = m.get("omitted_reason")
-                entry["is_bridge"] = m.get("is_bridge", False)
-                entry["is_synthetic"] = m.get("is_synthetic", False)
-                entry["forwards_to"] = m.get("forwards_to")
-            items.append(entry)
-        return {
+        groups, total, omitted_total, offset, limit, page_len = self._format_method_groups(
+            info,
+            offset=offset,
+            limit=limit,
+            include_nested=include_nested,
+            verbose=verbose,
+        )
+        next_off = offset + page_len
+        res = {
             "class_id": info["class_id"],
             "dex_entry": info["dex_name"],
-            "method_count": len(items),
-            "omitted_method_count": sum(1 for it in items if it["omitted_in_source"]),
-            "methods": items,
+            "method_count": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": next_off < total,
+            "groups": groups,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if omitted_total:
+            res["omitted_method_count"] = omitted_total
+        if next_off < total:
+            res["next_offset"] = next_off
+        return res
 
     def _parse_single_class_def(self, class_name: str):
         from droidasc.asc_client import asc_handler as ah_mod
@@ -1023,7 +1320,7 @@ class AgentSession:
             raise ValueError(f"Class {desc} definition missing in rebuilt DEX.")
         return desc, dex_name, classes[0]
 
-    def list_fields(self, class_name: str) -> dict:
+    def list_fields(self, class_name: str, verbose: bool = False) -> dict:
         from dadguard.decompiler import decompile as dec_cls, util
 
         t0 = time.perf_counter()
@@ -1036,17 +1333,29 @@ class AgentSession:
                 self.names.field(desc, raw_name, f_desc) if self.names else None
             ) or util.field_name(raw_name)
             init_val = dec_cls.field_initializer(f)
-            items.append(
-                {
-                    "field_id": f"{desc}->{raw_name}:{f_desc}",
-                    "class_id": desc,
-                    "dex_name": raw_name,
-                    "java_name": alias,
-                    "descriptor": f_desc,
-                    "access": f.get_access_flags_string(),
-                    "initial_value": init_val,
-                }
-            )
+            acc = f.get_access_flags_string()
+            fid = f"{desc}->{raw_name}:{f_desc}"
+            if verbose:
+                items.append(
+                    {
+                        "field_id": fid,
+                        "class_id": desc,
+                        "dex_name": raw_name,
+                        "java_name": alias,
+                        "descriptor": f_desc,
+                        "access": acc,
+                        "initial_value": init_val,
+                    }
+                )
+            else:
+                ent = {"field_id": fid}
+                if acc:
+                    ent["access"] = acc
+                if alias and alias != raw_name:
+                    ent["java_name"] = alias
+                if init_val is not None:
+                    ent["initial_value"] = init_val
+                items.append(ent)
         return {
             "class_id": desc,
             "dex_entry": dex_name,
@@ -1074,6 +1383,7 @@ class AgentSession:
         desc, dex_name, cdef = self._parse_single_class_def(cls_in)
         selector_clean = selector.replace(" ", "") if selector else None
         out_methods = []
+        all_cands = []
         for enc in cdef.get_methods():
             d_name = enc.get_name()
             d_desc = enc.get_descriptor().replace(" ", "")
@@ -1081,6 +1391,8 @@ class AgentSession:
                 (self.names.method(desc, d_name, d_desc) if self.names else None)
                 or util.java_name(d_name)
             )
+            mid = f"{desc}->{d_name}{d_desc}"
+            all_cands.append((mid, d_name, j_name, d_desc, True))
             if selector_clean and not _selector_matches_method(
                 selector_clean, d_name, j_name, d_desc
             ):
@@ -1120,7 +1432,12 @@ class AgentSession:
                 }
             )
         if selector_clean and not out_methods:
-            raise ValueError(f"Method '{selector}' not found in {desc}.")
+            near = _suggest_methods(selector, all_cands, max_items=5)
+            hint = f" Closest candidates: {near}." if near else ""
+            raise ValueError(
+                f"Method '{selector}' not found in {desc}.{hint} "
+                f"Use list_methods(class_name='{desc}') to list all methods."
+            )
         return {
             "class_id": desc,
             "dex_entry": dex_name,
@@ -1134,8 +1451,9 @@ class AgentSession:
         class_name: str,
         start_line: int = 1,
         max_lines: int = 500,
-        include_methods: bool = True,
+        include_methods: bool = False,
         verify_compile: bool = False,
+        verbose: bool = False,
     ) -> dict:
         t0 = time.perf_counter()
         info = self._resolve_and_load_class(class_name)
@@ -1158,9 +1476,16 @@ class AgentSession:
             )
             self._reload_names()
             conf["compile_status"] = cinfo["status"]
-            conf["compile_diagnostics"] = cinfo["diagnostics"]
+            if cinfo.get("diagnostics"):
+                conf["compile_diagnostics"] = cinfo["diagnostics"]
+            if cinfo.get("syntax_status"):
+                conf["syntax_status"] = cinfo["syntax_status"]
+            if cinfo.get("compile_unavailable_reason"):
+                conf["compile_unavailable_reason"] = cinfo["compile_unavailable_reason"]
             conf["gate_status"] = cinfo.get("gate_status", "not_checked")
             conf["has_gate_shifts"] = cinfo.get("has_gate_shifts")
+            if cinfo.get("gate_unavailable_reason"):
+                conf["gate_unavailable_reason"] = cinfo["gate_unavailable_reason"]
             if "gate_shifts" in cinfo:
                 conf["gate_shifts"] = cinfo["gate_shifts"]
                 conf["gate_compared_methods"] = cinfo.get("gate_compared_methods", 0)
@@ -1171,34 +1496,17 @@ class AgentSession:
             "start_line": s_line,
             "end_line": e_line,
             "has_more": e_line < total_lines,
-            "next_start_line": (e_line + 1) if e_line < total_lines else None,
-            "confidence": conf,
+            "confidence": conf if verbose else _compact_confidence(conf, include_markers=True),
             "source": sliced,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if e_line < total_lines:
+            res["next_start_line"] = e_line + 1
         if include_methods:
-            res["methods"] = [
-                {
-                    "method_id": m["method_id"],
-                    "java_name": m["java_name"],
-                    "descriptor": m["descriptor"],
-                    "omitted_in_source": bool(m.get("omitted_in_source")),
-                    **(
-                        {
-                            "omitted_reason": m.get("omitted_reason"),
-                            "is_bridge": m.get("is_bridge", False),
-                            "is_synthetic": m.get("is_synthetic", False),
-                            "forwards_to": m.get("forwards_to"),
-                        }
-                        if m.get("omitted_in_source")
-                        else {}
-                    ),
-                    "start_line": m["start_line"],
-                    "end_line": m["end_line"],
-                    "confidence": m["confidence"],
-                }
-                for m in info["methods"]
-            ]
+            groups, _, _, _, _, _ = self._format_method_groups(
+                info, offset=0, limit=1000, include_nested=True, verbose=verbose
+            )
+            res["groups"] = groups
         return res
 
     def get_method_source(
@@ -1207,6 +1515,7 @@ class AgentSession:
         class_name: str = None,
         method: str = None,
         verify_compile: bool = False,
+        verbose: bool = False,
     ) -> dict:
         t0 = time.perf_counter()
         if target and "->" in target:
@@ -1230,9 +1539,21 @@ class AgentSession:
         ]
 
         if not matches:
+            cands = [
+                (
+                    m["method_id"],
+                    m["dex_name"],
+                    m["java_name"],
+                    m["descriptor"],
+                    m["class_id"] == info["class_id"],
+                )
+                for m in info["methods"]
+            ]
+            near = _suggest_methods(selector, cands, max_items=5)
+            hint = f" Closest candidates: {near}." if near else ""
             raise ValueError(
-                f"Method '{selector}' not found in {info['class_id']}. "
-                f"Available: {[m['dex_name'] + m['descriptor'] for m in info['methods'][:20]]}"
+                f"Method '{selector}' not found in {info['class_id']}.{hint} "
+                f"Use list_methods(class_name='{info['class_id']}') to list all methods."
             )
 
         cls_compile = None
@@ -1258,20 +1579,21 @@ class AgentSession:
                     ]
                 else:
                     m_diags = []
-                if cls_compile["status"] in ("compiled_ok", "syntax_ok") or not m_diags:
-                    m_conf["compile_status"] = (
-                        "compiled_ok"
-                        if cls_compile["status"].startswith("compile")
-                        else cls_compile["status"]
-                    )
-                    if (
-                        cls_compile["status"] == "compile_error"
-                        and not m_diags
-                    ):
+                if cls_compile["status"] in ("compiled_ok", "syntax_ok") or (
+                    cls_compile["status"] == "compile_error" and not m_diags
+                ):
+                    if cls_compile["status"] == "compile_error" and not m_diags:
                         m_conf["compile_status"] = "method_clean_class_has_other_errors"
+                    else:
+                        m_conf["compile_status"] = cls_compile["status"]
                 else:
                     m_conf["compile_status"] = cls_compile["status"]
-                m_conf["compile_diagnostics"] = m_diags
+                if m_diags or verbose:
+                    m_conf["compile_diagnostics"] = m_diags
+                if cls_compile.get("syntax_status"):
+                    m_conf["syntax_status"] = cls_compile["syntax_status"]
+                if cls_compile.get("compile_unavailable_reason"):
+                    m_conf["compile_unavailable_reason"] = cls_compile["compile_unavailable_reason"]
                 if cls_compile.get("gate_status") in ("verified_zero_shifts", "shifts_detected"):
                     per_m = cls_compile.get("per_method_shifts", {})
                     m_shifts = (
@@ -1284,27 +1606,50 @@ class AgentSession:
                         "shifts_detected" if has_m_shifts else "verified_zero_shifts"
                     )
                     m_conf["has_gate_shifts"] = has_m_shifts
-                    m_conf["gate_shifts"] = m_shifts
+                    if m_shifts or verbose:
+                        m_conf["gate_shifts"] = m_shifts
                 else:
                     m_conf["gate_status"] = cls_compile.get("gate_status", "not_checked")
                     m_conf["has_gate_shifts"] = cls_compile.get("has_gate_shifts")
-            item_out = {
-                "method_id": m["method_id"],
-                "class_id": m["class_id"],
-                "dex_name": m["dex_name"],
-                "java_name": m["java_name"],
-                "descriptor": m["descriptor"],
-                "omitted_in_source": bool(m.get("omitted_in_source")),
-                "start_line": m["start_line"],
-                "end_line": m["end_line"],
-                "line_count": m["line_count"],
-                "confidence": m_conf,
-                "callees": m["callees"],
-                "fields": m["fields"],
-                "strings": m["strings"],
-                "source": m["source"],
-            }
+                    if cls_compile.get("gate_unavailable_reason"):
+                        m_conf["gate_unavailable_reason"] = cls_compile["gate_unavailable_reason"]
+
+            if verbose:
+                item_out = {
+                    "method_id": m["method_id"],
+                    "class_id": m["class_id"],
+                    "dex_name": m["dex_name"],
+                    "java_name": m["java_name"],
+                    "descriptor": m["descriptor"],
+                    "omitted_in_source": bool(m.get("omitted_in_source")),
+                    "start_line": m["start_line"],
+                    "end_line": m["end_line"],
+                    "line_count": m["line_count"],
+                    "confidence": m_conf,
+                    "callees": m["callees"],
+                    "fields": m["fields"],
+                    "strings": m["strings"],
+                    "source": m["source"],
+                }
+            else:
+                item_out = {
+                    "method_id": m["method_id"],
+                    "start_line": m["start_line"],
+                    "end_line": m["end_line"],
+                    "line_count": m["line_count"],
+                    "confidence": _compact_confidence(m_conf, include_markers=True),
+                    "source": m["source"],
+                }
+                if m.get("java_name") and m["java_name"] != m["dex_name"] and m["dex_name"] not in ("<init>", "<clinit>"):
+                    item_out["java_name"] = m["java_name"]
+                if m["callees"]:
+                    item_out["callees"] = m["callees"]
+                if m["fields"]:
+                    item_out["fields"] = m["fields"]
+                if m["strings"]:
+                    item_out["strings"] = m["strings"]
             if m.get("omitted_in_source"):
+                item_out["omitted_in_source"] = True
                 item_out["omitted_reason"] = m.get("omitted_reason")
                 item_out["is_bridge"] = m.get("is_bridge", False)
                 item_out["is_synthetic"] = m.get("is_synthetic", False)
@@ -1330,6 +1675,7 @@ class AgentSession:
         offset: int = 0,
         limit: int = 50,
         include_source_lines: bool = False,
+        verbose: bool = False,
     ) -> dict:
         from droidasc.cli import _build_member_find, _format_class_name
 
@@ -1395,22 +1741,28 @@ class AgentSession:
                     raw_hits.append(parsed)
 
         total = len(raw_hits)
-        page = raw_hits[offset : offset + limit]
+        page = [dict(it) for it in raw_hits[offset : offset + limit]]
         if include_source_lines and find_type not in ("extends", "impl"):
             for item in page:
                 self._attach_source_location(item, find_type)
+        if not verbose and find_type not in ("extends", "impl"):
+            for item in page:
+                item.pop("owner_class_id", None)
+                item.pop("owner_kind", None)
 
         next_off = offset + len(page)
-        return {
+        res = {
             "find_type": find_type,
             "total": total,
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
-            "next_offset": next_off if next_off < total else None,
             "results": page,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if next_off < total:
+            res["next_offset"] = next_off
+        return res
 
     def _iter_findrefs_mode(self, find_type: str, query: dict, regex: bool, aggregate: bool):
         if aggregate:
@@ -1774,6 +2126,30 @@ class AgentSession:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    def _canonicalize_parsed_target(self, known, parsed: tuple) -> tuple:
+        kind = parsed[0]
+        owner = parsed[1]
+        orig = known.original_class(owner) or (
+            self.names.original_class(owner) if self.names else None
+        )
+        if orig is not None:
+            owner = orig
+        if kind == "class":
+            return ("class", owner)
+        return (kind, owner, parsed[2], parsed[3])
+
+    @staticmethod
+    def _target_canonical_key(parsed: tuple) -> str:
+        if parsed[0] == "class":
+            return parsed[1]
+        if parsed[0] == "field":
+            return "%s->%s:%s" % parsed[1:]
+        if parsed[0] == "method":
+            return "%s->%s%s" % parsed[1:]
+        raise ValueError(
+            "Specify class ('com.pkg.Cls' or 'Lcom/pkg/Cls;'), field ('Lcls;->field:type'), or method ('Lcls;->method(args)ret')."
+        )
+
     def rename_symbol(
         self, target: str = None, new_name: str = "", import_mapping: str = None
     ) -> dict:
@@ -1795,12 +2171,13 @@ class AgentSession:
                 "fields": len(known.fields),
                 "methods": len(known.methods),
             }
-        parsed = names.parse_target(target)
+        parsed = self._canonicalize_parsed_target(known, names.parse_target(target))
         known.rename(parsed, new_name or "")
         known.save(self.project_file)
         self.invalidate_cache()
         return {
             "project_file": self.project_file,
+            "canonical_id": self._target_canonical_key(parsed),
             "target": target,
             "new_name": new_name or None,
         }
@@ -1813,22 +2190,14 @@ class AgentSession:
             if os.path.exists(self.project_file)
             else names.Names()
         )
-        parsed = names.parse_target(target)
-        if parsed[0] == "class":
-            key = parsed[1]
-        elif parsed[0] == "field":
-            key = "%s->%s:%s" % parsed[1:]
-        elif parsed[0] == "method":
-            key = "%s->%s%s" % parsed[1:]
-        else:
-            raise ValueError(
-                "Specify class, Lcls;->field:type, or Lcls;->method(args)type"
-            )
+        parsed = self._canonicalize_parsed_target(known, names.parse_target(target))
+        key = self._target_canonical_key(parsed)
         known.comment(key, text or "")
         known.save(self.project_file)
         self.invalidate_cache()
         return {
             "project_file": self.project_file,
+            "canonical_id": key,
             "target": key,
             "comment": text or None,
         }
@@ -1852,6 +2221,57 @@ class AgentSession:
             "comments": data["comments"],
         }
 
+    def _ensure_dex_catalog(self) -> list:
+        if self._dex_catalog is not None:
+            return self._dex_catalog
+        from droidasc.asc_client.apk.dex_reader import list_dex_classes
+        from droidasc.asc_client.apk.loader import _inflate_dex, _parse_cd_dex_entries, is_dex
+        from droidasc.asc_client.dex_container import iter_logical_dex_buffers
+
+        catalog = []
+        fp, mm = self.apk_handler._open_apk()
+        try:
+            entries = _parse_cd_dex_entries(mm, nested=True)
+            entries.sort(key=lambda x: x[2])
+            for entry in entries:
+                data = _inflate_dex(mm, entry)
+                for l_idx, (dname, dbuf) in enumerate(iter_logical_dex_buffers(entry[0], data)):
+                    if not is_dex(dbuf):
+                        continue
+                    catalog.append((entry, l_idx, dname, tuple(list_dex_classes(dbuf))))
+        finally:
+            mm.close()
+            fp.close()
+        self._dex_catalog = catalog
+        return catalog
+
+    def _load_dex_bytes(self, entry, logical_idx: int) -> bytes:
+        key = (entry[0], entry[2], logical_idx)
+        cached = self._dex_buf_cache.get(key)
+        if cached is not None:
+            self._dex_buf_cache.move_to_end(key)
+            return cached
+        from droidasc.asc_client.apk.loader import _inflate_dex
+        from droidasc.asc_client.dex_container import iter_logical_dex_buffers
+
+        fp, mm = self.apk_handler._open_apk()
+        try:
+            data = _inflate_dex(mm, entry)
+            chosen = None
+            for idx, (_dname, dbuf) in enumerate(iter_logical_dex_buffers(entry[0], data)):
+                if idx == logical_idx:
+                    chosen = bytes(dbuf)
+                    break
+        finally:
+            mm.close()
+            fp.close()
+        if chosen is None:
+            raise ValueError(f"Logical DEX {entry[0]}#{logical_idx} not found.")
+        self._dex_buf_cache[key] = chosen
+        while len(self._dex_buf_cache) > 4:
+            self._dex_buf_cache.popitem(last=False)
+        return chosen
+
     def search_source(
         self,
         pattern: str,
@@ -1863,9 +2283,9 @@ class AgentSession:
         names_only: bool = False,
         offset: int = 0,
         limit: int = 50,
+        max_seconds: float = None,
+        verbose: bool = False,
     ) -> dict:
-        from droidasc.asc_client import export
-
         t0 = time.perf_counter()
         norm_prefix = None
         if prefix:
@@ -1875,9 +2295,14 @@ class AgentSession:
 
         if scope == "class":
             res = self.list_classes(
-                prefix=norm_prefix, query=pattern, regex=regex, offset=offset, limit=limit
+                prefix=norm_prefix,
+                query=pattern,
+                regex=regex,
+                offset=offset,
+                limit=limit,
+                verbose=verbose,
             )
-            return {
+            out = {
                 "pattern": pattern,
                 "scope": "class",
                 "prefix": norm_prefix,
@@ -1885,11 +2310,14 @@ class AgentSession:
                 "offset": res["offset"],
                 "limit": res["limit"],
                 "has_more": res["has_more"],
-                "next_offset": res["next_offset"],
                 "matches": res["classes"],
-                "errors": [],
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+            if res.get("next_offset") is not None:
+                out["next_offset"] = res["next_offset"]
+            if res.get("renamed"):
+                out["renamed"] = res["renamed"]
+            return out
 
         if scope in ("method", "field"):
             if scope not in self._member_index:
@@ -1922,7 +2350,6 @@ class AgentSession:
                 finally:
                     mm.close()
                     fp.close()
-                # Also filter to actual declared members via cdef when needed; method_ids on defined_set is fast, deduplicated:
                 self._member_index[scope] = list(dict.fromkeys(entries_list))
 
             flags = re.IGNORECASE if ignore_case else 0
@@ -1931,25 +2358,56 @@ class AgentSession:
             sep = "" if scope == "method" else ":"
             found = []
             for cls_desc, mname, mdesc in self._member_index[scope]:
-                if norm_prefix and not cls_desc.startswith(norm_prefix):
+                if norm_prefix and not (
+                    cls_desc.startswith(norm_prefix)
+                    or (
+                        self.names
+                        and self.names.cls(cls_desc)
+                        and self.names.cls(cls_desc).startswith(norm_prefix)
+                    )
+                ):
                     continue
+                alias = None
+                if self.names:
+                    alias = (
+                        self.names.method(cls_desc, mname, mdesc)
+                        if scope == "method"
+                        else self.names.field(cls_desc, mname, mdesc)
+                    )
                 cand = mname.lower() if (not rx and ignore_case) else mname
-                ok = bool(rx.search(mname)) if rx else (needle in cand)
+                alias_cand = (
+                    (alias.lower() if (not rx and ignore_case) else alias)
+                    if alias
+                    else None
+                )
+                ok = (
+                    bool(rx.search(mname) or (alias and rx.search(alias)))
+                    if rx
+                    else (needle in cand or (alias_cand and needle in alias_cand))
+                )
                 if ok:
-                    found.append(
-                        {
+                    mid = f"{cls_desc}->{mname}{sep}{mdesc}"
+                    if verbose:
+                        item = {
                             "class_id": cls_desc,
-                            "member_id": f"{cls_desc}->{mname}{sep}{mdesc}",
+                            "member_id": mid,
                             "dex_name": mname,
                             "descriptor": mdesc,
                         }
-                    )
+                        if alias and alias != mname:
+                            item["java_name"] = alias
+                        found.append(item)
+                    else:
+                        item = {"member_id": mid}
+                        if alias and alias != mname:
+                            item["java_name"] = alias
+                        found.append(item)
             offset = max(0, int(offset))
             limit = max(1, min(500, int(limit)))
             total = len(found)
             page = found[offset : offset + limit]
             next_off = offset + len(page)
-            return {
+            out = {
                 "pattern": pattern,
                 "scope": scope,
                 "prefix": norm_prefix,
@@ -1957,145 +2415,293 @@ class AgentSession:
                 "offset": offset,
                 "limit": limit,
                 "has_more": next_off < total,
-                "next_offset": next_off if next_off < total else None,
                 "matches": page,
-                "errors": [],
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
+            if next_off < total:
+                out["next_offset"] = next_off
+            return out
 
-        matches = []
-        errors = []
-        for cls_desc, lines in export.grep(
-            self.apk_path,
-            pattern,
-            regex=regex,
-            ignore_case=ignore_case,
-            prefix=norm_prefix,
-            threads=max(1, self.threads),
-            context=max(0, int(context)),
-            names=self._names_spec(),
-        ):
-            if cls_desc is None:
-                for failed_cls, err_msg in lines:
-                    errors.append({"class_id": failed_cls, "error": err_msg})
-                continue
-            if names_only:
-                matches.append({"class_id": cls_desc})
-            else:
-                matches.append(
-                    {
-                        "class_id": cls_desc,
-                        "lines": [
-                            {"line": num, "text": txt, "is_match": bool(hit)}
-                            for num, txt, hit in lines
-                        ],
-                    }
-                )
+        flags = re.IGNORECASE if ignore_case else 0
+        matcher = re.compile(pattern if regex else re.escape(pattern), flags)
+        ctx = max(0, int(context))
         offset = max(0, int(offset))
         limit = max(1, min(500, int(limit)))
-        total = len(matches)
-        page = matches[offset : offset + limit]
+        need = offset + limit
+
+        cache_key = (
+            pattern,
+            "code",
+            norm_prefix or "",
+            bool(regex),
+            bool(ignore_case),
+            ctx,
+            bool(names_only),
+        )
+        state = self._search_cache.get(cache_key)
+        was_cached_hit = False
+        if state is not None:
+            self._search_cache.move_to_end(cache_key)
+            if state["exhausted"] or len(state["matches"]) >= need:
+                was_cached_hit = True
+        else:
+            candidates = []
+            for entry, l_idx, dname, cls_tuple in self._ensure_dex_catalog():
+                for cdesc in cls_tuple:
+                    if norm_prefix and not (
+                        cdesc.startswith(norm_prefix)
+                        or (
+                            self.names
+                            and self.names.cls(cdesc)
+                            and self.names.cls(cdesc).startswith(norm_prefix)
+                        )
+                    ):
+                        continue
+                    candidates.append((entry, l_idx, dname, cdesc))
+            state = {
+                "candidates": candidates,
+                "cand_set": {c[3] for c in candidates},
+                "next_idx": 0,
+                "matches": [],
+                "errors": [],
+                "exhausted": len(candidates) == 0,
+            }
+            self._search_cache[cache_key] = state
+            while len(self._search_cache) > 32:
+                self._search_cache.popitem(last=False)
+
+        stop_reason = None
+        cands = state["candidates"]
+        cand_set = state["cand_set"]
+        if (
+            not state["exhausted"]
+            and state["next_idx"] == 0
+            and not norm_prefix
+            and self.threads > 1
+            and 64 < len(cands) <= 10000
+        ):
+            from droidasc.asc_client import export
+
+            for cls_desc, lines in export.grep(
+                self.apk_path,
+                pattern,
+                regex=regex,
+                ignore_case=ignore_case,
+                prefix=None,
+                threads=max(1, self.threads),
+                context=ctx,
+                names=self._names_spec(),
+                limit=need,
+            ):
+                if cls_desc is None:
+                    for failed_cls, err_msg in lines:
+                        state["errors"].append({"class_id": failed_cls, "error": err_msg})
+                    continue
+                if names_only:
+                    state["matches"].append({"class_id": cls_desc})
+                else:
+                    line_items = []
+                    for num, txt, hit in lines:
+                        ent = {"line": num, "text": txt}
+                        if ctx > 0:
+                            ent["is_match"] = bool(hit)
+                        line_items.append(ent)
+                    state["matches"].append({"class_id": cls_desc, "lines": line_items})
+            if len(state["matches"]) < need:
+                state["next_idx"] = len(cands)
+                state["exhausted"] = True
+            else:
+                stop_reason = "limit_reached"
+                seen_matched = {m["class_id"] for m in state["matches"]}
+                state["candidates"] = [c for c in cands if c[3] not in seen_matched]
+                state["cand_set"] = {c[3] for c in state["candidates"]}
+                cands = state["candidates"]
+                cand_set = state["cand_set"]
+
+        while not state["exhausted"] and len(state["matches"]) < need:
+            idx = state["next_idx"]
+            if idx >= len(cands):
+                state["exhausted"] = True
+                break
+            entry, l_idx, _dname, cdesc = cands[idx]
+            state["next_idx"] = idx + 1
+
+            cached_cls = self._class_cache.get(cdesc)
+            if cached_cls is not None:
+                source = cached_cls["source"]
+            else:
+                try:
+                    dex_bytes = self._load_dex_bytes(entry, l_idx)
+                    owner = self.asc_handler.member_owner(dex_bytes, cdesc)
+                    if owner is not None and owner in cand_set:
+                        if state["next_idx"] >= len(cands):
+                            state["exhausted"] = True
+                        continue
+                    source = self.asc_handler.getclass(dex_bytes, cdesc)
+                except Exception as exc:
+                    state["errors"].append(
+                        {"class_id": cdesc, "error": f"{type(exc).__name__}: {exc}"}
+                    )
+                    if state["next_idx"] >= len(cands):
+                        state["exhausted"] = True
+                    continue
+
+            if matcher.search(source):
+                if names_only:
+                    state["matches"].append({"class_id": cdesc})
+                else:
+                    src_lines = source.split("\n")
+                    hit_nums = [
+                        num for num, ln in enumerate(src_lines) if matcher.search(ln)
+                    ]
+                    shown = set()
+                    for num in hit_nums:
+                        shown.update(
+                            range(
+                                max(0, num - ctx),
+                                min(len(src_lines), num + ctx + 1),
+                            )
+                        )
+                    hit_set = set(hit_nums)
+                    line_items = []
+                    for num in sorted(shown):
+                        ent = {"line": num + 1, "text": src_lines[num]}
+                        if ctx > 0:
+                            ent["is_match"] = num in hit_set
+                        line_items.append(ent)
+                    state["matches"].append({"class_id": cdesc, "lines": line_items})
+
+            if state["next_idx"] >= len(cands):
+                state["exhausted"] = True
+                break
+            if len(state["matches"]) >= need:
+                stop_reason = "limit_reached"
+                break
+            if max_seconds and max_seconds > 0 and (time.perf_counter() - t0) >= max_seconds:
+                stop_reason = "time_budget_reached"
+                break
+
+        page = state["matches"][offset : offset + limit]
         next_off = offset + len(page)
-        return {
+        has_more = (next_off < len(state["matches"])) or (not state["exhausted"])
+        out = {
             "pattern": pattern,
             "scope": "code",
             "prefix": norm_prefix,
-            "total": total,
+            "total": len(state["matches"]) if state["exhausted"] else len(state["matches"]),
+            "total_is_exact": state["exhausted"],
+            "scanned_classes": state["next_idx"],
+            "candidate_classes": len(cands),
+            "stopped_early": not state["exhausted"],
+            "cached": was_cached_hit,
             "offset": offset,
             "limit": limit,
-            "has_more": next_off < total,
-            "next_offset": next_off if next_off < total else None,
+            "has_more": has_more,
             "matches": page,
-            "errors": errors,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if stop_reason:
+            out["stop_reason"] = stop_reason
+        if has_more:
+            out["next_offset"] = next_off
+        if state["errors"]:
+            out["errors"] = state["errors"][:20]
+        return out
 
 
 MCP_TOOLS = [
     {
         "name": "get_apk_summary",
-        "description": "Return APK package metadata, SDK versions, main launcher activity, permissions, exported components, DEX count, and total class count.",
+        "description": "Call first. Returns package, SDK levels, main_activity, exported_components, permissions, dex_count, total_classes.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "get_package_tree",
-        "description": "Return all packages in the APK sorted by class count with `is_likely_library` hints for fast triage.",
+        "description": "Rank packages by class count. Optional `prefix` ('com.a'). Returns `packages` [{package, class_count, is_likely_library?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prefix": {"type": "string", "description": "Optional package prefix filter (e.g. 'com.example')."},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 200},
+                "prefix": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
             },
         },
     },
     {
         "name": "list_classes",
-        "description": "List classes in the APK with optional package prefix, substring/regex query, and pagination.",
+        "description": "List DEX class IDs ('Lcom/a/B;'). Filter by `prefix` ('com.a'/'Lcom/a/') or `query` (+`regex`). Returns `classes` (+`renamed`; `verbose=true` adds java_name).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prefix": {"type": "string", "description": "Package or class prefix (e.g. 'com.example' or 'Lcom/example/')."},
-                "query": {"type": "string", "description": "Substring or regex filter on class names."},
-                "regex": {"type": "boolean", "default": False},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 200},
+                "prefix": {"type": "string"},
+                "query": {"type": "string"},
+                "regex": {"type": "boolean"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "verbose": {"type": "boolean"},
             },
         },
     },
     {
         "name": "list_methods",
-        "description": "List all methods declared in a class with canonical Dalvik method IDs (Lpkg/Cls;->name(desc)ret), 1-based line ranges, and decompilation confidence flags.",
+        "description": "List methods of `class_name` ('com.a.B'/'Lcom/a/B;') grouped by `class_id` (outer then inner/lambda). Lines: `'m(desc)ret Lstart-end [flags]'` (`method_id`=`<group.class_id>-><m(desc)ret>`), incl. bridges (`forwards_to`). `verbose=true` expands.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "class_name": {"type": "string", "description": "Class name (dotted 'com.example.Foo' or descriptor 'Lcom/example/Foo;')."},
+                "class_name": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "include_nested": {"type": "boolean"},
+                "verbose": {"type": "boolean"},
             },
             "required": ["class_name"],
         },
     },
     {
         "name": "list_fields",
-        "description": "List all fields declared in a class directly from DEX with canonical field IDs (Lpkg/Cls;->name:Type), access flags, and static initializers.",
+        "description": "List DEX fields of `class_name` ('com.a.B'/'Lcom/a/B;'). Returns `fields` [{field_id ('Lcls;->f:Type'), access?, java_name?, initial_value?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "class_name": {"type": "string"},
+                "verbose": {"type": "boolean"},
             },
             "required": ["class_name"],
         },
     },
     {
         "name": "get_method_source",
-        "description": "Decompile and return a single method (or overload set) with exact 1-based line numbers, callees, fields, strings, and confidence metadata (`decompiled_cleanly`, `has_asc_synthetic`, `is_state_machine`, plus optional `verify_compile=true` `javac` check).",
+        "description": "Read Java of one method: `target` ('Lcls;->m(desc)ret'/'pkg.Cls->m') or `class_name`+`method`. Returns DEX `method_id`, `start_line`/`end_line`, `source`, `callees`/`fields`/`strings`, `confidence` (`verify_compile=true` runs javac+9 gates).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Canonical method ID 'Lpkg/Cls;->name(desc)ret' or 'pkg.Cls->name'."},
-                "class_name": {"type": "string", "description": "Class name if `target` is omitted."},
-                "method": {"type": "string", "description": "Method name or 'name(desc)ret' if `target` is omitted."},
-                "verify_compile": {"type": "boolean", "default": False, "description": "Run javac check (`FLOW` if ASC_CLASSPATH/CP set, else `PARSE`) and attach diagnostics."},
+                "target": {"type": "string"},
+                "class_name": {"type": "string"},
+                "method": {"type": "string"},
+                "verify_compile": {"type": "boolean"},
+                "verbose": {"type": "boolean"},
             },
         },
     },
     {
         "name": "get_class_source",
-        "description": "Decompile a class and return a paginated 1-based line range (`start_line`, `max_lines`), method index, and confidence metadata.",
+        "description": "Read paginated class Java (`class_name`: 'com.a.B'/'Lcom/a/B;', `start_line`, `max_lines`). Prefer `list_methods`+`get_method_source` for single methods. Returns `source`, `total_lines`, `has_more`, `confidence`.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "class_name": {"type": "string"},
-                "start_line": {"type": "integer", "default": 1},
-                "max_lines": {"type": "integer", "default": 500},
-                "include_methods": {"type": "boolean", "default": True},
-                "verify_compile": {"type": "boolean", "default": False},
+                "start_line": {"type": "integer"},
+                "max_lines": {"type": "integer"},
+                "include_methods": {"type": "boolean"},
+                "verify_compile": {"type": "boolean"},
+                "verbose": {"type": "boolean"},
             },
             "required": ["class_name"],
         },
     },
     {
         "name": "get_dalvik_bytecode",
-        "description": "Disassemble raw Dalvik bytecode instructions for a single method (`target` or `class_name` + `method`) or entire class (`class_name`).",
+        "description": "Raw Dalvik disassembly when `confidence` flags synthetics or registers/tries matter. Args: `target` ('Lcls;->m(desc)ret') or `class_name` (+`method`). Returns `instructions`, `tries`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2107,54 +2713,55 @@ MCP_TOOLS = [
     },
     {
         "name": "find_xrefs",
-        "description": "Search cross-references across all DEXes for a method, field, string, type, superclass (`extends`), or interface (`impl`), with pagination and optional caller source-line resolution (`include_source_lines=true`).",
+        "description": "FAST DEX xrefs (<200ms). Prefer over `search_source` for strings, calls, fields, types, `extends`, `impl`. Args: `find_type`, `value` (name/string/'Lcls;->member'), `class_name`, `include_source_lines` (`line`+`line_text`).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "find_type": {"type": "string", "enum": ["method", "field", "string", "type", "extends", "impl"]},
-                "value": {"type": "string", "description": "Target name, literal string, type, or full 'Lpkg/Cls;->member...' ID."},
-                "class_name": {"type": "string", "description": "Declaring class filter for method/field queries."},
-                "fuzzy_class": {"type": "boolean", "default": False},
-                "exact": {"type": "boolean", "default": False},
-                "regex": {"type": "boolean", "default": False},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 50},
-                "include_source_lines": {"type": "boolean", "default": False},
+                "value": {"type": "string"},
+                "class_name": {"type": "string"},
+                "fuzzy_class": {"type": "boolean"},
+                "exact": {"type": "boolean"},
+                "regex": {"type": "boolean"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "include_source_lines": {"type": "boolean"},
+                "verbose": {"type": "boolean"},
             },
             "required": ["find_type"],
         },
     },
     {
         "name": "get_manifest",
-        "description": "Decode AndroidManifest.xml as pretty-printed XML, or filter declared components (`component_type`, `only_exported`).",
+        "description": "Decode AndroidManifest.xml: `component_type`+`only_exported` for components, or omit for raw `xml` (`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "max_lines": {"type": "integer"},
                 "component_type": {"type": "string", "enum": ["activity", "service", "receiver", "provider"]},
-                "only_exported": {"type": "boolean", "default": False},
+                "only_exported": {"type": "boolean"},
             },
         },
     },
     {
         "name": "get_resources",
-        "description": "Query resources.arsc entries (`ids`, `res_type`, `name`), list `res/` & `assets/` files (`list_files=true`), or decode a specific binary XML / text resource file (`file_path`).",
+        "description": "Query resources: `ids` (['0x7f110024']), `res_type`/`name` in resources.arsc, `list_files=true` (res/, assets/), or `file_path` (decode XML/text).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "ids": {"type": "array", "items": {"type": "string"}},
                 "res_type": {"type": "string"},
                 "name": {"type": "string"},
-                "list_files": {"type": "boolean", "default": False},
+                "list_files": {"type": "boolean"},
                 "file_path": {"type": "string"},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 100},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
             },
         },
     },
     {
         "name": "rename_symbol",
-        "description": "Persist a rename for a class, field ('Lcls;->field:type'), or method ('Lcls;->method(args)ret') in <apk>.asc.json.",
+        "description": "Save rename of class ('com.a.B'/'Lcom/a/B;'), field ('Lcls;->f:Type'), or method ('Lcls;->m(args)ret') in `<apk>.asc.json` (empty resets). `class_id`/`method_id` stay raw DEX; Java & `export` use `new_name`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2166,7 +2773,7 @@ MCP_TOOLS = [
     },
     {
         "name": "set_comment",
-        "description": "Persist an analysis comment on a class, field, or method in <apk>.asc.json.",
+        "description": "Save `//` note on class ('Lcom/a/B;'), field ('Lcls;->f:Type'), or method ('Lcls;->m(args)ret') in `<apk>.asc.json` across sessions & `export` (empty deletes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2178,19 +2785,20 @@ MCP_TOOLS = [
     },
     {
         "name": "search_source",
-        "description": "Search symbols in fast binary DEX tables (`scope='class'|'method'|'field'`) or search decompiled Java code (`scope='code'`, best paired with `prefix`).",
+        "description": "PREFER `find_xrefs`! `scope='class'|'method'|'field'` scans DEX names fast; `scope='code'` decompiles Java (pass `prefix` 'com.a.' on large APKs; stops at `limit`/`max_seconds`, cached).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string"},
-                "scope": {"type": "string", "enum": ["code", "class", "method", "field"], "default": "code"},
+                "scope": {"type": "string", "enum": ["code", "class", "method", "field"]},
                 "prefix": {"type": "string"},
-                "regex": {"type": "boolean", "default": False},
-                "ignore_case": {"type": "boolean", "default": False},
-                "context": {"type": "integer", "default": 0},
-                "names_only": {"type": "boolean", "default": False},
-                "offset": {"type": "integer", "default": 0},
-                "limit": {"type": "integer", "default": 50},
+                "regex": {"type": "boolean"},
+                "ignore_case": {"type": "boolean"},
+                "context": {"type": "integer"},
+                "names_only": {"type": "boolean"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "max_seconds": {"type": "number"},
             },
             "required": ["pattern"],
         },
@@ -2221,25 +2829,37 @@ class StdioMcpServer:
                 regex=args.get("regex", False),
                 offset=args.get("offset", 0),
                 limit=args.get("limit", 200),
+                verbose=args.get("verbose", False),
             )
         if name == "list_methods":
-            return self.session.list_methods(args["class_name"])
+            return self.session.list_methods(
+                args["class_name"],
+                offset=args.get("offset", 0),
+                limit=args.get("limit", 100),
+                include_nested=args.get("include_nested", True),
+                verbose=args.get("verbose", False),
+            )
         if name == "list_fields":
-            return self.session.list_fields(args["class_name"])
+            return self.session.list_fields(
+                args["class_name"],
+                verbose=args.get("verbose", False),
+            )
         if name == "get_method_source":
             return self.session.get_method_source(
                 target=args.get("target"),
                 class_name=args.get("class_name"),
                 method=args.get("method"),
                 verify_compile=args.get("verify_compile", False),
+                verbose=args.get("verbose", False),
             )
         if name == "get_class_source":
             return self.session.get_class_source(
                 class_name=args["class_name"],
                 start_line=args.get("start_line", 1),
                 max_lines=args.get("max_lines", 500),
-                include_methods=args.get("include_methods", True),
+                include_methods=args.get("include_methods", False),
                 verify_compile=args.get("verify_compile", False),
+                verbose=args.get("verbose", False),
             )
         if name == "get_dalvik_bytecode":
             return self.session.get_dalvik_bytecode(
@@ -2258,6 +2878,7 @@ class StdioMcpServer:
                 offset=args.get("offset", 0),
                 limit=args.get("limit", 50),
                 include_source_lines=args.get("include_source_lines", False),
+                verbose=args.get("verbose", False),
             )
         if name == "get_manifest":
             return self.session.get_manifest(
@@ -2292,6 +2913,8 @@ class StdioMcpServer:
                 names_only=args.get("names_only", False),
                 offset=args.get("offset", 0),
                 limit=args.get("limit", 50),
+                max_seconds=args.get("max_seconds", 15.0),
+                verbose=args.get("verbose", False),
             )
         raise KeyError(f"Unknown tool: {name}")
 
@@ -2371,10 +2994,11 @@ class StdioMcpServer:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(payload, ensure_ascii=False),
+                                "text": json.dumps(
+                                    payload, ensure_ascii=False, separators=(",", ":")
+                                ),
                             }
                         ],
-                        "structuredContent": payload,
                         "isError": False,
                     },
                 }
@@ -2387,7 +3011,9 @@ class StdioMcpServer:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(err_payload, ensure_ascii=False),
+                                "text": json.dumps(
+                                    err_payload, ensure_ascii=False, separators=(",", ":")
+                                ),
                             }
                         ],
                         "isError": True,
@@ -2421,7 +3047,9 @@ class StdioMcpServer:
                 msg = json.loads(body.decode("utf-8"))
                 resp = self.handle_message(msg)
                 if resp is not None:
-                    encoded = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+                    encoded = json.dumps(
+                        resp, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
                     out.write(
                         f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
                         + encoded
@@ -2431,8 +3059,9 @@ class StdioMcpServer:
                 msg = json.loads(stripped.decode("utf-8"))
                 resp = self.handle_message(msg)
                 if resp is not None:
-                    encoded = (json.dumps(resp, ensure_ascii=False) + "\n").encode(
-                        "utf-8"
-                    )
+                    encoded = (
+                        json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
+                        + "\n"
+                    ).encode("utf-8")
                     out.write(encoded)
                     out.flush()

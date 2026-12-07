@@ -14,24 +14,29 @@ droidasc mcp app.apk
 droidasc mcp app.apk --mapping mapping.txt --project app.apk.asc.json
 ```
 
-`droidasc mcp <apk>` speaks standard JSON-RPC 2.0 over `stdin`/`stdout` (auto-detecting both `Content-Length` framing and newline-delimited JSON-RPC) and keeps DEX tables, class hierarchy, resource names, and decompiled ASTs warm in memory:
+`droidasc mcp <apk>` speaks standard JSON-RPC 2.0 over `stdin`/`stdout` (auto-detecting both `Content-Length` framing and newline-delimited JSON-RPC) and keeps DEX tables, class hierarchy, resource names, decompiled ASTs, and search cursors warm in memory.
+
+**Context-budget & MCP client compatibility design:**
+- Every `tools/call` response emits **one** compact JSON payload in `result.content[0].text` (`separators=(",", ":")`) and intentionally omits `structuredContent`. Every MCP host from `2024-11-05` through `2025-06-18` reads `content[0].text` natively, whereas emitting both `content[0].text` and `structuredContent` doubles token cost on hosts that serialize `result` and putting data only in `structuredContent` hides payloads from `2024-11-05` clients.
+- `tools/list` is kept under **6 KB** (`~5.95 KB` full JSON-RPC packet) so session initialization never bloats agent context.
+- All list/source tools default to **compact mode** (omitting derivable identifiers and default `false`/`"not_checked"`/`null` confidence fields); pass `verbose=true` whenever expanded per-item dictionaries are needed.
 
 | MCP Tool | Purpose |
 |---|---|
 | `get_apk_summary` | Package name, SDK levels, main launcher activity, permissions, exported components, DEX count, total class count |
 | `get_package_tree` | All packages sorted by class count with `is_likely_library` hints for fast triage |
-| `list_classes` | Paginated class descriptors (`prefix`, `query`, `regex`, `offset`, `limit`) |
-| `list_methods` | All methods of a class with canonical Dalvik IDs, Java names, 1-based line ranges, confidence flags, **plus DEX synthetic/compatibility bridge methods omitted from Java source** (`omitted_in_source=true`, `is_bridge`, `forwards_to`) |
-| `list_fields` | All fields of a class directly from DEX (`Lpkg/Cls;->name:Type`, access flags, static initializers) |
-| `get_method_source` | Decompiled Java source of **one method** (`Lpkg/Cls;->name(desc)ret` or `class_name` + `method`), exact 1-based line numbers, callees/fields/strings, and confidence flags (optional `verify_compile=true`) |
-| `get_class_source` | Line-paginated class source (`start_line`, `max_lines`) with method index and confidence metadata |
+| `list_classes` | Paginated DEX class descriptors (`Lcom/a/B;`, plus `renamed` map if aliases exist; `prefix`, `query`, `regex`, `offset`, `limit`, `verbose`) |
+| `list_methods` | Methods of a class **grouped by `class_id`** (outer class first, then `inner`/`lambda` classes) in compact 1-line entries (`'name(desc)ret Lstart-end [flags]'`, `< 6 KB` on 49-method `MainActivity`), **including omitted DEX synthetic/compatibility bridges** (`forwards_to`), with `offset`/`limit`, `include_nested`, and `verbose=true` |
+| `list_fields` | All fields of a class directly from DEX (`Lpkg/Cls;->name:Type`, access flags, non-null static initializers; `verbose=true` for expanded keys) |
+| `get_method_source` | Decompiled Java source of **one method** (`Lpkg/Cls;->name(desc)ret` or `class_name` + `method`), exact 1-based line numbers, non-empty callees/fields/strings, and non-default confidence flags (optional `verify_compile=true`); missing methods suggest up to 5 closest candidates |
+| `get_class_source` | Line-paginated class source (`start_line`, `max_lines`, `include_methods=false` by default) with non-default confidence metadata |
 | `get_dalvik_bytecode` | Ground-truth Dalvik bytecode disassembly (`offset: opcode operands`) for a single method or class |
-| `find_xrefs` | Cross-references to a `method`, `field`, `type`, `string`, `extends`, or `impl` across all DEXes, with pagination and optional **caller method + 1-based source line + snippet** (`include_source_lines=true`) |
+| `find_xrefs` | **Fastest global lookup (<200 ms across 18+ DEXes — always prefer over `search_source`)**: cross-references to `method`, `field`, `type`, `string`, `extends`, or `impl`, with pagination and optional **caller 1-based source line + snippet** (`include_source_lines=true`) |
 | `get_manifest` | Decoded `AndroidManifest.xml` (full XML or filtered by `component_type` + `only_exported`) |
 | `get_resources` | Lookup `resources.arsc` (`ids`, `res_type`, `name`), list `res/` & `assets/` files (`list_files=true`), or decode binary XML / text resource entries (`file_path`) |
-| `search_source` | Millisecond binary DEX symbol search (`scope="class"|"method"|"field"`) or decompiled Java grep (`scope="code"`, best paired with `prefix`) |
-| `rename_symbol` | Persist a class/field/method rename in `<apk>.asc.json` and invalidate cached ASTs |
-| `set_comment` | Persist an analysis note on a class/field/method in `<apk>.asc.json` and invalidate cached ASTs |
+| `search_source` | DEX symbol name search (`scope="class"|"method"|"field"`) or on-the-fly decompiled Java grep (`scope="code"`: scope with `prefix` on large APKs; stops immediately at `limit` or `max_seconds` and caches resumable results) |
+| `rename_symbol` | Persist a class/field/method rename in `<apk>.asc.json` across sessions and `droidasc export` while keeping `class_id`/`method_id` pinned to raw DEX names |
+| `set_comment` | Persist a `//` analysis note on a class/field/method in `<apk>.asc.json` across sessions and `droidasc export` |
 
 ### One-Shot `--json` CLI Commands
 
@@ -53,19 +58,25 @@ droidasc grep app.apk "Cipher.getInstance" --prefix com.example --json
 
 ---
 
-## 2. Canonical Symbol IDs & Frida / Hook Alignment
+## 2. Canonical Symbol IDs, Persistent Project Memory (`<apk>.asc.json`), & Frida Alignment
 
-Every class, field, and method in `--json` and MCP responses carries **both** its rendered Java name (after keyword/collision escaping or `--mapping` deobfuscation) and its **raw Dalvik descriptor** (the exact name ART/Dalvik uses at runtime for Frida / Xposed / JNI):
+Every class, field, and method in `--json` and MCP responses carries **both** its rendered Java name (after keyword/collision escaping, `--mapping`, or `rename_symbol`) and its **immutable raw Dalvik descriptor** (the exact name ART/Dalvik uses at runtime for Frida / Xposed / JNI):
 
 - **Class ID**: `Lcom/example/do/a;` (Java source renders `package com.example.do_; class a_` when `do` is a Java keyword or `a` collides with a root package; **always pass the raw DEX name `com.example.do.a` to Frida `Java.use(...)`**).
 - **Method ID**: `Lcom/example/do/a;->b(Ljava/lang/String;I)Z` (overload-unambiguous; when R8 leaves return-type twins `b()I` and `b()Ljava/lang/String;`, Java source renames the secondary twin `b_1 /* b */`, while `method_id` and `dex_name` preserve the exact DEX name `b`).
 - **Field ID**: `Lcom/example/do/a;->c:Ljava/util/ArrayList;` (Java source may render `/* c */ public ArrayList c_;`; Frida field access uses `dex_name` `"c"`).
 
+### `rename_symbol` & `set_comment` Storage and Persistence Guarantees
+1. **Where annotations are stored**: Saved atomically on disk as UTF-8 JSON at `<apk_path>.asc.json` next to the input APK/DEX (or at `--project <custom.asc.json>` if explicitly specified).
+2. **Cross-session persistence**: Automatically loaded on startup by future `droidasc mcp`, `droidasc getclass`, `droidasc listclass`, `droidasc grep`, `droidasc export`, and GUI sessions. Calling `rename_symbol` with `new_name=""` (or `set_comment` with `text=""`) resets the entry.
+3. **Immutable `class_id` / `method_id` / `field_id`**: Renaming a class, field, or method **never** mutates its canonical `class_id`, `field_id`, or `method_id`. Those keys remain 100% pinned to the original DEX descriptors (`Lorig/Cls;->origMethod(desc)ret`), while `java_name` / `renamed` and rendered Java source code reflect the new name. Even if a subsequent `rename_symbol` or `set_comment` targets a class using its renamed Java alias, Droid ASC resolves it back to the canonical raw DEX descriptor before writing `<apk>.asc.json`.
+4. **Reflected in `droidasc export`**: Running `droidasc export app.apk -o out_dir` automatically reads `app.apk.asc.json`, emits renamed identifiers and `//` comments throughout all decompiled `.java` files, and writes renamed top-level classes under their renamed file paths (`out_dir/sources/...`).
+
 ---
 
-## 3. Confidence Metadata Schema
+## 3. Confidence Metadata Schema & `verify_compile` Dependencies
 
-Every `get_method_source`, `list_methods`, and `get_class_source` response includes a `confidence` object so agents know immediately whether a method is clean structured Java or uses synthetic bytecode-fidelity constructs:
+In default compact mode (`verbose=false`), `confidence` **omits all fields that hold their unremarkable default values** (`decompiled_cleanly=true`, synthetic flags `false`, `compile_status="not_checked"`, `gate_status="not_checked"`, `asc_markers=[]`), so a clean structured method emits `"confidence": {}` (and omits `"confidence"` entirely on compact `list_methods` lines). Pass `verbose=true` to receive the full 12-field dictionary:
 
 ```json
 {
@@ -88,8 +99,17 @@ Every `get_method_source`, `list_methods`, and `get_class_source` response inclu
 - `is_missing_abstract_stub = true`: Concrete subclass inherited an unimplemented `abstract` method after R8 class merging (`/* not in the DEX: the class has no code for this method of <Owner>, which it would have to */` + `throw new AbstractMethodError()`).
 - `has_asc_synthetic = true`: Source uses one or more `// ASC:` or `AscRethrow`/`AscThrows`/`AscCmp`/`AscStatic` constructs listed in Section 4 to preserve exact Dalvik execution semantics where plain Java syntax is more restrictive than DEX bytecode.
 - `is_state_machine = true` / `is_partial_state_machine = true`: Irreducible multi-entry loop CFG rendered via an explicit `switch` dispatcher. Execution order and control flow remain 100% faithful to DEX bytecode, though loop nesting is flattened into `case` transitions.
-- `compile_status` & `gate_status`: Default to `"not_checked"` for sub-millisecond warm queries. Pass `verify_compile=true` (or `--verify-compile`) to run `javac` (`"compiled_ok"` / `"method_clean_class_has_other_errors"` / `"compile_error"`) **and automatically execute all 9 bytecode + static CFG equivalence gates** (`overload`, `order`, `const`, `field_const`, `field`, `type`, `cond`, `switch`, `loop`, `path`) against the original DEX class, setting `gate_status` to `"verified_zero_shifts"` (`has_gate_shifts = false`) or `"shifts_detected"` (`has_gate_shifts = true`, with per-gate counts in `gate_shifts`).
-- `omitted_in_source` & `forwards_to` (on `list_methods` / `get_method_source`): Synthetic erasure bridges (`ACC_BRIDGE`) and redundant `kotlinc -Xjvm-default=all-compatibility` default-interface forwarding bridges are intentionally omitted from rendered `.java` text so `javac` does not reject them with `name clash` or JLS §15.12.3 errors, **but remain indexed in `list_methods`, `get_method_source`, `get_dalvik_bytecode`, and `find_xrefs`** with `omitted_in_source: true`, `omitted_reason` (`"redundant_default_interface_bridge"`, `"synthetic_erasure_bridge"`, or `"inlined_anonymous_or_lambda"`), `is_bridge`, `is_synthetic`, and `forwards_to` (`"LTarget;->method(desc)ret"`).
+- `omitted_in_source` & `forwards_to`: Synthetic erasure bridges (`ACC_BRIDGE`) and redundant `kotlinc -Xjvm-default=all-compatibility` default-interface forwarding bridges are omitted from rendered `.java` text so `javac` does not reject them, **but remain indexed in `list_methods`, `get_method_source`, `get_dalvik_bytecode`, and `find_xrefs`** with `omitted_reason` and `forwards_to` (`"LTarget;->method(desc)ret"`).
+
+### `verify_compile=true` External Dependencies & `pip install` Behavior
+
+`verify_compile=true` (and CLI `--verify-compile`) **never depends on `~/.cache`** and **never throws an error when optional verification tools are absent** — instead, missing dependencies return `"compile_status": "unavailable"` / `"gate_status": "unavailable"` with human-readable `compile_unavailable_reason` and `gate_unavailable_reason` strings:
+
+| Verification Tier | Required Dependencies | Works in `pip install droidasc`? | Behavior When Missing |
+|---|---|---|---|
+| **Java syntax (`PARSE`) & self-contained pure-Java `javac` check** | JDK 11+ `javac` (`$JAVA_HOME/bin/javac` or `javac` on `PATH`) | **Yes** | `compile_status="unavailable"`, `compile_unavailable_reason="javac not found..."` |
+| **Android framework type-checked `javac` compilation** | `javac` + Android SDK `android.jar` (`$ASC_CLASSPATH`, `$CP`, or auto-detected under `$ANDROID_HOME` / `$ANDROID_SDK_ROOT/platforms/android-*/android.jar`) | **Yes** (for classes without cross-class APK stub dependencies, or when APK classes are on `ASC_CLASSPATH`) | Runs `javac --should-stop=ifNoError=PARSE` syntax check (`syntax_status="syntax_ok"` / `"syntax_error"`) and sets `compile_status="unavailable"` with explicit `compile_unavailable_reason` |
+| **On-the-fly APK sibling `.class` stub generation & 9-gate bytecode/CFG equivalence check** | `javac` + `android.jar` + source-repo `tests/java_*_check.py` harness (not bundled in the `pip` wheel) | Source checkout only (`tests/` is excluded from the `pip` wheel) | `gate_status="unavailable"`, `gate_unavailable_reason="9-gate bytecode equivalence checkers (tests/java_*_check.py) are part of the Droid ASC source repository test harness..."` |
 
 ---
 

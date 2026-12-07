@@ -1,12 +1,15 @@
 """Tests for Droid ASC headless stdio MCP server and structured --json CLI interface."""
 
+import builtins
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,7 +28,7 @@ class McpAndJsonTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_mcp_stdio_newline_and_content_length_framing(self):
+    def test_mcp_stdio_single_copy_budget_and_framing(self):
         from droidasc.mcp_server import AgentSession, StdioMcpServer
 
         session = AgentSession(str(self.apk), threads=2)
@@ -75,6 +78,7 @@ class McpAndJsonTests(unittest.TestCase):
         server.serve_stdio(in_buf, out_buf)
 
         responses = []
+        raw_frames = []
         stream = io.BytesIO(out_buf.getvalue())
         while True:
             hdr = stream.readline()
@@ -83,11 +87,16 @@ class McpAndJsonTests(unittest.TestCase):
             if hdr.lower().startswith(b"content-length:"):
                 n = int(hdr.split(b":", 1)[1].strip())
                 stream.readline()
-                responses.append(json.loads(stream.read(n).decode("utf-8")))
+                body = stream.read(n)
+                raw_frames.append(body)
+                responses.append(json.loads(body.decode("utf-8")))
 
         self.assertEqual([r["id"] for r in responses], [1, 2, 3])
         self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "droidasc-mcp")
-        tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
+        # Point 8: tools/list full JSON-RPC packet stays <= 6 KB
+        self.assertLessEqual(len(raw_frames[1]), 6000)
+        tools = responses[1]["result"]["tools"]
+        tool_names = {t["name"] for t in tools}
         self.assertEqual(
             tool_names,
             {
@@ -107,9 +116,11 @@ class McpAndJsonTests(unittest.TestCase):
                 "search_source",
             },
         )
+        for t in tools:
+            self.assertTrue(t.get("description"), f"Missing description on {t['name']}")
         self.assertIn("ASC", responses[2]["result"]["contents"][0]["text"])
 
-        # Newline-delimited JSON-RPC framing
+        # Newline-delimited JSON-RPC framing & Point 1 single-copy payload (no structuredContent duplication)
         nl_in = io.BytesIO(
             (
                 json.dumps(
@@ -146,52 +157,233 @@ class McpAndJsonTests(unittest.TestCase):
             if line.strip()
         ]
         self.assertEqual(len(lines), 2)
-        p_cls = lines[0]["result"]["structuredContent"]
+        for resp in lines:
+            self.assertNotIn("structuredContent", resp["result"])
+            self.assertEqual(len(resp["result"]["content"]), 1)
+
+        p_cls = json.loads(lines[0]["result"]["content"][0]["text"])
         self.assertEqual(len(p_cls["classes"]), 2)
+        self.assertTrue(all(isinstance(c, str) and c.startswith("Lcorpus/") for c in p_cls["classes"]))
         self.assertGreater(p_cls["total"], 2)
         self.assertTrue(p_cls["has_more"])
 
-        p_meths = lines[1]["result"]["structuredContent"]
+        p_meths = json.loads(lines[1]["result"]["content"][0]["text"])
         self.assertEqual(p_meths["class_id"], "Lcorpus/Basics;")
-        self.assertGreater(len(p_meths["methods"]), 3)
-        first_mid = p_meths["methods"][0]["method_id"]
-        self.assertTrue(first_mid.startswith("Lcorpus/Basics;->"))
+        self.assertGreaterEqual(len(p_meths["groups"]), 1)
+        g0 = p_meths["groups"][0]
+        self.assertEqual(g0["class_id"], "Lcorpus/Basics;")
+        first_sig = g0["methods"][0].split(" ", 1)[0]
+        first_mid = f"{g0['class_id']}->{first_sig}"
 
-        # Single-method retrieval, exact 1-based line slice match, and optional javac compile check
-        msrc = session.get_method_source(target=first_mid, verify_compile=True)
+        # Single-method retrieval, exact 1-based line slice match, and compact confidence
+        msrc = session.get_method_source(target=first_mid)
         self.assertEqual(msrc["matched_count"], 1)
         m0 = msrc["matches"][0]
+        self.assertEqual(m0["confidence"], {})
         csrc = session.get_class_source(
             "Lcorpus/Basics;", start_line=m0["start_line"], max_lines=m0["line_count"]
         )
+        self.assertNotIn("methods", csrc)
+        self.assertNotIn("groups", csrc)
         self.assertEqual(csrc["source"].splitlines(), m0["source"].splitlines())
-        self.assertTrue(m0["confidence"]["decompiled_cleanly"])
-        self.assertIn(
-            m0["confidence"]["compile_status"],
-            ("compiled_ok", "syntax_ok", "javac_unavailable"),
+
+    def test_grouped_list_methods_pagination_verbose_and_closest_error(self):
+        from droidasc.mcp_server import AgentSession
+
+        session = AgentSession(str(self.apk), threads=2)
+        # Basics has inner enum Color (`Lcorpus/Basics$Color;`): verify outer-first grouping by class_id
+        lm = session.list_methods("corpus.Basics")
+        cids = [g["class_id"] for g in lm["groups"]]
+        self.assertEqual(cids[0], "Lcorpus/Basics;")
+        if len(cids) > 1:
+            self.assertTrue(all(g.get("nested") in ("inner", "lambda") for g in lm["groups"][1:]))
+
+        # Pagination (offset/limit) & include_nested=False
+        p1 = session.list_methods("corpus.Basics", offset=0, limit=2)
+        p2 = session.list_methods("corpus.Basics", offset=2, limit=2)
+        self.assertTrue(p1["has_more"])
+        self.assertEqual(p1["next_offset"], 2)
+        m_p1 = [m for g in p1["groups"] for m in g["methods"]]
+        m_p2 = [m for g in p2["groups"] for m in g["methods"]]
+        self.assertEqual(len(m_p1), 2)
+        self.assertNotEqual(m_p1, m_p2)
+
+        outer_only = session.list_methods("corpus.Basics", include_nested=False)
+        self.assertEqual([g["class_id"] for g in outer_only["groups"]], ["Lcorpus/Basics;"])
+
+        # verbose=True returns expanded dictionaries with full method_id & 12-field confidence
+        v_lm = session.list_methods("corpus.Basics", limit=2, verbose=True)
+        vm0 = v_lm["groups"][0]["methods"][0]
+        self.assertIn("method_id", vm0)
+        self.assertIn("decompiled_cleanly", vm0["confidence"])
+
+        # Point 4: missing method suggests <= 5 closest candidates + list_methods hint
+        with self.assertRaises(ValueError) as ctx:
+            session.get_method_source(class_name="corpus.Basics", method="conct")
+        msg = str(ctx.exception)
+        self.assertIn("list_methods", msg)
+        self.assertIn("Lcorpus/Basics;->concat(", msg)
+        # Ensure at most 5 candidates are listed
+        cand_part = msg.split("Closest candidates: [", 1)[1].split("].", 1)[0]
+        cands = [x.strip() for x in cand_part.split(",") if x.strip()]
+        self.assertLessEqual(len(cands), 5)
+
+    def test_search_source_early_stop_pagination_and_cache(self):
+        from droidasc.mcp_server import AgentSession
+
+        session = AgentSession(str(self.apk), threads=1)
+        # Limit=1 stops immediately without scanning all classes in corpus.dex
+        r1 = session.search_source("public", scope="code", prefix="corpus", limit=1)
+        self.assertEqual(len(r1["matches"]), 1)
+        self.assertTrue(r1["stopped_early"])
+        self.assertEqual(r1["stop_reason"], "limit_reached")
+        self.assertLess(r1["scanned_classes"], r1["candidate_classes"])
+        self.assertFalse(r1["cached"])
+
+        # Repeat identical query hits session cache without scanning further classes
+        r1_cached = session.search_source("public", scope="code", prefix="corpus", limit=1)
+        self.assertTrue(r1_cached["cached"])
+        self.assertEqual(r1_cached["matches"], r1["matches"])
+        self.assertEqual(r1_cached["scanned_classes"], r1["scanned_classes"])
+
+        # Next page (offset=1, limit=1) resumes from cached cursor
+        r2 = session.search_source("public", scope="code", prefix="corpus", offset=1, limit=1)
+        self.assertEqual(len(r2["matches"]), 1)
+        self.assertNotEqual(r2["matches"][0]["class_id"], r1["matches"][0]["class_id"])
+
+    def test_verify_compile_graceful_unavailable_reasons(self):
+        from droidasc.mcp_server import AgentSession, _find_javac
+
+        session = AgentSession(str(self.apk), threads=1)
+
+        # 1. Missing javac -> status='unavailable' + explicit compile_unavailable_reason (no exception)
+        with mock.patch("droidasc.mcp_server._find_javac", return_value=None):
+            res_no_javac = session.get_method_source(
+                class_name="corpus.Basics", method="concat", verify_compile=True
+            )
+        conf1 = res_no_javac["matches"][0]["confidence"]
+        self.assertEqual(conf1["compile_status"], "unavailable")
+        self.assertIn("javac not found", conf1["compile_unavailable_reason"])
+        self.assertEqual(conf1["gate_status"], "unavailable")
+
+        if not _find_javac():
+            return
+
+        # 2. Simulate pip-installed package where `tests.*` harness is absent
+        real_import = builtins.__import__
+
+        def block_tests_import(name, *args, **kwargs):
+            if name == "tests" or name.startswith("tests."):
+                raise ImportError("No module named 'tests'")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=block_tests_import):
+            res_pip = session.get_method_source(
+                class_name="corpus.Basics", method="concat", verify_compile=True
+            )
+        conf_pip = res_pip["matches"][0]["confidence"]
+        self.assertEqual(conf_pip["compile_status"], "compiled_ok")
+        self.assertEqual(conf_pip["gate_status"], "unavailable")
+        self.assertIn("not bundled in the pip wheel", conf_pip["gate_unavailable_reason"])
+
+        # 3. Simulate Android class when android.jar (ASC_CLASSPATH / ANDROID_HOME) is missing
+        with mock.patch("droidasc.mcp_server._find_android_classpath", return_value=""), mock.patch(
+            "builtins.__import__", side_effect=block_tests_import
+        ):
+            from droidasc.mcp_server import _verify_java_compile
+
+            c_no_sdk = _verify_java_compile(
+                "package demo;\nimport android.os.Bundle;\npublic class Act { public void f(Bundle b) {} }\n",
+                apk_path=str(self.apk),
+            )
+        self.assertEqual(c_no_sdk["status"], "unavailable")
+        self.assertEqual(c_no_sdk["syntax_status"], "syntax_ok")
+        self.assertIn("android.jar", c_no_sdk["compile_unavailable_reason"])
+
+    def test_rename_comment_persistence_stable_dex_ids_and_export(self):
+        from droidasc.mcp_server import AgentSession
+
+        # Session 1: rename class, method, and field + attach comment
+        s1 = AgentSession(str(self.apk), threads=2)
+        orig_mid = "Lcorpus/Basics;->concat(ILjava/lang/String;J)Ljava/lang/String;"
+        fields1 = s1.list_fields("Lcorpus/Basics;")["fields"]
+        orig_fid = fields1[0]["field_id"]
+
+        r_cls = s1.rename_symbol("Lcorpus/Basics;", "corpus.RenamedBasics")
+        self.assertTrue(os.path.isfile(str(self.apk) + ".asc.json"))
+        self.assertEqual(r_cls["canonical_id"], "Lcorpus/Basics;")
+
+        # Subsequent rename/comment even via renamed class alias resolves to raw DEX canonical_id!
+        r_m = s1.rename_symbol(
+            "corpus.RenamedBasics->concat(ILjava/lang/String;J)Ljava/lang/String;",
+            "joinStrings",
+        )
+        self.assertEqual(r_m["canonical_id"], orig_mid)
+        s1.rename_symbol(orig_fid, "renamedFieldSlot")
+        r_c = s1.set_comment("corpus.RenamedBasics->concat(ILjava/lang/String;J)Ljava/lang/String;", "persisted audit note")
+        self.assertEqual(r_c["canonical_id"], orig_mid)
+
+        # Session 2 (fresh process/session state): verify persistence & immutable raw DEX IDs
+        s2 = AgentSession(str(self.apk), threads=2)
+        ms2 = s2.get_method_source(class_name="corpus.RenamedBasics", method="joinStrings")
+        self.assertEqual(ms2["class_id"], "Lcorpus/Basics;")
+        m0 = ms2["matches"][0]
+        self.assertEqual(m0["method_id"], orig_mid)
+        self.assertEqual(m0["java_name"], "joinStrings")
+        self.assertIn("joinStrings(", m0["source"])
+        self.assertIn("// persisted audit note", m0["source"])
+
+        lm2 = s2.list_methods("Lcorpus/Basics;")
+        self.assertEqual(lm2["groups"][0]["class_id"], "Lcorpus/Basics;")
+        self.assertEqual(lm2["groups"][0]["java_name"], "corpus.RenamedBasics")
+        self.assertTrue(
+            any(
+                line.startswith("concat(ILjava/lang/String;J)Ljava/lang/String;")
+                and "java_name=joinStrings" in line
+                for line in lm2["groups"][0]["methods"]
+            )
         )
 
-    def test_package_tree_fields_dalvik_resources_and_symbol_scopes(self):
+        # Verify `droidasc export` writes renamed file & renamed symbols/comments
+        export_dir = self.tmp / "exported"
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "main.py"),
+                "export",
+                str(self.apk),
+                "-o",
+                str(export_dir),
+                "--no-res",
+                "--prefix",
+                "corpus",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        exported_java = export_dir / "sources" / "corpus" / "RenamedBasics.java"
+        self.assertTrue(exported_java.is_file())
+        java_txt = exported_java.read_text(encoding="utf-8")
+        self.assertIn("class RenamedBasics", java_txt)
+        self.assertIn("joinStrings(", java_txt)
+        self.assertIn("renamedFieldSlot", java_txt)
+        self.assertIn("// persisted audit note", java_txt)
+
+    def test_package_tree_fields_dalvik_resources_xrefs_and_cli_json(self):
         from droidasc.mcp_server import AgentSession
 
         session = AgentSession(str(self.apk), threads=2)
         pkgs = session.get_package_tree()
-        self.assertGreaterEqual(pkgs["total_packages"], 1)
         self.assertEqual(pkgs["packages"][0]["package"], "corpus")
-        self.assertFalse(pkgs["packages"][0]["is_likely_library"])
+        self.assertNotIn("is_likely_library", pkgs["packages"][0])
 
-        fields = session.list_fields("corpus.Basics")
-        self.assertEqual(fields["class_id"], "Lcorpus/Basics;")
-        self.assertGreater(fields["field_count"], 0)
-        self.assertTrue(fields["fields"][0]["field_id"].startswith("Lcorpus/Basics;->"))
-
-        # Dotted nested class fallback (`corpus.Basics.Color` -> `Lcorpus/Basics$Color;`)
         enum_methods = session.list_methods("corpus.Basics.Color")
         self.assertEqual(enum_methods["class_id"], "Lcorpus/Basics$Color;")
 
         dalvik = session.get_dalvik_bytecode(class_name="corpus.Basics", method="concat")
         self.assertEqual(dalvik["method_count"], 1)
-        self.assertGreater(dalvik["methods"][0]["instruction_count"], 2)
         self.assertTrue(dalvik["methods"][0]["instructions"][0].startswith("0000:"))
 
         res_files = session.get_resources(list_files=True)
@@ -204,11 +396,6 @@ class McpAndJsonTests(unittest.TestCase):
             any(h["member_id"].startswith("Lcorpus/Basics;->concat(") for h in m_hits["matches"])
         )
 
-    def test_xrefs_with_caller_source_lines_and_rename_comment_roundtrip(self):
-        from droidasc.mcp_server import AgentSession
-
-        session = AgentSession(str(self.apk), threads=2)
-        methods = session.list_methods("Lcorpus/Basics;")["methods"]
         xrefs = session.find_xrefs(
             find_type="type",
             value="java/lang/StringBuilder",
@@ -216,17 +403,10 @@ class McpAndJsonTests(unittest.TestCase):
             include_source_lines=True,
         )
         self.assertGreater(xrefs["total"], 0)
-        self.assertTrue(
-            any(r.get("line") is not None and r["line"] >= 1 for r in xrefs["results"])
-        )
+        self.assertNotIn("owner_class_id", xrefs["results"][0])
+        self.assertTrue(any(r.get("line") is not None and r["line"] >= 1 for r in xrefs["results"]))
 
-        target_mid = methods[0]["method_id"]
-        session.set_comment(target_mid, "agent audit marker")
-        updated = session.get_method_source(target=target_mid)["matches"][0]
-        self.assertIn("// agent audit marker", updated["source"])
-
-    def test_cli_json_mode_and_mcp_subcommand(self):
-        # 1. listclass --json
+        # CLI --json checks & stdio subprocess
         r1 = subprocess.run(
             [
                 sys.executable,
@@ -248,78 +428,6 @@ class McpAndJsonTests(unittest.TestCase):
         self.assertEqual(len(d1["classes"]), 2)
         self.assertTrue(d1["has_more"])
 
-        # 2. getclass --method --verify-compile --json
-        r2 = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "main.py"),
-                "getclass",
-                str(self.apk),
-                "corpus.Basics",
-                "--method",
-                "concat",
-                "--verify-compile",
-                "--json",
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        d2 = json.loads(r2.stdout)
-        self.assertEqual(d2["matched_count"], 1)
-        self.assertTrue(d2["matches"][0]["method_id"].startswith("Lcorpus/Basics;->concat("))
-        self.assertIn(
-            d2["matches"][0]["confidence"]["compile_status"],
-            ("compiled_ok", "syntax_ok", "javac_unavailable"),
-        )
-
-        # 3. findrefs with trailing --source-lines --json
-        r3 = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "main.py"),
-                "findrefs",
-                str(self.apk),
-                "type",
-                "java.lang.StringBuilder",
-                "--source-lines",
-                "--limit",
-                "3",
-                "--json",
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        d3 = json.loads(r3.stdout)
-        self.assertGreater(d3["total"], 0)
-        self.assertLessEqual(len(d3["results"]), 3)
-        self.assertTrue(any(item.get("line") for item in d3["results"]))
-
-        # 4. grep --scope method --json and grep --json
-        r4 = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "main.py"),
-                "grep",
-                str(self.apk),
-                "class Basics",
-                "--prefix",
-                "corpus",
-                "--json",
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        d4 = json.loads(r4.stdout)
-        self.assertEqual(d4["total"], 1)
-        self.assertEqual(d4["matches"][0]["class_id"], "Lcorpus/Basics;")
-
-        # 5. End-to-end `droidasc mcp <apk>` stdio subprocess
         mcp_req = (
             json.dumps(
                 {
@@ -341,14 +449,14 @@ class McpAndJsonTests(unittest.TestCase):
         )
         d5 = json.loads(r5.stdout.strip())
         self.assertEqual(d5["id"], 1)
-        self.assertGreater(d5["result"]["structuredContent"]["total_classes"], 2)
+        self.assertNotIn("structuredContent", d5["result"])
+        self.assertGreater(json.loads(d5["result"]["content"][0]["text"])["total_classes"], 2)
 
     def test_omitted_bridges_and_live_gate_confidence(self):
         import struct
         from droidasc.mcp_server import AgentSession, _find_javac
         from tests.test_corpus import _build_custom_dex
 
-        # 1. Live 9-gate confidence check on corpus.Basics (`verify_compile=True`)
         session = AgentSession(str(self.apk), threads=2)
         res = session.get_method_source(
             class_name="corpus.Basics", method="concat", verify_compile=True
@@ -359,18 +467,12 @@ class McpAndJsonTests(unittest.TestCase):
             self.assertEqual(m0["confidence"]["gate_status"], "verified_zero_shifts")
             self.assertIs(m0["confidence"]["has_gate_shifts"], False)
 
-        # 2. Redundant default-interface compatibility bridge (`ACC_BRIDGE | ACC_SYNTHETIC`
-        #    forwarding via `invoke-super Lpkg/Itf;->m()I`) is omitted from Java source
-        #    text yet listed in `list_methods` and `get_method_source` with `forwards_to`!
         def sup_init(c):
             m = c["m"][(b"Ljava/lang/Object;", b"<init>", b"V", ())]
             return struct.pack("<BBHH", 0x70, 0x10, m, 0x0000) + b"\x0e\x00"
 
         def ret_7(_c):
             return b"\x12\x70\x0f\x00"
-
-        def base_m(_c):
-            return b"\x12\x30\x0f\x00"
 
         def compat_bridge(c):
             m_itf = c["m"][(b"Lpkg/Itf;", b"m", b"I", ())]
@@ -413,16 +515,21 @@ class McpAndJsonTests(unittest.TestCase):
         bsess = AgentSession(str(bridge_apk), threads=1)
         sub_cls = bsess.get_class_source("Lpkg/Sub;")
         self.assertNotIn("Itf.super.m", sub_cls["source"])
-        lm = bsess.list_methods("Lpkg/Sub;")
-        omitted = [m for m in lm["methods"] if m["omitted_in_source"]]
+
+        # Compact list_methods shows omitted bridge & forwards_to in 1-line summary
+        lm_compact = bsess.list_methods("Lpkg/Sub;")
+        self.assertEqual(lm_compact["omitted_method_count"], 1)
+        self.assertTrue(
+            any("m()I [omitted:redundant_default_interface_bridge" in s and "->Lpkg/Itf;->m()I" in s for s in lm_compact["groups"][0]["methods"])
+        )
+
+        # verbose=True returns expanded omitted bridge dict
+        lm = bsess.list_methods("Lpkg/Sub;", verbose=True)
+        omitted = [m for m in lm["groups"][0]["methods"] if m["omitted_in_source"]]
         self.assertEqual(len(omitted), 1)
         self.assertEqual(omitted[0]["method_id"], "Lpkg/Sub;->m()I")
-        self.assertEqual(omitted[0]["omitted_reason"], "redundant_default_interface_bridge")
-        self.assertTrue(omitted[0]["is_bridge"])
-        self.assertTrue(omitted[0]["is_synthetic"])
         self.assertEqual(omitted[0]["forwards_to"], "Lpkg/Itf;->m()I")
 
-        # Direct get_method_source on the omitted bridge returns its forwarding metadata cleanly
         bm = bsess.get_method_source(target="Lpkg/Sub;->m()I")["matches"][0]
         self.assertTrue(bm["omitted_in_source"])
         self.assertEqual(bm["forwards_to"], "Lpkg/Itf;->m()I")

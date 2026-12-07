@@ -324,9 +324,25 @@ def _grep_worker(apk_path, entry, prefix, share, shares, pattern, flags, context
     return found, failed
 
 
+def _dex_has_prefix(apk_path, entry, prefix):
+    import mmap
+    from droidasc.asc_client.apk.dex_reader import list_dex_classes
+
+    with open(apk_path, "rb") as fp:
+        mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            data = _inflate_dex(mm, entry)
+            for _dname, dbuf in iter_logical_dex_buffers(entry[0], data):
+                if is_dex(dbuf) and any(True for _ in list_dex_classes(dbuf, prefix=prefix)):
+                    return True
+        finally:
+            mm.close()
+    return False
+
+
 def grep(
     apk_path, pattern, regex=False, ignore_case=False, prefix=None, threads=8, context=0,
-    names=None,
+    names=None, limit=None,
 ):
     """
     Yield (class, [(line number, text, is a match)]) for the classes whose
@@ -341,6 +357,10 @@ def grep(
     flags = re.IGNORECASE if ignore_case else 0
     re.compile(pattern, flags)  # say so now if it is not a pattern
     dex, shares, _ = _tasks(apk_path, threads)
+    if prefix and names is None and len(dex) > 1:
+        dex = [entry for entry in dex if _dex_has_prefix(apk_path, entry, prefix)]
+        if dex:
+            shares = max(1, min(threads, 16) // max(1, min(len(dex), threads)))
     if dex and threads > 1:
         try:
             from droidasc.asc_client import siblings
@@ -349,9 +369,11 @@ def grep(
         except Exception:
             pass
     failures = []
+    yielded = 0
     sys.stdout.flush()
     sys.stderr.flush()
-    with _pool(threads) as pool:
+    pool = _pool(threads)
+    try:
         futures = [
             pool.submit(
                 _grep_worker, apk_path, entry, prefix, share, shares, pattern, flags,
@@ -360,9 +382,20 @@ def grep(
             for entry in dex
             for share in range(shares)
         ]
+        stop_early = False
         for future in as_completed(futures):
             found, failed = future.result()
             failures.extend(failed)
             for item in sorted(found):
                 yield item
+                yielded += 1
+                if limit is not None and yielded >= limit:
+                    stop_early = True
+                    break
+            if stop_early:
+                for pending in futures:
+                    pending.cancel()
+                break
+    finally:
+        pool.shutdown(wait=not (limit is not None and yielded >= (limit or 0)), cancel_futures=True)
     yield None, failures
