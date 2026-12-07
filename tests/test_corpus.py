@@ -8251,6 +8251,80 @@ class RoadmapCoverageTests(unittest.TestCase):
                 # step1 (LOG=1) MUST run BEFORE PBase.<init> (LOG=12); if super() were hoisted, LOG would be 21!
                 self.assertEqual(run.stdout, '12,7')
 
+    def test_package_segments_escape_keywords_and_hyphens(self):
+        """Package declarations must escape hyphenated and Java-keyword segments identically to util.get_type."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from dadguard.core.analysis.analysis import Analysis
+        from dadguard.core.dex import DEX
+        from dadguard.decompiler import decompile as raw_decompile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def ret_const(val):
+            def _fn(_c):
+                return struct.pack('<BBh', 0x13, 0x00, val) + b'\x0f\x00'
+            return _fn
+
+        def call_auth(c):
+            mid = c['m'][(b'Lcom/example/auth-api/Client;', b'code', b'I', ())]
+            return struct.pack('<BBHH', 0x71, 0x00, mid, 0x0000) + b'\x0a\x00\x0f\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lcom/example/auth-api/Client;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'code', b'I', (), 0x0009, (1, 0, 0, ret_const(42)))],
+                },
+                {
+                    'desc': b'Lcom/example/switch/Toggle;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'check', b'I', (), 0x0009, (1, 0, 0, call_auth))],
+                },
+            ]
+        )
+        # Verify raw dadguard DvClass.__init__ as well as patched AscHandler path
+        d = DEX(dex)
+        vma = Analysis(d)
+        raw_cls = object.__new__(raw_decompile.DvClass)
+        from droidasc.asc_core.utils.decompiler import _orig_dvclass_init
+
+        _orig_dvclass_init(raw_cls, d.get_class('Lcom/example/auth-api/Client;'), vma)
+        self.assertEqual(raw_cls.package, 'com.example.auth_api')
+
+        h = AscHandler()
+        s_client = h.getclass(dex, 'Lcom/example/auth-api/Client;')
+        s_toggle = h.getclass(dex, 'Lcom/example/switch/Toggle;')
+        self.assertIn('package com.example.auth_api;', s_client)
+        self.assertNotIn('auth-api', s_client)
+        self.assertIn('package com.example.switch_;', s_toggle)
+
+        if shutil.which('javac'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'com' / 'example' / 'auth_api').mkdir(parents=True)
+                (p / 'com' / 'example' / 'switch_').mkdir(parents=True)
+                (p / 'com' / 'example' / 'auth_api' / 'Client.java').write_text(s_client, encoding='utf-8')
+                (p / 'com' / 'example' / 'switch_' / 'Toggle.java').write_text(s_toggle, encoding='utf-8')
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    [
+                        'javac',
+                        '-d',
+                        str(cls_d),
+                        str(p / 'com' / 'example' / 'auth_api' / 'Client.java'),
+                        str(p / 'com' / 'example' / 'switch_' / 'Toggle.java'),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -35,7 +35,7 @@ dadguard_util.get_access_field = functools.lru_cache(maxsize=256)(dadguard_util.
 def _fast_parse_class_info(raw_name):
     if '/' in raw_name:
         pckg, name = raw_name.rsplit('/', 1)
-        package = pckg[1:].replace('/', '.')
+        package = '.'.join(dadguard_util.java_name(part) for part in pckg[1:].split('/'))
         return package, name[:-1]
     return '', raw_name
 

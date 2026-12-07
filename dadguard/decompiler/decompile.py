@@ -588,7 +588,11 @@ class DvClass:
             pckg, name = name.rsplit('/', 1)
         else:
             pckg, name = '', name
-        self.package = pckg[1:].replace('/', '.')
+        self.package = (
+            '.'.join(util.java_name(part) for part in pckg[1:].split('/'))
+            if pckg
+            else ''
+        )
         self.name = name[:-1]
 
         self.vma = vma
