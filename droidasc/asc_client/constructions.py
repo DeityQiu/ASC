@@ -381,7 +381,16 @@ class Constructions:
                 for other in common
             )
         ]
-        return minimal[0] if len(minimal) == 1 else OBJECT
+        _MIXINS = (
+            'Ljava/io/Serializable;',
+            'Ljava/lang/Cloneable;',
+            'Ljava/util/RandomAccess;',
+            'Ljava/lang/Comparable;',
+        )
+        non_mixins = [
+            cand for cand in minimal if cand not in _MIXINS or cand in unique
+        ]
+        return non_mixins[0] if len(non_mixins) == 1 else OBJECT
 
     def _reaches(self, start, goal):
         unknown, beyond, seen, queue = False, False, set(), [start]
@@ -899,33 +908,23 @@ class Constructions:
             for proto in self.own.get(index, ())
         )
 
-    def can_new_noarg(self, descriptor):
-        """Whether `new T()` is valid for R8 InitClass `new-instance T`."""
+    def has_clinit(self, descriptor):
+        """Whether instantiating `descriptor` can trigger an app `<clinit>`."""
         cur = descriptor
         seen = set()
-        while cur and cur not in seen and cur != 'Ljava/lang/Object;':
+        while cur and cur not in seen and not _platform(cur):
             seen.add(cur)
             index = self._type_index(cur)
             if index is not None:
-                own_ctors = self.own.get(index, ())
-                if own_ctors:
-                    return any(
-                        self._descriptor(p).replace(' ', '') == '()V'
-                        for p in own_ctors
-                    )
+                if any(m_name == '<clinit>' for m_name, _, _ in self._signatures(index)):
+                    return True
                 out = self.outline(cur)
                 cur = out[0] if out else None
-            elif self.app is not None:
-                out = self.app.outline(cur)
-                if not out:
-                    return False
-                ctors = self.app.constructors_of(cur)
-                if ctors:
-                    return any(d.replace(' ', '') == '()V' for d, _ in ctors)
-                cur = out[0]
+            elif self.app is not None and self.app.outline(cur):
+                return True
             else:
-                return False
-        return True
+                break
+        return False
 
     def declared_throws(self, owner, name, descriptor):
         """The checked exception descriptors javac sees declared on the

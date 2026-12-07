@@ -7749,11 +7749,22 @@ class RoadmapCoverageTests(unittest.TestCase):
                 + b'\x0e\x00'
             )
 
+        def sub1_init(c):
+            # Side-effecting <init>()V that MUST NOT run for bare R8 InitClass `new-instance`
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lpkg/Base;', b'<init>', b'V', ())], 0x0001)
+                + b'\x13\x00\xe7\x03'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/Base;', b'LOG', b'I')])
+                + b'\x0e\x00'
+            )
+
         def base_clinit(c):
-            # Two consecutive R8 InitClass `new-instance` opcodes without `<init>`
+            # Two consecutive R8 InitClass `new-instance` opcodes without `<init>`,
+            # plus a dead `new-instance Box` (`Box` has no `<clinit>`) that DCE drops
             return (
                 struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Sub1;'])
                 + struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Sub2;'])
+                + struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Box;'])
                 + b'\x0e\x00'
             )
 
@@ -7774,13 +7785,19 @@ class RoadmapCoverageTests(unittest.TestCase):
                     'access': 0x0001,
                     'super': b'Ljava/lang/Object;',
                     'sfields': [(b'LOG', b'I', 0x0009)],
-                    'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, base_clinit))],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, lambda c: struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000) + b'\x0e\x00')),
+                        (b'<clinit>', b'V', (), 0x10008, (1, 0, 0, base_clinit)),
+                    ],
                 },
                 {
                     'desc': b'Lpkg/Sub1;',
                     'access': 0x0001,
                     'super': b'Lpkg/Base;',
-                    'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, sub1_clinit))],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (2, 1, 1, sub1_init)),
+                        (b'<clinit>', b'V', (), 0x10008, (1, 0, 0, sub1_clinit)),
+                    ],
                 },
                 {
                     'desc': b'Lpkg/Sub2;',
@@ -7797,8 +7814,9 @@ class RoadmapCoverageTests(unittest.TestCase):
         s_sub1 = h.getclass(dex, 'Lpkg/Sub1;')
         s_sub2 = h.getclass(dex, 'Lpkg/Sub2;')
         self.assertIn('new Box(', s_box)
-        self.assertIn('new Sub1() /* ASC: class initialization */;', s_base)
-        self.assertIn('new Sub2() /* ASC: class initialization */;', s_base)
+        self.assertIn('Class.forName(Sub1.class.getName())', s_base)
+        self.assertIn('Class.forName(Sub2.class.getName())', s_base)
+        self.assertNotIn('Box.class', s_base)
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
@@ -7962,6 +7980,57 @@ class RoadmapCoverageTests(unittest.TestCase):
             # step1 (LOG=1) -> step2 (LOG=12, ret=42) -> run (LOG=12*10+42=162);
             # if step2 were hoisted before step1, LOG would wrongly be (2*10+1)*10+42 = 252!
             self.assertEqual(run.stdout, '162')
+
+    def test_multi_ref_local_variable_infers_common_supertype_without_mixin_noise(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR')
+        if not r8_jar or not Path(r8_jar).exists() or not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('R8_JAR / javac / java unavailable')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_d = p / 'src' / 'pkg'
+            src_d.mkdir(parents=True)
+            (src_d / 'LubDemo.java').write_text(
+                'package pkg;\n'
+                'import java.util.*;\n'
+                'public class LubDemo {\n'
+                '    public static int mapSize(boolean empty) {\n'
+                '        Map<String, String> m = empty ? Collections.emptyMap() : new LinkedHashMap<>();\n'
+                '        if (!empty) m.put("a", "b");\n'
+                '        return m.size();\n'
+                '    }\n'
+                '    public static String unrelated(boolean str) {\n'
+                '        Object x = str ? "hi" : Integer.valueOf(7);\n'
+                '        return x.toString();\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            dex_d = p / 'dex'
+            cls_d.mkdir()
+            dex_d.mkdir()
+            subprocess.run(['javac', '--release', '17', '-d', str(cls_d), str(src_d / 'LubDemo.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d), str(cls_d / 'pkg' / 'LubDemo.class')],
+                check=True,
+            )
+            decomp = AscHandler().getclass((dex_d / 'classes.dex').read_bytes(), 'Lpkg/LubDemo;')
+            self.assertIn('Map v', decomp)
+            self.assertIn('Object v', decomp)
+            self.assertNotIn('Serializable', decomp)
+            self.assertNotIn('Comparable', decomp)
+            out_d = p / 'out' / 'pkg'
+            out_d.mkdir(parents=True)
+            (out_d / 'LubDemo.java').write_text(decomp, encoding='utf-8')
+            out_c = p / 'out_cls'
+            out_c.mkdir()
+            res = subprocess.run(['javac', '--release', '17', '-d', str(out_c), str(out_d / 'LubDemo.java')], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + decomp)
 
 
 if __name__ == '__main__':

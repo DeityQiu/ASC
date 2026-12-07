@@ -846,23 +846,8 @@ class Writer:
 
     def visit_new(self, atype, data=None):
         if getattr(data, 'init_only', False):
-            can_noarg = (
-                util.constructions is None
-                or not hasattr(util.constructions, 'can_new_noarg')
-                or util.constructions.can_new_noarg(atype)
-            )
-            if can_noarg:
-                self.write('new %s' % get_type(atype))
-                self.write_ext(('NEW', 'new '))
-                self.write_ext(
-                    ('NAME_CLASS_NEW', '%s' % get_type(atype), data.type, data)
-                )
-                self.write('(', data="PARAM_START")
-                self.write(')', data="PARAM_END")
-                self.write(' /* ASC: class initialization */', data="COMMENT")
-                return
             self.write(
-                'try { Class.forName("%s"); } catch (ClassNotFoundException asc_e) {} /* ASC: class initialization */'
+                'try { Class.forName(%s.class.getName()); } catch (ClassNotFoundException asc_e) {} /* ASC: class initialization */'
                 % get_type(atype),
                 data="RAW_EXPRESSION",
             )

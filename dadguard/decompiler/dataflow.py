@@ -195,9 +195,18 @@ def dead_code_elimination(graph, du, ud):
                         ins.rhs, NewInstance
                     ):
                         # R8 lowers InitClass(T) to an unused `new-instance v, T`
-                        # without `<init>` to trigger `T.<clinit>()`.
-                        ins.rhs.init_only = True
-                        ins.remove_defined_var()
+                        # without `<init>` when T has a `<clinit>`; otherwise an
+                        # unused `new-instance` is dead inlining/outlining residue.
+                        if (
+                            util.constructions is None
+                            or not hasattr(util.constructions, 'has_clinit')
+                            or util.constructions.has_clinit(ins.rhs.type)
+                        ):
+                            ins.rhs.init_only = True
+                            ins.remove_defined_var()
+                        else:
+                            update_chain(graph, i, du, ud)
+                            graph.remove_ins(i)
                     elif ins.has_side_effect() or may_throw(ins):
                         continue
                     else:
@@ -1619,17 +1628,16 @@ def retype_variables(graph, typed):
                 # (consttype.Coerced).
                 variable.vague = len(set(references)) > 1
                 if variable.vague:
+                    variable.ref_types = tuple(dict.fromkeys(references))
                     common = (
                         util.constructions.common_type(references)
-                        if getattr(variable, 'param_init', None) is not None
-                        and util.constructions is not None
+                        if util.constructions is not None
                         else 'Ljava/lang/Object;'
                     )
                     if common != 'Ljava/lang/Object;':
                         variable.vague = False
                         new_type = common
                     else:
-                        variable.ref_types = tuple(dict.fromkeys(references))
                         new_type = 'Ljava/lang/Object;'
                 if new_type != variable.type:
                     variable.type = new_type

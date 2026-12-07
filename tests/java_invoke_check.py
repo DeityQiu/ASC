@@ -877,6 +877,46 @@ def scan_dex_method_invokes(dex, method):
     return invokes
 
 
+def _count_bare_dex_news(dex, method) -> int:
+    """Count `new-instance` opcodes in `method` that have no matching `<init>` call."""
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    off = method._code_off
+    if off == 0:
+        return 0
+    buf = dex.buf
+    insns_size = _I(buf, off + 12)[0]
+    start = off + 16
+    end = start + insns_size * 2
+    pos = start
+    news = 0
+    inits = 0
+    while pos < end:
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            if kind == 1:
+                units = count * 2 + 4
+            elif kind == 2:
+                units = count * 4 + 2
+            else:
+                units = (_I(buf, pos + 4)[0] * count + 1) // 2 + 4
+            pos += units * 2
+            continue
+        if op == 0x22:
+            news += 1
+        elif op in (0x70, 0x76):
+            midx = _H(buf, pos + 2)[0]
+            if dex.get_method(midx).name == '<init>':
+                inits += 1
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        pos += known.oplen * 2
+    non_self_inits = max(0, inits - (1 if method.name == '<init>' else 0))
+    return max(0, news - non_self_inits)
+
+
 def _read_dex_inputs(target: str, dex_arg: str):
     """Return ([(entry_name, bytes)], siblings_or_None) for an APK or standalone DEX."""
     path = Path(target)
@@ -2027,6 +2067,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             expanded_dinvs.append((dkind, downer, dname, ddesc))
 
                 expand_dinvs(dinvs)
+                bare_dex_news = _count_bare_dex_news(dex, dm)
+                if cmname == '<clinit>' and asc_static_bin in anon_compiled:
+                    # bare new-instance may also live in <clinit> folded into AscStatic
+                    pass
 
                 raw_d = collections.Counter((o, n, d) for _, o, n, d in dinvs)
                 raw_c = collections.Counter((o, n, d) for item in raw_cinvs if item[0] != 'indy' for _, o, n, d in [item])
@@ -2172,6 +2216,16 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             ('java/lang/Double', 'compare', '(DD)I'),
                             ('java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'),
                             ('java/lang/IllegalStateException', '<init>', '()V'),
+                        ):
+                            return True
+                        if (
+                            side == 'javac'
+                            and bare_dex_news > 0
+                            and (o, n, d)
+                            in (
+                                ('java/lang/Class', 'getName', '()Ljava/lang/String;'),
+                                ('java/lang/Class', 'forName', '(Ljava/lang/String;)Ljava/lang/Class;'),
+                            )
                         ):
                             return True
                         if n == 'asc_rethrow' or (o.endswith('$AscThrows') and n == 'declared'):
@@ -2631,9 +2685,17 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                 def filter_sugar(items, side):
                     leftover = []
+                    rem_clinit_gn = bare_dex_news if side == 'javac' else 0
+                    rem_clinit_fn = bare_dex_news if side == 'javac' else 0
                     for _k, o, n, d in items:
                         if is_boxing(o, n, d):
                             m_sugar['boxing'] += 1
+                        elif (o, n, d) == ('java/lang/Class', 'getName', '()Ljava/lang/String;') and rem_clinit_gn > 0:
+                            rem_clinit_gn -= 1
+                            m_sugar['asc_helper'] += 1
+                        elif (o, n, d) == ('java/lang/Class', 'forName', '(Ljava/lang/String;)Ljava/lang/Class;') and rem_clinit_fn > 0:
+                            rem_clinit_fn -= 1
+                            m_sugar['asc_helper'] += 1
                         elif (o, n, d) in (
                             ('java/lang/Long', 'compare', '(JJ)I'),
                             ('java/lang/Float', 'compare', '(FF)I'),

@@ -1170,6 +1170,41 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
                         still_dt.append((tk, td))
                     d_trem = still_dt
 
+                    # R8 InitClass bare `new-instance T` (without `<init>`) ->
+                    # `Class.forName(T.class.getName()) /* ASC: class initialization */`
+                    all_ccalls = list(raw_ccalls)
+                    if cmname == '<clinit>' and asc_static_bin in anon_compiled:
+                        as_cl = anon_compiled[asc_static_bin]['methods'].get(('<clinit>', '()V'))
+                        if as_cl is not None:
+                            all_ccalls.extend(as_cl[3])
+                    has_clinit_forname = (
+                        any(c_it == ('call', 'java/lang/Class', 'forName', '(Ljava/lang/String;)Ljava/lang/Class;') for c_it in all_ccalls)
+                        and any(c_it == ('call', 'java/lang/Class', 'getName', '()Ljava/lang/String;') for c_it in all_ccalls)
+                    )
+                    if has_clinit_forname and d_trem and c_trem:
+                        d_non_self_inits = max(
+                            0,
+                            sum(1 for _, dn, _ in raw_dinvs if dn == '<init>') - (1 if cmname == '<init>' else 0),
+                        )
+                        bare_budget = max(0, sum(1 for tk, _ in raw_dtops if tk == 'new') - d_non_self_inits)
+                        if bare_budget > 0:
+                            used_cl_c = [False] * len(c_trem)
+                            rem_dt_cl = []
+                            for tk, td in d_trem:
+                                paired_cl = False
+                                if tk == 'new' and bare_budget > 0:
+                                    for idx_c, c_it in enumerate(c_trem):
+                                        if not used_cl_c[idx_c] and c_it == ('const_class', td):
+                                            used_cl_c[idx_c] = True
+                                            bare_budget -= 1
+                                            paired_cl = True
+                                            type_sugar['asc_helper'] += 1
+                                            break
+                                if not paired_cl:
+                                    rem_dt_cl.append((tk, td))
+                            d_trem = rem_dt_cl
+                            c_trem = [c_it for idx_c, c_it in enumerate(c_trem) if not used_cl_c[idx_c]]
+
                     # ASC state-machine default (new IllegalStateException() + catch instanceof)
                     # and javac implicit super(new Elem[0]) varargs constructor synthesis
                     has_ise_noarg = any(
