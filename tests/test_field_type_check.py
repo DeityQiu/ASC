@@ -493,7 +493,10 @@ class FieldTypeCheckTests(unittest.TestCase):
                     ],
                 }
             ],
-            extra_types=[b'Ljava/util/Set;', b'Ljava/lang/Iterable;', b'Ljava/lang/String;', b'Ljava/lang/Integer;'],
+            extra_methods=[
+                (b'Ljava/util/Set;', b'x', b'Ljava/lang/Iterable;', ()),
+                (b'Ljava/lang/String;', b'x', b'Ljava/lang/Integer;', ()),
+            ],
         )
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

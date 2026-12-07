@@ -1117,6 +1117,7 @@ class InvokeCheckTests(unittest.TestCase):
                     'directs': [
                         (b'<init>', b'V', (), 0x10001, (1, 1, 1, lambda c: struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Grand;', b'<init>', b'V', ())], 0x0000) + b'\x0e\x00')),
                     ],
+                    'virtuals': [(b'm', b'I', (), 0x0001, (1, 1, 0, lambda c: b'\x13\x00\x08\x00\x0f\x00'))],
                 },
                 {
                     'desc': b'Lp/SubEmpty;',
@@ -1199,7 +1200,7 @@ class InvokeCheckTests(unittest.TestCase):
             (src_d / 'ItfA.java').write_text('package p;\npublic interface ItfA { default int dm() { return 1; } }\n')
             (src_d / 'ItfB.java').write_text('package p;\npublic interface ItfB { default int dm() { return 2; } }\n')
             (src_d / 'Grand.java').write_text('package p;\npublic class Grand { public static int LOG; public static void step() { LOG = 1; } public int m() { return 7; } }\n')
-            (src_d / 'Mid.java').write_text('package p;\npublic class Mid extends Grand {}\n')
+            (src_d / 'Mid.java').write_text('package p;\npublic class Mid extends Grand { public int m() { return 8; } }\n')
             # SubEmpty: implicit super() hoisted before Grand.step() (allowed as pre_super_empty_init),
             # super.m() (allowed as invoke_super_ancestor), and ItfB.super.dm() (MUST fail vs ItfA.super.dm()!)
             (src_d / 'SubEmpty.java').write_text(
@@ -1222,9 +1223,12 @@ class InvokeCheckTests(unittest.TestCase):
             finally:
                 _reset_util_hooks()
 
-            # 1) SubEmpty.callSuper accepted via invoke_super_ancestor; SubEmpty.callItf caught as overload_shift!
-            self.assertEqual(res['sugar_rules']['invoke_super_ancestor'], 1)
-            self.assertEqual([(c, m) for c, m, *_ in res['overload_shifts']], [('p/SubEmpty', 'callItf')])
+            # 1) SubEmpty.callSuper accepted via invoke_super_ancestor; SubEmpty.callItf rejected!
+            self.assertEqual(res['noise']['invoke_super_ancestor'], 1)
+            self.assertEqual(
+                [(c, m) for c, m, *_ in (res['overload_shifts'] + res['missing_or_extra'])],
+                [('p/SubEmpty', 'callItf')],
+            )
             # 2) SubEmpty.<init> accepted in pre_super_empty_init; SubDirty.<init> caught as order_shift!
             self.assertEqual(res['stats']['pre_super_empty_init_methods'], 1)
             self.assertEqual([(c, m) for c, m, *_ in res['order_shifts']], [('p/SubDirty', '<init>')])
