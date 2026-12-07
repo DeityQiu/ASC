@@ -1450,6 +1450,21 @@ class Writer:
 
     def visit_condz_expression(self, op, arg):
         if isinstance(arg, BinaryCompExpression):
+            nan_bias = getattr(arg, 'nan_bias', 0)
+            if nan_bias == -1 and op in (Op.LOWER, Op.LEQUAL):
+                inv = Op.GEQUAL if op == Op.LOWER else Op.GREATER
+                self.write('!(', data="NEGATE")
+                arg.op = inv
+                arg.visit(self)
+                self.write(')', data="BINARY_EXPRESSION_END")
+                return
+            if nan_bias == 1 and op in (Op.GREATER, Op.GEQUAL):
+                inv = Op.LEQUAL if op == Op.GREATER else Op.LOWER
+                self.write('!(', data="NEGATE")
+                arg.op = inv
+                arg.visit(self)
+                self.write(')', data="BINARY_EXPRESSION_END")
+                return
             arg.op = op
             return arg.visit(self)
         atype = str(arg.get_type())

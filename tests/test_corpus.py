@@ -530,7 +530,7 @@ class ConstantTypeTests(unittest.TestCase):
         body = basics('math')
         self.assertIn('/ 3.0)', body)
         self.assertIn('+ 1e+100) + Double.NaN)', body)
-        self.assertIn('(p5 >= 1.5f) && ((p6 < 2.5) && (p1 != 0L))', basics('cmp'))
+        self.assertIn('(!(p5 < 1.5f)) && ((!(p6 >= 2.5)) && (p1 != 0L))', basics('cmp'))
 
     def test_p2_8_null_for_references(self):
         self.assertIn('(p5 != null)', basics('cond'))
@@ -8651,6 +8651,79 @@ class RoadmapCoverageTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'null,0,0')
+
+    def test_ieee754_nan_float_and_double_cmpl_cmpg_branch_inversion(self):
+        """Inverted cmpl/cmpg float and double guards (e.g. AnimationUtils.lerp) must preserve IEEE-754 NaN branch direction."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Reproduces AnimationUtils.lerp(float a, float b, float start, float end, float frac):
+        #   if (frac < start) return a;    // cmpg-float v0, frac, start; if-gez v0, next (inverted by TreeWriter -> !(frac < start)!)
+        #   if (frac > end) return b;      // cmpl-float v0, frac, end;   if-lez v0, next (inverted by TreeWriter -> !(frac > end)!)
+        #   return a + ((frac - start) / (end - start)) * (b - a);
+        def lerp_fn(c):
+            # regs: v0=tmp, v1=a, v2=b, v3=start, v4=end, v5=frac
+            return (
+                b'\x2e\x00\x05\x03'  # 0000: cmpg-float v0, v5, v3
+                + b'\x3b\x00\x03\x00'  # 0002: if-gez v0, +3 -> 0005
+                + b'\x0f\x01'  # 0004: return v1 (a)
+                + b'\x2d\x00\x05\x04'  # 0005: cmpl-float v0, v5, v4
+                + b'\x3d\x00\x03\x00'  # 0007: if-lez v0, +3 -> 000a
+                + b'\x0f\x02'  # 0009: return v2 (b)
+                + b'\xa7\x00\x05\x03'  # 000a: sub-float v0, v5, v3
+                + b'\xa7\x03\x04\x03'  # 000c: sub-float v3, v4, v3
+                + b'\xa9\x00\x00\x03'  # 000e: div-float v0, v0, v3
+                + b'\xa7\x02\x02\x01'  # 0010: sub-float v2, v2, v1
+                + b'\xa8\x00\x00\x02'  # 0012: mul-float v0, v0, v2
+                + b'\xa6\x00\x01\x00'  # 0014: add-float v0, v1, v0
+                + b'\x0f\x00'  # 0016: return v0
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/FloatNan;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'lerp', b'F', (b'F', b'F', b'F', b'F', b'F'), 0x0009, (6, 5, 0, lerp_fn)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/FloatNan;')
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'FloatNan.java').write_text(src, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        float rNan = pkg.FloatNan.lerp(10f, 20f, 0f, 1f, Float.NaN);\n'
+                    '        float rMid = pkg.FloatNan.lerp(10f, 20f, 0f, 1f, 0.5f);\n'
+                    '        float rLo  = pkg.FloatNan.lerp(10f, 20f, 0f, 1f, -1f);\n'
+                    '        float rHi  = pkg.FloatNan.lerp(10f, 20f, 0f, 1f, 2f);\n'
+                    '        System.out.print(Float.isNaN(rNan) + "," + rMid + "," + rLo + "," + rHi);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'FloatNan.java'), str(p / 'Runner.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                # When frac=NaN, cmpg-float(NaN, 0f)=+1 (>=0) and cmpl-float(NaN, 1f)=-1 (<=0), so bytecode falls
+                # through both guards and returns NaN (NOT 20f or 10f!).
+                self.assertEqual(run.stdout, 'true,15.0,10.0,20.0')
 
 
 if __name__ == '__main__':

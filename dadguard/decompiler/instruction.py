@@ -1306,8 +1306,9 @@ class BinaryExpression(IRForm):
 
 
 class BinaryCompExpression(BinaryExpression):
-    def __init__(self, op, arg1, arg2, _type):
+    def __init__(self, op, arg1, arg2, _type, nan_bias=0):
         super().__init__(op, arg1, arg2, _type)
+        self.nan_bias = nan_bias
 
     def visit(self, visitor):
         v_m = self.var_map

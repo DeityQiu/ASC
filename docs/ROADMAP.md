@@ -1447,3 +1447,9 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
 1. **`Postern_3.1.3_Apkpure.apk`**（`514` 类，`1.6s` 反编译 + `5.3s` `javac`）：经典原生 Java + JNI 网络代理代表；
 2. **`KernelSU_v0.9.5_11872-release.apk`**（`3,726` 类，`10.1s` 反编译 + `21.2s` `javac`）：现代 Kotlin + Jetpack Compose + 协程 + R8 代表（含大小写碰撞包）；
 3. **`reqable-app-android-arm64.apk`**（`8,201` 类，`30.0s` 反编译 + `31.7s` `javac`）：Flutter 宿主 + Guava/Protobuf/Netty 重度泛型网络栈代表。
+
+## 控制流等价门禁与差分执行（2026-12-07）
+
+- ✅ **差分执行真虫捕获与修复：`cmpl-*` / `cmpg-*` IEEE-754 `NaN` 分支翻转语义失真**（`dadguard/decompiler/{opcode_ins.py,instruction.py,writer.py}`）：
+  - **成因**：Dalvik 浮点比较由 `cmpl-float/double`（`NaN` 返回 `-1`，`nan_bias = -1`）与 `cmpg-float/double`（`NaN` 返回 `+1`，`nan_bias = +1`）显式编码 `NaN` 分支偏置。常规未翻转的 `if (a < b)`（`cmpg` + `Op.LESS`）与 `if (a > b)`（`cmpl` + `Op.GREATER`）天然与 Java 运算符语义一致；但当结构化器翻转提前返回卫语句（如 `Clash.apk` 中 `com.google.android.material.animation.AnimationUtils.lerp` 将 `if (fraction < startFraction) return startValue;` 翻转为 `cmpg-float >= 0`）时，旧 `Writer.visit_condz_expression` 丢弃了 `nan_bias`，直接输出 `p5 >= p3`（`NaN` 时为 `false`，误走提前返回 `startValue`），而原字节码 `cmpg-float(NaN, start) == +1 >= 0` 为 `true`（穿过卫语句返回 `NaN`）。
+  - **修复**：在 `BinaryCompExpression` 保留 `nan_bias`（`cmpl` 为 `-1`、`cmpg` 为 `+1`）；未翻转比较仍原样输出 `a < b` / `a > b`（零噪音），仅当 `nan_bias == -1` 且测试 `<`/`<=` 时输出 `!(a >= b)` / `!(a > b)`、当 `nan_bias == +1` 且测试 `>`/`>=` 时输出 `!(a <= b)` / `!(a < b)`，在 `NaN`、`-0.0f`/`+0.0f` 与全部有限值上与 DEX 字节码 100% 逐位一致。

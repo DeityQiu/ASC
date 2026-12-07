@@ -101,9 +101,9 @@ def assign_const(dest_reg, cst, vmap):
     return AssignExpression(get_variables(vmap, dest_reg), cst)
 
 
-def assign_cmp(val_a, val_b, val_c, cmp_type, vmap):
+def assign_cmp(val_a, val_b, val_c, cmp_type, vmap, nan_bias=0):
     reg_a, reg_b, reg_c = get_variables(vmap, val_a, val_b, val_c)
-    exp = BinaryCompExpression(Op.CMP, reg_b, reg_c, cmp_type)
+    exp = BinaryCompExpression(Op.CMP, reg_b, reg_c, cmp_type, nan_bias=nan_bias)
     return AssignExpression(reg_a, exp)
 
 
@@ -432,22 +432,22 @@ def sparseswitch(ins, vmap):
 
 # cmpl-float vAA, vBB, vCC ( 8b, 8b, 8b )
 def cmplfloat(ins, vmap):
-    return assign_cmp(ins.AA, ins.BB, ins.CC, 'F', vmap)
+    return assign_cmp(ins.AA, ins.BB, ins.CC, 'F', vmap, nan_bias=-1)
 
 
 # cmpg-float vAA, vBB, vCC ( 8b, 8b, 8b )
 def cmpgfloat(ins, vmap):
-    return assign_cmp(ins.AA, ins.BB, ins.CC, 'F', vmap)
+    return assign_cmp(ins.AA, ins.BB, ins.CC, 'F', vmap, nan_bias=1)
 
 
 # cmpl-double vAA, vBB, vCC ( 8b, 8b, 8b )
 def cmpldouble(ins, vmap):
-    return assign_cmp(ins.AA, ins.BB, ins.CC, 'D', vmap)
+    return assign_cmp(ins.AA, ins.BB, ins.CC, 'D', vmap, nan_bias=-1)
 
 
 # cmpg-double vAA, vBB, vCC ( 8b, 8b, 8b )
 def cmpgdouble(ins, vmap):
-    return assign_cmp(ins.AA, ins.BB, ins.CC, 'D', vmap)
+    return assign_cmp(ins.AA, ins.BB, ins.CC, 'D', vmap, nan_bias=1)
 
 
 # cmp-long vAA, vBB, vCC ( 8b, 8b, 8b )
