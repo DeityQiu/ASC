@@ -1288,6 +1288,289 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertNotEqual(r_bad.returncode, 0)
             self.assertIn('req', r_bad.stderr)
 
+    def test_jar_stubs_emit_jvms_generic_signatures_and_reject_stale_ones(self):
+        """build_stubs emits JVMS 4.7.9 Signature attributes from DEX @Signature annotations (solving cross-DEX generic stubs) while omitting stale R8-narrowed signatures."""
+        import hashlib
+        import struct
+        import zlib
+        from dex_fixture import uleb
+        from tests.java_invoke_check import build_stubs
+
+        # Build a pure-Python DEX with:
+        # 1) `Lp/Fn1;` (`public interface Fn1<P, R> { R invoke(P p); }`) carrying class & method @dalvik.annotation.Signature
+        # 2) `Lp/Holder;` with valid generic field `items: Ljava/util/List;` (`Ljava/util/List<Ljava/lang/String;>;`)
+        #    AND stale R8-narrowed field `stale: Ljava/util/ArrayList;` (`Ljava/util/List<Ljava/lang/String;>;` -- erasure mismatch!)
+        raw_strings = [
+            b'(',
+            b'(Ljava/lang/Object;)Ljava/lang/Object;',
+            b'(TP;)TR;',
+            b'<P:Ljava/lang/Object;R:Ljava/lang/Object;>Ljava/lang/Object;',
+            b'<init>',
+            b'L',
+            b'LL',
+            b'Ldalvik/annotation/Signature;',
+            b'Ljava/lang/Object;',
+            b'Ljava/util/ArrayList;',
+            b'Ljava/util/List;',
+            b'Ljava/util/List<Ljava/lang/String;>;',
+            b'Lp/Fn1;',
+            b'Lp/Holder;',
+            b'V',
+            b'invoke',
+            b'items',
+            b'stale',
+            b'value',
+        ]
+        strings = sorted(set(raw_strings))
+        sidx = {s: i for i, s in enumerate(strings)}
+        type_descs = sorted(
+            [
+                b'Ldalvik/annotation/Signature;',
+                b'Ljava/lang/Object;',
+                b'Ljava/util/ArrayList;',
+                b'Ljava/util/List;',
+                b'Lp/Fn1;',
+                b'Lp/Holder;',
+                b'V',
+            ],
+            key=lambda d: sidx[d],
+        )
+        tidx = {d: i for i, d in enumerate(type_descs)}
+        proto_specs = sorted(
+            [
+                (b'LL', b'Ljava/lang/Object;', (b'Ljava/lang/Object;',)),
+                (b'V', b'V', ()),
+            ],
+            key=lambda p: (tidx[p[1]], tuple(tidx[x] for x in p[2])),
+        )
+        pidx = {(p[1], p[2]): i for i, p in enumerate(proto_specs)}
+        field_specs = sorted(
+            [
+                (b'Lp/Holder;', b'items', b'Ljava/util/List;'),
+                (b'Lp/Holder;', b'stale', b'Ljava/util/ArrayList;'),
+            ],
+            key=lambda f: (tidx[f[0]], sidx[f[1]], tidx[f[2]]),
+        )
+        fidx = {f: i for i, f in enumerate(field_specs)}
+        method_specs = sorted(
+            [
+                (b'Lp/Fn1;', b'invoke', (b'Ljava/lang/Object;', (b'Ljava/lang/Object;',))),
+                (b'Lp/Holder;', b'<init>', (b'V', ())),
+            ],
+            key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[m[2]]),
+        )
+        midx = {m: i for i, m in enumerate(method_specs)}
+
+        buf = bytearray(112)
+        sections = [(0, 1, 0)]
+
+        def section(kind, size, data, align=4):
+            if size == 0:
+                return 0
+            buf.extend(b'\0' * (-len(buf) % align))
+            off = len(buf)
+            sections.append((kind, size, off))
+            buf.extend(data)
+            return off
+
+        string_ids = section(1, len(strings), bytes(4 * len(strings)))
+        type_ids = section(2, len(type_descs), b''.join(struct.pack('<I', sidx[d]) for d in type_descs))
+        proto_ids = section(3, len(proto_specs), bytes(12 * len(proto_specs)))
+        field_ids = section(
+            4, len(field_specs), b''.join(struct.pack('<HHI', tidx[c], tidx[t], sidx[n]) for c, n, t in field_specs)
+        )
+        method_ids = section(
+            5, len(method_specs), b''.join(struct.pack('<HHI', tidx[c], pidx[pr], sidx[n]) for c, n, pr in method_specs)
+        )
+        class_defs = section(6, 2, bytes(64))
+        data_off = len(buf)
+
+        # type_list for (Ljava/lang/Object;)
+        buf.extend(b'\0' * (-len(buf) % 4))
+        tl_off = len(buf)
+        buf.extend(struct.pack('<IH', 1, tidx[b'Ljava/lang/Object;']))
+        sections.append((0x1001, 1, tl_off))
+        for i, (sh, ret, ps) in enumerate(proto_specs):
+            struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[ret], tl_off if ps else 0)
+
+        # string_data_items
+        sdata = bytearray()
+        soffs = []
+        base_s = len(buf)
+        for s in strings:
+            soffs.append(base_s + len(sdata))
+            sdata.extend(uleb(len(s)) + s + b'\0')
+        section(0x2002, len(strings), bytes(sdata), align=1)
+        for i, off in enumerate(soffs):
+            struct.pack_into('<I', buf, string_ids + 4 * i, off)
+
+        # code_item for Holder.<init>
+        buf.extend(b'\0' * (-len(buf) % 4))
+        code_off = len(buf)
+        buf.extend(struct.pack('<HHHHII', 1, 1, 0, 0, 0, 1) + b'\x0e\x00')
+        sections.append((0x2001, 1, code_off))
+
+        # annotation_items for @Signature
+        def enc_str_val(s_b: bytes) -> bytes:
+            si = sidx[s_b]
+            raw = si.to_bytes(2, 'little')
+            return bytes([0x17 | ((len(raw) - 1) << 5)]) + raw
+
+        def sig_ann_item(sig_bytes: bytes) -> bytes:
+            return (
+                b'\x02'  # VISIBILITY_SYSTEM
+                + uleb(tidx[b'Ldalvik/annotation/Signature;'])
+                + uleb(1)
+                + uleb(sidx[b'value'])
+                + b'\x1c'
+                + uleb(1)
+                + enc_str_val(sig_bytes)
+            )
+
+        ann_blobs = [
+            sig_ann_item(b'<P:Ljava/lang/Object;R:Ljava/lang/Object;>Ljava/lang/Object;'),
+            sig_ann_item(b'(TP;)TR;'),
+            sig_ann_item(b'Ljava/util/List<Ljava/lang/String;>;'),
+        ]
+        ann_offs = []
+        first_ann = len(buf)
+        for ab in ann_blobs:
+            ann_offs.append(len(buf))
+            buf.extend(ab)
+        sections.append((0x2004, len(ann_blobs), first_ann))
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        first_aset = len(buf)
+        aset_offs = []
+        for ao in ann_offs:
+            aset_offs.append(len(buf))
+            buf.extend(struct.pack('<II', 1, ao))
+        sections.append((0x1003, len(aset_offs), first_aset))
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        adir1 = len(buf)
+        m_inv_idx = midx[(b'Lp/Fn1;', b'invoke', (b'Ljava/lang/Object;', (b'Ljava/lang/Object;',)))]
+        buf.extend(struct.pack('<4I2I', aset_offs[0], 0, 1, 0, m_inv_idx, aset_offs[1]))
+        adir2 = len(buf)
+        f_items_idx = fidx[(b'Lp/Holder;', b'items', b'Ljava/util/List;')]
+        f_stale_idx = fidx[(b'Lp/Holder;', b'stale', b'Ljava/util/ArrayList;')]
+        buf.extend(
+            struct.pack(
+                '<4I4I',
+                0,
+                2,
+                0,
+                0,
+                f_items_idx,
+                aset_offs[2],
+                f_stale_idx,
+                aset_offs[2],
+            )
+        )
+        sections.append((0x2006, 2, adir1))
+
+        # class_data_items
+        cd1_off = len(buf)
+        buf.extend(uleb(0) + uleb(0) + uleb(0) + uleb(1) + uleb(m_inv_idx) + uleb(0x0401) + uleb(0))
+        cd2_off = len(buf)
+        m_init_idx = midx[(b'Lp/Holder;', b'<init>', (b'V', ()))]
+        buf.extend(
+            uleb(0)
+            + uleb(2)
+            + uleb(1)
+            + uleb(0)
+            + uleb(f_items_idx)
+            + uleb(0x0001)
+            + uleb(f_stale_idx - f_items_idx)
+            + uleb(0x0001)
+            + uleb(m_init_idx)
+            + uleb(0x10001)
+            + uleb(code_off)
+        )
+        sections.append((0x2000, 2, cd1_off))
+
+        struct.pack_into(
+            '<8I',
+            buf,
+            class_defs,
+            tidx[b'Lp/Fn1;'],
+            0x0601,
+            tidx[b'Ljava/lang/Object;'],
+            0,
+            0xFFFFFFFF,
+            adir1,
+            cd1_off,
+            0,
+        )
+        struct.pack_into(
+            '<8I',
+            buf,
+            class_defs + 32,
+            tidx[b'Lp/Holder;'],
+            0x0001,
+            tidx[b'Ljava/lang/Object;'],
+            0,
+            0xFFFFFFFF,
+            adir2,
+            cd2_off,
+            0,
+        )
+
+        buf.extend(b'\0' * (-len(buf) % 4))
+        map_off = len(buf)
+        sections.append((0x1000, 1, map_off))
+        buf.extend(struct.pack('<I', len(sections)))
+        for k, sz, off in sections:
+            buf.extend(struct.pack('<HHII', k, 0, sz, off))
+
+        buf[0:8] = b'dex\n035\0'
+        struct.pack_into('<I', buf, 32, len(buf))
+        struct.pack_into('<I', buf, 36, 112)
+        struct.pack_into('<I', buf, 40, 0x12345678)
+        struct.pack_into('<I', buf, 52, map_off)
+        struct.pack_into('<II', buf, 56, len(strings), string_ids)
+        struct.pack_into('<II', buf, 64, len(type_descs), type_ids)
+        struct.pack_into('<II', buf, 72, len(proto_specs), proto_ids)
+        struct.pack_into('<II', buf, 80, len(field_specs), field_ids)
+        struct.pack_into('<II', buf, 88, len(method_specs), method_ids)
+        struct.pack_into('<II', buf, 96, 2, class_defs)
+        struct.pack_into('<II', buf, 104, len(buf) - data_off, data_off)
+        buf[12:32] = hashlib.sha1(buf[32:]).digest()
+        struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_file = t / 'classes.dex'
+            dex_file.write_bytes(bytes(buf))
+            stubs_jar = t / 'stubs.jar'
+            model = _load_dex_model(str(dex_file), 'classes.dex')
+            try:
+                build_stubs(model, stubs_jar)
+            finally:
+                _reset_util_hooks()
+
+            caller = t / 'Caller.java'
+            caller.write_text(
+                'package p;\n'
+                'import java.util.ArrayList;\n'
+                'public class Caller {\n'
+                '    public String call(Fn1<Integer, String> fn, Holder h) {\n'
+                '        String first = h.items.get(0);\n'
+                '        ArrayList raw = h.stale;\n'
+                '        return fn.invoke(raw.size()) + first;\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            out_d = t / 'out'
+            out_d.mkdir()
+            res = subprocess.run(
+                [JAVAC, '--release', '17', '-cp', str(stubs_jar), '-d', str(out_d), str(caller)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

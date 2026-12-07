@@ -1221,6 +1221,268 @@ def _skip_dex_encoded_value(buf, pos: int) -> int:
     return pos + varg + 1
 
 
+def _read_dex_signature_value(dex, pos: int):
+    """Decode a dalvik.annotation.Signature annotation_item payload starting after type_idx & num_elements."""
+    buf = dex.buf
+    _, pos = _read_uleb_fast(buf, pos)  # name_idx ("value")
+    hdr = buf[pos]
+    pos += 1
+    if (hdr & 0x1F) != 0x1C:
+        return None
+    cnt, pos = _read_uleb_fast(buf, pos)
+    parts = []
+    for _ in range(cnt):
+        eh = buf[pos]
+        pos += 1
+        if (eh & 0x1F) != 0x17:
+            return None
+        nbytes = (eh >> 5) + 1
+        s_idx = int.from_bytes(buf[pos : pos + nbytes], 'little')
+        pos += nbytes
+        parts.append(dex.get_string(s_idx))
+    return ''.join(parts)
+
+
+def _extract_sig_from_aset(dex, aset_off: int):
+    if not aset_off:
+        return None
+    buf = dex.buf
+    aset_sz = _I(buf, aset_off)[0]
+    for i in range(aset_sz):
+        a_off = _I(buf, aset_off + 4 + (i << 2))[0]
+        pos = a_off + 1
+        t_idx, pos = _read_uleb_fast(buf, pos)
+        n_el, pos = _read_uleb_fast(buf, pos)
+        if n_el >= 1 and dex.get_type(t_idx).descriptor == 'Ldalvik/annotation/Signature;':
+            return _read_dex_signature_value(dex, pos)
+    return None
+
+
+def _dex_class_signatures(dex, cdef):
+    """Return (class_sig_or_None, {(fname, fdesc): sig}, {(mname, mdesc): sig}) from DEX annotations."""
+    cls_sig = None
+    field_sigs = {}
+    method_sigs = {}
+    try:
+        buf = dex.buf
+        ann_dir_off = _I(buf, cdef._class_def_off + 20)[0]
+        if not ann_dir_off:
+            return None, field_sigs, method_sigs
+        cls_ann_off, f_sz, m_sz, _ = struct.unpack_from('<4I', buf, ann_dir_off)
+        if cls_ann_off:
+            cls_sig = _extract_sig_from_aset(dex, cls_ann_off)
+        p = ann_dir_off + 16
+        for _ in range(f_sz):
+            f_idx, f_aoff = struct.unpack_from('<2I', buf, p)
+            p += 8
+            fs = _extract_sig_from_aset(dex, f_aoff)
+            if fs:
+                df = dex.get_field(f_idx)
+                field_sigs[(df.name, df.type.descriptor)] = fs
+        for _ in range(m_sz):
+            m_idx, m_aoff = struct.unpack_from('<2I', buf, p)
+            p += 8
+            ms = _extract_sig_from_aset(dex, m_aoff)
+            if ms:
+                dm = dex.get_method(m_idx)
+                pr = dex.get_prototype(dm.proto_idx)
+                p_s = ''.join(pt.descriptor for pt in pr.parameters_type)
+                r_s = dex.get_type(pr.return_type_idx).descriptor
+                method_sigs[(dm.name, f'({p_s}){r_s}')] = ms
+    except Exception:
+        pass
+    return cls_sig, field_sigs, method_sigs
+
+
+def _prescan_formal_type_params(sig: str) -> set:
+    """Collect formal type variable names declared in a leading `<T:...;U:...;>` block."""
+    if not sig or sig[0] != '<':
+        return set()
+    names = set()
+    depth = 0
+    i = 0
+    n = len(sig)
+    while i < n:
+        ch = sig[i]
+        if ch == '<':
+            if depth == 0:
+                i += 1
+                st = i
+                while i < n and sig[i] not in ':<>':
+                    i += 1
+                if i > st and i < n and sig[i] == ':':
+                    names.add(sig[st:i])
+                depth = 1
+                continue
+            depth += 1
+        elif ch == '>':
+            depth -= 1
+            if depth == 0:
+                break
+            if depth < 0:
+                return set()
+        elif ch == ';' and depth == 1 and i + 1 < n and sig[i + 1] != '>':
+            st = i + 1
+            j = st
+            while j < n and sig[j] not in ':<>':
+                j += 1
+            if j > st and j < n and sig[j] == ':':
+                names.add(sig[st:j])
+                i = j
+                continue
+        i += 1
+    return names
+
+
+def _map_jvms_signature(sig: str, kind: str, bin_name_of: dict, inherited_tvars: set = ()):
+    """Validate and rewrite a JVMS 4.7.9.1 Signature string onto stub binary names; return (mapped_sig, own_tvars) or (None, set())."""
+    if not sig:
+        return None, set()
+    own_tvars = _prescan_formal_type_params(sig) if kind in ('class', 'method') and sig.startswith('<') else set()
+    allowed_tvars = own_tvars | set(inherited_tvars)
+    n = len(sig)
+    pos = [0]
+
+    def peek():
+        return sig[pos[0]] if pos[0] < n else ''
+
+    def take(exp=None):
+        if pos[0] >= n:
+            raise ValueError('eof')
+        ch = sig[pos[0]]
+        if exp is not None and ch != exp:
+            raise ValueError(f'expected {exp} got {ch}')
+        pos[0] += 1
+        return ch
+
+    def until(stops):
+        st = pos[0]
+        while pos[0] < n and sig[pos[0]] not in stops:
+            pos[0] += 1
+        if pos[0] >= n:
+            raise ValueError('unterminated')
+        return sig[st : pos[0]]
+
+    def parse_type_params():
+        if peek() != '<':
+            return ''
+        out = [take('<')]
+        if peek() == '>':
+            raise ValueError('empty <>')
+        while peek() != '>':
+            ident = until(':<>.;/[')
+            if not ident or peek() != ':':
+                raise ValueError('bad tvar')
+            out.append(ident)
+            while peek() == ':':
+                out.append(take(':'))
+                if peek() not in (':', '>'):
+                    out.append(parse_field_type())
+        out.append(take('>'))
+        return ''.join(out)
+
+    def parse_type_args():
+        if peek() != '<':
+            return ''
+        out = [take('<')]
+        if peek() == '>':
+            raise ValueError('empty type args')
+        while peek() != '>':
+            ch = peek()
+            if ch == '*':
+                out.append(take('*'))
+            elif ch in ('+', '-'):
+                out.append(take())
+                out.append(parse_field_type())
+            else:
+                out.append(parse_field_type())
+        out.append(take('>'))
+        return ''.join(out)
+
+    def parse_class_type():
+        take('L')
+        raw_base = until('<;.')
+        if not raw_base:
+            raise ValueError('empty class')
+        targs0 = parse_type_args()
+        segs = [(raw_base, targs0)]
+        cur_raw = raw_base
+        while peek() == '.':
+            take('.')
+            inner = until('<;.')
+            if not inner:
+                raise ValueError('empty inner')
+            cur_raw = f'{cur_raw}${inner}'
+            segs.append((inner, parse_type_args()))
+        take(';')
+        full_desc = f'L{cur_raw};'
+        if len(segs) == 1:
+            mapped_bin = bin_name_of.get(full_desc, raw_base)
+            return f'L{mapped_bin}{targs0};'
+        if full_desc in bin_name_of:
+            # In build_stubs all APK member classes are emitted with ACC_STATIC in InnerClasses,
+            # so `Outer<T>.StaticInner<U>` must be encoded as `LOuter$StaticInner<U>;`.
+            return f'L{bin_name_of[full_desc]}{segs[-1][1]};'
+        # External/platform non-static inner class chain
+        base_bin = bin_name_of.get(f'L{raw_base};', raw_base)
+        parts = [f'L{base_bin}{targs0}']
+        for in_nm, in_ta in segs[1:]:
+            parts.append(f'.{in_nm}{in_ta}')
+        parts.append(';')
+        return ''.join(parts)
+
+    def parse_field_type():
+        ch = peek()
+        if ch == 'L':
+            return parse_class_type()
+        if ch == '[':
+            take('[')
+            sub = parse_java_type(allow_void=False)
+            return '[' + sub
+        if ch == 'T':
+            take('T')
+            tv = until(';<>.')
+            if not tv or tv not in allowed_tvars:
+                raise ValueError('undeclared tvar')
+            take(';')
+            return f'T{tv};'
+        raise ValueError(f'bad field type {ch}')
+
+    def parse_java_type(allow_void=False):
+        ch = peek()
+        if ch in 'ZBCSIJFD' or (allow_void and ch == 'V'):
+            return take()
+        return parse_field_type()
+
+    try:
+        if kind == 'class':
+            out = [parse_type_params()]
+            if pos[0] >= n:
+                return None, set()
+            while pos[0] < n:
+                out.append(parse_class_type())
+            return ''.join(out), own_tvars
+        if kind == 'field':
+            res = parse_field_type()
+            return (res, set()) if pos[0] == n else (None, set())
+        if kind == 'method':
+            out = [parse_type_params(), take('(')]
+            while peek() != ')':
+                out.append(parse_java_type(allow_void=False))
+            out.append(take(')'))
+            out.append(parse_java_type(allow_void=True))
+            while peek() == '^':
+                out.append(take('^'))
+                if peek() == 'T':
+                    out.append(parse_field_type())
+                else:
+                    out.append(parse_class_type())
+            return (''.join(out), own_tvars) if pos[0] == n else (None, set())
+    except Exception:
+        return None, set()
+    return None, set()
+
+
 def _dex_annotation_default_names(dex, cdef) -> set:
     """Return the set of @interface element names declared in dalvik.annotation.AnnotationDefault."""
     names = set()
@@ -1284,7 +1546,7 @@ def _stub_annotation_default_payload(cp: _ConstantPool, ret_mapped: str, ret_raw
 
 def build_stubs(model: dict, stubs_dir: Path):
     """Emit minimal JVM .class header stubs for all DEX classes into stubs_dir (or stubs.jar)."""
-    from dadguard.decompiler import enums, util
+    from dadguard.decompiler import enums, signature as sig_mod, util
 
     is_jar = stubs_dir.suffix == '.jar'
     zf_stubs = None
@@ -1345,18 +1607,46 @@ def build_stubs(model: dict, stubs_dir: Path):
         if not (cflags & 0x0200):
             cflags |= 0x0020
 
+        raw_cls_sig, raw_field_sigs, raw_method_sigs = _dex_class_signatures(dex, cdef)
+        itf_descs_raw = [dex.get_type(ti).descriptor for ti in cdef.interface_type_idxs]
+        declared_supers = [sup_desc or 'Ljava/lang/Object;'] + itf_descs_raw
+        mapped_cls_sig = None
+        cls_tvars = set()
+        cls_bounds = {}
+        if raw_cls_sig:
+            tp_txt, gen_sups, c_bnds = sig_mod.parse_class_signature_checked(
+                raw_cls_sig, declared=declared_supers
+            )
+            if (tp_txt or gen_sups) and len(gen_sups) == len(declared_supers):
+                mapped_cls_sig, cls_tvars = _map_jvms_signature(raw_cls_sig, 'class', bin_name_of)
+                if mapped_cls_sig is not None:
+                    cls_bounds = {k: v for k, v in c_bnds.items() if k in cls_tvars}
+
         f_bytes = []
         seen_fields = set()
         for f in cdef.fields:
             fname = util.field_name(f.name)
-            fdesc = map_desc(f.type.descriptor)
+            f_raw_desc = f.type.descriptor
+            fdesc = map_desc(f_raw_desc)
             if (fname, fdesc) in seen_fields:
                 continue
             seen_fields.add((fname, fdesc))
             fflags = f.access_flags & 0x40DF
             if not (fflags & 0x4000):
                 fflags &= ~0x0010
-            f_bytes.append(struct.pack('>HHHH', fflags, cp.utf8(fname), cp.utf8(fdesc), 0))
+            f_attrs = []
+            raw_fsig = raw_field_sigs.get((f.name, f_raw_desc))
+            if raw_fsig and sig_mod.parse_field_signature(
+                raw_fsig, descriptor=f_raw_desc, type_bounds=cls_bounds
+            ) is not None:
+                inh_tv = set() if (fflags & 0x0008) else cls_tvars
+                mapped_fsig, _ = _map_jvms_signature(raw_fsig, 'field', bin_name_of, inh_tv)
+                if mapped_fsig is not None:
+                    f_attrs.append(struct.pack('>HIH', cp.utf8('Signature'), 2, cp.utf8(mapped_fsig)))
+            f_bytes.append(
+                struct.pack('>HHHH', fflags, cp.utf8(fname), cp.utf8(fdesc), len(f_attrs))
+                + b''.join(f_attrs)
+            )
 
         m_bytes = []
         seen_methods = set()
@@ -1391,6 +1681,24 @@ def build_stubs(model: dict, stubs_dir: Path):
                 if not (mflags & 0x0002):
                     mflags &= ~0x0010
             m_attrs = []
+            raw_msig = (
+                raw_method_sigs.get((orig_name or mname, mdesc_raw))
+                if not is_dup_bridge and not (mflags & 0x1040)
+                else None
+            )
+            if raw_msig:
+                parsed_msig = sig_mod.parse_method_signature(
+                    raw_msig, descriptor=mdesc_raw, type_bounds=cls_bounds
+                )
+                if parsed_msig is not None:
+                    dex_ps_split = sig_mod._split_method_descriptor(mdesc_raw)
+                    if dex_ps_split is not None and len(parsed_msig[1]) == len(dex_ps_split[0]):
+                        inh_tv = set() if (mflags & 0x0008) else cls_tvars
+                        mapped_msig, _ = _map_jvms_signature(raw_msig, 'method', bin_name_of, inh_tv)
+                        if mapped_msig is not None:
+                            m_attrs.append(
+                                struct.pack('>HIH', cp.utf8('Signature'), 2, cp.utf8(mapped_msig))
+                            )
             if thrown_table is not None:
                 excs = thrown_table.of(desc, orig_name or mname, mdesc_raw)
                 if excs:
@@ -1565,6 +1873,8 @@ def build_stubs(model: dict, stubs_dir: Path):
                     add_method('<init>', '()V', 0x0001)
 
         cls_attrs = []
+        if mapped_cls_sig is not None:
+            cls_attrs.append(struct.pack('>HIH', cp.utf8('Signature'), 2, cp.utf8(mapped_cls_sig)))
         ic_entries = []
         chain = []
         cur_d = desc
