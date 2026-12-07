@@ -9457,6 +9457,73 @@ class RoadmapCoverageTests(unittest.TestCase):
                 self.assertEqual(len(bad_cst['const_shifts']), 1)
                 self.assertEqual(len(bad_ft['type_shifts']), 1)
 
+    def test_dce_loop_backedge_chain_same_block_does_not_crash(self):
+        """Regression for WeChat FinderAssist `m0.Gj`: when `dead_code_elimination`
+        deletes an early instruction in a loop block whose `ud` chain reaches a dead
+        definition later in the *same* basic block via the loop back-edge, recursive
+        `update_chain` removes that later instruction before the block's snapshot
+        iterator visits it. Verify 0 failed methods and clean compilation.
+        """
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def loop_dce_fn(ctx):
+            # v3 = p0 (arg count n):
+            #   0x00: move v0, v3
+            # :loop_head (single loop block with back-edge to itself):
+            #   0x01: add-int/lit8 v1, v2, 1     (dead use of v2 defined later at 0x05 via back-edge!)
+            #   0x03: add-int/lit8 v0, v0, -1    (live counter)
+            #   0x05: add-int/lit8 v2, v0, 7     (dead def at later loc in same block, only used by 0x01!)
+            #   0x07: if-gtz v0, -6 (:loop_head)
+            #   0x09: return v0
+            return (
+                struct.pack('<BB', 0x01, 0x30)
+                + struct.pack('<BBBB', 0xD8, 0x01, 0x02, 0x01)
+                + struct.pack('<BBBB', 0xD8, 0x00, 0x00, 0xFF)
+                + struct.pack('<BBBB', 0xD8, 0x02, 0x00, 0x07)
+                + struct.pack('<BBh', 0x3C, 0x00, -6)
+                + struct.pack('<BB', 0x0F, 0x00)
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/LoopDce;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'countDown', b'I', (b'I',), 0x0009, (4, 1, 0, loop_dce_fn)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/LoopDce;')
+        self.assertNotIn('ASC: decompile failed', src)
+        self.assertIn('countDown', src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                f_cls = p / 'pkg' / 'LoopDce.java'
+                f_run = p / 'Runner.java'
+                f_cls.write_text(src, encoding='utf-8')
+                f_run.write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(pkg.LoopDce.countDown(3));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                subprocess.run(['javac', '-d', str(cls_d), str(f_cls), str(f_run)], check=True)
+                out = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(out.stdout, '0')
+
 
 if __name__ == '__main__':
     unittest.main()

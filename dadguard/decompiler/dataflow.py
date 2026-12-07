@@ -144,6 +144,8 @@ def update_chain(graph, loc, du, ud):
     variables that may me used by the dead instruction.
     """
     ins = graph.get_ins_from_loc(loc)
+    if ins is None:
+        return
     for var in ins.get_used_vars():
         # We get the definition points of the current variable
         for def_loc in set(ud[var, loc]):
@@ -162,6 +164,8 @@ def update_chain(graph, loc, du, ud):
             if def_loc >= 0 and not du[var, def_loc]:
                 du.pop((var, def_loc))
                 def_ins = graph.get_ins_from_loc(def_loc)
+                if def_ins is None:
+                    continue
                 if def_ins.is_call():
                     def_ins.remove_defined_var()
                 elif def_ins.has_side_effect():
@@ -180,6 +184,8 @@ def dead_code_elimination(graph, du, ud):
     """
     for node in graph.rpo:
         for i, ins in list(node.get_loc_with_ins()):
+            if graph.get_ins_from_loc(i) is None:
+                continue
             reg = ins.get_lhs()
             if reg is not None:
                 # If the definition is not used, we check that the instruction
