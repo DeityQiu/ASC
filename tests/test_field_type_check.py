@@ -525,6 +525,92 @@ class FieldTypeCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual([m for _, m, *_ in res['type_shifts']], ['badShift'])
 
+    @unittest.skipUnless(JAVAC, 'javac required')
+    def test_inlined_anon_subclass_resolves_package_private_super_field(self):
+        """An inlined anonymous subclass (`@anon:p/Task$1`) in the same package must inherit package-private fields (`ModernAsyncTask$WorkerRunnable.mParams`)."""
+        from test_corpus import _build_custom_dex
+
+        def obj_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def worker_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Task$Worker;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def anon_call(c):
+            # iget v0, p0 (v1), Lp/Task$Worker;->mParams:I; return v0
+            return struct.pack('<BBH', 0x52, 0x10, c['f'][(b'Lp/Task$Worker;', b'mParams', b'I')]) + b'\x0f\x00'
+
+        def task_run(c):
+            # new-instance v0, Lp/Task$1; invoke-direct v0, Lp/Task$1;-><init>()V; invoke-virtual v0, Lp/Task$Worker;->call()I; move-result v0; return v0
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lp/Task$1;'])
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Task$1;', b'<init>', b'V', ())], 0x0000)
+                + struct.pack('<BBHH', 0x6e, 0x10, c['m'][(b'Lp/Task$Worker;', b'call', b'I', ())], 0x0000)
+                + b'\x0a\x00\x0f\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/Task;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'run', b'I', (), 0x0009, (1, 0, 0, task_run))],
+                },
+                {
+                    'desc': b'Lp/Task$Worker;',
+                    'access': 0x0409,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'mParams', b'I', 0x0000)],  # package-private!
+                    'directs': [(b'<init>', b'V', (), 0x10000, (1, 1, 1, obj_init))],
+                    'virtuals': [(b'call', b'I', (), 0x0401, None)],
+                },
+                {
+                    'desc': b'Lp/Task$1;',
+                    'access': 0x0000,
+                    'super': b'Lp/Task$Worker;',
+                    'directs': [(b'<init>', b'V', (), 0x10000, (1, 1, 1, worker_init))],
+                    'virtuals': [(b'call', b'I', (), 0x0001, (2, 1, 0, anon_call))],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+            src_f = t / 'Task.java'
+            cls_d = t / 'cls'
+            cls_d.mkdir()
+            src_f.write_text(
+                'package p;\n'
+                'public class Task {\n'
+                '    public static abstract class Worker {\n'
+                '        int mParams;\n'
+                '        public abstract int call();\n'
+                '    }\n'
+                '    public static int run() {\n'
+                '        Worker w = new Worker() {\n'
+                '            @Override public int call() { return this.mParams; }\n'
+                '        };\n'
+                '        return w.call();\n'
+                '    }\n'
+                '}\n'
+            )
+            subprocess.run([JAVAC, '-d', str(cls_d), str(src_f)], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                res = compare_fields_and_types(model, cls_d)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(res['field_shifts'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

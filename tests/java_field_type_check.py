@@ -832,6 +832,8 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
         if not d.startswith('L'):
             return ''
         inner = d[1:-1]
+        if inner.startswith('@anon:'):
+            inner = inner[6:]
         return inner[: inner.rfind('/')] if '/' in inner else ''
 
     def get_hierarchy(cur: str):

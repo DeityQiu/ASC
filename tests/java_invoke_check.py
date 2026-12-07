@@ -1063,6 +1063,8 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
     util.set_class_lookup(lambda d: d in all_defined)
     util.set_body_lookup(owners.get)
     if parsed_dexes:
+        inner_lookup, _, _ = handler._inner_info(parsed_dexes[0][1])
+        util.set_inner_lookup(inner_lookup)
         util.set_package_roots(*handler._package_roots(parsed_dexes[0][1]))
 
     fields_by_cls = {}
@@ -1155,6 +1157,7 @@ def _reset_util_hooks():
 
     util.set_class_lookup(None)
     util.set_body_lookup(None)
+    util.set_inner_lookup(None)
     util.set_field_lookup(None)
     util.set_constructions(None)
     util.set_package_roots(set(), set())
@@ -1291,14 +1294,18 @@ def build_stubs(model: dict, stubs_dir: Path):
         )
 
     prev_dex = None
+    written_bins = set()
     for desc, (dex, cons, cdef, cdef_flags) in cls_records.items():
+        this_bin = bin_name_of[desc]
+        if this_bin in written_bins:
+            continue
+        written_bins.add(this_bin)
         if dex is not prev_dex:
             prev_dex = dex
             enums._tables.clear()
         util.set_constructions(cons)
 
         cp = _ConstantPool()
-        this_bin = bin_name_of[desc]
         this_idx = cp.cls(this_bin)
         sup_desc = (
             dex.get_type(cdef.superclass_idx).descriptor
