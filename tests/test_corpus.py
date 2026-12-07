@@ -10430,6 +10430,311 @@ class RoadmapCoverageTests(unittest.TestCase):
             out = subprocess.run(['java', '-cp', str(cls_out), 'Main'], capture_output=True, text=True, check=True)
             self.assertEqual(out.stdout, 'init:fallback:init')
 
+    def test_early_return_final_fields_and_bytecode_proven_local_init(self):
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # 1. Positive: Meituan Robust early `return-void` before final field `list` drops `final` -> `/* final */`,
+        #    while early `throw` before final field `checked` preserves `public final`.
+        def robust_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            t_npe = c['t'][b'Ljava/lang/NullPointerException;']
+            m_npe = c['m'][(b'Ljava/lang/NullPointerException;', b'<init>', b'V', ())]
+            t_al = c['t'][b'Ljava/util/ArrayList;']
+            m_al = c['m'][(b'Ljava/util/ArrayList;', b'<init>', b'V', ())]
+            f_list = c['f'][(b'Lpkg/RobustInit;', b'list', b'Ljava/util/ArrayList;')]
+            f_chk = c['f'][(b'Lpkg/RobustInit;', b'checked', b'Ljava/lang/String;')]
+            # regs=4, ins=3 -> v1=this, v2=patchActive(Z), v3=s(String)
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, m_obj, 0x0001)  # 0000 (3u): super()
+                + struct.pack('<BBh', 0x39, 0x03, 7)             # 0003 (2u): if-nez v3, +7 -> 000a
+                + struct.pack('<BBH', 0x22, 0x00, t_npe)         # 0005 (2u): new-instance v0, NPE
+                + struct.pack('<BBHH', 0x70, 0x10, m_npe, 0x0000) # 0007 (3u): NPE.<init>()
+                # wait: 3+2+2+3 = 10 (0x0a), +1u throw = 11 (0x0b), so jump +8!
+                if False else (
+                    struct.pack('<BBHH', 0x70, 0x10, m_obj, 0x0001)   # 0000 (3u)
+                    + struct.pack('<BBh', 0x39, 0x03, 8)              # 0003 (2u) -> 000b
+                    + struct.pack('<BBH', 0x22, 0x00, t_npe)          # 0005 (2u)
+                    + struct.pack('<BBHH', 0x70, 0x10, m_npe, 0x0000) # 0007 (3u)
+                    + b'\x27\x00'                                     # 000a (1u): throw v0
+                    + struct.pack('<BBH', 0x5B, 0x13, f_chk)          # 000b (2u): iput-object v3, v1, checked
+                    + struct.pack('<BBh', 0x38, 0x02, 3)              # 000d (2u): if-eqz v2, +3 -> 0010
+                    + b'\x0e\x00'                                     # 000f (1u): return-void (early hotfix return!)
+                    + struct.pack('<BBH', 0x22, 0x00, t_al)           # 0010 (2u): new-instance v0, ArrayList
+                    + struct.pack('<BBHH', 0x70, 0x10, m_al, 0x0000)  # 0012 (3u): ArrayList.<init>()
+                    + struct.pack('<BBH', 0x5B, 0x10, f_list)         # 0015 (2u): iput-object v0, v1, list
+                    + b'\x0e\x00'                                     # 0017 (1u): return-void
+                )
+            )
+
+        def may_throw_fn(c):
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())]
+            # regs=2, ins=1 (v1=p0): if (p0 >= 0) throw new RuntimeException();
+            return (
+                struct.pack('<BBh', 0x3B, 0x01, 7)                # 0000 (2u): if-ltz v1, +7 -> 0007
+                + struct.pack('<BBH', 0x22, 0x00, t_re)           # 0002 (2u)
+                + struct.pack('<BBHH', 0x70, 0x10, m_re, 0x0000)  # 0004 (3u)
+                + b'\x27\x00'                                     # 0007? wait: 2+2+3=7, +1=8 -> jump +8!
+                if False else (
+                    struct.pack('<BBh', 0x3A, 0x01, 8)                # 0000 (2u): if-ltz v1, +8 -> 0008
+                    + struct.pack('<BBH', 0x22, 0x00, t_re)           # 0002 (2u)
+                    + struct.pack('<BBHH', 0x70, 0x10, m_re, 0x0000)  # 0004 (3u)
+                    + b'\x27\x00'                                     # 0007 (1u): throw v0
+                    + b'\x0e\x00'                                     # 0008 (1u): return-void
+                )
+            )
+
+        # 2. Positive local-var proof: 2-entry irreducible loop where BOTH entry branches write v0
+        #    before reaching any read (`return v0`), so cfg_proven_initialized mechanically proves v0
+        #    and synthesizes `int v0 = 0;` for javac.
+        def proven_irreducible_fn(_c):
+            # regs=2, ins=1 (v1=p0):
+            #   0000 (2u): if-eqz v1, +5 -> 0005 (:else)
+            #   0002 (2u): const/16 v0, 84
+            #   0004 (1u): goto +4 -> 0008 (:L2)
+            #   0005 (2u): const/16 v0, 42
+            #   0007 (2u): :L1 add-int/lit8 v1, v1, -1   (wait: 2u -> 0009!)
+            # Let's keep exact unit offsets:
+            #   0000 (2u): if-eqz v1, +5 -> 0005
+            #   0002 (2u): const/16 v0, 84
+            #   0004 (1u): goto +5 -> 0009 (:L2)
+            #   0005 (2u): const/16 v0, 42
+            #   0007 (2u): :L1 add-int/lit8 v1, v1, -1
+            #   0009 (2u): :L2 if-gtz v1, -2 -> 0007 (:L1)
+            #   000b (1u): return v0
+            return (
+                struct.pack('<BBh', 0x38, 0x01, 5)
+                + struct.pack('<BBh', 0x13, 0x00, 84)
+                + struct.pack('<Bb', 0x28, 5)
+                + struct.pack('<BBh', 0x13, 0x00, 42)
+                + struct.pack('<BBBB', 0xD8, 0x01, 0x01, 0xFF)
+                + struct.pack('<BBh', 0x3C, 0x01, -2)
+                + b'\x0f\x00'
+            )
+
+        # 3. Negative local-var proof A: throwing call inside try_item [0..9) runs BEFORE v0 is written!
+        def unproven_try_fn(c):
+            m_mt = c['m'][(b'Lpkg/BadTry;', b'mayThrow', b'V', (b'I',))]
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            insns = (
+                struct.pack('<BBHH', 0x71, 0x10, m_mt, 0x0002)    # 0000 (3u): invoke-static {v2}, mayThrow(I)V (throws BEFORE v0 write!)
+                + struct.pack('<BBh', 0x13, 0x00, 42)             # 0003 (2u): const/16 v0, 42
+                + struct.pack('<BBh', 0x38, 0x02, 4)              # 0005 (2u): if-eqz v2, +4 -> 0009
+                + struct.pack('<BBh', 0x13, 0x00, 84)             # 0007 (2u): const/16 v0, 84
+                + b'\x0f\x00'                                     # 0009 (1u): return v0
+                + b'\x0d\x01'                                     # 000a (1u): move-exception v1
+                + b'\x0f\x00'                                     # 000b (1u): return v0 (uninitialized on exception edge!)
+            )
+            return insns, [(0, 9, [(t_re, 10)], None)]
+
+        # 4. Negative local-var proof B: missing write on `p0 == 0` branch
+        def unproven_branch_fn(_c):
+            # regs=2, ins=1 (v1=p0)
+            return (
+                struct.pack('<BBh', 0x38, 0x01, 8)                # 0000 (2u): if-eqz v1, +8 -> 0008 (skips all writes to v0!)
+                + struct.pack('<BBh', 0x13, 0x00, 11)             # 0002 (2u): const/16 v0, 11
+                + struct.pack('<BBh', 0x3A, 0x01, 4)              # 0004 (2u): if-ltz v1, +4 -> 0008
+                + struct.pack('<BBh', 0x13, 0x00, 22)             # 0006 (2u): const/16 v0, 22
+                + b'\x0f\x00'                                     # 0008 (1u): return v0
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/RobustInit;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [
+                        (b'list', b'Ljava/util/ArrayList;', 0x0011),
+                        (b'checked', b'Ljava/lang/String;', 0x0011),
+                    ],
+                    'directs': [
+                        (b'<init>', b'V', (b'Z', b'Ljava/lang/String;'), 0x10001, (4, 3, 1, robust_init)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/LocalProof;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'provenTry', b'I', (b'I',), 0x0009, (2, 1, 0, proven_irreducible_fn)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/BadTry;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'mayThrow', b'V', (b'I',), 0x0009, (2, 1, 1, may_throw_fn)),
+                        (b'unprovenTry', b'I', (b'I',), 0x0009, (3, 1, 1, unproven_try_fn)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/BadBranch;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'missingWrite', b'I', (b'I',), 0x0009, (2, 1, 0, unproven_branch_fn)),
+                    ],
+                },
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/NullPointerException;', b'<init>', b'V', ()),
+                (b'Ljava/util/ArrayList;', b'<init>', b'V', ()),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+                (b'Lpkg/BadTry;', b'mayThrow', b'V', (b'I',)),
+            ],
+        )
+        # Fix BadTry.unprovenTry callee reference so BadTry is standalone
+        dex_bad_try = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/BadTry;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'mayThrow', b'V', (b'I',), 0x0009, (2, 1, 1, may_throw_fn)),
+                        (
+                            b'unprovenTry',
+                            b'I',
+                            (b'I',),
+                            0x0009,
+                            (
+                                3,
+                                1,
+                                1,
+                                lambda c: (
+                                    struct.pack('<BBHH', 0x71, 0x10, c['m'][(b'Lpkg/BadTry;', b'mayThrow', b'V', (b'I',))], 0x0002)
+                                    + struct.pack('<BBh', 0x13, 0x00, 42)
+                                    + struct.pack('<BBh', 0x38, 0x02, 4)
+                                    + struct.pack('<BBh', 0x13, 0x00, 84)
+                                    + b'\x0f\x00\x0d\x01\x0f\x00',
+                                    [(0, 9, [(c['t'][b'Ljava/lang/RuntimeException;'], 10)], None)],
+                                ),
+                            ),
+                        ),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())],
+        )
+
+        h = AscHandler()
+        src_robust = h.getclass(dex, 'Lpkg/RobustInit;')
+        self.assertIn('/* final */ public ArrayList list;', src_robust)
+        self.assertIn('public final String checked;', src_robust)
+
+        src_proven = h.getclass(dex, 'Lpkg/LocalProof;')
+
+        src_bad_try = h.getclass(dex_bad_try, 'Lpkg/BadTry;')
+        self.assertNotIn('v0 = 0;', src_bad_try)
+        self.assertIn('int v0;', src_bad_try)
+
+        src_bad_branch = h.getclass(dex, 'Lpkg/BadBranch;')
+        self.assertNotIn('v0 = 0;', src_bad_branch)
+        self.assertIn('int v0;', src_bad_branch)
+
+        prev_env = os.environ.get('ASC_STRUCTURE')
+        os.environ['ASC_STRUCTURE'] = 'dispatch'
+        try:
+            src_proven_sm = h.getclass(dex, 'Lpkg/LocalProof;')
+            src_bad_sm = h.getclass(dex, 'Lpkg/BadBranch;')
+        finally:
+            if prev_env is None:
+                os.environ.pop('ASC_STRUCTURE', None)
+            else:
+                os.environ['ASC_STRUCTURE'] = prev_env
+        self.assertIn('int v0 = 0;', src_proven_sm)
+        self.assertNotIn('v0 = 0;', src_bad_sm)
+        self.assertIn('int v0;', src_bad_sm)
+
+        # 5. Direct CFG unreachable-read ("读不可达") vs reachable-unassigned check
+        from dadguard.decompiler import assigned, instruction as ir
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.node import Node
+
+        class _TestNode(Node):
+            def __init__(self, name, ins_list):
+                super().__init__(name)
+                self._ins = list(ins_list)
+
+            def get_ins(self):
+                return self._ins
+
+        v_unreach, v_miss, v_sink = ir.Variable(10), ir.Variable(11), ir.Variable(12)
+        n_entry = _TestNode('entry', [ir.ReturnInstruction(None)])
+        n_dead = _TestNode('dead', [ir.MoveExpression(v_sink, v_unreach), ir.ReturnInstruction(None)])
+        g_dead = Graph()
+        g_dead.entry = n_entry
+        g_dead.add_node(n_entry)
+        g_dead.add_node(n_dead)
+        # n_dead has no incoming edges -> read of v_unreach is unreachable, so proven safe
+        self.assertEqual(assigned.cfg_proven_initialized(g_dead, {v_unreach.v}), {v_unreach.v})
+        # Once connected from entry without prior write, v_miss MUST be rejected
+        n_live = _TestNode('live', [ir.MoveExpression(v_sink, v_miss), ir.ReturnInstruction(None)])
+        g_live = Graph()
+        g_live.entry = n_live
+        g_live.add_node(n_live)
+        self.assertEqual(assigned.cfg_proven_initialized(g_live, {v_miss.v}), set())
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'RobustInit.java').write_text(src_robust, encoding='utf-8')
+                (p / 'pkg' / 'LocalProof.java').write_text(src_proven, encoding='utf-8')
+                (p / 'pkg' / 'LocalProofSm.java').write_text(
+                    src_proven_sm.replace('class LocalProof', 'class LocalProofSm'),
+                    encoding='utf-8',
+                )
+                (p / 'Main.java').write_text(
+                    'import pkg.RobustInit;\n'
+                    'import pkg.LocalProof;\n'
+                    'import pkg.LocalProofSm;\n'
+                    'public class Main {\n'
+                    '    public static void main(String[] a) {\n'
+                    '        RobustInit hot = new RobustInit(true, "ok");\n'
+                    '        RobustInit full = new RobustInit(false, "ok");\n'
+                    '        System.out.print((hot.list == null) + ":" + (full.list != null) + ":" + full.checked\n'
+                    '            + ":" + LocalProof.provenTry(0) + ":" + LocalProof.provenTry(1)\n'
+                    '            + ":" + LocalProofSm.provenTry(0) + ":" + LocalProofSm.provenTry(1));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc_pos = subprocess.run(
+                    [
+                        'javac', '--release', '17', '-d', str(cls_d),
+                        str(p / 'pkg' / 'RobustInit.java'),
+                        str(p / 'pkg' / 'LocalProof.java'),
+                        str(p / 'pkg' / 'LocalProofSm.java'),
+                        str(p / 'Main.java'),
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc_pos.returncode, 0, f'{rc_pos.stderr}\n---\n{src_robust}\n{src_proven_sm}')
+                out = subprocess.run(['java', '-cp', str(cls_d), 'Main'], capture_output=True, text=True, check=True)
+                self.assertEqual(out.stdout, 'true:true:ok:42:84:42:84')
+
+                # Negative verification: javac MUST reject both unproven classes with `might not have been initialized`
+                for fname, bad_src in (('BadTry.java', src_bad_try), ('BadBranch.java', src_bad_branch), ('BadBranchSm.java', src_bad_sm.replace('class BadBranch', 'class BadBranchSm'))):
+                    bad_fp = p / 'pkg' / fname
+                    bad_fp.write_text(bad_src, encoding='utf-8')
+                    rc_neg = subprocess.run(
+                        ['javac', '-J-Duser.language=en', '--release', '17', '-d', str(cls_d), str(bad_fp)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(rc_neg.returncode, 0, f'Expected javac failure for {fname}:\n{bad_src}')
+                    self.assertIn('might not have been initialized', rc_neg.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

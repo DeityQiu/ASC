@@ -334,13 +334,14 @@ class TreeWriter(Writer):
         for key, descriptor in self.escaping.items():
             if key in found:
                 found[key].set_type(descriptor)
+        proven = assigned.cfg_proven_initialized(self.graph, set(found)) | set(self.escaping)
         for variable in sorted(found.values(), key=lambda var: str(var.name)):
             if variable.declared:
                 continue
             descriptor = variable.get_type() or 'unknownType'
-            value = default_value(descriptor)
+            init_part = (' = %s' % default_value(descriptor)) if variable.v in proven else ''
             self.line(
-                '%s v%s = %s;' % (self._shown_type(descriptor), variable.name, value),
+                '%s v%s%s;' % (self._shown_type(descriptor), variable.name, init_part),
                 "DECLARATION",
             )
             variable.declared = True
@@ -740,8 +741,9 @@ class TreeWriter(Writer):
                 "COMMENT",
             )
         # the variables declared without a value that Java would not see
-        # assigned where they are read
-        self.unseen = assigned.unseen(tree)
+        # assigned where they are read (and bytecode CFG mechanically proves
+        # initialized on every path to every reachable read)
+        self.unseen = assigned.cfg_proven_initialized(self.graph, assigned.unseen(tree))
         has_param_inits = bool(
             getattr(self.graph, 'param_inits', None)
             or getattr(self.graph, 'default_inits', None)

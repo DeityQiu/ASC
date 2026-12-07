@@ -2722,20 +2722,38 @@ class DvClass:
     def _assigned_plainly(self, encoded, constructor):
         """
         {field of this class: 1 if the method assigns it once, where
-        nothing jumps over or back and no try is; else 2}, for the fields
-        it assigns (through `this`, in a constructor). The key None is
-        there if a constructor calls another of the class.
+        nothing returns before it, jumps over or back, or catches across
+        it and no try covers it; else 2}, for the fields it assigns
+        (through `this`, in a constructor). The key None is there if a
+        constructor calls another of the class.
         """
         code = encoded.get_code()
         this = code.get_registers_size() - code.get_ins_size()
-        places, reads, jumps, switches, offset = {}, {}, [], [], 0
+        this_aliases = {this}
+        places, reads, jumps, switches, returns, offset = {}, {}, [], [], [], 0
         found = {}
         for ins in encoded.get_instructions():
             opcode = ins.get_op_value()
-            if constructor and 0x59 <= opcode <= 0x5F:
+            if constructor and opcode in (0x07, 0x08, 0x09):
+                dst, src = (
+                    (ins.A, ins.B)
+                    if opcode == 0x07
+                    else (ins.AA, ins.BBBB)
+                    if opcode == 0x08
+                    else (ins.AAAA, ins.BBBB)
+                )
+                if src in this_aliases:
+                    this_aliases.add(dst)
+                elif dst != this:
+                    this_aliases.discard(dst)
+            elif constructor and 0x59 <= opcode <= 0x5F:
                 cls, _, field = ins.cm.get_field(ins.CCCC)
                 if cls == self.thisclass and ins.B == this:
                     places.setdefault(field, []).append(offset)
+            elif constructor and 0x52 <= opcode <= 0x58:
+                cls, _, field = ins.cm.get_field(ins.CCCC)
+                if cls == self.thisclass and ins.B == this:
+                    reads.setdefault(field, []).append(offset)
             elif not constructor and 0x60 <= opcode <= 0x66:
                 cls, _, field = ins.cm.get_field(ins.BBBB)
                 if cls == self.thisclass:
@@ -2744,6 +2762,8 @@ class DvClass:
                 cls, _, field = ins.cm.get_field(ins.BBBB)
                 if cls == self.thisclass:
                     places.setdefault(field, []).append(offset)
+            elif 0x0E <= opcode <= 0x11:
+                returns.append(offset)
             elif opcode in (0x28, 0x29, 0x2A):
                 jump = ins.AA if opcode == 0x28 else ins.AAAA if opcode == 0x29 else ins.AAAAAAAA
                 jumps.append((offset, offset + jump * 2))
@@ -2754,32 +2774,52 @@ class DvClass:
                 switches.append(offset)
             elif constructor and opcode in (0x70, 0x76):
                 called = ins.cm.get_method_ref(ins.BBBB)
-                receiver = ins.C if opcode == 0x70 else ins.CCCC
+                argc = ins.A if opcode == 0x70 else ins.AA
+                receiver = (ins.C if opcode == 0x70 else ins.CCCC) if argc > 0 else -1
                 if (
                     called.get_name() == '<init>'
                     and called.get_class_name() == self.thisclass
-                    and receiver == this
+                    and receiver in this_aliases
                 ):
                     found[None] = 1
             offset += ins.get_length()
+        raw_tries = code.get_tries() or ()
         tries = [
             (item.get_start_addr() * 2, (item.get_start_addr() + item.get_insn_count()) * 2)
-            for item in (code.get_tries() or ())
+            for item in raw_tries
         ]
+        if raw_tries:
+            try:
+                h_list = code.get_handlers()
+                base_off = h_list.get_off()
+                by_off = {hc.get_off(): hc for hc in h_list.get_list()}
+                for item in raw_tries:
+                    t_start = item.get_start_addr() * 2
+                    hc = by_off.get(item.get_handler_off() + base_off)
+                    if hc is None:
+                        continue
+                    for h in hc.get_handlers():
+                        jumps.append((t_start, h.get_addr() * 2))
+                    if hc.get_size() <= 0:
+                        jumps.append((t_start, hc.get_catch_all_addr() * 2))
+            except Exception:
+                pass
         for field, offsets in places.items():
             plain = len(offsets) == 1
             if plain:
                 at = offsets[0]
                 plain = not (
                     any(start <= at < end for start, end in tries)
+                    # (an early return before it leaves the field unassigned)
+                    or any(ret < at for ret in returns)
                     # (a switch before it may go anywhere)
                     or any(switch < at for switch in switches)
-                    # over it, or back to before it
+                    # over it, or back to before it (including catch edges)
                     or any(
                         source < at < target or target <= at <= source
                         for source, target in jumps
                     )
-                    # or read before it is assigned in <clinit>
+                    # or read before it is assigned
                     or any(r < at for r in reads.get(field, ()))
                 )
             found[field] = 1 if plain else 2

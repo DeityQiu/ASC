@@ -36,12 +36,17 @@ inside a condition is counted on):
     finally f         and what f assigns
 """
 
+from collections import deque
+
 from dadguard.decompiler import structure
 from dadguard.decompiler.instruction import (
+    AssignExpression,
+    IRForm,
     ReturnInstruction,
     ThrowExpression,
     Variable,
 )
+from dadguard.decompiler.regions import never_throws
 
 
 def _written(ins):
@@ -49,6 +54,34 @@ def _written(ins):
         return ins.get_lhs()
     except Exception:
         return None
+
+
+def _written_pairs(ins):
+    """Yield ``(var_key, var_obj_or_None)`` written by ``ins`` or nested ``AssignExpression``s."""
+    found = []
+    seen = set()
+    top = _written(ins)
+    if top is not None:
+        seen.add(top)
+        found.append((top, getattr(ins, 'var_map', {}).get(top)))
+
+    def walk(node, depth=0):
+        if depth > 40 or not isinstance(node, IRForm):
+            return
+        if isinstance(node, AssignExpression) and node.lhs is not None and node.lhs not in seen:
+            seen.add(node.lhs)
+            found.append((node.lhs, getattr(node, 'var_map', {}).get(node.lhs)))
+        vmap = getattr(node, 'var_map', None)
+        if vmap:
+            for child in list(vmap.values()):
+                if child is not node and isinstance(child, IRForm):
+                    walk(child, depth + 1)
+        rhs = getattr(node, 'rhs', None)
+        if isinstance(rhs, IRForm) and rhs is not node:
+            walk(rhs, depth + 1)
+
+    walk(ins)
+    return found
 
 
 def _read(ins):
@@ -119,9 +152,9 @@ class _Flow:
         for orig_ins in statement.instructions:
             for ins in (orig_ins, *getattr(orig_ins, 'followers', ())):
                 self.read(_read(ins), state)
-                written = _written(ins)
-                if written is not None and written in self.bare:
-                    state = state | {written}
+                for written, _ in _written_pairs(ins):
+                    if written in self.bare:
+                        state = state | {written}
                 if isinstance(ins, (ReturnInstruction, ThrowExpression)):
                     return None
         return state
@@ -210,21 +243,119 @@ class _Flow:
         return self.body(statement.body, state)
 
 
-def unseen(tree):
+def _orig_reg_of_key(key):
+    if isinstance(key, int):
+        return key
+    if isinstance(key, str):
+        head = key.split('_', 1)[0]
+        if head.isdigit():
+            return int(head)
+    return None
+
+
+def cfg_proven_initialized(graph, candidates):
+    """
+    Subset of ``candidates`` mechanically proven on the bytecode/IR CFG ``graph``
+    to be definitely assigned on every normal and exceptional execution path
+    reaching each reachable read (or read only at CFG-unreachable nodes).
+    """
+    if not candidates or graph is None or getattr(graph, 'entry', None) is None:
+        return set(candidates)
+
+    cand = set(candidates)
+    default_init_siblings = {}
+    for dv in getattr(graph, 'default_inits', ()) or ():
+        reg = _orig_reg_of_key(dv.v)
+        if reg is not None:
+            default_init_siblings.setdefault(reg, set()).add(dv.v)
+    tracked = set(cand)
+    for sibs in default_init_siblings.values():
+        if sibs & cand:
+            tracked |= sibs
+
+    def expanded_writes(ins):
+        out = set()
+        for w, _ in _written_pairs(ins):
+            if w in tracked:
+                out.add(w)
+                reg = _orig_reg_of_key(w)
+                if reg is not None and w in default_init_siblings.get(reg, ()):
+                    out |= default_init_siblings[reg]
+        return out
+
+    must_in = {graph.entry: frozenset()}
+    in_queue = {graph.entry}
+    queue = deque([graph.entry])
+
+    while queue:
+        node = queue.popleft()
+        in_queue.discard(node)
+        state = must_in[node]
+        catches = graph.catch_edges.get(node) or ()
+        abrupt = False
+        for orig_ins in node.get_ins() or ():
+            for ins in (orig_ins, *getattr(orig_ins, 'followers', ())):
+                if catches and not never_throws(ins):
+                    for handler in catches:
+                        prev = must_in.get(handler)
+                        merged = state if prev is None else (prev & state)
+                        if prev is None or merged != prev:
+                            must_in[handler] = merged
+                            if handler not in in_queue:
+                                in_queue.add(handler)
+                                queue.append(handler)
+                writes = expanded_writes(ins)
+                if writes:
+                    state = state | writes
+                if isinstance(ins, (ReturnInstruction, ThrowExpression)):
+                    abrupt = True
+                    break
+            if abrupt:
+                break
+        if not abrupt:
+            for suc in graph.edges.get(node, ()):
+                prev = must_in.get(suc)
+                merged = state if prev is None else (prev & state)
+                if prev is None or merged != prev:
+                    must_in[suc] = merged
+                    if suc not in in_queue:
+                        in_queue.add(suc)
+                        queue.append(suc)
+
+    unproven = set()
+    for node in getattr(graph, 'nodes', ()):
+        state = must_in.get(node)
+        if state is None:
+            # Unreachable along all normal and exceptional bytecode paths
+            continue
+        for orig_ins in node.get_ins() or ():
+            for ins in (orig_ins, *getattr(orig_ins, 'followers', ())):
+                for r in _read(ins):
+                    if r in cand and r not in state:
+                        unproven.add(r)
+                writes = expanded_writes(ins)
+                if writes:
+                    state = state | writes
+                if isinstance(ins, (ReturnInstruction, ThrowExpression)):
+                    break
+    return cand - unproven
+
+
+def unseen(tree, graph=None):
     """
     The variables (their keys in the instructions) of the method that
-    are read where Java does not see them assigned. Empty where the tree
-    has what the rules do not cover.
+    are read where Java does not see them assigned AND (when ``graph`` is
+    given) are mechanically proven on the bytecode CFG to be assigned on
+    every path reaching each reachable read.
     """
     bare = set()
 
     def note(ins):
         # (what an instruction assigns, where that is a variable of the
         # method's own and not a parameter given another value)
-        written = _written(ins)
-        var_obj = getattr(ins, 'var_map', {}).get(written) if written is not None else None
-        if type(var_obj) is Variable and getattr(var_obj, 'param_init', None) is None:
-            bare.add(written)
+        for written, var_obj in _written_pairs(ins):
+            if type(var_obj) is Variable and getattr(var_obj, 'param_init', None) is None:
+                bare.add(written)
 
     def collect(body):
         for statement in body:
@@ -250,7 +381,9 @@ def unseen(tree):
             return set()
         flow = _Flow(bare)
         flow.body(tree, frozenset())
-        return flow.unseen
+        if not flow.unseen or graph is None:
+            return flow.unseen
+        return cfg_proven_initialized(graph, flow.unseen)
     except Exception:
         return set()
 
