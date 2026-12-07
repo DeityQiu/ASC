@@ -501,6 +501,134 @@ def parse_class_signature_checked(text, declared=None, type_bounds=None):
     return parameters, generic_supers, bounds
 
 
+def parse_simple_parameterized_type(text):
+    """For ``Lpkg/Cls<TA;Ljava/lang/String;>;``, return ``('Lpkg/Cls;', ('A', None))``
+    mapping bare ``TX;`` type arguments to ``'X'`` and other arguments to ``None``."""
+    if not text or not text.startswith('L') or '<' not in text:
+        return None
+
+    def read_targs(parser):
+        if parser.peek() != '<':
+            return None
+        parser.take('<')
+        items = []
+        while parser.peek() != '>':
+            ch = parser.peek()
+            if ch == '*':
+                parser.take()
+                items.append(None)
+            elif ch in ('+', '-'):
+                parser.take()
+                parser.reference_type_info()
+                items.append(None)
+            elif ch == 'T':
+                parser.take()
+                tv = parser.until(';')
+                parser.take(';')
+                items.append(tv)
+            else:
+                parser.reference_type_info()
+                items.append(None)
+        parser.take('>')
+        return tuple(items)
+
+    def production(parser):
+        parser.take('L')
+        name = parser.until('<;.')
+        targs = read_targs(parser)
+        while parser.peek() == '.':
+            parser.take('.')
+            inner = parser.until('<;.')
+            name += '$' + inner
+            targs = read_targs(parser)
+        parser.take(';')
+        if not targs:
+            return None
+        return 'L%s;' % name, targs
+
+    return _parse(text, production)
+
+
+def split_raw_method_param_signatures(text):
+    """For a method ``Signature`` without leading ``<...>``, return ``[raw_arg_sig, ...]`` or ``None``."""
+    if not text or text.startswith('<'):
+        return None
+
+    def production(parser):
+        parser.take('(')
+        raws = []
+        while parser.peek() != ')':
+            s0 = parser.pos
+            parser.java_type_info()
+            raws.append(parser.text[s0 : parser.pos])
+        parser.take(')')
+        parser.java_type_info()
+        while parser.peek() == '^':
+            parser.take('^')
+            parser.reference_type()
+        return raws
+
+    return _parse(text, production)
+
+
+def parse_method_signature_details(text, descriptor=None, type_bounds=None):
+    """Like ``parse_method_signature``, returning ``(generic_tuple, raw_param_sigs, full_bounds)`` or ``None``."""
+
+    def production(parser):
+        parameters = parser.type_parameters()
+        parser.take('(')
+        arguments = []
+        raw_args = []
+        while parser.peek() != ')':
+            s0 = parser.pos
+            arguments.append(parser.java_type_info())
+            raw_args.append(parser.text[s0 : parser.pos])
+        parser.take(')')
+        returned = parser.java_type_info()
+        thrown = []
+        while parser.peek() == '^':
+            parser.take('^')
+            thrown.append(parser.reference_type())
+        return parameters, arguments, raw_args, returned, thrown, dict(parser.bounds)
+
+    strict = descriptor is not None or type_bounds is not None
+    parsed = _parse(
+        text, production, type_bounds=type_bounds, strict_tvars=strict
+    )
+    if parsed is None:
+        return None
+    parameters, arguments, raw_args, (ret_text, ret_erased), thrown, full_bounds = parsed
+    aligned_raw = list(raw_args)
+    if descriptor is not None:
+        split = _split_method_descriptor(descriptor)
+        if split is None:
+            return None
+        dex_params, dex_ret = split
+        if not _erasure_matches(ret_erased, dex_ret):
+            return None
+        if len(arguments) == len(dex_params):
+            if not all(
+                _erasure_matches(erased, dp)
+                for (_, erased), dp in zip(arguments, dex_params)
+            ):
+                return None
+        elif len(dex_params) > len(arguments):
+            diff = len(dex_params) - len(arguments)
+            if diff in (1, 2) and dex_ret == 'V':
+                if not all(
+                    _erasure_matches(erased, dp)
+                    for (_, erased), dp in zip(arguments, dex_params[diff:])
+                ):
+                    return None
+                aligned_raw = [None] * diff + aligned_raw
+            else:
+                aligned_raw = None
+        else:
+            aligned_raw = None
+    generic = (parameters, [arg_text for arg_text, _ in arguments], ret_text, thrown)
+    return generic, aligned_raw, full_bounds
+
+
 def parse_method_signature(text, descriptor=None, type_bounds=None):
     """(type parameters text, [parameter text, ...], return text, [thrown text, ...])"""
 

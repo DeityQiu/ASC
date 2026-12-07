@@ -10350,6 +10350,83 @@ class RoadmapCoverageTests(unittest.TestCase):
             # and returns `true`, causing the RHS of `||` to see `!flag == true`, run `stepB()`, and set `ok=false` ("AB:false")!
             self.assertEqual(out.stdout, 'A:true')
 
+    def test_zero_cost_type_variable_casts_on_erased_assignments_and_calls(self):
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_in = p / 'in' / 'pkg'
+            src_in.mkdir(parents=True)
+            (src_in / 'GenCache.java').write_text(
+                'package pkg;\n'
+                'import java.util.LinkedHashMap;\n'
+                'public class GenCache<K, V> {\n'
+                '    public final LinkedHashMap<K, V> map = new LinkedHashMap<>();\n'
+                '    public final Object[] raw = new Object[] { "fallback" };\n'
+                '    public V last;\n'
+                '    protected int weight(K k, V v) { return String.valueOf(k).length() + String.valueOf(v).length(); }\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    public V fetchOrFallback(K key, V defVal, boolean useRaw) {\n'
+                '        if (useRaw) {\n'
+                '            defVal = (V) raw[0];\n'
+                '        }\n'
+                '        V prev = map.put(key, defVal);\n'
+                '        if (prev != null) {\n'
+                '            int w = weight(key, prev);\n'
+                '            if (w > 0) this.last = prev;\n'
+                '        }\n'
+                '        return defVal;\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_in = p / 'cls_in'
+            cls_in.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in), str(src_in / 'GenCache.java')],
+                check=True, capture_output=True, text=True,
+            )
+            dex_dir = p / 'dex'
+            dex_dir.mkdir()
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir), str(cls_in / 'pkg' / 'GenCache.class')],
+                check=True, capture_output=True, text=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/GenCache;')
+
+            src_out = p / 'out_src' / 'pkg'
+            src_out.mkdir(parents=True)
+            (src_out / 'GenCache.java').write_text(decompiled, encoding='utf-8')
+            (p / 'out_src' / 'Main.java').write_text(
+                'import pkg.GenCache;\n'
+                'public class Main {\n'
+                '    public static void main(String[] a) {\n'
+                '        GenCache<String, String> c = new GenCache<>();\n'
+                '        String r1 = c.fetchOrFallback("k", "init", false);\n'
+                '        String r2 = c.fetchOrFallback("k", "next", true);\n'
+                '        System.out.print(r1 + ":" + r2 + ":" + c.last);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_out = p / 'cls_out'
+            cls_out.mkdir()
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_out), str(src_out / 'GenCache.java'), str(p / 'out_src' / 'Main.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{decompiled}')
+            out = subprocess.run(['java', '-cp', str(cls_out), 'Main'], capture_output=True, text=True, check=True)
+            self.assertEqual(out.stdout, 'init:fallback:init')
+
 
 if __name__ == '__main__':
     unittest.main()

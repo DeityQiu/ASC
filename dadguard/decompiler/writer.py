@@ -44,6 +44,7 @@ from dadguard.decompiler.instruction import (
     MoveExpression,
     NewArrayExpression,
     NewInstance,
+    Param,
     ReturnInstruction,
     TernaryExpression,
     ThisParam,
@@ -54,6 +55,11 @@ from dadguard.decompiler.instruction import (
 from dadguard.decompiler import enums, inline, util
 from dadguard.decompiler.opcode_ins import Op
 from dadguard.decompiler.regions import may_throw
+from dadguard.decompiler.signature import (
+    parse_formal_bounds,
+    parse_simple_parameterized_type,
+    split_raw_method_param_signatures,
+)
 from dadguard.decompiler.util import (
     get_type,
     field_name,
@@ -242,13 +248,213 @@ class Writer:
         self.write(';\n')
         self.write_ext(('END_INSTRUCTION', ';\n'))
 
+    def _init_tvar_context(self):
+        if getattr(self, '_tvar_ctx_ready', False):
+            return
+        self._tvar_ctx_ready = True
+        self._tvar_bounds = dict(getattr(self.method, 'in_scope_bounds', None) or {})
+        self._param_tvar_map = {}
+        self._param_raw_sig_map = {}
+        if not self._tvar_bounds:
+            return
+        access = getattr(self.method, 'access', ())
+        params = list(getattr(self.method, 'lparams', ()))
+        if 'static' not in access and params:
+            params = params[1:]
+        params_type = list(getattr(self.method, 'params_type', ()))
+        raw_sigs = getattr(self.method, 'raw_param_sigs', None)
+        if self.constructor and getattr(self.method, 'enum_rebuilt', False):
+            extras = self.method.enum_info[1].get(
+                enums.key(self.method.method.get_descriptor()), ()
+            )
+            params = enums.without(params, extras)
+            params_type = enums.without(params_type, extras)
+            if raw_sigs and len(raw_sigs) == len(self.method.params_type):
+                raw_sigs = enums.without(raw_sigs, extras)
+        generic = getattr(self.method, 'generic', None)
+        if generic and len(generic[1]) == len(params) == len(params_type):
+            for p_reg, g_type in zip(params, generic[1]):
+                if g_type in self._tvar_bounds:
+                    self._param_tvar_map[p_reg] = g_type
+        if raw_sigs and len(raw_sigs) == len(params):
+            for p_reg, r_sig in zip(params, raw_sigs):
+                if r_sig:
+                    self._param_raw_sig_map[p_reg] = r_sig
+
+    def _can_zero_cost_cast_to_tvar(self, expr, tvar) -> bool:
+        if not tvar or expr is None or isinstance(expr, Constant):
+            return False
+        self._init_tvar_context()
+        if tvar not in self._tvar_bounds:
+            return False
+        if (
+            isinstance(expr, Param)
+            and not isinstance(expr, ThisParam)
+            and self._param_tvar_map.get(expr.v) == tvar
+        ):
+            return False
+        dims, base_desc = self._tvar_bounds[tvar]
+        if dims != 0 or not base_desc:
+            return False
+        etype = expr.get_type()
+        if not isinstance(etype, str) or etype[:1] not in ('L', '['):
+            return False
+        if etype == base_desc or base_desc == 'Ljava/lang/Object;':
+            return True
+        return bool(
+            util.constructions is not None
+            and util.constructions.is_a(etype, base_desc) is True
+        )
+
+    def _visit_with_tvar_cast(self, expr, tvar):
+        if self._can_zero_cost_cast_to_tvar(expr, tvar):
+            self.write('((%s) ' % tvar, data="CHECKCAST")
+            expr.visit(self)
+            self.write(')', data="CHECKCAST_END")
+        else:
+            expr.visit(self)
+
+    def _expected_invoke_arg_tvars(self, name, base, args, invokeInstr):
+        if not args or invokeInstr is None or not getattr(invokeInstr, 'triple', None):
+            return None
+        self._init_tvar_context()
+        if not self._tvar_bounds:
+            return None
+        callee_owner = 'L%s;' % invokeInstr.triple[0]
+        clean_desc = enums.key(invokeInstr.triple[2])
+        own_cls = getattr(self.method, 'cls_name', None)
+
+        recv_sigs = []
+        if isinstance(base, ThisParam):
+            if callee_owner == own_cls and not (
+                name == '<init>' and getattr(self.method, 'enum_rebuilt', False)
+            ):
+                omt = (getattr(self.method, 'own_method_param_tvars', None) or {}).get(
+                    (name, clean_desc)
+                )
+                if omt and len(omt) == len(args):
+                    return omt
+            for sup_raw in (getattr(self.method, 'own_super_raw_sigs', None) or {}).values():
+                recv_sigs.append(sup_raw)
+        elif isinstance(base, Param):
+            rs = self._param_raw_sig_map.get(base.v)
+            if rs:
+                recv_sigs.append(rs)
+        elif (
+            isinstance(base, InstanceExpression)
+            and base.clsdesc == own_cls
+            and isinstance(base.var_map.get(base.arg), ThisParam)
+        ):
+            rs = (getattr(self.method, 'own_field_raw_sigs', None) or {}).get(
+                (base.name, (base.ftype or '').replace(' ', ''))
+            )
+            if rs:
+                recv_sigs.append(rs)
+
+        if not recv_sigs:
+            return None
+
+        _MAP2_TYPES = frozenset((
+            'Ljava/util/Map;',
+            'Ljava/util/HashMap;',
+            'Ljava/util/LinkedHashMap;',
+            'Ljava/util/TreeMap;',
+            'Ljava/util/SortedMap;',
+            'Ljava/util/NavigableMap;',
+            'Ljava/util/ConcurrentMap;',
+            'Ljava/util/concurrent/ConcurrentMap;',
+            'Ljava/util/concurrent/ConcurrentHashMap;',
+            'Ljava/util/Hashtable;',
+            'Ljava/util/IdentityHashMap;',
+            'Ljava/util/WeakHashMap;',
+        ))
+        _COLL1_TYPES = frozenset((
+            'Ljava/util/Collection;',
+            'Ljava/util/List;',
+            'Ljava/util/ArrayList;',
+            'Ljava/util/LinkedList;',
+            'Ljava/util/Vector;',
+            'Ljava/util/Stack;',
+            'Ljava/util/Set;',
+            'Ljava/util/HashSet;',
+            'Ljava/util/LinkedHashSet;',
+            'Ljava/util/TreeSet;',
+            'Ljava/util/SortedSet;',
+            'Ljava/util/NavigableSet;',
+            'Ljava/util/Queue;',
+            'Ljava/util/Deque;',
+            'Ljava/util/ArrayDeque;',
+            'Ljava/util/concurrent/CopyOnWriteArrayList;',
+            'Ljava/util/concurrent/CopyOnWriteArraySet;',
+        ))
+
+        known = util.constructions
+        end_p = clean_desc.index(')')
+        call_ret = clean_desc[end_p + 1 :]
+        call_params = tuple(enums._parameter_types(clean_desc))
+        if len(call_params) != len(args):
+            return None
+
+        for rsig in recv_sigs:
+            parsed = parse_simple_parameterized_type(rsig)
+            if not parsed:
+                continue
+            r_desc, targs = parsed
+            if not any(t in self._tvar_bounds for t in targs if t):
+                continue
+            if r_desc in _MAP2_TYPES and len(targs) == 2:
+                kt, vt = targs
+                if name in ('put', 'putIfAbsent', 'replace') and call_params == (
+                    'Ljava/lang/Object;',
+                    'Ljava/lang/Object;',
+                ):
+                    return (kt, vt)
+                if name == 'replace' and call_params == (
+                    'Ljava/lang/Object;',
+                    'Ljava/lang/Object;',
+                    'Ljava/lang/Object;',
+                ):
+                    return (kt, vt, vt)
+            elif r_desc in _COLL1_TYPES and len(targs) == 1:
+                et = targs[0]
+                if name in ('add', 'offer', 'push', 'addFirst', 'addLast', 'offerFirst', 'offerLast') and call_params == (
+                    'Ljava/lang/Object;',
+                ):
+                    return (et,)
+                if name in ('add', 'set') and call_params == ('I', 'Ljava/lang/Object;'):
+                    return (None, et)
+            elif known is not None and hasattr(known, 'apk_signatures'):
+                if r_desc == callee_owner or known.is_a(r_desc, callee_owner) is True:
+                    # Only map directly when `r_desc == callee_owner` so formal indices align 1-for-1
+                    if r_desc == callee_owner:
+                        apk_sig = known.apk_signatures(r_desc)
+                        if apk_sig and apk_sig[0]:
+                            formals = parse_formal_bounds(apk_sig[0])
+                            msig = apk_sig[1].get((name, call_params, call_ret))
+                            if formals and len(formals) == len(targs) and msig:
+                                raw_ps = split_raw_method_param_signatures(msig)
+                                if raw_ps and len(raw_ps) == len(args):
+                                    f_map = {
+                                        'T%s;' % fn: tv
+                                        for (fn, _), tv in zip(formals, targs)
+                                        if tv in self._tvar_bounds
+                                    }
+                                    mapped = tuple(f_map.get(rp) for rp in raw_ps)
+                                    if any(mapped):
+                                        return mapped
+        return None
+
     def write_ind_visit_end(self, lhs, s, rhs=None, data=None):
         self.write_ind()
         lhs.visit(self)
         self.write(s)
         self.write_ext(('TODO_4343', s, data))
         if rhs is not None:
-            rhs.visit(self)
+            if s == ' = ' and isinstance(lhs, Param) and not isinstance(lhs, ThisParam):
+                self._init_tvar_context()
+                self._visit_with_tvar_cast(rhs, self._param_tvar_map.get(lhs.v))
+            else:
+                rhs.visit(self)
         self.end_ins()
 
     # TODO: prefer this class as write_ind_visit_end that should be deprecated
@@ -837,7 +1043,21 @@ class Writer:
         self.end_ins()
 
     def visit_put_instance(self, lhs, name, rhs, data=None):
-        if self._hidden_field(lhs, data) is not None:
+        hidden = self._hidden_field(lhs, data)
+        cast_tvar = None
+        if hidden is None and isinstance(lhs, ThisParam):
+            f_cls = getattr(data, 'clsdesc', None) or getattr(self.method, 'cls_name', None)
+            f_desc = (
+                getattr(data, 'atype', None)
+                or (data if isinstance(data, str) else '')
+            ).replace(' ', '')
+            if f_cls == getattr(self.method, 'cls_name', None):
+                f_gtype = (getattr(self.method, 'own_field_generic_types', None) or {}).get(
+                    (name, f_desc)
+                )
+                if self._can_zero_cost_cast_to_tvar(rhs, f_gtype):
+                    cast_tvar = f_gtype
+        if hidden is not None:
             # (the field of a class above, hidden by one of this name)
             writer, base = self, lhs
 
@@ -845,6 +1065,14 @@ class Writer:
                 @staticmethod
                 def visit(_):
                     writer._visit_base(base, data)
+
+        if cast_tvar is not None:
+            writer_ref, orig_rhs, tv = self, rhs, cast_tvar
+
+            class rhs:
+                @staticmethod
+                def visit(_):
+                    writer_ref._visit_with_tvar_cast(orig_rhs, tv)
 
         self.write_ind_visit_end_ext(
             lhs,
@@ -1053,12 +1281,16 @@ class Writer:
                 )
             )
         self.write('(', data="PARAM_START")
+        arg_tvars = self._expected_invoke_arg_tvars(name, base, args, invokeInstr)
         comma = False
-        for arg in args:
+        for idx_a, arg in enumerate(args):
             if comma:
                 self.write(', ', data="PARAM_SEPARATOR")
             comma = True
-            arg.visit(self)
+            if arg_tvars and idx_a < len(arg_tvars) and arg_tvars[idx_a]:
+                self._visit_with_tvar_cast(arg, arg_tvars[idx_a])
+            else:
+                arg.visit(self)
         self.write(')', data="PARAM_END")
         if assigned:
             self.write(')', data="ASSIGN_CLOSE")

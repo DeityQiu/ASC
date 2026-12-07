@@ -67,6 +67,7 @@ from dadguard.decompiler.signature import (
     parse_field_signature,
     parse_formal_bounds,
     parse_method_signature,
+    parse_method_signature_details,
     returns_type_variable,
 )
 from dadguard.decompiler import enums, inline, structure
@@ -1071,6 +1072,67 @@ class DvClass:
             todo.extend(known.above(anc) or ())
         return generic
 
+    def _tvar_member_metadata(self):
+        cached = getattr(self, '_cached_tvar_meta', None)
+        if cached is not None:
+            return cached
+        _, generic_supers, class_bounds = self._class_signature_info()
+        field_generic = {}
+        field_raw = {}
+        own_m_tvars = {}
+        super_raw = {}
+        if class_bounds:
+            for field in self.fields:
+                if field.get_access_flags() & 0x8:
+                    continue
+                raw_fsig = self.field_signatures.get(field.get_field_idx())
+                if not raw_fsig:
+                    continue
+                f_desc = field.get_descriptor().replace(' ', '')
+                shown_f = parse_field_signature(raw_fsig, descriptor=f_desc, type_bounds=class_bounds)
+                if shown_f is not None:
+                    field_generic[(field.get_name(), f_desc)] = shown_f
+                    field_raw[(field.get_name(), f_desc)] = raw_fsig
+            for m_item in self.methods:
+                enc = m_item.method if isinstance(m_item, DvMethod) else m_item
+                if enc.get_access_flags() & 0x8:
+                    continue
+                raw_msig = self.method_signatures.get(enc.get_method_idx())
+                if not raw_msig or raw_msig.startswith('<'):
+                    continue
+                m_desc = enc.get_descriptor()
+                det = parse_method_signature_details(raw_msig, descriptor=m_desc, type_bounds=class_bounds)
+                if det is None or not det[1]:
+                    continue
+                tv_list = tuple(
+                    rs[1:-1] if (rs and rs.startswith('T') and rs.endswith(';') and rs[1:-1] in class_bounds) else None
+                    for rs in det[1]
+                )
+                if any(tv_list):
+                    own_m_tvars[(enc.get_name(), enums.key(m_desc))] = tv_list
+        if self.class_signature and any('<' in s for s in generic_supers.values()):
+            # Extract raw per-supertype slices from ClassSignature for supertypes kept generic
+            from dadguard.decompiler.signature import _Parser, _parse
+
+            declared = [self.superclass] + list(self.interfaces)
+
+            def slice_supers(p):
+                p.type_parameters()
+                out_s = []
+                while not p.at_end():
+                    s0 = p.pos
+                    _, (_, d_er) = p.class_type_info()
+                    out_s.append((d_er, p.text[s0 : p.pos]))
+                return out_s
+
+            sliced = _parse(self.class_signature, slice_supers)
+            if sliced and len(sliced) == len(declared):
+                for exp, (got, raw_s) in zip(declared, sliced):
+                    if exp and exp == got and '<' in generic_supers.get(exp, ''):
+                        super_raw[exp] = raw_s
+        cached = self._cached_tvar_meta = (field_generic, field_raw, own_m_tvars, super_raw)
+        return cached
+
     def process_method(self, num: int) -> None:
         method = self.methods[num]
         if not isinstance(method, DvMethod):
@@ -1080,8 +1142,8 @@ class DvClass:
             raw_signature = self.method_signatures.get(method_idx)
             is_static_method = bool(method.get_access_flags() & 0x8)
             method_bounds = {} if is_static_method else self._class_signature_info()[2]
-            dvmethod.generic = (
-                parse_method_signature(
+            sig_details = (
+                parse_method_signature_details(
                     raw_signature,
                     descriptor=method.get_descriptor(),
                     type_bounds=method_bounds,
@@ -1089,13 +1151,26 @@ class DvClass:
                 if raw_signature
                 else None
             )
+            dvmethod.generic = sig_details[0] if sig_details is not None else None
             if (
                 dvmethod.generic is not None
                 and not is_static_method
                 and not (method.get_access_flags() & 0x2)
                 and method.get_name() != '<init>'
             ):
-                dvmethod.generic = self._reconcile_method_generic(method, dvmethod.generic)
+                reconciled = self._reconcile_method_generic(method, dvmethod.generic)
+                if reconciled != dvmethod.generic:
+                    dvmethod.generic = reconciled
+                    if reconciled is None:
+                        sig_details = None
+            dvmethod.in_scope_bounds = sig_details[2] if sig_details is not None else dict(method_bounds)
+            dvmethod.raw_param_sigs = sig_details[1] if sig_details is not None else None
+            if not is_static_method:
+                fg, fr, omt, sr = self._tvar_member_metadata()
+                dvmethod.own_field_generic_types = fg
+                dvmethod.own_field_raw_sigs = fr
+                dvmethod.own_method_param_tvars = omt
+                dvmethod.own_super_raw_sigs = sr
             dvmethod.returns_type_var = (
                 returns_type_variable(raw_signature)
                 if dvmethod.generic
