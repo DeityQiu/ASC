@@ -243,7 +243,9 @@ sample across all `sugar_equivalent` rules:
 | `bridge_or_twin_rename` | `ACC_BRIDGE` (`0x0040`) erased-signature pairs, synthetic inner bridges (`0x1040`), `lambda$`->`lambda_`, and strict ASC twin suffixes (`_(?:bridge\|static\|\d+)+` only) | `3 / 46 / 54` | `63 / 424 / 728` | 7/7 verified |
 | `javac_implicit_super_init` | Implicit no-arg `super()` emitted by `javac` in `<init>` when R8 stripped a no-op superclass `<init>()V` call from DEX | `0 / 0 / 0` | `57 / 57 / 57` | 7/7 verified |
 | `boxing` | Box/unbox `T.valueOf(prim)` and `primValue()` on the 8 `java.lang` wrapper classes | `2 / 2 / 6` | `2 / 2 / 3` | 4/4 verified |
-| `try_with_resources` | `Throwable.addSuppressed(Throwable)`, Kotlin `closeFinally(Closeable,Throwable)`, and `close()V` only when `close`/`closeFinally` is also present on the other side | `1 / 1 / 5` | `1 / 1 / 1` | 2/2 verified |
+| `try_with_resources` | `Throwable.addSuppressed(Throwable)`, Kotlin `closeFinally(Closeable,Throwable)` (including R8-renamed 2-arg static `(Closeable,Throwable)V` helpers ONLY when `.class` contains `close()V`), and `close()V` only when `close`/`closeFinally` is also present on the other side | `1 / 1 / 5` | `1 / 1 / 1` | 2/2 verified |
+| `invoke_super_ancestor` | Both sides are `invoke-super` vs `invokespecial`, DEX symbolic owner `oa` is a **non-interface** ancestor class of `current_class` (default interface `Itf.super.m()` is excluded), and resolving `(name, desc)` starting from `current_class`'s direct superclass per Dalvik `invoke-super` dispatch yields the **exact same declaration** as `.class` `invokespecial` (`rd_actual == rc`) | `0 / 0 / 0` | `0 / 0 / 0` | mechanical Dalvik/JVMS |
+| `pre_super_empty_init` | Dedicated `order_shifts` bucket (`stats['pre_super_empty_init_methods']`): ONLY permits `javac`'s implicit entry `super()` (`()V`) to move ahead of pre-`super()` DEX events when **every** `<init>()V` in the superclass chain up to `java/lang/Object` is mechanically verified in DEX / `.class` bytecode to execute zero instructions other than delegating `super.<init>()V` and returning (any field read/write, call, allocation, or unknown class in the chain rejects normalization and flags `order_shifts`) | `0 / 0 / 0` | `0 / 0 / 0` | mechanical bytecode chain |
 | `identifier_escape` | Deterministic `util.java_name` escaping of non-Java or keyword method names (`_ۙ`, `switch_`) prior to multiset comparison | `0 / 51 / 109` | `0 / 44,361 / 368,338` | exact match |
 | `anon_or_lambda_inline` | Symmetric expansion of inlined anonymous/synthetic-lambda classes (`inline.py`) into the enclosing method prior to multiset comparison | `0 / 35 / 96` | `0 / 356 / 931` | exact match |
 | `lambda_desugar` | Expansion of `LambdaMetafactory` `invokedynamic` targets to `javac`'s local `ACC_SYNTHETIC` `lambda$*` body | `0 / 6 / 6` | `0 / 99 / 121` | exact match |
@@ -267,7 +269,13 @@ non-default `tableswitch`/`lookupswitch` keys, and `StringConcatFactory`
 bootstrap recipes). `float` and `double` constants are compared by exact 32/64-bit
 IEEE-754 bit pattern (preserving `-0.0f`/`-0.0` and catching 1-ULP drift), and
 MUTF-8 strings are compared as lossless UTF-16 code units (preserving `\u0000`
-and lone surrogates `0xD800..0xDFFF`). Both Clash (`11,615` methods, `1`
+and lone surrogates `0xD800..0xDFFF`). For compile-time constant folding
+(`javac_const_fold`), `_eval_dex_folded_consts` performs forward basic-block CFG
+constant propagation over the method's Dalvik bytecode (tracking `const*`,
+`sget*` of `ConstantValue` fields, `move*`, unary ops `0x7B..0x8F`, and binary
+ops `0x90..0xE2` under exact two's-complement and IEEE-754 float32/float64
+rounding, preserving `-0.0f`/`-0.0`) so only constants provably folded from the
+DEX instruction stream are accepted. Both Clash (`11,615` methods, `1`
 `ConstantValue` field) and MT (`--dex all`, `137,271` methods, `4,396`
 `ConstantValue` fields) achieve `field_const_shifts = 0` and `const_shifts = 0`.
 
@@ -286,7 +294,14 @@ exact resolved declaring class (`rd == rc`, rejecting subclass field hiding wher
 `this.x` binds to `Sub.x` instead of `((Super) this).x`), while also aligning
 `new-instance`, `new-array`/`filled-new-array`, `check-cast`, `instance-of`, and
 `const-class` against `new`, `newarray`/`anewarray`/`multianewarray`, `checkcast`,
-`instanceof`, and `ldc Class` / `Wrapper.TYPE`. Both Clash (`11,555` methods) and
+`instanceof`, and `ldc Class` / `Wrapper.TYPE`. When a method contains both
+DEX-only and `javac`-only `check-cast` instructions, `_count_verified_dex_upcasts`
+runs forward CFG reference-type intersection over the DEX basic blocks and
+strips only DEX `check-cast vA, T` instructions whose operand register `vA`
+already holds `null` or a static subtype `S <= T` on all incoming paths (which
+`javac` JLS §5.5 elides), preventing verified redundant upcasts from
+cross-pairing with unrelated `Object` union downcasts while still catching any
+non-upcast cast-target shift. Both Clash (`11,555` methods) and
 MT (`--dex all`, `136,119` methods) achieve `field_shifts = 0` and `type_shifts = 0`.
 
 

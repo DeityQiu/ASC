@@ -461,6 +461,67 @@ class FieldTypeCheckTests(unittest.TestCase):
         self.assertTrue(sw.has_side_effect())
         self.assertTrue(FillArrayExpression(recv, None).has_side_effect())
 
+    def test_verified_dex_upcast_does_not_cross_pair_with_unrelated_downcast(self):
+        from test_corpus import _build_custom_dex
+
+        def upcast_plus_downcast(c):
+            # p0: Object, p1: Object
+            # check-cast p0, Ljava/util/Set;
+            # if (p1 == null) goto skip;
+            # check-cast p0, Ljava/lang/Iterable;  <-- provably redundant upcast across branch!
+            # skip: return-object p0
+            return (
+                struct.pack('<BBH', 0x1F, 0x00, c['t'][b'Ljava/util/Set;'])
+                + b'\x38\x01\x04\x00'
+                + struct.pack('<BBH', 0x1F, 0x00, c['t'][b'Ljava/lang/Iterable;'])
+                + b'\x11\x00'
+            )
+
+        def real_cast_shift(c):
+            # p0: Object -> check-cast p0, Ljava/lang/String; return-object p0
+            return struct.pack('<BBH', 0x1F, 0x00, c['t'][b'Ljava/lang/String;']) + b'\x11\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/UpProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'upcastOk', b'Ljava/lang/Object;', (b'Ljava/lang/Object;', b'Ljava/lang/Object;'), 0x0009, (2, 2, 0, upcast_plus_downcast)),
+                        (b'badShift', b'Ljava/lang/Object;', (b'Ljava/lang/Object;',), 0x0009, (1, 1, 0, real_cast_shift)),
+                    ],
+                }
+            ],
+            extra_types=[b'Ljava/util/Set;', b'Ljava/lang/Iterable;', b'Ljava/lang/String;', b'Ljava/lang/Integer;'],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+            src_f = t / 'UpProbe.java'
+            cls_d = t / 'cls'
+            cls_d.mkdir()
+            src_f.write_text(
+                'package p;\n'
+                'import java.util.Set;\n'
+                'public class UpProbe {\n'
+                '    public static Object upcastOk(Object a, Object b) {\n'
+                '        Set<?> s = (Set<?>) a;\n'
+                '        if (b != null) { Iterable<?> it = (Iterable<?>) s; return (Integer) b; }\n'
+                '        return s;\n'
+                '    }\n'
+                '    public static Object badShift(Object a) { return (Integer) a; }\n'
+                '}\n'
+            )
+            subprocess.run([JAVAC, '-d', str(cls_d), str(src_f)], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                res = compare_fields_and_types(model, cls_d)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual([m for _, m, *_ in res['type_shifts']], ['badShift'])
+
 
 if __name__ == '__main__':
     unittest.main()

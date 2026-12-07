@@ -1073,6 +1073,162 @@ class InvokeCheckTests(unittest.TestCase):
                 {'<init>', 'straightCalls', 'iputVsCall', 'sputVsCall', 'aputVsCall', 'branchCalls'},
             )
 
+    def test_invoke_super_ancestor_and_pre_super_empty_init_guards(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        # 1) Build DEX with:
+        #    - Grand (m()I), Mid extends Grand (empty <init>()V, inherits Grand.m),
+        #      SubEmpty extends Mid:
+        #        * <init>(): calls step() BEFORE Mid.<init>()V (empty chain -> pre_super_empty_init)
+        #        * callSuper(): invoke-super Grand->m()I (non-interface ancestor -> invoke_super_ancestor)
+        #        * callItf(): invoke-super ItfA->dm()I (interface super -> MUST NOT match ItfB.super.dm()!)
+        #    - DirtyBase (non-empty <init>()V writing LOG), SubDirty extends DirtyBase:
+        #        * <init>(): calls step() BEFORE DirtyBase.<init>()V (non-empty chain -> MUST flag order_shift if super() hoisted!)
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ItfA;',
+                    'access': 0x0601,
+                    'super': b'Ljava/lang/Object;',
+                    'virtuals': [(b'dm', b'I', (), 0x0001, (1, 1, 0, lambda c: b'\x12\x10\x0f\x00'))],
+                },
+                {
+                    'desc': b'Lp/ItfB;',
+                    'access': 0x0601,
+                    'super': b'Ljava/lang/Object;',
+                    'virtuals': [(b'dm', b'I', (), 0x0001, (1, 1, 0, lambda c: b'\x12\x20\x0f\x00'))],
+                },
+                {
+                    'desc': b'Lp/Grand;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'LOG', b'I', 0x0009)],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, lambda c: struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000) + b'\x0e\x00')),
+                        (b'step', b'V', (), 0x0009, (1, 0, 0, lambda c: b'\x12\x10' + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lp/Grand;', b'LOG', b'I')]) + b'\x0e\x00')),
+                    ],
+                    'virtuals': [(b'm', b'I', (), 0x0001, (1, 1, 0, lambda c: b'\x12\x70\x0f\x00'))],
+                },
+                {
+                    'desc': b'Lp/Mid;',
+                    'access': 0x0001,
+                    'super': b'Lp/Grand;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, lambda c: struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Grand;', b'<init>', b'V', ())], 0x0000) + b'\x0e\x00')),
+                    ],
+                },
+                {
+                    'desc': b'Lp/SubEmpty;',
+                    'access': 0x0001,
+                    'super': b'Lp/Mid;',
+                    'interfaces': [b'Lp/ItfA;', b'Lp/ItfB;'],
+                    'directs': [
+                        (
+                            b'<init>', b'V', (), 0x10001,
+                            (
+                                1, 1, 1,
+                                lambda c: (
+                                    struct.pack('<BBHH', 0x71, 0x00, c['m'][(b'Lp/Grand;', b'step', b'V', ())], 0x0000)
+                                    + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Mid;', b'<init>', b'V', ())], 0x0000)
+                                    + b'\x0e\x00'
+                                ),
+                            ),
+                        ),
+                    ],
+                    'virtuals': [
+                        (
+                            b'callSuper', b'I', (), 0x0001,
+                            (2, 1, 1, lambda c: struct.pack('<BBHH', 0x6F, 0x10, c['m'][(b'Lp/Grand;', b'm', b'I', ())], 0x0001) + b'\x0a\x00\x0f\x00'),
+                        ),
+                        (
+                            b'callItf', b'I', (), 0x0001,
+                            (2, 1, 1, lambda c: struct.pack('<BBHH', 0x6F, 0x10, c['m'][(b'Lp/ItfA;', b'dm', b'I', ())], 0x0001) + b'\x0a\x00\x0f\x00'),
+                        ),
+                    ],
+                },
+                {
+                    'desc': b'Lp/DirtyBase;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (
+                            b'<init>', b'V', (), 0x10001,
+                            (
+                                2, 1, 1,
+                                lambda c: (
+                                    struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0001)
+                                    + b'\x12\x20'
+                                    + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lp/Grand;', b'LOG', b'I')])
+                                    + b'\x0e\x00'
+                                ),
+                            ),
+                        ),
+                    ],
+                },
+                {
+                    'desc': b'Lp/SubDirty;',
+                    'access': 0x0001,
+                    'super': b'Lp/DirtyBase;',
+                    'directs': [
+                        (
+                            b'<init>', b'V', (), 0x10001,
+                            (
+                                1, 1, 1,
+                                lambda c: (
+                                    struct.pack('<BBHH', 0x71, 0x00, c['m'][(b'Lp/Grand;', b'step', b'V', ())], 0x0000)
+                                    + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/DirtyBase;', b'<init>', b'V', ())], 0x0000)
+                                    + b'\x0e\x00'
+                                ),
+                            ),
+                        ),
+                    ],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+            src_d = t / 'src' / 'p'
+            src_d.mkdir(parents=True)
+            cls_d = t / 'cls'
+            cls_d.mkdir()
+            (src_d / 'ItfA.java').write_text('package p;\npublic interface ItfA { default int dm() { return 1; } }\n')
+            (src_d / 'ItfB.java').write_text('package p;\npublic interface ItfB { default int dm() { return 2; } }\n')
+            (src_d / 'Grand.java').write_text('package p;\npublic class Grand { public static int LOG; public static void step() { LOG = 1; } public int m() { return 7; } }\n')
+            (src_d / 'Mid.java').write_text('package p;\npublic class Mid extends Grand {}\n')
+            # SubEmpty: implicit super() hoisted before Grand.step() (allowed as pre_super_empty_init),
+            # super.m() (allowed as invoke_super_ancestor), and ItfB.super.dm() (MUST fail vs ItfA.super.dm()!)
+            (src_d / 'SubEmpty.java').write_text(
+                'package p;\n'
+                'public class SubEmpty extends Mid implements ItfA, ItfB {\n'
+                '    public SubEmpty() { Grand.step(); }\n'
+                '    public int callSuper() { return super.m(); }\n'
+                '    public int dm() { return ItfA.super.dm(); }\n'
+                '    public int callItf() { return ItfB.super.dm(); }\n'
+                '}\n'
+            )
+            (src_d / 'DirtyBase.java').write_text('package p;\npublic class DirtyBase { public DirtyBase() { Grand.LOG = 2; } }\n')
+            # SubDirty: implicit super() hoisted before Grand.step() when DirtyBase.<init> is NOT empty -> MUST flag order_shift!
+            (src_d / 'SubDirty.java').write_text('package p;\npublic class SubDirty extends DirtyBase { public SubDirty() { Grand.step(); } }\n')
+            subprocess.run([JAVAC, '-d', str(cls_d), *[str(f) for f in src_d.glob('*.java')]], check=True)
+
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                res = compare_invokes(model, cls_d)
+            finally:
+                _reset_util_hooks()
+
+            # 1) SubEmpty.callSuper accepted via invoke_super_ancestor; SubEmpty.callItf caught as overload_shift!
+            self.assertEqual(res['sugar_rules']['invoke_super_ancestor'], 1)
+            self.assertEqual([(c, m) for c, m, *_ in res['overload_shifts']], [('p/SubEmpty', 'callItf')])
+            # 2) SubEmpty.<init> accepted in pre_super_empty_init; SubDirty.<init> caught as order_shift!
+            self.assertEqual(res['stats']['pre_super_empty_init_methods'], 1)
+            self.assertEqual([(c, m) for c, m, *_ in res['order_shifts']], [('p/SubDirty', '<init>')])
+
 
 if __name__ == '__main__':
     unittest.main()

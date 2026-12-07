@@ -894,6 +894,463 @@ def _derive_folded_consts(w32_seeds: set, w64_seeds: set):
     return fold_i32, fold_f32, fold_j64, fold_d64
 
 
+def _eval_dex_folded_consts(dex, method, sget_cval_fn=None):
+    """Mechanically evaluate intra-basic-block constant expressions in `method`'s
+    Dalvik bytecode under exact two's-complement / IEEE-754 semantics."""
+    import math
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+    from droidasc.asc_core.utils.leb128 import read_sleb128, read_uleb128_fast
+
+    fold_i32, fold_f32, fold_j64, fold_d64 = set(), set(), set(), set()
+    off = method._code_off
+    if off == 0:
+        return fold_i32, fold_f32, fold_j64, fold_d64
+    buf = dex.buf
+    tries_size = _H(buf, off + 6)[0]
+    insns_size = _I(buf, off + 12)[0]
+    start = off + 16
+    end = start + insns_size * 2
+
+    leaders = {0}
+    try_ranges = []
+    if tries_size > 0:
+        t_off = end + (2 if (insns_size & 1) else 0)
+        h_base = t_off + 8 * tries_size
+        for ti in range(tries_size):
+            s_u = _I(buf, t_off + 8 * ti)[0]
+            c_u = _H(buf, t_off + 8 * ti + 4)[0]
+            h_rel = _H(buf, t_off + 8 * ti + 6)[0]
+            hp = h_base + h_rel
+            h_sz, c = read_sleb128(buf, hp)
+            hp += c
+            h_ts = []
+            for _ in range(abs(h_sz)):
+                _, c = read_uleb128_fast(buf, hp)
+                hp += c
+                addr, c = read_uleb128_fast(buf, hp)
+                hp += c
+                leaders.add(addr)
+                h_ts.append(addr)
+            if h_sz <= 0:
+                addr, _ = read_uleb128_fast(buf, hp)
+                leaders.add(addr)
+                h_ts.append(addr)
+            leaders.add(s_u)
+            if s_u + c_u < insns_size:
+                leaders.add(s_u + c_u)
+            try_ranges.append((s_u, s_u + c_u, tuple(h_ts)))
+
+    insns = []
+    pos = start
+    while pos < end:
+        u = (pos - start) // 2
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            units = count * 2 + 4 if kind == 1 else (count * 4 + 2 if kind == 2 else (_I(buf, pos + 4)[0] * count + 1) // 2 + 4)
+            pos += units * 2
+            continue
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        ulen = known.oplen
+        jts = ()
+        falls = True
+        if op == 0x28:
+            t = u + struct.unpack_from('<b', buf, pos + 1)[0]
+            jts = (t,); falls = False; leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op == 0x29:
+            t = u + struct.unpack_from('<h', buf, pos + 2)[0]
+            jts = (t,); falls = False; leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op == 0x2A:
+            t = u + struct.unpack_from('<i', buf, pos + 2)[0]
+            jts = (t,); falls = False; leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif 0x32 <= op <= 0x3D:
+            t = u + struct.unpack_from('<h', buf, pos + 2)[0]
+            jts = (t,); leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op in (0x2B, 0x2C):
+            p = pos + struct.unpack_from('<i', buf, pos + 2)[0] * 2
+            ts = []
+            if start <= p < end and buf[p] == 0x00 and buf[p + 1] in (1, 2):
+                pk, cnt = buf[p + 1], _H(buf, p + 2)[0]
+                tbase = (p + 8) if pk == 1 else (p + 4 + 4 * cnt)
+                for k in range(cnt):
+                    t = u + struct.unpack_from('<i', buf, tbase + 4 * k)[0]
+                    ts.append(t); leaders.add(t)
+            jts = tuple(ts)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27):
+            falls = False
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        insns.append((u, pos, op, ulen, jts, falls))
+        pos += ulen * 2
+
+    if not insns:
+        return fold_i32, fold_f32, fold_j64, fold_d64
+
+    def as_s32(item):
+        if item is None or item[0] not in ('W32', 'I'):
+            return None
+        u32 = item[1] & 0xFFFFFFFF
+        return u32 - 0x100000000 if u32 >= 0x80000000 else u32
+
+    def as_f32(item):
+        if item is None or item[0] not in ('W32', 'F'):
+            return None
+        return struct.unpack('>f', struct.pack('>I', item[1] & 0xFFFFFFFF))[0]
+
+    def as_s64(item):
+        if item is None or item[0] not in ('W64', 'J'):
+            return None
+        u64 = item[1] & 0xFFFFFFFFFFFFFFFF
+        return u64 - 0x10000000000000000 if u64 >= 0x8000000000000000 else u64
+
+    def as_d64(item):
+        if item is None or item[0] not in ('W64', 'D'):
+            return None
+        return struct.unpack('>d', struct.pack('>Q', item[1] & 0xFFFFFFFFFFFFFFFF))[0]
+
+    def pack_f32(val):
+        try:
+            return struct.unpack('>I', struct.pack('>f', val))[0]
+        except OverflowError:
+            return 0x7F800000 if val > 0 else 0xFF800000
+
+    def pack_d64(val):
+        try:
+            return struct.unpack('>Q', struct.pack('>d', val))[0]
+        except OverflowError:
+            return 0x7FF0000000000000 if val > 0 else 0xFFF0000000000000
+
+    def trunc_div(x, y):
+        q = abs(x) // abs(y)
+        return -q if (x < 0) ^ (y < 0) else q
+
+    def float_to_int(val, bits):
+        if math.isnan(val):
+            return 0
+        lo = -(1 << (bits - 1))
+        hi = (1 << (bits - 1)) - 1
+        if val >= hi:
+            return hi
+        if val <= lo:
+            return lo
+        return int(val)
+
+    def float_rem(a, b):
+        if math.isnan(a) or math.isnan(b) or math.isinf(a) or b == 0.0:
+            return float('nan')
+        if math.isinf(b):
+            return a
+        r = math.fmod(a, b)
+        return math.copysign(r, a)
+
+    sorted_leaders = sorted(u for u in leaders if 0 <= u < insns_size)
+    blk_of_u = {lu: idx for idx, lu in enumerate(sorted_leaders)}
+    n_blks = len(sorted_leaders)
+    blk_insns = [[] for _ in range(n_blks)]
+    cur_b = 0
+    for item in insns:
+        if item[0] in blk_of_u:
+            cur_b = blk_of_u[item[0]]
+        blk_insns[cur_b].append(item)
+
+    succs = [set() for _ in range(n_blks)]
+    for bi, bins in enumerate(blk_insns):
+        if not bins:
+            continue
+        bu0 = bins[0][0]
+        for s_u, e_u, h_ts in try_ranges:
+            if s_u <= bu0 < e_u:
+                for ht in h_ts:
+                    if ht in blk_of_u:
+                        succs[bi].add(blk_of_u[ht])
+        lu, _, _, ulen, jts, falls = bins[-1]
+        for jt in jts:
+            if jt in blk_of_u:
+                succs[bi].add(blk_of_u[jt])
+        if falls and (lu + ulen) in blk_of_u:
+            succs[bi].add(blk_of_u[lu + ulen])
+
+    def step_block(bi, st_in):
+        regs = dict(st_in)
+        for _, pos, op, _, _, _ in blk_insns[bi]:
+
+            if op in (0x01, 0x02, 0x03):
+                if op == 0x01:
+                    va, vb = buf[pos + 1] & 0xF, buf[pos + 1] >> 4
+                elif op == 0x02:
+                    va, vb = buf[pos + 1], _H(buf, pos + 2)[0]
+                else:
+                    va, vb = _H(buf, pos + 2)[0], _H(buf, pos + 4)[0]
+                if vb in regs:
+                    regs[va] = regs[vb]
+                else:
+                    regs.pop(va, None)
+            elif op in (0x04, 0x05, 0x06):
+                if op == 0x04:
+                    va, vb = buf[pos + 1] & 0xF, buf[pos + 1] >> 4
+                elif op == 0x05:
+                    va, vb = buf[pos + 1], _H(buf, pos + 2)[0]
+                else:
+                    va, vb = _H(buf, pos + 2)[0], _H(buf, pos + 4)[0]
+                if vb in regs:
+                    regs[va] = regs[vb]
+                    regs.pop(va + 1, None)
+                else:
+                    regs.pop(va, None)
+                    regs.pop(va + 1, None)
+            elif op == 0x12:
+                va = buf[pos + 1] & 0xF
+                nib = (buf[pos + 1] >> 4) & 0xF
+                s = nib - 16 if nib >= 8 else nib
+                regs[va] = ('W32', s & 0xFFFFFFFF)
+            elif op == 0x13:
+                regs[buf[pos + 1]] = ('W32', struct.unpack_from('<h', buf, pos + 2)[0] & 0xFFFFFFFF)
+            elif op == 0x14:
+                regs[buf[pos + 1]] = ('W32', _I(buf, pos + 2)[0])
+            elif op == 0x15:
+                regs[buf[pos + 1]] = ('W32', (_H(buf, pos + 2)[0] << 16) & 0xFFFFFFFF)
+            elif op == 0x16:
+                va = buf[pos + 1]
+                regs[va] = ('W64', struct.unpack_from('<h', buf, pos + 2)[0] & 0xFFFFFFFFFFFFFFFF)
+                regs.pop(va + 1, None)
+            elif op == 0x17:
+                va = buf[pos + 1]
+                regs[va] = ('W64', struct.unpack_from('<i', buf, pos + 2)[0] & 0xFFFFFFFFFFFFFFFF)
+                regs.pop(va + 1, None)
+            elif op == 0x18:
+                va = buf[pos + 1]
+                regs[va] = ('W64', struct.unpack_from('<Q', buf, pos + 2)[0])
+                regs.pop(va + 1, None)
+            elif op == 0x19:
+                va = buf[pos + 1]
+                regs[va] = ('W64', (_H(buf, pos + 2)[0] << 48) & 0xFFFFFFFFFFFFFFFF)
+                regs.pop(va + 1, None)
+            elif 0x60 <= op <= 0x66:
+                va = buf[pos + 1]
+                regs.pop(va, None)
+                if op == 0x61:
+                    regs.pop(va + 1, None)
+                if sget_cval_fn is not None:
+                    f = dex.get_field(_H(buf, pos + 2)[0])
+                    fd = f.cls.fullname
+                    cv = sget_cval_fn(fd[1:-1] if fd.startswith('L') else fd, f.name)
+                    if cv is not None and cv[0] in ('I', 'F', 'J', 'D'):
+                        regs[va] = cv
+            elif 0x7B <= op <= 0x8F:
+                va, vb = buf[pos + 1] & 0xF, buf[pos + 1] >> 4
+                src = regs.get(vb)
+                regs.pop(va, None)
+                if op in (0x7D, 0x7E, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B):
+                    regs.pop(va + 1, None)
+                if src is not None:
+                    if op in (0x7B, 0x7C, 0x81, 0x82, 0x83, 0x8D, 0x8E, 0x8F):
+                        sv = as_s32(src)
+                        if sv is not None:
+                            if op == 0x7B:
+                                r = (-sv) & 0xFFFFFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                            elif op == 0x7C:
+                                r = (~sv) & 0xFFFFFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                            elif op == 0x81:
+                                r = sv & 0xFFFFFFFFFFFFFFFF; regs[va] = ('J', r); fold_j64.add(r)
+                            elif op == 0x82:
+                                r = pack_f32(float(sv)); regs[va] = ('F', r); fold_f32.add(r)
+                            elif op == 0x83:
+                                r = pack_d64(float(sv)); regs[va] = ('D', r); fold_d64.add(r)
+                            elif op == 0x8D:
+                                r = (((sv + 128) % 256) - 128) & 0xFFFFFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                            elif op == 0x8E:
+                                r = sv & 0xFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                            elif op == 0x8F:
+                                r = (((sv + 32768) % 65536) - 32768) & 0xFFFFFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                    elif op in (0x7D, 0x7E, 0x84, 0x85, 0x86):
+                        lv = as_s64(src)
+                        if lv is not None:
+                            if op == 0x7D:
+                                r = (-lv) & 0xFFFFFFFFFFFFFFFF; regs[va] = ('J', r); fold_j64.add(r)
+                            elif op == 0x7E:
+                                r = (~lv) & 0xFFFFFFFFFFFFFFFF; regs[va] = ('J', r); fold_j64.add(r)
+                            elif op == 0x84:
+                                r = lv & 0xFFFFFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                            elif op == 0x85:
+                                r = pack_f32(float(lv)); regs[va] = ('F', r); fold_f32.add(r)
+                            elif op == 0x86:
+                                r = pack_d64(float(lv)); regs[va] = ('D', r); fold_d64.add(r)
+                    elif op in (0x7F, 0x87, 0x88, 0x89):
+                        fv = as_f32(src)
+                        if fv is not None:
+                            if op == 0x7F:
+                                r = (src[1] ^ 0x80000000) & 0xFFFFFFFF; regs[va] = ('F', r); fold_f32.add(r)
+                            elif op == 0x87:
+                                r = float_to_int(fv, 32) & 0xFFFFFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                            elif op == 0x88:
+                                r = float_to_int(fv, 64) & 0xFFFFFFFFFFFFFFFF; regs[va] = ('J', r); fold_j64.add(r)
+                            elif op == 0x89:
+                                r = pack_d64(fv); regs[va] = ('D', r); fold_d64.add(r)
+                    elif op in (0x80, 0x8A, 0x8B, 0x8C):
+                        dv = as_d64(src)
+                        if dv is not None:
+                            if op == 0x80:
+                                r = (src[1] ^ 0x8000000000000000) & 0xFFFFFFFFFFFFFFFF; regs[va] = ('D', r); fold_d64.add(r)
+                            elif op == 0x8A:
+                                r = float_to_int(dv, 32) & 0xFFFFFFFF; regs[va] = ('I', r); fold_i32.add(r)
+                            elif op == 0x8B:
+                                r = float_to_int(dv, 64) & 0xFFFFFFFFFFFFFFFF; regs[va] = ('J', r); fold_j64.add(r)
+                            elif op == 0x8C:
+                                r = pack_f32(dv); regs[va] = ('F', r); fold_f32.add(r)
+            elif 0x90 <= op <= 0xCF:
+                if op <= 0xAF:
+                    bop = op
+                    va, vb, vc = buf[pos + 1], buf[pos + 2], buf[pos + 3]
+                else:
+                    bop = op - 0x20
+                    va = vb = buf[pos + 1] & 0xF
+                    vc = buf[pos + 1] >> 4
+                sa, sb = regs.get(vb), regs.get(vc)
+                regs.pop(va, None)
+                if 0x9B <= bop <= 0xA5 or 0xAB <= bop <= 0xAF:
+                    regs.pop(va + 1, None)
+                if sa is not None and sb is not None:
+                    if 0x90 <= bop <= 0x9A:
+                        a, b = as_s32(sa), as_s32(sb)
+                        if a is not None and b is not None and not (bop in (0x93, 0x94) and b == 0):
+                            if bop == 0x90: r = a + b
+                            elif bop == 0x91: r = a - b
+                            elif bop == 0x92: r = a * b
+                            elif bop == 0x93: r = trunc_div(a, b)
+                            elif bop == 0x94: r = a - trunc_div(a, b) * b
+                            elif bop == 0x95: r = a & b
+                            elif bop == 0x96: r = a | b
+                            elif bop == 0x97: r = a ^ b
+                            elif bop == 0x98: r = a << (b & 0x1F)
+                            elif bop == 0x99: r = a >> (b & 0x1F)
+                            else: r = (a & 0xFFFFFFFF) >> (b & 0x1F)
+                            ru = r & 0xFFFFFFFF
+                            regs[va] = ('I', ru)
+                            fold_i32.add(ru)
+                    elif 0x9B <= bop <= 0xA5:
+                        a = as_s64(sa)
+                        b = as_s32(sb) if bop in (0xA3, 0xA4, 0xA5) else as_s64(sb)
+                        if a is not None and b is not None and not (bop in (0x9E, 0x9F) and b == 0):
+                            if bop == 0x9B: r = a + b
+                            elif bop == 0x9C: r = a - b
+                            elif bop == 0x9D: r = a * b
+                            elif bop == 0x9E: r = trunc_div(a, b)
+                            elif bop == 0x9F: r = a - trunc_div(a, b) * b
+                            elif bop == 0xA0: r = a & b
+                            elif bop == 0xA1: r = a | b
+                            elif bop == 0xA2: r = a ^ b
+                            elif bop == 0xA3: r = a << (b & 0x3F)
+                            elif bop == 0xA4: r = a >> (b & 0x3F)
+                            else: r = (a & 0xFFFFFFFFFFFFFFFF) >> (b & 0x3F)
+                            ru = r & 0xFFFFFFFFFFFFFFFF
+                            regs[va] = ('J', ru)
+                            fold_j64.add(ru)
+                    elif 0xA6 <= bop <= 0xAA:
+                        a, b = as_f32(sa), as_f32(sb)
+                        if a is not None and b is not None:
+                            if bop == 0xA6: r = a + b
+                            elif bop == 0xA7: r = a - b
+                            elif bop == 0xA8: r = a * b
+                            elif bop == 0xA9:
+                                if b == 0.0:
+                                    r = float('nan') if (a == 0.0 or math.isnan(a)) else math.copysign(float('inf'), a * b)
+                                else:
+                                    r = a / b
+                            else: r = float_rem(a, b)
+                            ru = pack_f32(r)
+                            regs[va] = ('F', ru)
+                            fold_f32.add(ru)
+                    elif 0xAB <= bop <= 0xAF:
+                        a, b = as_d64(sa), as_d64(sb)
+                        if a is not None and b is not None:
+                            if bop == 0xAB: r = a + b
+                            elif bop == 0xAC: r = a - b
+                            elif bop == 0xAD: r = a * b
+                            elif bop == 0xAE:
+                                if b == 0.0:
+                                    r = float('nan') if (a == 0.0 or math.isnan(a)) else math.copysign(float('inf'), a * b)
+                                else:
+                                    r = a / b
+                            else: r = float_rem(a, b)
+                            ru = pack_d64(r)
+                            regs[va] = ('D', ru)
+                            fold_d64.add(ru)
+            elif 0xD0 <= op <= 0xE2:
+                if op <= 0xD7:
+                    va, vb = buf[pos + 1] & 0xF, buf[pos + 1] >> 4
+                    lit = struct.unpack_from('<h', buf, pos + 2)[0]
+                    lop = op - 0xD0
+                else:
+                    va, vb = buf[pos + 1], buf[pos + 2]
+                    lit = struct.unpack_from('<b', buf, pos + 3)[0]
+                    lop = op - 0xD8
+                sa = regs.get(vb)
+                regs.pop(va, None)
+                a = as_s32(sa)
+                if a is not None and not (lop in (3, 4) and lit == 0):
+                    if lop == 0: r = a + lit
+                    elif lop == 1: r = lit - a
+                    elif lop == 2: r = a * lit
+                    elif lop == 3: r = trunc_div(a, lit)
+                    elif lop == 4: r = a - trunc_div(a, lit) * lit
+                    elif lop == 5: r = a & lit
+                    elif lop == 6: r = a | lit
+                    elif lop == 7: r = a ^ lit
+                    elif lop == 8: r = a << (lit & 0x1F)
+                    elif lop == 9: r = a >> (lit & 0x1F)
+                    else: r = (a & 0xFFFFFFFF) >> (lit & 0x1F)
+                    ru = r & 0xFFFFFFFF
+                    regs[va] = ('I', ru)
+                    fold_i32.add(ru)
+            elif op in (0x07, 0x0A, 0x0C, 0x0D, 0x1A, 0x1B, 0x1C, 0x1F, 0x21, 0x22) or (0x2D <= op <= 0x31) or (0x44 <= op <= 0x4A) or (0x52 <= op <= 0x58):
+                va = buf[pos + 1] & 0xF if op in (0x07, 0x20, 0x21, 0x23) or (0x52 <= op <= 0x58) else buf[pos + 1]
+                regs.pop(va, None)
+                if op in (0x45, 0x53):
+                    regs.pop(va + 1, None)
+            elif op == 0x20 or op == 0x23:
+                regs.pop(buf[pos + 1] & 0xF, None)
+            elif op in (0x08, 0x0B):
+                va = buf[pos + 1]
+                regs.pop(va, None)
+                if op == 0x0B:
+                    regs.pop(va + 1, None)
+            elif op == 0x09:
+                regs.pop(_H(buf, pos + 2)[0], None)
+        return regs
+
+    in_states = [None] * n_blks
+    in_states[0] = {}
+    work = collections.deque([0])
+    in_q = {0}
+    iters = 0
+    max_iters = n_blks * 10 + 32
+    while work and iters < max_iters:
+        iters += 1
+        bi = work.popleft()
+        in_q.discard(bi)
+        st_out = step_block(bi, in_states[bi])
+        for nb in succs[bi]:
+            cur_in = in_states[nb]
+            if cur_in is None:
+                in_states[nb] = dict(st_out)
+                if nb not in in_q:
+                    work.append(nb); in_q.add(nb)
+            else:
+                merged = {r: v for r, v in cur_in.items() if st_out.get(r) == v}
+                if merged != cur_in:
+                    in_states[nb] = merged
+                    if nb not in in_q:
+                        work.append(nb); in_q.add(nb)
+
+    return fold_i32, fold_f32, fold_j64, fold_d64
+
+
 def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
     """Compare DEX static_values_off and method constants against compiled .class files."""
     from dadguard.decompiler import enums, util
@@ -1203,6 +1660,15 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                 for _, dk, dv in sv_list:
                     inlined_sget.add((dk, dv))
 
+            def _lookup_sget_cval(s_own: str, s_fn: str):
+                for anc in ancestors(f'L{s_own};'):
+                    ao = anc[1:-1]
+                    cset = apk_cvals.get((ao, s_fn), set()) | cp_cvals.get((ao, s_fn), set())
+                    for kv in cset:
+                        if kv[0] in ('I', 'F', 'J', 'D'):
+                            return kv
+                return None
+
             w32_seeds = {v for k, v in d_all_set if k == 'W32'} | {
                 v for k, v in inlined_sget if k in ('I', 'F', 'NULL')
             }
@@ -1210,6 +1676,11 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                 v for k, v in inlined_sget if k in ('J', 'D')
             }
             fold_i32, fold_f32, fold_j64, fold_d64 = _derive_folded_consts(w32_seeds, w64_seeds)
+            df_i32, df_f32, df_j64, df_d64 = _eval_dex_folded_consts(dex, dm, _lookup_sget_cval)
+            fold_i32 |= df_i32
+            fold_f32 |= df_f32
+            fold_j64 |= df_j64
+            fold_d64 |= df_d64
 
             # String switch hashCode()s for strings present in DEX or sget ConstantValue
             all_d_strs = {v for k, v in d_all_set if k == 'S'} | {

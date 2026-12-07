@@ -481,6 +481,284 @@ def scan_dex_method_fields_and_types(dex, method):
     return fops, tops, dinvs
 
 
+def _count_verified_dex_upcasts(dex, method, this_desc: str, is_sub_fn) -> collections.Counter:
+    """Mechanically count `check-cast vA, T` instructions in `method` where `vA`
+    already holds `null` or a static reference subtype `S <= T` on all incoming
+    CFG paths (which `javac` JLS §5.5 / `Gen.visitTypeCast` elides)."""
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+    from droidasc.asc_core.utils.leb128 import read_sleb128, read_uleb128_fast
+
+    upcasts = collections.Counter()
+    off = method._code_off
+    if off == 0:
+        return upcasts
+    buf = dex.buf
+    regs_cnt, ins_cnt = _H(buf, off)[0], _H(buf, off + 2)[0]
+    tries_size = _H(buf, off + 6)[0]
+    insns_size = _I(buf, off + 12)[0]
+    start = off + 16
+    end = start + insns_size * 2
+
+    leaders = {0}
+    try_ranges = []
+    if tries_size > 0:
+        t_off = end + (2 if (insns_size & 1) else 0)
+        h_base = t_off + 8 * tries_size
+        for ti in range(tries_size):
+            s_u = _I(buf, t_off + 8 * ti)[0]
+            c_u = _H(buf, t_off + 8 * ti + 4)[0]
+            h_rel = _H(buf, t_off + 8 * ti + 6)[0]
+            hp = h_base + h_rel
+            h_sz, c = read_sleb128(buf, hp)
+            hp += c
+            h_targets = []
+            for _ in range(abs(h_sz)):
+                _, c = read_uleb128_fast(buf, hp)
+                hp += c
+                addr, c = read_uleb128_fast(buf, hp)
+                hp += c
+                leaders.add(addr)
+                h_targets.append(addr)
+            if h_sz <= 0:
+                addr, _ = read_uleb128_fast(buf, hp)
+                leaders.add(addr)
+                h_targets.append(addr)
+            leaders.add(s_u)
+            if s_u + c_u < insns_size:
+                leaders.add(s_u + c_u)
+            try_ranges.append((s_u, s_u + c_u, tuple(h_targets)))
+
+    insns = []
+    pos = start
+    while pos < end:
+        u = (pos - start) // 2
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            units = count * 2 + 4 if kind == 1 else (count * 4 + 2 if kind == 2 else (_I(buf, pos + 4)[0] * count + 1) // 2 + 4)
+            pos += units * 2
+            continue
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        ulen = known.oplen
+        jts = ()
+        falls = True
+        if op == 0x28:
+            t = u + struct.unpack_from('<b', buf, pos + 1)[0]
+            jts = (t,); falls = False; leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op == 0x29:
+            t = u + struct.unpack_from('<h', buf, pos + 2)[0]
+            jts = (t,); falls = False; leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op == 0x2A:
+            t = u + struct.unpack_from('<i', buf, pos + 2)[0]
+            jts = (t,); falls = False; leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif 0x32 <= op <= 0x3D:
+            t = u + struct.unpack_from('<h', buf, pos + 2)[0]
+            jts = (t,); leaders.add(t)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op in (0x2B, 0x2C):
+            p = pos + struct.unpack_from('<i', buf, pos + 2)[0] * 2
+            ts = []
+            if start <= p < end and buf[p] == 0x00 and buf[p + 1] in (1, 2):
+                pk, cnt = buf[p + 1], _H(buf, p + 2)[0]
+                tbase = (p + 8) if pk == 1 else (p + 4 + 4 * cnt)
+                for k in range(cnt):
+                    t = u + struct.unpack_from('<i', buf, tbase + 4 * k)[0]
+                    ts.append(t); leaders.add(t)
+            jts = tuple(ts)
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27):
+            falls = False
+            if u + ulen < insns_size: leaders.add(u + ulen)
+        insns.append((u, pos, op, ulen, jts, falls))
+        pos += ulen * 2
+
+    if not insns:
+        return upcasts
+
+    sorted_leaders = sorted(u for u in leaders if 0 <= u < insns_size)
+    blk_of_u = {lu: idx for idx, lu in enumerate(sorted_leaders)}
+    n_blks = len(sorted_leaders)
+    blk_insns = [[] for _ in range(n_blks)]
+    cur_b = 0
+    for item in insns:
+        if item[0] in blk_of_u:
+            cur_b = blk_of_u[item[0]]
+        blk_insns[cur_b].append(item)
+
+    succs = [set() for _ in range(n_blks)]
+    for bi, bins in enumerate(blk_insns):
+        if not bins:
+            continue
+        bu0 = bins[0][0]
+        for s_u, e_u, h_ts in try_ranges:
+            if s_u <= bu0 < e_u:
+                for ht in h_ts:
+                    if ht in blk_of_u:
+                        succs[bi].add(blk_of_u[ht])
+        lu, _, _, ulen, jts, falls = bins[-1]
+        for jt in jts:
+            if jt in blk_of_u:
+                succs[bi].add(blk_of_u[jt])
+        if falls and (lu + ulen) in blk_of_u:
+            succs[bi].add(blk_of_u[lu + ulen])
+
+    entry_regs = {}
+    p_reg = regs_cnt - ins_cnt
+    if not (method.access_flags & 0x8):
+        entry_regs[p_reg] = this_desc
+        p_reg += 1
+    for pt in dex.get_prototype(method.proto_idx).parameters_type:
+        pd = pt.descriptor
+        if pd[:1] in ('L', '['):
+            entry_regs[p_reg] = pd
+        p_reg += 2 if pd in ('J', 'D') else 1
+
+    def merge_types(t1: str, t2: str):
+        if t1 == t2:
+            return t1
+        if t1 == 'null':
+            return t2
+        if t2 == 'null':
+            return t1
+        if is_sub_fn(t1, t2):
+            return t2
+        if is_sub_fn(t2, t1):
+            return t1
+        return None
+
+    def step_block(bi, st_in, record=False):
+        st = dict(st_in)
+        last_res = None
+        for _, p, op, _, _, _ in blk_insns[bi]:
+            if op == 0x07:
+                va, vb = buf[p + 1] & 0xF, buf[p + 1] >> 4
+                if vb in st: st[va] = st[vb]
+                else: st.pop(va, None)
+            elif op == 0x08:
+                va, vb = buf[p + 1], _H(buf, p + 2)[0]
+                if vb in st: st[va] = st[vb]
+                else: st.pop(va, None)
+            elif op == 0x09:
+                va, vb = _H(buf, p + 2)[0], _H(buf, p + 4)[0]
+                if vb in st: st[va] = st[vb]
+                else: st.pop(va, None)
+            elif op == 0x0C:
+                va = buf[p + 1]
+                if last_res is not None: st[va] = last_res
+                else: st.pop(va, None)
+                last_res = None
+            elif op == 0x0D:
+                st[buf[p + 1]] = 'Ljava/lang/Throwable;'
+                last_res = None
+            elif op == 0x12:
+                va = buf[p + 1] & 0xF
+                nib = (buf[p + 1] >> 4) & 0xF
+                if nib == 0: st[va] = 'null'
+                else: st.pop(va, None)
+            elif op in (0x13, 0x14, 0x15):
+                va = buf[p + 1]
+                val = struct.unpack_from('<h', buf, p + 2)[0] if op == 0x13 else (_I(buf, p + 2)[0] if op == 0x14 else _H(buf, p + 2)[0])
+                if val == 0: st[va] = 'null'
+                else: st.pop(va, None)
+            elif op in (0x1A, 0x1B):
+                st[buf[p + 1]] = 'Ljava/lang/String;'
+            elif op == 0x1C:
+                st[buf[p + 1]] = 'Ljava/lang/Class;'
+            elif op == 0x1F:
+                va = buf[p + 1]
+                td = dex.get_type(_H(buf, p + 2)[0]).descriptor
+                cur = st.get(va)
+                if record and cur is not None and (cur == 'null' or is_sub_fn(cur, td)):
+                    upcasts[td] += 1
+                st[va] = td
+            elif op == 0x22:
+                st[buf[p + 1]] = dex.get_type(_H(buf, p + 2)[0]).descriptor
+            elif op == 0x23:
+                st[buf[p + 1] & 0xF] = dex.get_type(_H(buf, p + 2)[0]).descriptor
+            elif op in (0x24, 0x25):
+                last_res = dex.get_type(_H(buf, p + 2)[0]).descriptor
+            elif op == 0x46:
+                va, vb = buf[p + 1], buf[p + 2]
+                at = st.get(vb)
+                if at and at.startswith('[') and at[1:2] in ('L', '['):
+                    st[va] = at[1:]
+                else:
+                    st.pop(va, None)
+            elif op == 0x54:
+                va = buf[p + 1] & 0xF
+                fd = dex.get_field(_H(buf, p + 2)[0]).type.descriptor
+                if fd[:1] in ('L', '['): st[va] = fd
+                else: st.pop(va, None)
+            elif op == 0x62:
+                va = buf[p + 1]
+                fd = dex.get_field(_H(buf, p + 2)[0]).type.descriptor
+                if fd[:1] in ('L', '['): st[va] = fd
+                else: st.pop(va, None)
+            elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
+                dm = dex.get_method(_H(buf, p + 2)[0])
+                rd = dex.get_type(dm.prototype.return_type_idx).descriptor
+                last_res = rd if rd[:1] in ('L', '[') else None
+            elif op == 0xFA or op == 0xFB:
+                last_res = None
+            else:
+                # Invalidate overwritten primitive destination registers
+                if op in (0x01, 0x04, 0x20, 0x21) or (0x52 <= op <= 0x58) or (0x7B <= op <= 0x8F) or (0xB0 <= op <= 0xD7):
+                    va = buf[p + 1] & 0xF
+                    st.pop(va, None)
+                    if op in (0x04, 0x53, 0x7D, 0x7E, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B) or (0xBB <= op <= 0xC5) or (0xCB <= op <= 0xCF):
+                        st.pop(va + 1, None)
+                elif op in (0x02, 0x05, 0x0A, 0x0B, 0x16, 0x17, 0x18, 0x19) or (0x2D <= op <= 0x31) or (0x44 <= op <= 0x4A) or (0x60 <= op <= 0x66) or (0x90 <= op <= 0xAF) or (0xD8 <= op <= 0xE2):
+                    va = buf[p + 1]
+                    st.pop(va, None)
+                    if op in (0x05, 0x0B, 0x16, 0x17, 0x18, 0x19, 0x45, 0x61) or (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF):
+                        st.pop(va + 1, None)
+                elif op in (0x03, 0x06):
+                    va = _H(buf, p + 2)[0]
+                    st.pop(va, None)
+                    if op == 0x06:
+                        st.pop(va + 1, None)
+        return st
+
+    in_states = [None] * n_blks
+    in_states[0] = entry_regs
+    work = collections.deque([0])
+    in_q = {0}
+    iters = 0
+    max_iters = n_blks * 12 + 32
+    while work and iters < max_iters:
+        iters += 1
+        bi = work.popleft()
+        in_q.discard(bi)
+        st_out = step_block(bi, in_states[bi], record=False)
+        for nb in succs[bi]:
+            cur_in = in_states[nb]
+            if cur_in is None:
+                in_states[nb] = dict(st_out)
+                if nb not in in_q:
+                    work.append(nb); in_q.add(nb)
+            else:
+                merged = {}
+                for r, tv in cur_in.items():
+                    if r in st_out:
+                        mt = merge_types(tv, st_out[r])
+                        if mt is not None:
+                            merged[r] = mt
+                if merged != cur_in:
+                    in_states[nb] = merged
+                    if nb not in in_q:
+                        work.append(nb); in_q.add(nb)
+
+    for bi in range(n_blks):
+        if in_states[bi] is not None:
+            step_block(bi, in_states[bi], record=True)
+    return upcasts
+
+
 def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
     """Compare all compiled .class files in out_dir against DEX methods in model."""
     from dadguard.decompiler import enums, util
@@ -1255,6 +1533,22 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
                         type_sugar['inserted_disambig_or_generic_cast'] += len(c_cc)
                         c_cc = []
                     elif d_cc and c_cc:
+                        # Strip DEX check-casts mechanically proven to be redundant upcasts
+                        # (operand register already holds `null` or static subtype `S <= T` on all paths)
+                        verified_up = _count_verified_dex_upcasts(dex, dm, desc, is_sub_desc)
+                        if verified_up:
+                            filtered_dcc = []
+                            for _, d_cd in d_cc:
+                                if verified_up[d_cd] > 0:
+                                    verified_up[d_cd] -= 1
+                                    type_sugar['elided_redundant_checkcast'] += 1
+                                else:
+                                    filtered_dcc.append(('check_cast', d_cd))
+                            d_cc = filtered_dcc
+                        if not d_cc and c_cc:
+                            type_sugar['inserted_disambig_or_generic_cast'] += len(c_cc)
+                            c_cc = []
+                    if d_cc and c_cc:
                         # Pair compatible subtype casts; flag unrelated cast target shifts!
                         used_ccc = [False] * len(c_cc)
                         rem_dcc = []

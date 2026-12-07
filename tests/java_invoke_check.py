@@ -188,6 +188,7 @@ def parse_class_header(data: bytes):
             cp[i] = struct.unpack_from('>H', data, pos)[0]
             pos += 2
         elif tag in (9, 10, 11, 12, 17, 18):
+            cp[i] = (tag,) + struct.unpack_from('>HH', data, pos)
             pos += 4
         elif tag in (3, 4):
             pos += 4
@@ -199,7 +200,7 @@ def parse_class_header(data: bytes):
         else:
             return None
         i += 1
-    _, this_idx, sup_idx = struct.unpack_from('>HHH', data, pos)
+    cflags, this_idx, sup_idx = struct.unpack_from('>HHH', data, pos)
     pos += 6
     this_cls = cp[cp[this_idx]]
     sup_cls = cp[cp[sup_idx]] if sup_idx else None
@@ -221,15 +222,35 @@ def parse_class_header(data: bytes):
     mcount = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     methods = []
+    empty_zero_init = False
+    has_any_init = False
     for _ in range(mcount):
         mflags, mname_idx, mdesc_idx, ac = struct.unpack_from('>HHHH', data, pos)
         pos += 8
-        methods.append((cp[mname_idx], cp[mdesc_idx], mflags))
+        mn, md = cp[mname_idx], cp[mdesc_idx]
+        if mn == '<init>':
+            has_any_init = True
+        methods.append((mn, md, mflags))
         for _ in range(ac):
+            an_idx = struct.unpack_from('>H', data, pos)[0]
             pos += 2
             al = struct.unpack_from('>I', data, pos)[0]
+            if mn == '<init>' and md == '()V' and cp[an_idx] == 'Code' and al >= 13:
+                clen = struct.unpack_from('>I', data, pos + 8)[0]
+                cbytes = data[pos + 12 : pos + 12 + clen]
+                if clen == 1 and cbytes == b'\xb1' and this_cls == 'java/lang/Object':
+                    empty_zero_init = True
+                elif clen == 5 and cbytes[0] == 0x2A and cbytes[1] == 0xB7 and cbytes[4] == 0xB1:
+                    mr = cp[struct.unpack_from('>H', cbytes, 2)[0]]
+                    if isinstance(mr, tuple) and mr[0] == 10:
+                        m_own = cp[cp[mr[1]]]
+                        nt = cp[mr[2]]
+                        if m_own == sup_cls and isinstance(nt, tuple) and cp[nt[1]] == '<init>' and cp[nt[2]] == '()V':
+                            empty_zero_init = True
             pos += 4 + al
-    return this_cls, sup_cls, tuple(itfs), tuple(methods), tuple(fields)
+    if not has_any_init and (cflags & 0x0200) == 0:
+        empty_zero_init = True
+    return this_cls, sup_cls, tuple(itfs), tuple(methods), tuple(fields), cflags, empty_zero_init
 
 
 def parse_class_file(data: bytes):
@@ -929,15 +950,16 @@ def _read_dex_inputs(target: str, dex_arg: str):
                     n for n in zf.namelist() if re.fullmatch(r'classes\d*\.dex', n)
                 )
             else:
-                entries = [dex_arg]
+                entries = [e.strip() for e in dex_arg.split(',') if e.strip()]
             bufs = [(entry, zf.read(entry)) for entry in entries]
-        app = siblings.of_apk(str(path)) if len(bufs) > 1 else None
+        app = siblings.of_apk(str(path))
         return bufs, app
     return [(path.name, path.read_bytes())], None
 
 
 def _decompile_entry(job):
     target, entry, work = job
+    from dadguard.decompiler import util
     from droidasc.asc_client import siblings
     from droidasc.asc_client.apk.dex_reader import list_dex_classes
     from droidasc.asc_client.asc_handler import AscHandler
@@ -960,8 +982,12 @@ def _decompile_entry(job):
             continue
         source = rewrite_nested(source)
         declared = DECLARED.search(source)
-        package = name[1:-1].rsplit('/', 1)[0] if '/' in name else ''
-        short = declared.group(1) if declared else name[1:-1].rsplit('/', 1)[-1]
+        if '/' in name[1:-1]:
+            raw_pkg = name[1:-1].rsplit('/', 1)[0]
+            package = '/'.join(util.java_name(s) for s in raw_pkg.split('/'))
+        else:
+            package = ''
+        short = declared.group(1) if declared else util.java_name(name[1:-1].rsplit('/', 1)[-1])
         out_path = Path(work) / 'src' / package / (short + '.java')
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if out_path.exists():
@@ -1038,7 +1064,11 @@ def _load_dex_model(target: str, dex_arg: str):
             nested_info[desc] = (parent[0], m_name)
             res = f'{p_bin}${m_name}'
         else:
-            pkg = desc[1:-1].rsplit('/', 1)[0] + '/' if '/' in desc[1:-1] else ''
+            if '/' in desc[1:-1]:
+                raw_pkg = desc[1:-1].rsplit('/', 1)[0]
+                pkg = '/'.join(util.java_name(s) for s in raw_pkg.split('/')) + '/'
+            else:
+                pkg = ''
             m_name = util.member_name(desc)
             res = f'{pkg}{m_name}'
         bin_name_of[desc] = res
@@ -1432,15 +1462,23 @@ def compile_clean_sources(
             }
             if len(done) == len(rem):
                 break
-            err_fs = {m.group(1) for m in ERROR.finditer(said)} & set(rem)
+            all_err_fs = {m.group(1) for m in ERROR.finditer(said)}
             if CRASH in r.stderr or r.returncode > 1:
-                attrs = [file_of(n) for n in ATTRIBUTED.findall(said)]
-                attrs = [f for f in attrs if f in set(rem) - done]
-                if attrs:
-                    err_fs.add(attrs[-1])
+                attrs_all = [file_of(n) for n in ATTRIBUTED.findall(said)]
+                attrs_all = [
+                    f for f in attrs_all
+                    if f and not (out_dir / Path(f).relative_to(csrc).with_suffix('.class')).exists()
+                ]
+                if attrs_all:
+                    all_err_fs.add(attrs_all[-1])
+            for ef in all_err_fs:
+                if ef and ef.startswith(str(csrc)):
+                    Path(ef).unlink(missing_ok=True)
+            err_fs = all_err_fs & set(rem)
             if not err_fs and not done:
+                Path(rem[0]).unlink(missing_ok=True)
                 err_fs.add(rem[0])
-            rem = [f for f in rem if f not in done and f not in err_fs]
+            rem = [f for f in rem if f not in done and f not in err_fs and Path(f).exists()]
         lst.unlink(missing_ok=True)
 
     with ThreadPoolExecutor(max(1, min(jobs, len(chunks)))) as pool:
@@ -1529,10 +1567,10 @@ class _ClasspathLookup:
                 continue
             hdr = parse_class_header(data)
             if hdr is not None:
-                _, sup, itfs, methods, fields = hdr
+                _, sup, itfs, methods, fields, cflags, empty_zero_init = hdr
                 sup_d = f'L{sup};' if sup else None
                 itf_ds = tuple(f'L{i};' for i in itfs)
-                parsed = (sup_d, itf_ds, methods, fields)
+                parsed = (sup_d, itf_ds, methods, fields, cflags, empty_zero_init)
                 break
         self.cache[desc] = parsed
         return parsed
@@ -1719,6 +1757,137 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     def same_return(ret_a: str, ret_b: str) -> bool:
         return ret_a == ret_b or is_sub_desc(ret_a, ret_b) or is_sub_desc(ret_b, ret_a)
 
+    def is_interface_desc(d_str: str) -> bool:
+        if not d_str.startswith('L'):
+            return False
+        if d_str.startswith('L@anon:') and d_str.endswith(';'):
+            return bool(anon_compiled[d_str[7:-1]]['flags'] & 0x0200)
+        if d_str in cls_records:
+            return bool(cls_records[d_str][3] & 0x0200)
+        cph = cp_lookup.get(d_str)
+        if cph is not None and len(cph) >= 5:
+            return bool(cph[4] & 0x0200)
+        pcls = plat.cls(d_str)
+        if pcls is not None:
+            return 'i' in pcls[0]
+        return False
+
+    empty_init_cache = {'Ljava/lang/Object;': True}
+
+    def is_empty_super_init_chain(start_desc: str) -> bool:
+        """Mechanically verify that every `<init>()V` from `start_desc` up to
+        `Ljava/lang/Object;` executes zero instructions other than delegating
+        `super.<init>()V` and returning."""
+        if not start_desc:
+            return False
+        if start_desc in empty_init_cache:
+            return empty_init_cache[start_desc]
+        cur = start_desc
+        seen = set()
+        while cur and cur != 'Ljava/lang/Object;':
+            if cur in empty_init_cache:
+                ok = empty_init_cache[cur]
+                empty_init_cache[start_desc] = ok
+                return ok
+            if cur in seen:
+                empty_init_cache[start_desc] = False
+                return False
+            seen.add(cur)
+            if cur in cls_records:
+                dx, _, cd, cfl = cls_records[cur]
+                if cfl & 0x0200:
+                    empty_init_cache[start_desc] = False
+                    return False
+                ctors = [m for m in cd.methods if m.name == '<init>']
+                if not ctors:
+                    cur = dx.get_type(cd.superclass_idx).descriptor if cd.superclass_idx != 0xFFFFFFFF else None
+                    continue
+                zctor = None
+                for m in ctors:
+                    if not dx.get_prototype(m.proto_idx).parameters_type:
+                        zctor = m
+                        break
+                if zctor is None or not zctor._code_off:
+                    empty_init_cache[start_desc] = False
+                    return False
+                off = zctor._code_off
+                dbuf = dx.buf
+                regs_cnt, ins_cnt = _H(dbuf, off)[0], _H(dbuf, off + 2)[0]
+                this_r = regs_cnt - ins_cnt
+                p_pos = off + 16
+                p_end = p_pos + _I(dbuf, off + 12)[0] * 2
+                copies = {this_r}
+                delegated = None
+                while p_pos < p_end:
+                    dop = dbuf[p_pos]
+                    if dop == 0x00 and dbuf[p_pos + 1] == 0:
+                        p_pos += 2
+                        continue
+                    if dop == 0x07:
+                        dst, src = dbuf[p_pos + 1] & 0xF, dbuf[p_pos + 1] >> 4
+                        if src not in copies:
+                            empty_init_cache[start_desc] = False
+                            return False
+                        copies.add(dst)
+                        p_pos += 2
+                        continue
+                    if dop == 0x08:
+                        dst, src = dbuf[p_pos + 1], _H(dbuf, p_pos + 2)[0]
+                        if src not in copies:
+                            empty_init_cache[start_desc] = False
+                            return False
+                        copies.add(dst)
+                        p_pos += 4
+                        continue
+                    if dop == 0x09:
+                        dst, src = _H(dbuf, p_pos + 2)[0], _H(dbuf, p_pos + 4)[0]
+                        if src not in copies:
+                            empty_init_cache[start_desc] = False
+                            return False
+                        copies.add(dst)
+                        p_pos += 6
+                        continue
+                    if dop in (0x70, 0x76):
+                        if delegated is not None:
+                            empty_init_cache[start_desc] = False
+                            return False
+                        acnt = (dbuf[p_pos + 1] >> 4) if dop == 0x70 else dbuf[p_pos + 1]
+                        recv = (dbuf[p_pos + 4] & 0xF) if dop == 0x70 else _H(dbuf, p_pos + 4)[0]
+                        if acnt != 1 or recv not in copies:
+                            empty_init_cache[start_desc] = False
+                            return False
+                        dm_t = dx.get_method(_H(dbuf, p_pos + 2)[0])
+                        td = dm_t.cls.fullname
+                        if (
+                            dm_t.name != '<init>'
+                            or dx.get_prototype(dm_t.proto_idx).parameters_type
+                            or td == cur
+                            or not is_sub_desc(cur, td)
+                        ):
+                            empty_init_cache[start_desc] = False
+                            return False
+                        delegated = td
+                        p_pos += 6
+                        continue
+                    if dop == 0x0E:
+                        p_pos += 2
+                        continue
+                    empty_init_cache[start_desc] = False
+                    return False
+                if delegated is None:
+                    empty_init_cache[start_desc] = False
+                    return False
+                cur = delegated
+            else:
+                cph = cp_lookup.get(cur)
+                if cph is None or len(cph) < 6 or (cph[4] & 0x0200) or not cph[5]:
+                    empty_init_cache[start_desc] = False
+                    return False
+                cur = cph[0]
+        ok = cur == 'Ljava/lang/Object;'
+        empty_init_cache[start_desc] = ok
+        return ok
+
     def resolve_jvm_method(owner_int: str, name: str, desc_m: str, want_static: bool = None):
         """Resolve (owner, name, desc) per JVMS 5.4.3.3/5.4.3.4 to (declaring_desc, flags)."""
         key = (owner_int, name, desc_m, want_static)
@@ -1898,6 +2067,11 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 dex.get_type(cdef.superclass_idx).descriptor
                 if cdef.superclass_idx != 0xFFFFFFFF
                 else None
+            )
+            cls_super_int = (
+                sup_desc[1:-1]
+                if sup_desc and sup_desc.startswith('L')
+                else (unmap_bin(cinfo['super']) if cinfo.get('super') else None)
             )
             is_enum = bool(cdef_flags & 0x4000) and sup_desc == 'Ljava/lang/Enum;'
             static_twins, inst_twins = enums._twins_of(desc)
@@ -2246,6 +2420,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if (
                             (o, n, d) == ('java/lang/Throwable', 'addSuppressed', '(Ljava/lang/Throwable;)V')
                             or (n == 'closeFinally' and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V')
+                            or (side == 'dex' and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V' and o_has_close_c)
                             or (n == 'close' and d == '()V' and (o_has_close_c if side == 'dex' else o_has_close_d))
                         ):
                             return True
@@ -2365,25 +2540,42 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             c_cfg = {bi: set(nxts) for bi, nxts in as_m[2].items()}
                             c_sw_loop_nodes = as_m[3]
 
-                    if cmname == '<init>' and d_blocks and c_blocks and d_blocks[0] and c_blocks[0]:
-                        # JLS 8.8.7: super(...)/this(...) must be the first statement in <init>.
-                        # When .class starts immediately with super(...)/this(...) (no side-effecting
-                        # super-arg calls), move the matching super/this call in d_blocks[0] to index 0
-                        # while still checking relative order of all pre/post-super statements.
+                    if cmname == '<init>' and d_blocks and c_blocks and c_blocks[0]:
+                        # Pre-super statement check (`pre_super_empty_init`):
+                        # ONLY allow javac's hoisted entry `super()` (`c0`) to move ahead of
+                        # preceding DEX events when `c0` is a 0-arg superclass `<init>()V`
+                        # whose ENTIRE superclass `<init>()V` chain up to `java/lang/Object`
+                        # is mechanically proven side-effect-free.
                         c0 = c_blocks[0][0]
-                        if c0[0] == 'call' and c0[1] and (
-                            same_hierarchy(c0[3], desc[1:-1]) or (cls_super_int is not None and c0[3] == cls_super_int)
+                        if (
+                            c0[0] == 'call'
+                            and c0[1]
+                            and not c0[2]
+                            and c0[5] == '()V'
+                            and f'L{c0[3]};' != desc
+                            and (same_hierarchy(c0[3], desc[1:-1]) or (cls_super_int is not None and c0[3] == cls_super_int))
                         ):
-                            b0 = d_blocks[0]
-                            cand_idxs = [idx_s for idx_s, ev_s in enumerate(b0) if _ev_match(ev_s, c0)]
-                            if cand_idxs:
-                                chosen = cand_idxs[0]
+                            d_matches = [
+                                (bi_s, ei_s)
+                                for bi_s, blk_s in enumerate(d_blocks)
+                                for ei_s, ev_s in enumerate(blk_s)
+                                if _ev_match(ev_s, c0)
+                            ]
+                            if d_matches:
+                                chosen_bi, chosen_ei = d_matches[0]
                                 if c0[3] != 'java/lang/Object':
-                                    non_obj = [idx_s for idx_s in cand_idxs if b0[idx_s][3] != 'java/lang/Object']
+                                    non_obj = [
+                                        (bi_s, ei_s)
+                                        for bi_s, ei_s in d_matches
+                                        if d_blocks[bi_s][ei_s][3] != 'java/lang/Object'
+                                    ]
                                     if non_obj:
-                                        chosen = non_obj[0]
-                                if chosen > 0:
-                                    d_blocks[0] = [b0[chosen]] + b0[:chosen] + b0[chosen + 1 :]
+                                        chosen_bi, chosen_ei = non_obj[0]
+                                if (chosen_bi > 0 or chosen_ei > 0) and is_empty_super_init_chain(sup_desc):
+                                    moved_ev = d_blocks[chosen_bi].pop(chosen_ei)
+                                    d_blocks[0].insert(0, moved_ev)
+                                    stats['pre_super_empty_init_methods'] += 1
+                                    m_noise['pre_super_empty_init'] += 1
 
                     if len(d_blocks) == 1 and len(c_blocks) == 1:
                         ds, cs = d_blocks[0], c_blocks[0]
@@ -2575,6 +2767,18 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         rc = resolve_jvm_method(ob, nb, db, False)
                         if rd is not None and rc is not None and rd[0] == rc[0]:
                             return 'receiver_hierarchy'
+                        # Dalvik `invoke-super` on a non-interface ancestor class `oa`
+                        # always dispatches starting from `current_class`'s direct superclass:
+                        oa_desc = f'L{oa};'
+                        if (
+                            cls_super_int is not None
+                            and oa_desc != desc
+                            and is_sub_desc(desc, oa_desc)
+                            and not is_interface_desc(oa_desc)
+                        ):
+                            rd_actual = resolve_jvm_method(cls_super_int, na, da, False)
+                            if rd_actual is not None and rc is not None and rd_actual[0] == rc[0]:
+                                return 'invoke_super_ancestor'
                         return None
                     if ka == 'private' or kb == 'private':
                         if ka == 'private' and kb == 'private' and _anon_sibling_swap(oa, ob):
@@ -2612,7 +2816,13 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                 # Maximum bipartite matching (Kuhn's augmenting-path DFS) with exact
                 # declaration matches prioritized ahead of override-chain edges.
-                _edge_prio = {'receiver_hierarchy': 0, 'r8_constructor_inline': 1, 'virtual_override_chain': 2, 'bridge_or_twin_rename': 3}
+                _edge_prio = {
+                    'receiver_hierarchy': 0,
+                    'invoke_super_ancestor': 0,
+                    'r8_constructor_inline': 1,
+                    'virtual_override_chain': 2,
+                    'bridge_or_twin_rename': 3,
+                }
                 adj = []
                 for dcall in d_rem:
                     edges = []
@@ -2722,6 +2932,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         elif (
                             (o, n, d) == ('java/lang/Throwable', 'addSuppressed', '(Ljava/lang/Throwable;)V')
                             or (n == 'closeFinally' and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V')
+                            or (
+                                side == 'dex'
+                                and _k == 'static'
+                                and d == '(Ljava/io/Closeable;Ljava/lang/Throwable;)V'
+                                and has_close_c
+                            )
                             or (
                                 n == 'close'
                                 and d == '()V'

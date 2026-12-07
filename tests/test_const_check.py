@@ -282,6 +282,55 @@ class ConstCheckTests(unittest.TestCase):
                 {'mFloat', 'mNegZero', 'mDouble', 'mSurrogate', 'mDollar'},
             )
 
+    def test_cfg_const_fold_accepts_cross_branch_fold_and_rejects_unfolded_drift(self):
+        from test_corpus import _build_custom_dex
+
+        def neg_zero_branch(c):
+            # v0 = 0 (0.0f); if (p0 == 0) goto ret; v1 = -1; v1 = int-to-float v1; v0 = v0 * v1; ret: return v0
+            return (
+                b'\x12\x00'
+                + b'\x38\x02\x06\x00'
+                + b'\x12\xf1'
+                + b'\x82\x11'
+                + b'\xc8\x10'
+                + b'\x0f\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/FoldProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'foldOk', b'F', (b'I',), 0x0009, (3, 1, 0, neg_zero_branch)),
+                        (b'foldDrift', b'F', (b'I',), 0x0009, (3, 1, 0, neg_zero_branch)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+            src_f = t / 'FoldProbe.java'
+            cls_d = t / 'cls'
+            cls_d.mkdir()
+            src_f.write_text(
+                'package p;\n'
+                'public class FoldProbe {\n'
+                '    public static float foldOk(int p) { float v = 0.0f; if (p != 0) v = 0.0f * ((float) -1); return v; }\n'
+                '    public static float foldDrift(int p) { float v = 0.0f; if (p != 0) v = -0.5f; return v; }\n'
+                '}\n'
+            )
+            subprocess.run([JAVAC, '-d', str(cls_d), str(src_f)], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                res = compare_consts(model, cls_d)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual([m for _, m, *_ in res['const_shifts']], ['foldDrift'])
+
 
 if __name__ == '__main__':
     unittest.main()
