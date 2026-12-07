@@ -846,6 +846,10 @@ class IdentifierTests(unittest.TestCase):
         self.assertEqual(java_name('a\u2028b'), 'a_b')              # a line separator
         for name in ('value', 'this$0', '$VALUES', '_x', '<init>', '<clinit>', 'Ünï'):
             self.assertEqual(java_name(name), name)
+        # Kotlin/debug parameter names starting with '<' must be escaped, not mistaken for <init>/<clinit>
+        self.assertEqual(java_name('<anonymous parameter 0>'), '_anonymous_parameter_0_')
+        self.assertEqual(java_name('<set-?>'), '_set___')
+        self.assertEqual(java_name('<destruct>'), '_destruct_')
         # every part of a qualified class name
         self.assertEqual(get_type('Lokio/internal/-Buffer;'), 'okio.internal._Buffer')
         self.assertEqual(get_type('La/do/if/C;'), 'a.do_.if_.C')

@@ -233,7 +233,7 @@ def java_name(name: str) -> str:
             # calls it, for which javac would make a second one of that
             # name in the same class.
             fixed = _NOT_IDENTIFIER.sub('_', name.replace('$', '_'))
-        elif not name or name[0] == '<':
+        elif not name or name in ('<init>', '<clinit>'):
             fixed = name  # <init>, <clinit>
         else:
             fixed = _identifier(name)
