@@ -21,18 +21,39 @@ from struct import unpack
 
 from dadguard.core import mutf8
 from dadguard.decompiler.instruction import (
-    InvokeStaticInstruction,
+    ArrayLengthExpression,
+    ArrayLoadExpression,
+    ArrayStoreInstruction,
+    AssignExpression,
     BaseClass,
     BinaryCompExpression,
     BinaryExpression,
+    CastExpression,
+    CheckCastExpression,
+    ConditionalExpression,
     Constant,
+    FilledArrayExpression,
+    IRForm,
     InstanceExpression,
+    InstanceInstruction,
+    InvokeCustomExpression,
+    InvokeInstruction,
+    InvokeStaticInstruction,
+    MonitorEnterExpression,
+    MonitorExitExpression,
+    MoveExpression,
+    NewArrayExpression,
     NewInstance,
+    ReturnInstruction,
+    TernaryExpression,
     ThisParam,
+    ThrowExpression,
+    UnaryExpression,
     Variable,
 )
 from dadguard.decompiler import enums, inline, util
 from dadguard.decompiler.opcode_ins import Op
+from dadguard.decompiler.regions import may_throw
 from dadguard.decompiler.util import (
     get_type,
     field_name,
@@ -45,6 +66,99 @@ from dadguard.decompiler.util import (
 
 # names this writer gives: v1_2, p3, caught1, label_2, asc_pc, arg0, this$0
 _MADE_UP = re.compile(r'(v\d|p\d|caught\d|label_\d|asc_|arg\d|unused\d|val\$|this\$|vtmp)')
+
+
+def _unwrap_coerced(node):
+    while node is not None and not isinstance(node, IRForm):
+        val = getattr(node, 'value', None)
+        if val is None or callable(val):
+            break
+        node = val
+    return node
+
+
+def _expr_has_effect(node) -> bool:
+    node = _unwrap_coerced(node)
+    if node is None or isinstance(node, (Variable, Constant, BaseClass, NewInstance)):
+        return False
+    return bool(node.has_side_effect() or may_throw(node))
+
+
+def _ordered_children(node):
+    vmap = getattr(node, 'var_map', None) or {}
+    if isinstance(node, AssignExpression):
+        return [node.rhs]
+    if isinstance(node, MoveExpression):
+        return [vmap.get(node.rhs)]
+    if isinstance(
+        node,
+        (
+            ReturnInstruction,
+            ThrowExpression,
+            MonitorEnterExpression,
+            MonitorExitExpression,
+            CheckCastExpression,
+            UnaryExpression,
+            CastExpression,
+            ArrayLengthExpression,
+            InstanceExpression,
+        ),
+    ):
+        return [vmap.get(node.arg)]
+    if isinstance(node, InstanceInstruction):
+        return [vmap.get(node.lhs), vmap.get(node.rhs)]
+    if isinstance(node, ArrayLoadExpression):
+        return [vmap.get(node.array), vmap.get(node.index)]
+    if isinstance(node, ArrayStoreInstruction):
+        return [vmap.get(node.array), vmap.get(node.index), vmap.get(node.rhs)]
+    if isinstance(node, (BinaryExpression, ConditionalExpression)):
+        return [vmap.get(node.arg1), vmap.get(node.arg2)]
+    if isinstance(node, TernaryExpression):
+        return [node.cond, node.if_true, node.if_false]
+    if isinstance(node, NewArrayExpression):
+        return [vmap.get(node.size)]
+    if isinstance(node, (FilledArrayExpression, InvokeCustomExpression)):
+        return [vmap.get(a) for a in node.args]
+    if isinstance(node, InvokeInstruction):
+        return [vmap.get(node.base)] + [vmap.get(a) for a in node.args]
+    return list(vmap.values())
+
+
+def _find_target_and_prior_effect(node, target):
+    node = _unwrap_coerced(node)
+    if node is target:
+        return True, False
+    if node is None or isinstance(node, (Variable, Constant, BaseClass, NewInstance)):
+        return False, False
+    prior = False
+    for child in _ordered_children(node):
+        found, eff = _find_target_and_prior_effect(child, target)
+        if found:
+            return True, prior or eff
+        prior = prior or eff
+    return False, prior or _expr_has_effect(node)
+
+
+def _capture_hoist_reorders_effects(stmt_ins, call, args, info) -> bool:
+    non_pure = [
+        (idx, _unwrap_coerced(args[idx]))
+        for idx, _, _ in info.captures
+        if idx < len(args)
+        and not isinstance(_unwrap_coerced(args[idx]), (Variable, Constant, BaseClass))
+    ]
+    if not non_pure:
+        return False
+    if stmt_ins is not None:
+        found, prior_eff = _find_target_and_prior_effect(stmt_ins, call)
+        if not found or prior_eff:
+            return True
+    for cap_idx, _ in non_pure:
+        if any(
+            s_idx < cap_idx and s_idx < len(args) and _expr_has_effect(args[s_idx])
+            for s_idx in info.super_args
+        ):
+            return True
+    return False
 
 
 
@@ -184,6 +298,7 @@ class Writer:
             len(self.buffer),
             len(self.buffer2),
             self.space(),
+            ins,
         )
         self.buffer.append('')
         self.buffer2.append(('DECLARATION', ''))
@@ -213,6 +328,14 @@ class Writer:
         slot = self.statement_slot
         if enums.key(call.triple[2]) != info.constructor or (
             info.captures and slot is None
+        ):
+            inline.kept.add(info.descriptor)
+            return False
+        if info.captures and _capture_hoist_reorders_effects(
+            slot[5] if slot is not None and len(slot) > 5 else None,
+            call,
+            args,
+            info,
         ):
             inline.kept.add(info.descriptor)
             return False

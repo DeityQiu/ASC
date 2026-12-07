@@ -7832,6 +7832,137 @@ class RoadmapCoverageTests(unittest.TestCase):
             run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
             self.assertEqual(run.stdout, '10,5,12')
 
+    def test_anonymous_capture_does_not_hoist_past_receiver_side_effect(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def step1_insns(c):
+            return (
+                struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/Host;', b'LOG', b'I')])
+                + b'\xda\x00\x00\x0a'
+                + b'\xd8\x00\x00\x01'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/Host;', b'LOG', b'I')])
+                + struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/Host;'])
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lpkg/Host;', b'<init>', b'V', ())], 0x0000)
+                + b'\x11\x00'
+            )
+
+        def step2_insns(c):
+            return (
+                struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/Host;', b'LOG', b'I')])
+                + b'\xda\x00\x00\x0a'
+                + b'\xd8\x00\x00\x02'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/Host;', b'LOG', b'I')])
+                + b'\x13\x00\x2a\x00'
+                + b'\x0f\x00'
+            )
+
+        def host_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def accept_insns(c):
+            return (
+                struct.pack('<BBHH', 0x6E, 0x10, c['m'][(b'Ljava/lang/Thread;', b'run', b'V', ())], 0x0002)
+                + b'\x0e\x00'
+            )
+
+        def anon_init(c):
+            return (
+                struct.pack('<BBH', 0x59, 0x12, c['f'][(b'Lpkg/Host$1;', b'val$x', b'I')])
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Thread;', b'<init>', b'V', ())], 0x0001)
+                + b'\x0e\x00'
+            )
+
+        def anon_run(c):
+            return (
+                struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/Host;', b'LOG', b'I')])
+                + b'\xda\x00\x00\x0a'
+                + struct.pack('<BBH', 0x52, 0x21, c['f'][(b'Lpkg/Host$1;', b'val$x', b'I')])
+                + b'\x90\x00\x00\x01'
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/Host;', b'LOG', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def trigger_insns(c):
+            # step1() evaluated FIRST, then new Host$1(step2()), then step1_res.accept(anon)
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, c['m'][(b'Lpkg/Host;', b'step1', b'Lpkg/Host;', ())], 0x0000)
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x22, 0x01, c['t'][b'Lpkg/Host$1;'])
+                + struct.pack('<BBHH', 0x71, 0x00, c['m'][(b'Lpkg/Host;', b'step2', b'I', ())], 0x0000)
+                + b'\x0a\x02'
+                + struct.pack('<BBHH', 0x70, 0x20, c['m'][(b'Lpkg/Host$1;', b'<init>', b'V', (b'I',))], 0x0021)
+                + struct.pack('<BBHH', 0x6E, 0x20, c['m'][(b'Lpkg/Host;', b'accept', b'V', (b'Ljava/lang/Thread;',))], 0x0010)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Host;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'LOG', b'I', 0x0009)],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, host_init)),
+                        (b'step1', b'Lpkg/Host;', (), 0x0009, (1, 0, 1, step1_insns)),
+                        (b'step2', b'I', (), 0x0009, (1, 0, 0, step2_insns)),
+                        (b'trigger', b'V', (), 0x0009, (3, 0, 2, trigger_insns)),
+                    ],
+                    'virtuals': [
+                        (b'accept', b'V', (b'Ljava/lang/Thread;',), 0x0001, (3, 2, 1, accept_insns)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/Host$1;',
+                    'access': 0x0000,
+                    'super': b'Ljava/lang/Thread;',
+                    'ifields': [(b'val$x', b'I', 0x1010)],
+                    'directs': [(b'<init>', b'V', (b'I',), 0x10000, (3, 2, 1, anon_init))],
+                    'virtuals': [(b'run', b'V', (), 0x0001, (3, 1, 0, anon_run))],
+                },
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Thread;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Thread;', b'run', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/Host;')
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'pkg').mkdir()
+            (p / 'pkg' / 'Host.java').write_text(src, encoding='utf-8')
+            (p / 'Runner.java').write_text(
+                'import pkg.Host;\n'
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        Host.trigger();\n'
+                '        System.out.print(Host.LOG);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'Host.java'), str(p / 'Runner.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + src)
+            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            # step1 (LOG=1) -> step2 (LOG=12, ret=42) -> run (LOG=12*10+42=162);
+            # if step2 were hoisted before step1, LOG would wrongly be (2*10+1)*10+42 = 252!
+            self.assertEqual(run.stdout, '162')
+
 
 if __name__ == '__main__':
     unittest.main()
