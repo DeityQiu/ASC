@@ -219,17 +219,51 @@ def dead_code_elimination(graph, du, ud):
                         graph.remove_ins(i)
 
 
-def clear_path_node(graph, reg, loc1, loc2, check_side_effect=True):
+def _expr_may_throw(expr) -> bool:
+    """Whether ``expr`` (or a child) may raise a JLS runtime exception (NPE, AIOOBE, ArithmeticException, NegativeArraySizeException, CCE)."""
+    if isinstance(expr, AssignExpression):
+        return _expr_may_throw(expr.rhs)
+    if isinstance(
+        expr,
+        (
+            ArrayLoadExpression,
+            ArrayLengthExpression,
+            NewArrayExpression,
+            FilledArrayExpression,
+        ),
+    ):
+        return True
+    if isinstance(expr, CheckCastExpression) and expr.has_side_effect():
+        return True
+    v_m = getattr(expr, 'var_map', None) or {}
+    if isinstance(expr, InstanceExpression) and not isinstance(v_m.get(expr.arg), ThisParam):
+        return True
+    if (
+        isinstance(expr, BinaryExpression)
+        and expr.op in ('/', '%')
+        and expr.type not in ('F', 'D')
+    ):
+        div = v_m.get(expr.arg2)
+        if not (type(div) is Constant and div.cst2 not in (0, None)):
+            return True
+    return any(_expr_may_throw(ch) for ch in _eval_children(expr))
+
+
+def clear_path_node(graph, reg, loc1, loc2, check_side_effect=True, check_throw=False):
     for loc in range(loc1, loc2):
         ins = graph.get_ins_from_loc(loc)
         if ins is None:
             continue
-        if ins.get_lhs() == reg or (check_side_effect and ins.has_side_effect()):
+        if (
+            ins.get_lhs() == reg
+            or (check_side_effect and ins.has_side_effect())
+            or (check_throw and _expr_may_throw(ins))
+        ):
             return False
     return True
 
 
-def clear_path(graph, reg, loc1, loc2, check_side_effect=True):
+def clear_path(graph, reg, loc1, loc2, check_side_effect=True, check_throw=False):
     """
     Check that the path from loc1 to loc2 is clear.
     We have to check that there is no side effect between the two location
@@ -242,17 +276,17 @@ def clear_path(graph, reg, loc1, loc2, check_side_effect=True):
     # If both instructions are in the same node, we only have to check that the
     # path is clear inside the node
     if node1 is node2:
-        return clear_path_node(graph, reg, loc1 + 1, loc2, check_side_effect)
+        return clear_path_node(graph, reg, loc1 + 1, loc2, check_side_effect, check_throw)
 
     # If instructions are in different nodes, we also have to check the nodes
     # in the path between the two locations.
-    if not clear_path_node(graph, reg, loc1 + 1, node1.ins_range[1], check_side_effect):
+    if not clear_path_node(graph, reg, loc1 + 1, node1.ins_range[1], check_side_effect, check_throw):
         return False
     path = build_path(graph, node1, node2)
     for node in path:
         locs = node.ins_range
         end_loc = loc2 if (locs[0] <= loc2 <= locs[1]) else locs[1]
-        if not clear_path_node(graph, reg, locs[0], end_loc, check_side_effect):
+        if not clear_path_node(graph, reg, locs[0], end_loc, check_side_effect, check_throw):
             return False
     return True
 
@@ -366,18 +400,38 @@ _INF_LOC = 10**9
 def _own_effect_loc(expr, src_locs, default=_INF_LOC) -> int:
     if _is_pure_sb_op(expr, src_locs):
         return -1
-    if isinstance(
-        expr,
-        (
-            InvokeInstruction,
-            ArrayStoreInstruction,
-            StaticInstruction,
-            InstanceInstruction,
-            FillArrayExpression,
-            MonitorEnterExpression,
-            MonitorExitExpression,
-        ),
-    ) or (isinstance(expr, CheckCastExpression) and expr.has_side_effect()):
+    if (
+        isinstance(
+            expr,
+            (
+                InvokeInstruction,
+                ArrayStoreInstruction,
+                ArrayLoadExpression,
+                ArrayLengthExpression,
+                NewArrayExpression,
+                FilledArrayExpression,
+                StaticInstruction,
+                InstanceInstruction,
+                FillArrayExpression,
+                MonitorEnterExpression,
+                MonitorExitExpression,
+            ),
+        )
+        or (isinstance(expr, CheckCastExpression) and expr.has_side_effect())
+        or (
+            isinstance(expr, InstanceExpression)
+            and not isinstance((getattr(expr, 'var_map', None) or {}).get(expr.arg), ThisParam)
+        )
+        or (
+            isinstance(expr, BinaryExpression)
+            and expr.op in ('/', '%')
+            and expr.type not in ('F', 'D')
+            and not (
+                type((getattr(expr, 'var_map', None) or {}).get(expr.arg2)) is Constant
+                and (getattr(expr, 'var_map', None) or {})[expr.arg2].cst2 not in (0, None)
+            )
+        )
+    ):
         return src_locs.get(id(expr), default)
     return -1
 
@@ -430,7 +484,7 @@ def _prepare_inline_at_var(ins, var, orig_ins, orig_loc=0, src_locs=None) -> boo
     commutative binary operands when safe.
     """
     rhs = orig_ins.get_rhs()
-    if rhs.is_const() or not orig_ins.has_side_effect():
+    if rhs.is_const() or not (orig_ins.has_side_effect() or _expr_may_throw(orig_ins)):
         return True
     if _var_occurrences(ins, var) != 1:
         return False
@@ -558,23 +612,31 @@ def register_propagation(graph, du, ud):
                         # to its use in the instruction, or if the variable may
                         # be redifined along this path.
                         safe = True
-                        check_se = orig_ins.has_side_effect() or not never_throws(orig_ins)
+                        orig_throws_or_se = orig_ins.has_side_effect() or _expr_may_throw(orig_ins)
+                        check_se = orig_throws_or_se or not never_throws(orig_ins)
                         orig_ins_used_vars = orig_ins.get_used_vars()
                         for var2 in orig_ins_used_vars:
                             # loc is the location of the defined variable
                             # i is the location of the current instruction
-                            if not clear_path(graph, var2, loc, i, check_side_effect=check_se):
+                            if not clear_path(
+                                graph,
+                                var2,
+                                loc,
+                                i,
+                                check_side_effect=check_se,
+                                check_throw=orig_throws_or_se,
+                            ):
                                 safe = False
                                 break
                         if not safe:
                             continue
 
                     # We also check that the instruction itself is
-                    # propagable. If the instruction has a side effect it
-                    # cannot be propagated if there is another side effect
-                    # along the path
-                    if orig_ins.has_side_effect():
-                        if not clear_path(graph, None, loc, i):
+                    # propagable. If the instruction has a side effect or may
+                    # throw it cannot cross another side-effecting or throwing
+                    # instruction along the path.
+                    if orig_ins.has_side_effect() or _expr_may_throw(orig_ins):
+                        if not clear_path(graph, None, loc, i, check_side_effect=True, check_throw=True):
                             continue
 
                     if not _prepare_inline_at_var(ins, var, orig_ins, loc, src_locs):

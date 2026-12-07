@@ -8905,6 +8905,74 @@ class RoadmapCoverageTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src}')
 
+    def test_throwing_array_loads_preserve_left_to_right_exception_order(self):
+        """Throwing subexpressions (e.g. aget in KernelSU B_.i / MT HctSolver.lerpPoint) must not inline to the right of later throwing loads."""
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Reproduces KernelSU Le0/B;->i([FI[FI)F:
+        #   v0 = a[0] * b[0];      // if a=[1f] (len 1) and b=null, b[0] throws NullPointerException FIRST!
+        #   v1 = a[1] * b[1];      // a[1] would throw ArrayIndexOutOfBoundsException if evaluated before b[0]!
+        #   add-float/2addr v1, v0 // v1 = v1 + v0 (v0 on the RIGHT!)
+        #   return v1;
+        def dot2_fn(c):
+            # regs: v0=tmp0, v1=tmp1, v2=idx, v3=a([F), v4=b([F)
+            return (
+                b'\x12\x02'  # 0000: const/4 v2, 0
+                + b'\x44\x00\x03\x02'  # 0001: aget v0, v3, v2
+                + b'\x44\x01\x04\x02'  # 0003: aget v1, v4, v2
+                + b'\xc8\x10'  # 0005: mul-float/2addr v0, v1
+                + b'\x12\x12'  # 0006: const/4 v2, 1
+                + b'\x44\x01\x03\x02'  # 0007: aget v1, v3, v2
+                + b'\x44\x02\x04\x02'  # 0009: aget v2, v4, v2
+                + b'\xc8\x21'  # 000b: mul-float/2addr v1, v2
+                + b'\xc6\x01'  # 000c: add-float/2addr v1, v0
+                + b'\x0f\x01'  # 000d: return v1
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/DotOrder;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'dot2', b'F', (b'[F', b'[F'), 0x0009, (5, 2, 0, dot2_fn)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/DotOrder;')
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'DotOrder.java').write_text(src, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        String exc = "none";\n'
+                    '        try { pkg.DotOrder.dot2(new float[]{1.0f}, null); }\n'
+                    '        catch (Throwable t) { exc = t.getClass().getSimpleName(); }\n'
+                    '        float val = pkg.DotOrder.dot2(new float[]{2.0f, 3.0f}, new float[]{4.0f, 5.0f});\n'
+                    '        System.out.print(exc + "," + val);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'DotOrder.java'), str(p / 'Runner.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'NullPointerException,23.0')
+
 
 if __name__ == '__main__':
     unittest.main()
