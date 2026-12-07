@@ -3068,6 +3068,57 @@ class ThrowsTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_high_fanout_overriders_and_failed_scan_never_poisons_cache(self):
+        import os
+        from droidasc.asc_client import throws
+
+        classes = {
+            'LFn;': (None, ()),
+            'LBadCaller;': (self.OBJECT, ('Ljava/lang/Runnable;',)),
+            'LGoodCaller;': (self.OBJECT, ()),
+        }
+        methods = {
+            ('LFn;', 'invoke', '()V'): (0x401, [], {}),
+            ('LBadCaller;', 'run', '()V'): (
+                0x1,
+                [(('call', ('LFn;', 'invoke', '()V')), [])],
+                {},
+            ),
+            ('LGoodCaller;', 'go', '()V'): (
+                0x1,
+                [(self.READ, [])],
+                {},
+            ),
+        }
+        for i in range(64):
+            cls = f'LLambda{i};'
+            classes[cls] = (self.OBJECT, ('LFn;',))
+            sites = [(self.READ, [])] if i in (3, 41) else []
+            methods[(cls, 'invoke', '()V')] = (0x1, sites, {})
+
+        found = self.solve(classes, methods)
+        # Runnable.run blocks Fn.invoke and its throwing lambdas, while GoodCaller.go still declares IOException
+        self.assertIsNone(found.get(('LFn;', 'invoke', '()V')))
+        self.assertIsNone(found.get(('LLambda3;', 'invoke', '()V')))
+        self.assertEqual(
+            found.get(('LGoodCaller;', 'go', '()V')),
+            ('Ljava/io/IOException;',),
+        )
+
+        # Ensure an exception during buffer iteration never writes a poisoned `{}` cache file
+        fp_tag = [f'unit-test-nonpoison-{os.getpid()}']
+        cache_file = throws._cache_path(fp_tag)
+        if os.path.exists(cache_file):
+            os.unlink(cache_file)
+
+        def broken_buffers():
+            yield b'dex\n035\x00'
+            raise RuntimeError('transient read failure')
+
+        res_obj = throws.for_buffers(broken_buffers, fp_tag)
+        self.assertEqual(res_obj.table, {})
+        self.assertFalse(os.path.exists(cache_file))
+
 
 class JavacGivesUpTests(unittest.TestCase):
     """javac checks class after class and does not survive every error:

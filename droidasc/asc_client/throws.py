@@ -27,17 +27,168 @@ is declared by a method only where all that then has to declare it too
 stays as it is: one error where the exception comes from.
 """
 
+import collections
 import hashlib
 import json
 import os
+import struct
 import tempfile
+
+from droidasc.asc_client.apk.dex_reader import _decode_name, _read_string_data_bytes
 
 THROWABLE = 'Ljava/lang/Throwable;'
 _INVOKES = frozenset(range(0x6E, 0x73)) | frozenset(range(0x74, 0x79))
 VERSION = 10
 
+_U32 = struct.Struct('<I').unpack_from
+_U16 = struct.Struct('<H').unpack_from
+_CODE_HDR = struct.Struct('<HHHHII').unpack_from
+_TRY_ITEM = struct.Struct('<IHH').unpack_from
+_MAP_ITEM = struct.Struct('<HHII').unpack_from
+_MH_ITEM = struct.Struct('<HHHH').unpack_from
 
-def scan(dex_buf):
+_RETURNS = frozenset(range(0x0E, 0x12))
+_GOTOS = (0x28, 0x29, 0x2A)
+# (the instructions that write no register, or none but the one they read)
+_READ_ONLY = (
+    frozenset(range(0x0E, 0x12)) | {0x1D, 0x1E, 0x1F, 0x24, 0x25, 0x26, 0x27}
+    | frozenset(range(0x28, 0x2D)) | frozenset(range(0x32, 0x3E))
+    | frozenset(range(0x4B, 0x52)) | frozenset(range(0x59, 0x60))
+    | frozenset(range(0x67, 0x6E)) | _INVOKES | frozenset(range(0xFA, 0xFE))
+    | {0x00}
+)
+_NIBBLE_DEST_OPS = frozenset([
+    0x01, 0x04, 0x12, 0x20, 0x21, 0x23,
+    *range(0x52, 0x59),
+    *range(0x7B, 0x90),
+    *range(0xB0, 0xD8),
+])
+_NONE_DEST_OPS = frozenset([
+    0x03, 0x06,
+    *range(0x3E, 0x44),
+    0x73, 0x79, 0x7A,
+    *range(0xE3, 0xFA),
+])
+UNKNOWN = -1
+_OPLEN = None
+
+
+def _opcode_lengths():
+    global _OPLEN
+    if _OPLEN is None:
+        from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+        _OPLEN = tuple(dvm_opcodes[op].oplen if op in dvm_opcodes else 0 for op in range(256))
+    return _OPLEN
+
+
+def _read_uleb(buf, pos):
+    result = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+
+
+def _read_sleb(buf, pos):
+    result = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            if shift < 64 and (b & 0x40):
+                result |= -(1 << shift)
+            return result, pos
+
+
+def _thrown_on_words(insns, positions, code_pcs, handler_byte_off):
+    """
+    Where the exception a handler caught is thrown again: the offsets of
+    those throws, [] if it is not (the handler ends some other way on
+    every path), [UNKNOWN] if that cannot be told. The code after the
+    `move-exception` is followed along its jumps, with the registers the
+    exception is in.
+    """
+    start = positions.get(handler_byte_off)
+    if start is None:
+        return [UNKNOWN]
+    w0 = insns[handler_byte_off >> 1]
+    if (w0 & 0xFF) != 0x0D:
+        # (the handler does not even take the exception: it is gone)
+        return []
+    found, seen = set(), set()
+    queue = [(start + 1, frozenset([w0 >> 8]))]
+    steps = 0
+    n_code = len(code_pcs)
+    while queue:
+        index, held = queue.pop()
+        while True:
+            steps += 1
+            if steps > 400 or index >= n_code:
+                return [UNKNOWN]
+            if (index, held) in seen or not held:
+                break
+            seen.add((index, held))
+            byte_off = code_pcs[index]
+            pc = byte_off >> 1
+            w = insns[pc]
+            opcode = w & 0xFF
+            hi = w >> 8
+            if opcode == 0x00 and w != 0:
+                return [UNKNOWN]
+            if opcode == 0x27:
+                if hi in held:
+                    found.add(byte_off)
+                break
+            if opcode in _RETURNS:
+                break
+            if opcode in (0x2B, 0x2C):  # a switch
+                return [UNKNOWN]
+            if opcode in _GOTOS:
+                if opcode == 0x28:
+                    jump = hi - 256 if hi >= 128 else hi
+                elif opcode == 0x29:
+                    w1 = insns[pc + 1]
+                    jump = w1 - 65536 if w1 >= 32768 else w1
+                else:
+                    v = insns[pc + 1] | (insns[pc + 2] << 16)
+                    jump = v - (1 << 32) if v >= (1 << 31) else v
+                index = positions.get(byte_off + jump * 2)
+                if index is None:
+                    return [UNKNOWN]
+                continue
+            if 0x32 <= opcode <= 0x3D:  # if-test, if-testz
+                w1 = insns[pc + 1]
+                jump = w1 - 65536 if w1 >= 32768 else w1
+                target = positions.get(byte_off + jump * 2)
+                if target is None:
+                    return [UNKNOWN]
+                queue.append((target, held))
+            elif 0x07 <= opcode <= 0x09:  # move-object
+                if opcode == 0x07:
+                    written, read = hi & 0xF, hi >> 4
+                elif opcode == 0x08:
+                    written, read = hi, insns[pc + 1]
+                else:
+                    written, read = insns[pc + 1], insns[pc + 2]
+                held = held | {written} if read in held else held - {written}
+            elif opcode not in _READ_ONLY:
+                if opcode in _NONE_DEST_OPS:
+                    return [UNKNOWN]
+                written = (hi & 0xF) if opcode in _NIBBLE_DEST_OPS else hi
+                held = held - {written}
+            index += 1
+    return sorted(found)
+
+
+def scan(dex_buf, _intern=None):
     """
     What `solve` wants of one DEX:
 
@@ -51,234 +202,273 @@ def scan(dex_buf):
               not known}.
     handles   the methods a method handle names (a lambda is made of one)
     """
-    from dadguard.core import dex as dalvik
+    mv = memoryview(dex_buf)
+    buf = bytes(mv) if not isinstance(dex_buf, (bytes, bytearray)) else dex_buf
+    if len(buf) < 0x70 or buf[:3] != b'dex':
+        return {'classes': {}, 'methods': {}, 'handles': set()}
+    if _intern is None:
+        _intern = {}
+    intern = _intern.setdefault
+    oplen = _opcode_lengths()
 
-    parsed = dalvik.DEX(bytes(dex_buf))
-    classes, methods, handles = {}, {}, set()
-    manager = parsed.get_class_manager()
-    for index in range(1 << 16):
-        try:
-            handle = manager.get_method_handle(index)
-        except Exception:
-            handle = None
-        if handle is None:
-            break
-        if handle[0] >= 4:  # (the kinds that name a method)
-            try:
-                named = manager.get_method_ref(handle[1])
-                handles.add((
-                    named.get_class_name(), named.get_name(),
-                    named.get_descriptor().replace(' ', ''),
-                ))
-            except Exception:
-                pass
-    for cls in parsed.get_classes():
-        name = cls.get_name()
-        classes[name] = (cls.get_superclassname(), tuple(cls.get_interfaces() or ()))
-        for method in cls.get_methods():
-            key = (name, method.get_name(), method.get_descriptor().replace(' ', ''))
-            sites, rethrown = [], {}
-            if method.get_code() is not None:
+    string_ids_size = _U32(buf, 0x38)[0]
+    string_ids_off = _U32(buf, 0x3C)[0]
+    type_ids_size = _U32(buf, 0x40)[0]
+    type_ids_off = _U32(buf, 0x44)[0]
+    proto_ids_size = _U32(buf, 0x48)[0]
+    proto_ids_off = _U32(buf, 0x4C)[0]
+    method_ids_size = _U32(buf, 0x58)[0]
+    method_ids_off = _U32(buf, 0x5C)[0]
+    class_defs_size = _U32(buf, 0x60)[0]
+    class_defs_off = _U32(buf, 0x64)[0]
+    map_off = _U32(buf, 0x34)[0]
+
+    str_cache = [None] * string_ids_size
+
+    def get_str(s_idx):
+        s = str_cache[s_idx]
+        if s is None:
+            s_off = _U32(buf, string_ids_off + (s_idx << 2))[0]
+            decoded = _decode_name(_read_string_data_bytes(buf, s_off))
+            s = intern(decoded, decoded)
+            str_cache[s_idx] = s
+        return s
+
+    types = [get_str(_U32(buf, type_ids_off + (i << 2))[0]) for i in range(type_ids_size)]
+
+    protos = [None] * proto_ids_size
+    for i in range(proto_ids_size):
+        p_off = proto_ids_off + i * 12
+        ret_s = types[_U32(buf, p_off + 4)[0]]
+        params_off = _U32(buf, p_off + 8)[0]
+        if params_off:
+            p_cnt = _U32(buf, params_off)[0]
+            p_str = ''.join(types[_U16(buf, params_off + 4 + (j << 1))[0]] for j in range(p_cnt))
+            desc = f'({p_str}){ret_s}'
+        else:
+            desc = f'(){ret_s}'
+        protos[i] = intern(desc, desc)
+
+    m_triples = [None] * method_ids_size
+    for i in range(method_ids_size):
+        m_off = method_ids_off + (i << 3)
+        c_idx = _U16(buf, m_off)[0]
+        p_idx = _U16(buf, m_off + 2)[0]
+        n_idx = _U32(buf, m_off + 4)[0]
+        m_triples[i] = (types[c_idx], get_str(n_idx), protos[p_idx])
+
+    handles = set()
+    if map_off and map_off + 4 <= len(buf):
+        map_sz = _U32(buf, map_off)[0]
+        for i in range(map_sz):
+            item_type, _, item_sz, item_off = _MAP_ITEM(buf, map_off + 4 + i * 12)
+            if item_type == 0x0008:  # TYPE_METHOD_HANDLE_ITEM
+                for j in range(item_sz):
+                    htype, _, fom_id, _ = _MH_ITEM(buf, item_off + j * 8)
+                    if htype >= 4 and fom_id < method_ids_size:
+                        handles.add(m_triples[fom_id])
+
+    classes = {}
+    methods = {}
+    u16_all = mv.cast('H') if (len(mv) & 1) == 0 else memoryview(buf[: len(buf) & ~1]).cast('H')
+    empty_handlers = ()
+
+    for c_i in range(class_defs_size):
+        c_off = class_defs_off + (c_i << 5)
+        cls_name = types[_U32(buf, c_off)[0]]
+        sup_idx = _U32(buf, c_off + 8)[0]
+        sup_name = None if sup_idx == 0xFFFFFFFF else types[sup_idx]
+        itf_off = _U32(buf, c_off + 12)[0]
+        if itf_off:
+            itf_cnt = _U32(buf, itf_off)[0]
+            itfs = tuple(types[_U16(buf, itf_off + 4 + (j << 1))[0]] for j in range(itf_cnt))
+        else:
+            itfs = ()
+        classes[cls_name] = (sup_name, itfs)
+
+        cdata_off = _U32(buf, c_off + 24)[0]
+        if not cdata_off:
+            continue
+        pos = cdata_off
+        sf_sz, pos = _read_uleb(buf, pos)
+        if_sz, pos = _read_uleb(buf, pos)
+        dm_sz, pos = _read_uleb(buf, pos)
+        vm_sz, pos = _read_uleb(buf, pos)
+        for _ in range((sf_sz + if_sz) << 1):
+            _, pos = _read_uleb(buf, pos)
+
+        for grp_sz in (dm_sz, vm_sz):
+            m_idx = 0
+            for _ in range(grp_sz):
+                m_diff, pos = _read_uleb(buf, pos)
+                m_flags, pos = _read_uleb(buf, pos)
+                code_off, pos = _read_uleb(buf, pos)
+                m_idx += m_diff
+                key = (cls_name, m_triples[m_idx][1], m_triples[m_idx][2])
+                if not code_off:
+                    methods[key] = (m_flags, empty_handlers, {})
+                    continue
                 try:
-                    sites, rethrown = _sites(dalvik, parsed, method)
+                    regs_sz, ins_sz, _, tries_sz, _, insns_sz = _CODE_HDR(buf, code_off)
+                    insns_start = (code_off + 16) >> 1
+                    insns = u16_all[insns_start : insns_start + insns_sz]
+
+                    ranges = []
+                    if tries_sz > 0:
+                        try:
+                            tries_off = code_off + 16 + (insns_sz << 1) + (2 if (insns_sz & 1) else 0)
+                            handlers_base = tries_off + (tries_sz << 3)
+                            h_groups = {}
+                            for t_i in range(tries_sz):
+                                s_addr, i_cnt, h_off = _TRY_ITEM(buf, tries_off + (t_i << 3))
+                                h_abs = handlers_base + h_off
+                                h_groups.setdefault(h_abs, []).append((s_addr, i_cnt))
+                            hl_sz, h_pos = _read_uleb(buf, handlers_base)
+                            parsed_handlers = {}
+                            for _ in range(hl_sz):
+                                entry_off = h_pos
+                                ch_sz, h_pos = _read_sleb(buf, h_pos)
+                                h_list = []
+                                for _ in range(abs(ch_sz)):
+                                    tidx, h_pos = _read_uleb(buf, h_pos)
+                                    addr, h_pos = _read_uleb(buf, h_pos)
+                                    h_list.append((types[tidx], addr << 1))
+                                if ch_sz <= 0:
+                                    ca_addr, h_pos = _read_uleb(buf, h_pos)
+                                    h_list.append((THROWABLE, ca_addr << 1))
+                                parsed_handlers[entry_off] = h_list
+                            for h_abs, t_items in h_groups.items():
+                                h_list = parsed_handlers.get(h_abs)
+                                if h_list is None:
+                                    continue
+                                for s_addr, i_cnt in t_items:
+                                    ranges.append((s_addr << 1, ((s_addr + i_cnt) << 1) - 1, h_list))
+                        except Exception:
+                            ranges = []
+
+                    uninit_this = {regs_sz - ins_sz} if key[1] == '<init>' else set()
+                    held = {}
+                    returned = None
+                    sites = []
+                    positions = {} if ranges else None
+                    code_pcs = [] if ranges else None
+                    pc = 0
+                    while pc < insns_sz:
+                        byte_off = pc << 1
+                        if positions is not None:
+                            positions[byte_off] = len(code_pcs)
+                            code_pcs.append(byte_off)
+                        w0 = insns[pc]
+                        op = w0 & 0xFF
+                        if op == 0x00 and w0 != 0:
+                            kind = w0 >> 8
+                            if kind == 1:
+                                units = insns[pc + 1] * 2 + 4
+                            elif kind == 2:
+                                units = insns[pc + 1] * 4 + 2
+                            elif kind == 3:
+                                ew = insns[pc + 1]
+                                sz = insns[pc + 2] | (insns[pc + 3] << 16)
+                                units = (ew * sz + 1) // 2 + 4
+                            else:
+                                units = 1
+                            pc += units
+                            continue
+                        ulen = oplen[op] or 1
+                        hi = w0 >> 8
+                        try:
+                            if op in _INVOKES:
+                                named = m_triples[insns[pc + 1]]
+                                descriptor = named[2]
+                                call_kind = 'call_super' if uninit_this else 'call'
+                                sites.append((byte_off, call_kind, named))
+                                if (
+                                    uninit_this
+                                    and op in (0x70, 0x76)
+                                    and named[1] == '<init>'
+                                    and ((insns[pc + 2] & 0xF) if op == 0x70 else insns[pc + 2]) in uninit_this
+                                ):
+                                    uninit_this.clear()
+                                returned = descriptor.rsplit(')', 1)[1]
+                                if (
+                                    op in (0x71, 0x77)
+                                    and descriptor.endswith(';Ljava/lang/Throwable;)V')
+                                    and descriptor.count(';') == 2
+                                ):
+                                    # Kotlin's closeFinally(resource, cause): try-with-resources
+                                    reg = (insns[pc + 2] & 0xF) if op == 0x71 else insns[pc + 2]
+                                    resource = held.get(reg) or (descriptor[1:].split(';', 1)[0] + ';')
+                                    if isinstance(resource, str) and resource[:1] == 'L':
+                                        sites.append((byte_off, call_kind, (resource, 'close', '()V')))
+                            elif op in (0x22, 0x1F):  # new-instance, check-cast
+                                held[hi] = types[insns[pc + 1]]
+                            elif op == 0x0D:  # move-exception
+                                held[hi] = None
+                            elif op == 0x0C:  # move-result-object
+                                held[hi] = returned
+                            elif op == 0x07:
+                                rA, rB = hi & 0xF, hi >> 4
+                                held[rA] = held.get(rB)
+                                if uninit_this:
+                                    if rB in uninit_this:
+                                        uninit_this.add(rA)
+                                    else:
+                                        uninit_this.discard(rA)
+                            elif op == 0x08:
+                                rB = insns[pc + 1]
+                                held[hi] = held.get(rB)
+                                if uninit_this:
+                                    if rB in uninit_this:
+                                        uninit_this.add(hi)
+                                    else:
+                                        uninit_this.discard(hi)
+                            elif op == 0x09:
+                                rA, rB = insns[pc + 1], insns[pc + 2]
+                                held[rA] = held.get(rB)
+                                if uninit_this:
+                                    if rB in uninit_this:
+                                        uninit_this.add(rA)
+                                    else:
+                                        uninit_this.discard(rA)
+                            elif op == 0x27:  # throw
+                                if held.get(hi):
+                                    sites.append((byte_off, 'throw', held[hi]))
+                        except Exception:
+                            pass
+                        pc += ulen
+
+                    if not ranges:
+                        final_sites = [(what, val, empty_handlers) for _, what, val in sites]
+                        rethrown = {}
+                    else:
+                        def around(off):
+                            return [
+                                h
+                                for s_b, e_b, hs in ranges
+                                if s_b <= off <= e_b
+                                for h in hs
+                            ]
+
+                        rethrown = {}
+                        for _, _, hs in ranges:
+                            for _, addr in hs:
+                                if addr not in rethrown:
+                                    try:
+                                        th = _thrown_on_words(insns, positions, code_pcs, addr)
+                                    except Exception:
+                                        th = [UNKNOWN]
+                                    rethrown[addr] = [
+                                        None if one == UNKNOWN else around(one)
+                                        for one in th
+                                    ]
+                        final_sites = [
+                            (what, val, around(off) or empty_handlers)
+                            for off, what, val in sites
+                        ]
+                    methods[key] = (m_flags, final_sites, rethrown)
                 except Exception:
-                    sites, rethrown = [], {}
-            methods[key] = (method.get_access_flags(), sites, rethrown)
+                    methods[key] = (m_flags, empty_handlers, {})
     return {'classes': classes, 'methods': methods, 'handles': handles}
-
-
-_RETURNS = frozenset(range(0x0E, 0x12))
-_GOTOS = (0x28, 0x29, 0x2A)
-# (the instructions that write no register, or none but the one they read)
-_READ_ONLY = (
-    frozenset(range(0x0E, 0x12)) | {0x1D, 0x1E, 0x1F, 0x24, 0x25, 0x26, 0x27}
-    | frozenset(range(0x28, 0x2D)) | frozenset(range(0x32, 0x3E))
-    | frozenset(range(0x4B, 0x52)) | frozenset(range(0x59, 0x60))
-    | frozenset(range(0x67, 0x6E)) | _INVOKES | frozenset(range(0xFA, 0xFE))
-    | {0x00}
-)
-UNKNOWN = -1
-
-
-def _thrown_on(code, positions, handler):
-    """
-    Where the exception a handler caught is thrown again: the offsets of
-    those throws, [] if it is not (the handler ends some other way on
-    every path), [UNKNOWN] if that cannot be told. The code after the
-    `move-exception` is followed along its jumps, with the registers the
-    exception is in.
-    """
-    start = positions.get(handler)
-    if start is None:
-        return [UNKNOWN]
-    first = code[start][1]
-    if first.get_op_value() != 0x0D:
-        # (the handler does not even take the exception: it is gone)
-        return []
-    found, seen = set(), set()
-    queue = [(start + 1, frozenset([first.AA]))]
-    steps = 0
-    while queue:
-        index, held = queue.pop()
-        while True:
-            steps += 1
-            if steps > 400 or index >= len(code):
-                return [UNKNOWN]
-            if (index, held) in seen or not held:
-                break
-            seen.add((index, held))
-            offset, ins = code[index]
-            opcode = ins.get_op_value()
-            if opcode == 0x27:
-                if ins.AA in held:
-                    found.add(offset)
-                break
-            if opcode in _RETURNS:
-                break
-            if opcode in (0x2B, 0x2C):  # a switch
-                return [UNKNOWN]
-            if opcode in _GOTOS:
-                jump = getattr(ins, 'AA', None)
-                if opcode == 0x29:
-                    jump = ins.AAAA
-                elif opcode == 0x2A:
-                    jump = ins.AAAAAAAA
-                index = positions.get(offset + jump * 2)
-                if index is None:
-                    return [UNKNOWN]
-                continue
-            if 0x32 <= opcode <= 0x3D:  # if-test, if-testz
-                jump = ins.CCCC if opcode <= 0x37 else ins.BBBB
-                target = positions.get(offset + jump * 2)
-                if target is None:
-                    return [UNKNOWN]
-                queue.append((target, held))
-            elif 0x07 <= opcode <= 0x09:  # move-object
-                if opcode == 0x07:
-                    written, read = ins.A, ins.B
-                elif opcode == 0x08:
-                    written, read = ins.AA, ins.BBBB
-                else:
-                    written, read = ins.AAAA, ins.BBBB
-                held = held | {written} if read in held else held - {written}
-            elif opcode not in _READ_ONLY:
-                # (what else there is writes its first register)
-                written = getattr(ins, 'AA', None)
-                if written is None:
-                    written = getattr(ins, 'A', None)
-                if written is None:
-                    return [UNKNOWN]
-                held = held - {written}
-            index += 1
-    return sorted(found)
-
-
-def _sites(dalvik, parsed, method):
-    try:
-        ranges = [
-            (found[0], found[1], [(one[0], one[1]) for one in found[2:]])
-            for found in dalvik.determineException(parsed, method)
-        ]
-    except Exception:
-        ranges = []
-
-    def around(offset):
-        return [
-            handler
-            for start, end, handlers in ranges
-            if start <= offset <= end
-            for handler in handlers
-        ]
-
-    code, positions, sites = [], {}, []
-    # What a register holds, as far as a throw wants to know: read in the
-    # order the instructions stand in, which is right for `new X(...)`
-    # thrown where it is made, and that is nearly all there is. (An
-    # exception thrown on by the handler that caught it is followed
-    # properly: _thrown_on.)
-    uninit_this = set()
-    if method.get_name() == '<init>':
-        code_item = method.get_code()
-        if code_item is not None:
-            uninit_this.add(code_item.get_registers_size() - code_item.get_ins_size())
-    held, offset, returned = {}, 0, None
-    for ins in method.get_instructions():
-        positions[offset] = len(code)
-        code.append((offset, ins))
-        opcode = ins.get_op_value()
-        try:
-            if opcode in _INVOKES:
-                named = ins.cm.get_method_ref(ins.BBBB)
-                descriptor = named.get_descriptor().replace(' ', '')
-                call_kind = 'call_super' if uninit_this else 'call'
-                sites.append((offset, call_kind, (
-                    named.get_class_name(), named.get_name(), descriptor,
-                )))
-                if (
-                    uninit_this
-                    and opcode in (0x70, 0x76)
-                    and named.get_name() == '<init>'
-                    and (ins.C if opcode == 0x70 else ins.CCCC) in uninit_this
-                ):
-                    uninit_this.clear()
-                returned = descriptor.rsplit(')', 1)[1]
-                if opcode in (0x71, 0x77) and descriptor.endswith(
-                    ';Ljava/lang/Throwable;)V'
-                ) and descriptor.count(';') == 2:
-                    # Kotlin's closeFinally(resource, cause), or what
-                    # else is called so: the decompiler writes
-                    # `try (R r = ...)` for it, and that calls r.close()
-                    # where this is called.
-                    register = ins.C if opcode == 0x71 else ins.CCCC
-                    resource = held.get(register) or descriptor[1:].split(';')[0] + ';'
-                    if isinstance(resource, str) and resource[:1] == 'L':
-                        sites.append((offset, call_kind, (resource, 'close', '()V')))
-            elif opcode in (0x22, 0x1F):  # new-instance, check-cast
-                held[ins.AA] = ins.cm.get_type(ins.BBBB)
-            elif opcode == 0x0D:  # move-exception
-                held[ins.AA] = None
-            elif opcode == 0x0C:  # move-result-object
-                held[ins.AA] = returned
-            elif opcode == 0x07:
-                held[ins.A] = held.get(ins.B)
-                if uninit_this:
-                    if ins.B in uninit_this:
-                        uninit_this.add(ins.A)
-                    else:
-                        uninit_this.discard(ins.A)
-            elif opcode == 0x08:
-                held[ins.AA] = held.get(ins.BBBB)
-                if uninit_this:
-                    if ins.BBBB in uninit_this:
-                        uninit_this.add(ins.AA)
-                    else:
-                        uninit_this.discard(ins.AA)
-            elif opcode == 0x09:
-                held[ins.AAAA] = held.get(ins.BBBB)
-                if uninit_this:
-                    if ins.BBBB in uninit_this:
-                        uninit_this.add(ins.AAAA)
-                    else:
-                        uninit_this.discard(ins.AAAA)
-            elif opcode == 0x27:  # throw
-                if held.get(ins.AA):
-                    sites.append((offset, 'throw', held[ins.AA]))
-        except Exception:
-            pass
-        offset += ins.get_length()
-    rethrown = {}
-    for _, _, handlers in ranges:
-        for _, address in handlers:
-            if address not in rethrown:
-                try:
-                    throws = _thrown_on(code, positions, address)
-                except Exception:
-                    throws = [UNKNOWN]
-                # (for each place it is thrown again: the handlers there)
-                rethrown[address] = [
-                    None if one == UNKNOWN else around(one) for one in throws
-                ]
-    return [(what, value, around(offset)) for offset, what, value in sites], rethrown
 
 
 def _parameters(descriptor):
@@ -297,18 +487,29 @@ def solve(scans, platform):
         for key, value in found['methods'].items():
             methods.setdefault(key, value)
         handles |= found['handles']
+
     declared_in = {}
     for cls, name, descriptor in methods:
         declared_in.setdefault(cls, set()).add((name, descriptor))
 
+    above_cache = {}
+
     def above(cls):
+        res = above_cache.get(cls, False)
+        if res is not False:
+            return res
         known = classes.get(cls)
         if known is not None:
-            return ([known[0]] if known[0] else []) + list(known[1])
-        known = platform.cls(cls)
-        if known is None:
-            return None
-        return ([known[1]] if known[1] else []) + list(known[2])
+            res = ([known[0]] if known[0] else []) + list(known[1])
+        else:
+            pknown = platform.cls(cls)
+            res = (
+                None
+                if pknown is None
+                else (([pknown[1]] if pknown[1] else []) + list(pknown[2]))
+            )
+        above_cache[cls] = res
+        return res
 
     related = {}
 
@@ -317,23 +518,26 @@ def solve(scans, platform):
         if one == other:
             return True
         key = (one, other)
-        if key not in related:
-            seen, queue, found, unknown = set(), [one], False, False
-            while queue:
-                name = queue.pop()
-                if name == other:
-                    found = True
-                    break
-                if name in seen:
-                    continue
-                seen.add(name)
-                over = above(name)
-                if over is None:
-                    unknown = True
-                else:
-                    queue.extend(over)
-            related[key] = True if found else None if unknown else False
-        return related[key]
+        res = related.get(key, False)
+        if res is not False:
+            return res
+        seen, queue, found, unknown = set(), [one], False, False
+        while queue:
+            name = queue.pop()
+            if name == other:
+                found = True
+                break
+            if name in seen:
+                continue
+            seen.add(name)
+            over = above(name)
+            if over is None:
+                unknown = True
+            else:
+                queue.extend(over)
+        res = True if found else None if unknown else False
+        related[key] = res
+        return res
 
     checks = {}
 
@@ -346,6 +550,14 @@ def solve(scans, platform):
                 and is_a(exception, 'Ljava/lang/Error;') is False
             )
         return found
+
+    param_cache = {}
+
+    def get_params(descriptor):
+        p = param_cache.get(descriptor)
+        if p is None:
+            p = param_cache[descriptor] = _parameters(descriptor)
+        return p
 
     def platform_method(cls, name, parameters, instance=False):
         """What the method is declared to throw if the class of the
@@ -363,125 +575,212 @@ def solve(scans, platform):
     def resolve(named):
         """The method a call is of, as javac finds it: ('app', key),
         ('platform', what it throws), or None."""
-        if named not in resolved:
-            cls, name, descriptor = named
-            parameters, found = None, None
-            seen, queue = set(), [cls]
-            while queue and found is None:
-                current = queue.pop(0)
-                if current in seen:
-                    continue
-                seen.add(current)
-                if current in classes:
-                    if (name, descriptor) in declared_in.get(current, ()):
-                        found = ('app', (current, name, descriptor))
-                    else:
-                        queue.extend(above(current) or ())
+        res = resolved.get(named, False)
+        if res is not False:
+            return res
+        cls, name, descriptor = named
+        parameters, found = None, None
+        seen, queue = set(), [cls]
+        q_idx = 0
+        while q_idx < len(queue) and found is None:
+            current = queue[q_idx]
+            q_idx += 1
+            if current in seen:
+                continue
+            seen.add(current)
+            if current in classes:
+                if (name, descriptor) in declared_in.get(current, ()):
+                    found = ('app', (current, name, descriptor))
                 else:
-                    if parameters is None:
-                        parameters = _parameters(descriptor)
-                    thrown = platform_method(current, name, parameters)
-                    if thrown is not None:
-                        found = ('platform', thrown)
-                    else:
-                        queue.extend(above(current) or ())
-            resolved[named] = found
-        return resolved[named]
+                    queue.extend(above(current) or ())
+            else:
+                if parameters is None:
+                    parameters = get_params(descriptor)
+                thrown = platform_method(current, name, parameters)
+                if thrown is not None:
+                    found = ('platform', thrown)
+                else:
+                    queue.extend(above(current) or ())
+        resolved[named] = found
+        return found
 
-    def overridden(key):
+    keys = list(methods)
+    n_methods = len(keys)
+    id_of = {k: i for i, k in enumerate(keys)}
+    obj_methods = {m[0] for m in (platform.methods('Ljava/lang/Object;') or ())}
+
+    over_app = [() for _ in range(n_methods)]
+    over_plat = [None] * n_methods
+    overriders = {}
+
+    for m_id, key in enumerate(keys):
         cls, name, descriptor = key
-        if name.startswith('<') or methods[key][0] & 0xA:  # private, static
-            return []
-        found, seen, queue = [], {cls}, list(above(cls) or ())
-        parameters = _parameters(descriptor)
-        while queue:
-            current = queue.pop(0)
+        if name.startswith('<') or (methods[key][0] & 0xA):  # private, static
+            continue
+        ab = above(cls)
+        if not ab:
+            continue
+        if ab == ['Ljava/lang/Object;'] and name not in obj_methods:
+            continue
+        seen, queue = {cls}, list(ab)
+        q_idx = 0
+        parameters = None
+        app_list, plat_list = [], []
+        while q_idx < len(queue):
+            current = queue[q_idx]
+            q_idx += 1
             if current in seen:
                 continue
             seen.add(current)
             if current in classes:
                 other = (current, name, descriptor)
-                if other in methods and not methods[other][0] & 0xA:
-                    found.append(('app', other))
+                other_id = id_of.get(other)
+                if other_id is not None and not (methods[other][0] & 0xA):
+                    app_list.append(other_id)
+                    overriders.setdefault(other_id, []).append(m_id)
             else:
+                if parameters is None:
+                    parameters = get_params(descriptor)
                 thrown = platform_method(current, name, parameters, True)
                 if thrown is not None:
-                    found.append(('platform', thrown))
+                    plat_list.append(thrown)
             queue.extend(above(current) or ())
-        return found
+        if app_list:
+            over_app[m_id] = tuple(app_list)
+        if plat_list:
+            over_plat[m_id] = plat_list
 
-    over = {key: overridden(key) for key in methods}
-    overriders, callers = {}, {}
-    for key, found in over.items():
-        for kind, other in found:
-            if kind == 'app':
-                overriders.setdefault(other, []).append(key)
-    for key, (_, sites, _) in methods.items():
-        for what, value, _ in sites:
-            if what in ('call', 'call_super'):
-                target = resolve(value)
-                if target is not None and target[0] == 'app':
-                    callers.setdefault(target[1], set()).add(key)
-
-    def gets_out(key, exception, handlers, depth=0, rethrown=None):
+    def gets_out(rethrown, exception, handlers, depth=0):
         """Whether an exception thrown where these handlers are gets out
-        of the method. A handler that throws what it caught (a finally, a
-        synchronized block, `catch (X e) { ...; throw e; }`) passes it on
-        to the handlers around its own throw; where it cannot be told
-        whether it does, it is taken to."""
-        if rethrown is None:
-            rethrown = methods[key][2]
+        of the method."""
         for caught, address in handlers:
             if caught == THROWABLE or is_a(exception, caught) is True:
                 again = rethrown.get(address, [None])
                 if depth >= 6:
                     return True
                 return any(
-                    onward is None
-                    or gets_out(key, exception, onward, depth + 1, rethrown)
+                    onward is None or gets_out(rethrown, exception, onward, depth + 1)
                     for onward in again
                 )
         return True
 
-    def needed(key, thrown):
-        """What gets out of the method, the methods of the app throwing
-        what `thrown` says."""
-        found = set()
-        for what, value, handlers in methods[key][1]:
+    exc_index = {}
+    exc_list = []
+
+    def get_exc_bit(exc):
+        bit = exc_index.get(exc)
+        if bit is None:
+            bit = 1 << len(exc_list)
+            exc_index[exc] = bit
+            exc_list.append(exc)
+        return bit
+
+    seed_mask = [0] * n_methods
+    rethrown_of = [None] * n_methods
+    callers_of = {}
+    app_calls_of = {}
+    init_super_calls = []
+
+    for m_id, key in enumerate(keys):
+        _, sites, rethrown = methods.pop(key)
+        rethrown_of[m_id] = rethrown
+        if not sites:
+            continue
+        is_init = (key[1] == '<init>') and (key not in handles)
+        smask = 0
+        seen_edges = set()
+        for what, value, handlers in sites:
+            h_tup = tuple(handlers) if handlers else None
             if what == 'throw':
-                exceptions = (value,)
+                if checked(value) and (h_tup is None or gets_out(rethrown, value, h_tup)):
+                    smask |= get_exc_bit(value)
             elif what in ('call', 'call_super'):
                 target = resolve(value)
                 if target is None:
                     continue
-                exceptions = target[1] if target[0] == 'platform' else thrown.get(target[1], ())
-            else:
-                continue
-            for exception in exceptions:
-                if exception not in found and checked(exception) and gets_out(key, exception, handlers):
-                    found.add(exception)
-        return found
+                if target[0] == 'platform':
+                    for exc in target[1]:
+                        if checked(exc) and (h_tup is None or gets_out(rethrown, exc, h_tup)):
+                            smask |= get_exc_bit(exc)
+                    if is_init and what == 'call_super' and target[1]:
+                        init_super_calls.append((m_id, 'platform', target[1], h_tup))
+                else:
+                    t_id = id_of[target[1]]
+                    edge_key = (t_id, h_tup)
+                    if edge_key not in seen_edges:
+                        seen_edges.add(edge_key)
+                        callers_of.setdefault(t_id, []).append((m_id, h_tup))
+                        app_calls_of.setdefault(m_id, []).append((t_id, h_tup))
+                    if is_init and what == 'call_super':
+                        init_super_calls.append((m_id, 'app', t_id, h_tup))
+        seed_mask[m_id] = smask
+
+    # Release large temporary resolution tables before fixpoint propagation
+    resolved.clear()
+    declared_in.clear()
+    param_cache.clear()
+    id_of.clear()
+
+    if not exc_list:
+        return {}
+
+    bit_to_idx = {1 << i: i for i in range(len(exc_list))}
+
+    def filter_handlers_mask(m_id, mask, h_tup):
+        if h_tup is None or mask == 0:
+            return mask
+        rethrown = rethrown_of[m_id]
+        out = 0
+        rem = mask
+        while rem:
+            lsb = rem & -rem
+            rem ^= lsb
+            exc = exc_list[bit_to_idx[lsb]]
+            if gets_out(rethrown, exc, h_tup):
+                out |= lsb
+        return out
 
     def spread(allowed=None):
-        """The least sets that hold: a method throws what gets out of it
-        and what the methods overriding it throw."""
-        thrown, work = {}, set(methods)
+        """The least bitmasks that hold: a method throws what gets out of
+        it and what the methods overriding it throw."""
+        if allowed is None:
+            thrown = list(seed_mask)
+        else:
+            thrown = [seed_mask[i] & allowed[i] for i in range(n_methods)]
+        pushed = [0] * n_methods
+        in_work = bytearray(n_methods)
+        work = collections.deque()
+        for i, m in enumerate(thrown):
+            if m:
+                work.append(i)
+                in_work[i] = 1
         while work:
-            again = set()
-            for key in work:
-                found = needed(key, thrown)
-                for other in overriders.get(key, ()):
-                    found |= thrown.get(other, set())
+            u = work.popleft()
+            in_work[u] = 0
+            delta = thrown[u] & ~pushed[u]
+            if not delta:
+                continue
+            pushed[u] = thrown[u]
+            for sup_id in over_app[u]:
+                add = delta if allowed is None else (delta & allowed[sup_id])
+                new_b = add & ~thrown[sup_id]
+                if new_b:
+                    thrown[sup_id] |= new_b
+                    if not in_work[sup_id]:
+                        in_work[sup_id] = 1
+                        work.append(sup_id)
+            for caller_id, h_tup in callers_of.get(u, ()):
+                cand = delta & ~thrown[caller_id]
                 if allowed is not None:
-                    found = {one for one in found if (key, one) in allowed}
-                had = thrown.get(key)
-                if found and (had is None or not found <= had):
-                    thrown[key] = (had or set()) | found
-                    again |= callers.get(key, set())
-                    for kind, other in over[key]:
-                        if kind == 'app':
-                            again.add(other)
-            work = again
+                    cand &= allowed[caller_id]
+                if not cand:
+                    continue
+                uncaught = filter_handlers_mask(caller_id, cand, h_tup)
+                if uncaught:
+                    thrown[caller_id] |= uncaught
+                    if not in_work[caller_id]:
+                        in_work[caller_id] = 1
+                        work.append(caller_id)
         return thrown
 
     # 1. were every method to declare what gets out of it
@@ -489,89 +788,128 @@ def solve(scans, platform):
     # 2. what cannot be declared: by a static initialiser, by what a
     #    lambda is made of, by a method overriding one of the platform
     #    that is not declared to throw it
-    refused = set()
-    for key, exceptions in everything.items():
-        fixed = key[1] == '<clinit>' or key in handles
-        limits = [thrown for kind, thrown in over[key] if kind == 'platform']
-        for exception in exceptions:
-            if fixed or any(
-                not any(is_a(exception, allowed) is True for allowed in limit)
-                for limit in limits
-            ):
-                refused.add((key, exception))
+    refused = [0] * n_methods
+    for m_id, emask in enumerate(everything):
+        if not emask:
+            continue
+        key = keys[m_id]
+        if key[1] == '<clinit>' or key in handles:
+            refused[m_id] = emask
+            continue
+        limits = over_plat[m_id]
+        if limits:
+            rmask = 0
+            rem = emask
+            while rem:
+                lsb = rem & -rem
+                rem ^= lsb
+                exc = exc_list[bit_to_idx[lsb]]
+                if any(
+                    not any(is_a(exc, alw) is True for alw in limit)
+                    for limit in limits
+                ):
+                    rmask |= lsb
+            refused[m_id] = rmask
+
     # 3. and what would have to be declared by one of those: a method
     #    called there with the exception getting out, a method overriding.
     #    Exception: a constructor `<init>` whose `super(...)` / `this(...)`
     #    invocation itself throws a checked exception cannot enclose `super`
     #    in a `try` block (JLS §8.8.7), so it must keep its `throws` clause
     #    while its constrained callers catch via `asc_rethrow`.
-    must_declare = set()
-    changed = True
-    while changed:
-        changed = False
-        for key, (_, sites, _) in methods.items():
-            if key[1] != '<init>' or key in handles:
-                continue
-            for what, value, handlers in sites:
-                if what != 'call_super':
-                    continue
-                target = resolve(value)
-                if target is None:
-                    continue
-                if target[0] == 'platform':
-                    excs = target[1]
-                else:
-                    excs = [exc for other_key, exc in must_declare if other_key == target[1]]
-                for exception in excs:
-                    if (
-                        (key, exception) not in must_declare
-                        and checked(exception)
-                        and gets_out(key, exception, handlers)
-                    ):
-                        must_declare.add((key, exception))
-                        changed = True
+    must_declare = [0] * n_methods
+    if init_super_calls:
+        init_dependents = {}
+        init_work = collections.deque()
+        for m_id, t_kind, t_val, h_tup in init_super_calls:
+            if t_kind == 'platform':
+                pmask = 0
+                for exc in t_val:
+                    if checked(exc):
+                        pmask |= get_exc_bit(exc)
+                pmask = filter_handlers_mask(m_id, pmask, h_tup)
+                if pmask & ~must_declare[m_id]:
+                    must_declare[m_id] |= pmask
+                    init_work.append(m_id)
+            else:
+                init_dependents.setdefault(t_val, []).append((m_id, h_tup))
+        while init_work:
+            t_id = init_work.popleft()
+            t_mask = must_declare[t_id]
+            for caller_init_id, h_tup in init_dependents.get(t_id, ()):
+                cand = filter_handlers_mask(
+                    caller_init_id, t_mask & ~must_declare[caller_init_id], h_tup
+                )
+                if cand:
+                    must_declare[caller_init_id] |= cand
+                    init_work.append(caller_init_id)
 
-    passing = {}  # (caller, exception) -> the methods it has it from
-    for key in everything:
-        for what, value, handlers in methods[key][1]:
-            if what not in ('call', 'call_super'):
+    pushed_ref = [0] * n_methods
+    in_rq = bytearray(n_methods)
+    rqueue = collections.deque()
+    for m_id, rmask in enumerate(refused):
+        if rmask:
+            rqueue.append(m_id)
+            in_rq[m_id] = 1
+    while rqueue:
+        u = rqueue.popleft()
+        in_rq[u] = 0
+        r_delta = refused[u] & ~pushed_ref[u]
+        if not r_delta:
+            continue
+        pushed_ref[u] = refused[u]
+        for callee_id, h_tup in app_calls_of.get(u, ()):
+            cand = (
+                r_delta
+                & everything[callee_id]
+                & ~refused[callee_id]
+                & ~must_declare[callee_id]
+            )
+            if not cand:
                 continue
-            target = resolve(value)
-            if target is None or target[0] != 'app':
-                continue
-            for exception in everything.get(target[1], ()):
-                if gets_out(key, exception, handlers):
-                    passing.setdefault((key, exception), set()).add(target[1])
-    queue = list(refused)
-    while queue:
-        key, exception = queue.pop()
-        sources = list(passing.get((key, exception), ())) + list(overriders.get(key, ()))
-        for other in sources:
-            pair = (other, exception)
-            if (
-                exception in everything.get(other, ())
-                and pair not in refused
-                and pair not in must_declare
-            ):
-                refused.add(pair)
-                queue.append(pair)
-    allowed = {
-        (key, exception)
-        for key, exceptions in everything.items()
-        for exception in exceptions
-        if (key, exception) not in refused
-    }
+            passed = filter_handlers_mask(u, cand, h_tup)
+            if passed:
+                refused[callee_id] |= passed
+                if not in_rq[callee_id]:
+                    in_rq[callee_id] = 1
+                    rqueue.append(callee_id)
+        for ovr_id in overriders.get(u, ()):
+            cand = (
+                r_delta
+                & everything[ovr_id]
+                & ~refused[ovr_id]
+                & ~must_declare[ovr_id]
+            )
+            if cand:
+                refused[ovr_id] |= cand
+                if not in_rq[ovr_id]:
+                    in_rq[ovr_id] = 1
+                    rqueue.append(ovr_id)
+
+    allowed = [everything[i] & ~refused[i] for i in range(n_methods)]
     # 4. what is then thrown: less, the sources that stay undeclared no
     #    longer reaching the methods that call them
+    final_masks = spread(allowed)
     result = {}
-    for key, exceptions in spread(allowed).items():
-        # (an exception is declared with a class above it once)
-        kept = sorted(
-            one for one in exceptions
-            if not any(other != one and is_a(one, other) is True for other in exceptions)
-        )
-        if kept:
-            result[key] = tuple(kept)
+    for m_id, fmask in enumerate(final_masks):
+        if not fmask:
+            continue
+        excs = []
+        rem = fmask
+        while rem:
+            lsb = rem & -rem
+            rem ^= lsb
+            excs.append(exc_list[bit_to_idx[lsb]])
+        if len(excs) == 1:
+            result[keys[m_id]] = (excs[0],)
+        else:
+            # (an exception is declared with a class above it once)
+            kept = sorted(
+                one for one in excs
+                if not any(other != one and is_a(one, other) is True for other in excs)
+            )
+            if kept:
+                result[keys[m_id]] = tuple(kept)
     return result
 
 
@@ -615,13 +953,20 @@ def for_buffers(buffers, fingerprints=None):
         except (OSError, ValueError):
             pass
     table = {}
+    ok = False
+    intern_pool = {}
     try:
-        solved = solve([scan(buffer) for buffer in buffers()], platform_api.get())
+        solved = solve(
+            (scan(buffer, intern_pool) for buffer in buffers()),
+            platform_api.get(),
+        )
+        ok = True
     except Exception:
         solved = {}
+    intern_pool.clear()
     for (cls, name, descriptor), exceptions in solved.items():
         table.setdefault(cls, {})[name + descriptor] = list(exceptions)
-    if path is not None:
+    if ok and path is not None:
         try:
             temporary = '%s.%d' % (path, os.getpid())
             with open(temporary, 'w', encoding='utf-8') as kept:

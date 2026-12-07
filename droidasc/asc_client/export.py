@@ -238,6 +238,13 @@ def export(
 
     os.makedirs(out_dir, exist_ok=True)
     dex, shares, other = _tasks(apk_path, threads)
+    if sources and dex and threads > 1:
+        try:
+            from droidasc.asc_client import siblings
+
+            siblings.of_apk(apk_path).thrown()
+        except Exception:
+            pass
     result = {"classes": 0, "resources": 0, "failed": []}
     sys.stdout.flush()
     sys.stderr.flush()
@@ -334,6 +341,13 @@ def grep(
     flags = re.IGNORECASE if ignore_case else 0
     re.compile(pattern, flags)  # say so now if it is not a pattern
     dex, shares, _ = _tasks(apk_path, threads)
+    if dex and threads > 1:
+        try:
+            from droidasc.asc_client import siblings
+
+            siblings.of_apk(apk_path).thrown()
+        except Exception:
+            pass
     failures = []
     sys.stdout.flush()
     sys.stderr.flush()
