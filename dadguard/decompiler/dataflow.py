@@ -1461,7 +1461,12 @@ def _defined_type(graph, loc):
         # a catch-all handler has no declared type
         return ins.type or 'Ljava/lang/Throwable;'
     try:
-        return ins.get_rhs().get_type()
+        rhs = ins.get_rhs()
+        if isinstance(rhs, InvokeInstruction) and rhs.name == '<init>':
+            base = rhs.var_map.get(rhs.base)
+            btype = base.get_type() if base is not None else None
+            return btype if (isinstance(btype, str) and btype[:1] in 'L[') else rhs.cls
+        return rhs.get_type()
     except Exception:
         return None
 

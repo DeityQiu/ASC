@@ -8479,6 +8479,88 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'pkg.C,77,42')
 
+    def test_late_constructor_reused_primitive_param_and_self_move_join(self):
+        """Late <init> on a reused primitive param register or across a self-move must join into valid `new T(...)`."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Static method check(int p1):
+        #   v0 = p1; if (p1 < 0) return v0;
+        #   p1 = new StringBuilder; (branch computing arg v0) p1.<init>("ok"); p1.append(v0);
+        #   p1 = p1.length(); return p1;
+        # Reproduces ChinaTelecom p_.java where an int parameter register is reused for a late-constructed
+        # object across basic blocks and then immediately reused for an int result.
+        def check_reused_param(c):
+            sb_t = c['t'][b'Ljava/lang/StringBuilder;']
+            sb_init = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',))]
+            sb_app = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            sb_len = c['m'][(b'Ljava/lang/StringBuilder;', b'length', b'I', ())]
+            return (
+                b'\x01\x20'  # 0000: move v0, v2 (p0=v2)
+                + b'\x3b\x02\x04\x00'  # 0001: if-gez v2, +4 -> 0005
+                + b'\x0f\x00'  # 0003: return v0
+                + b'\x00\x00'  # 0004: nop
+                + struct.pack('<BBH', 0x22, 0x02, sb_t)  # 0005: new-instance v2, StringBuilder
+                + b'\x07\x22'  # 0007: move-object v2, v2 (self-move before <init>!)
+                + b'\x38\x00\x03\x00'  # 0008: if-eqz v0, +3 -> 000b
+                + b'\x12\x71'  # 000a: const/4 v1, 7
+                + b'\x28\x02'  # 000b: goto +2 -> 000d
+                + b'\x12\x41'  # 000c: const/4 v1, 4
+                + struct.pack('<BBHH', 0x70, 0x20, sb_init, 0x0012)  # 000d: invoke-direct {v2, v1}, StringBuilder.<init>(I)V
+                + struct.pack('<BBHH', 0x6e, 0x20, sb_app, 0x0002)  # 0010: invoke-virtual {v2, v0}, StringBuilder.append(I)
+                + struct.pack('<BBHH', 0x6e, 0x10, sb_len, 0x0002)  # 0013: invoke-virtual {v2}, StringBuilder.length()I
+                + b'\x0a\x02'  # 0016: move-result v2
+                + b'\x0f\x02'  # 0017: return v2
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/LateJoin;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'check', b'I', (b'I',), 0x0009, (3, 1, 2, check_reused_param)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',)),
+                (b'Ljava/lang/StringBuilder;', b'length', b'I', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/LateJoin;')
+        self.assertNotIn('new StringBuilder;', src)
+        self.assertIn('new StringBuilder(', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'LateJoin.java').write_text(src, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(pkg.LateJoin.check(125) + "," + pkg.LateJoin.check(-3));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'LateJoin.java'), str(p / 'Runner.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '3,-3')
+
 
 if __name__ == '__main__':
     unittest.main()

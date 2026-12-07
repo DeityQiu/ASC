@@ -333,10 +333,14 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
         target_var = var
         target_uses = uses
         branch_copies = []
+        self_moves = []
         calls, inside, others, copies = [], [], 0, []
         for use in uses:
             ins = graph.get_ins_from_loc(use)
-            if isinstance(ins, MoveExpression) and ins.rhs == var and ins.lhs != var:
+            if isinstance(ins, MoveExpression) and ins.rhs == var:
+                if ins.lhs == var:
+                    self_moves.append(ins)
+                    continue
                 copies.append((use, ins))
             call = getattr(ins, 'rhs', None)
             if (
@@ -379,14 +383,13 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                 ) and all(
                     set(use_defs.get((var, cl), ())) == {loc} for cl in copy_locs
                 ):
-                    c_calls, c_inside, c_others, c_copies = [], [], 0, []
+                    c_calls, c_inside, c_others, c_copies, c_self_moves = [], [], 0, [], []
                     for cu in c_uses:
                         cins = graph.get_ins_from_loc(cu)
-                        if (
-                            isinstance(cins, MoveExpression)
-                            and cins.rhs == cvar
-                            and cins.lhs != cvar
-                        ):
+                        if isinstance(cins, MoveExpression) and cins.rhs == cvar:
+                            if cins.lhs == cvar:
+                                c_self_moves.append(cins)
+                                continue
                             c_copies.append((cu, cins))
                         ccall = getattr(cins, 'rhs', None)
                         if (
@@ -409,6 +412,7 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                         target_var = cvar
                         target_uses = c_uses
                         branch_copies = [ins for _, ins in copies]
+                        self_moves.extend(c_self_moves)
                         calls, inside, others, copies = (
                             c_calls,
                             c_inside,
@@ -421,6 +425,8 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             created.silent = True
             for bc in branch_copies:
                 bc.silent = True
+            for sm in self_moves:
+                sm.silent = True
             need_assign = bool(others) or len(inside) > 1
             for call in inside:
                 call.late_new = created.rhs
@@ -434,16 +440,16 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             continue
         if not calls or inside:
             continue
-        if others and (
-            # (to the variable itself is what is wanted: `v = new T(...)`)
+        if others and len(calls) > 1 and (
             any(ins.lhs is not None and ins.lhs != target_var for ins, _ in calls)
-            or (len(calls) > 1 and not _apart(graph, [ins for ins, _ in calls]))
+            or not _apart(graph, [ins for ins, _ in calls])
         ):
-            # (the call already gives its value to another variable)
             continue
         created.silent = True
         for bc in branch_copies:
             bc.silent = True
+        for sm in self_moves:
+            sm.silent = True
         if len(calls) == 1 and copies:
             # `new-instance v1; move-object v2, v1; invoke-direct {v1, ...}`:
             # the reference is copied before the object is constructed
@@ -469,12 +475,36 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                 # The object is used after it is constructed (and only
                 # then: the verifier sees to that): the call is what gives
                 # the variable its value, `v = new T(...)`.
+                old_lhs = ins.lhs
+                old_var = ins.var_map.get(old_lhs) if old_lhs is not None else None
+                target_obj = call.var_map[target_var]
                 ins.lhs = target_var
-                ins.var_map[target_var] = call.var_map[target_var]
+                ins.var_map[target_var] = target_obj
+                if old_lhs is not None and old_lhs != target_var and old_var is not None:
+                    call_loc = next(
+                        (u for u in target_uses if graph.get_ins_from_loc(u) is ins),
+                        None,
+                    )
+                    old_type = old_var.get_type()
+                    if (
+                        call_loc is not None
+                        and def_uses.get((old_lhs, call_loc))
+                        and isinstance(old_type, str)
+                        and old_type[:1] in 'L['
+                    ):
+                        ins.followers = list(getattr(ins, 'followers', ())) + [
+                            MoveExpression(old_var, target_obj, kind='L')
+                        ]
         if branch_copies:
             _drop_var_declaration(graph, var)
             if not others:
                 _drop_var_declaration(graph, target_var)
+        elif (
+            not others
+            and not copies
+            and all(ins.lhs is not None and ins.lhs != target_var for ins, _ in calls)
+        ):
+            _drop_var_declaration(graph, target_var)
 
 
 def _constructor_calls_in(ins, var, depth=0) -> list:
