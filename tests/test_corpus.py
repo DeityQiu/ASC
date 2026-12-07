@@ -10005,6 +10005,83 @@ class RoadmapCoverageTests(unittest.TestCase):
                 )
                 self.assertEqual(run_out.stdout, '3')
 
+    def test_cross_dex_poly_return_disambiguates_overloaded_sink(self):
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+        from droidasc.asc_client.siblings import Siblings
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_in = p / 'in' / 'pkg'
+            src_in.mkdir(parents=True)
+            (src_in / 'Lookup.java').write_text(
+                'package pkg;\n'
+                'public class Lookup {\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    public static <T> T find(int id) { return (T) (Object) "ok"; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'Caller.java').write_text(
+                'package pkg;\n'
+                'public class Caller {\n'
+                '    public static String sink(Object x) { return "OBJ:" + x; }\n'
+                '    public static String sink(String s) { return "STR:" + s; }\n'
+                '    public static String run() { return sink(Lookup.<Object>find(1)); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_in = p / 'cls_in'
+            cls_in.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in), str(src_in / 'Lookup.java'), str(src_in / 'Caller.java')],
+                check=True, capture_output=True, text=True,
+            )
+            dex1_dir, dex2_dir = p / 'dex1', p / 'dex2'
+            dex1_dir.mkdir()
+            dex2_dir.mkdir()
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex1_dir), str(cls_in / 'pkg' / 'Lookup.class')],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex2_dir), str(cls_in / 'pkg' / 'Caller.class')],
+                check=True, capture_output=True, text=True,
+            )
+            dex1 = (dex1_dir / 'classes.dex').read_bytes()
+            dex2 = (dex2_dir / 'classes.dex').read_bytes()
+            sib = Siblings([lambda: [dex1], lambda: [dex2]])
+            self.assertIn(('find', ('I',), 'Ljava/lang/Object;'), sib.poly_methods('Lpkg/Lookup;'))
+
+            handler = AscHandler()
+            handler.siblings = sib
+            decompiled_caller = handler.getclass(dex2, 'Lpkg/Caller;')
+            self.assertIn('(Object)', decompiled_caller)
+
+            src_out = p / 'out_src' / 'pkg'
+            src_out.mkdir(parents=True)
+            (src_out / 'Lookup.java').write_text((src_in / 'Lookup.java').read_text(encoding='utf-8'), encoding='utf-8')
+            (src_out / 'Caller.java').write_text(decompiled_caller, encoding='utf-8')
+            (p / 'out_src' / 'Main.java').write_text(
+                'public class Main { public static void main(String[] a) { System.out.print(pkg.Caller.run()); } }\n',
+                encoding='utf-8',
+            )
+            cls_out = p / 'cls_out'
+            cls_out.mkdir()
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_out), str(src_out / 'Lookup.java'), str(src_out / 'Caller.java'), str(p / 'out_src' / 'Main.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{decompiled_caller}')
+            out = subprocess.run(['java', '-cp', str(cls_out), 'Main'], capture_output=True, text=True, check=True)
+            self.assertEqual(out.stdout, 'OBJ:ok')
+
 
 if __name__ == '__main__':
     unittest.main()

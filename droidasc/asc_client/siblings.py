@@ -193,6 +193,33 @@ class Siblings:
             self._outlines[descriptor] = found
         return self._outlines[descriptor]
 
+    def poly_methods(self, descriptor):
+        """frozenset of `(name, param_tuple, ret_desc)` unconstrained `<T> T`
+        polymorphic-return methods declared on a known sibling-DEX class."""
+        if self.cls(descriptor) is None:
+            return frozenset()
+        cache = self.__dict__.setdefault('_poly_methods', {})
+        if descriptor not in cache:
+            found = frozenset()
+            try:
+                from droidasc.asc_client import asc_handler
+                from droidasc.asc_client.constructions import dex_poly_methods
+
+                asc_handler._lazy_import()
+                place = self._where[descriptor]
+                dex = self._parsed.get(place)
+                if dex is None:
+                    buffer = self.buffer(place)
+                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
+                    while len(self._parsed) >= self.kept:
+                        del self._parsed[next(iter(self._parsed))]
+                    self._parsed[place] = dex
+                found = dex_poly_methods(dex, descriptor)
+            except Exception:
+                found = frozenset()
+            cache[descriptor] = found
+        return cache[descriptor]
+
     def field_names(self, descriptor):
         """Tuple of field names declared by a class `cls` knows, or `()`."""
         if self.cls(descriptor) is None:

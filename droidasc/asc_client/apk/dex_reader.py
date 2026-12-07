@@ -242,7 +242,9 @@ def class_table(buf, names=None):
             continue
         name = _decode_name(raw)
         name = types[index] = names.setdefault(name, name)
-        if not raw.startswith(_PLATFORM_PREFIXES):
+        if not raw.startswith(_PLATFORM_PREFIXES) or raw.startswith(
+            (b"Landroid/support/", b"Landroid/arch/")
+        ):
             named.add(name)
     unpack_u16 = struct.Struct("<H").unpack_from
     found = {}

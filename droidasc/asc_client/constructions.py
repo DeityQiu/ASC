@@ -70,6 +70,90 @@ def methods_of(dex, descriptor):
     return tuple(methods)
 
 
+def dex_poly_methods(dex, index_or_desc):
+    """Return ``frozenset((name, param_tuple, ret_desc), ...)`` of methods on
+    ``index_or_desc`` (type_idx int or descriptor str) in ``dex`` whose
+    ``@dalvik.annotation.Signature`` returns an unconstrained ``<T ...> T``."""
+    from dadguard.decompiler import signature as sig_mod
+    from droidasc.asc_client.apk.dex_reader import _find_type_idx
+    from droidasc.asc_core.utils.leb128 import read_uleb128_fast
+
+    poly = set()
+    try:
+        buf = dex.buf.obj if isinstance(dex.buf, memoryview) else dex.buf
+        if isinstance(index_or_desc, str):
+            index = _find_type_idx(buf, index_or_desc.encode('utf-8'))
+            if index < 0 and any(ord(ch) > 0xFFFF for ch in index_or_desc):
+                t_off, t_sz = dex.header.types
+                for tid in range(t_sz):
+                    s_id = struct.unpack_from('<I', buf, t_off + 4 * tid)[0]
+                    if dex.get_string(s_id) == index_or_desc:
+                        index = tid
+                        break
+            if index < 0:
+                return frozenset()
+        else:
+            index = index_or_desc
+
+        cdefs_off, cdefs_sz = dex.header.classes
+        cdefs_end = cdefs_off + (cdefs_sz << 5)
+        ann_dir_off = 0
+        needle = index.to_bytes(4, 'little')
+        pos_cd = buf.find(needle, cdefs_off, cdefs_end)
+        while pos_cd != -1:
+            if ((pos_cd - cdefs_off) & 0x1F) == 0:
+                ann_dir_off = struct.unpack_from('<I', buf, pos_cd + 20)[0]
+                break
+            pos_cd = buf.find(needle, pos_cd + 1, cdefs_end)
+
+        if ann_dir_off:
+            _, f_sz, m_sz, _ = struct.unpack_from('<IIII', buf, ann_dir_off)
+            m_table = ann_dir_off + 16 + 8 * f_sz
+            methods_off, _ = dex.header.methods
+            for mi in range(m_sz):
+                m_idx, m_ann_off = struct.unpack_from('<II', buf, m_table + 8 * mi)
+                set_sz = struct.unpack_from('<I', buf, m_ann_off)[0]
+                for si in range(set_sz):
+                    item_off = struct.unpack_from('<I', buf, m_ann_off + 4 + 4 * si)[0]
+                    pos = item_off + 1
+                    type_idx, step = read_uleb128_fast(buf, pos)
+                    pos += step
+                    if dex.get_type(type_idx).descriptor != 'Ldalvik/annotation/Signature;':
+                        continue
+                    nelems, step = read_uleb128_fast(buf, pos)
+                    pos += step
+                    if nelems < 1:
+                        continue
+                    _, step = read_uleb128_fast(buf, pos)
+                    pos += step
+                    if buf[pos] != 0x1C:
+                        continue
+                    arr_len, step = read_uleb128_fast(buf, pos + 1)
+                    pos += 1 + step
+                    parts = []
+                    ok = True
+                    for _ in range(arr_len):
+                        hdr = buf[pos]
+                        if (hdr & 0x1F) != 0x17:
+                            ok = False
+                            break
+                        bcnt = (hdr >> 5) + 1
+                        s_idx = int.from_bytes(buf[pos + 1 : pos + 1 + bcnt], 'little')
+                        pos += 1 + bcnt
+                        parts.append(dex.get_string(s_idx))
+                    if ok and parts and sig_mod.returns_unconstrained_type_variable(''.join(parts)):
+                        _, proto_idx, name_idx = struct.unpack_from('<HHI', buf, methods_off + 8 * m_idx)
+                        proto = dex.get_prototype(proto_idx)
+                        poly.add((
+                            dex.get_string(name_idx),
+                            tuple(p.descriptor for p in proto.parameters_type),
+                            dex.get_type(proto.return_type_idx).descriptor,
+                        ))
+    except Exception:
+        pass
+    return frozenset(poly)
+
+
 class Constructions:
     def __init__(self, dex, manager):
         """dex: the parsed DEX (tinydex); manager: a FindRefManager of it."""
@@ -790,65 +874,7 @@ class Constructions:
     def _dex_poly_methods(self, index):
         cache = self.__dict__.setdefault('_poly_dex', {})
         if index not in cache:
-            from dadguard.decompiler import signature as sig_mod
-            from droidasc.asc_core.utils.leb128 import read_uleb128_fast
-
-            poly = set()
-            try:
-                buf = self.buf
-                cdefs_off, cdefs_sz = self.dex.header.classes
-                ann_dir_off = 0
-                for ci in range(cdefs_sz):
-                    base = cdefs_off + 32 * ci
-                    if struct.unpack_from('<I', buf, base)[0] == index:
-                        ann_dir_off = struct.unpack_from('<I', buf, base + 20)[0]
-                        break
-                if ann_dir_off:
-                    _, f_sz, m_sz, _ = struct.unpack_from('<IIII', buf, ann_dir_off)
-                    m_table = ann_dir_off + 16 + 8 * f_sz
-                    methods_off, _ = self.dex.header.methods
-                    for mi in range(m_sz):
-                        m_idx, m_ann_off = struct.unpack_from('<II', buf, m_table + 8 * mi)
-                        set_sz = struct.unpack_from('<I', buf, m_ann_off)[0]
-                        for si in range(set_sz):
-                            item_off = struct.unpack_from('<I', buf, m_ann_off + 4 + 4 * si)[0]
-                            pos = item_off + 1
-                            type_idx, step = read_uleb128_fast(buf, pos)
-                            pos += step
-                            if self.dex.get_type(type_idx).descriptor != 'Ldalvik/annotation/Signature;':
-                                continue
-                            nelems, step = read_uleb128_fast(buf, pos)
-                            pos += step
-                            if nelems < 1:
-                                continue
-                            _, step = read_uleb128_fast(buf, pos)
-                            pos += step
-                            if buf[pos] != 0x1C:
-                                continue
-                            arr_len, step = read_uleb128_fast(buf, pos + 1)
-                            pos += 1 + step
-                            parts = []
-                            ok = True
-                            for _ in range(arr_len):
-                                hdr = buf[pos]
-                                if (hdr & 0x1F) != 0x17:
-                                    ok = False
-                                    break
-                                bcnt = (hdr >> 5) + 1
-                                s_idx = int.from_bytes(buf[pos + 1 : pos + 1 + bcnt], 'little')
-                                pos += 1 + bcnt
-                                parts.append(self.dex.get_string(s_idx))
-                            if ok and parts and sig_mod.returns_unconstrained_type_variable(''.join(parts)):
-                                _, proto_idx, name_idx = struct.unpack_from('<HHI', buf, methods_off + 8 * m_idx)
-                                proto = self.dex.get_prototype(proto_idx)
-                                poly.add((
-                                    self.dex.get_string(name_idx),
-                                    tuple(p.descriptor for p in proto.parameters_type),
-                                    self.dex.get_type(proto.return_type_idx).descriptor,
-                                ))
-            except Exception:
-                pass
-            cache[index] = frozenset(poly)
+            cache[index] = dex_poly_methods(self.dex, index)
         return cache[index]
 
     def is_poly_return(self, owner, name, descriptor):
@@ -892,6 +918,15 @@ class Constructions:
                     ]
                     if non_bridge:
                         result = any('g' in entry[3] for entry in non_bridge)
+                        break
+                elif self.app is not None:
+                    abroad = self._abroad(current)
+                    if abroad is not None and any(
+                        m_name == name and m_params == params and m_ret == ret
+                        for m_name, m_params, m_ret in abroad
+                    ):
+                        if hasattr(self.app, 'poly_methods'):
+                            result = (name, params, ret) in self.app.poly_methods(current)
                         break
             queue.extend(self.above(current) or ())
         cache[key] = result
