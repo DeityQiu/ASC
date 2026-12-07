@@ -198,6 +198,9 @@ class CodeItemScanner:
         self.off_end = self.insn_locator.code_item_end
         self.buf = self.insn_locator.buf
         self.submem = self.buf[self.off_start: self.off_end]
+        self._raw = None
+        self._raw_tail3 = None
+        self._op_hits = {}
 
     # dense opcode classes: a bytes.translate per byte position plus a bigint AND
     # replaces the regex charset scan. Only the opcode byte and the high idx byte are
@@ -207,12 +210,18 @@ class CodeItemScanner:
     # The exact idx check below still runs on every survivor.
     def _scan_code_item_dense(self, opcode_values : bytes, idxs : set, mark, matched_offset, mark_idx):
         off_start = self.off_start
-        raw = self.submem.tobytes()
+        raw = self._raw
+        if raw is None:
+            raw = self._raw = self.submem.tobytes()
+            self._raw_tail3 = raw[3:]
         # slicing the raw bytes by the idx offset aligns the low/high masks onto the
         # opcode position. A slice is a memcpy while the equivalent bigint shift walks
         # every limb of the region, which measured ~1ms extra per shift on 3.2MB.
-        op_hits = int.from_bytes(raw.translate(_mask_table(opcode_values)), "little")
-        hi_hits = int.from_bytes(raw[3:].translate(_mask_table((idx >> 8) & 0xFF for idx in idxs)), "little")
+        op_hits = self._op_hits.get(opcode_values)
+        if op_hits is None:
+            op_hits = int.from_bytes(raw.translate(_mask_table(opcode_values)), "little")
+            self._op_hits[opcode_values] = op_hits
+        hi_hits = int.from_bytes(self._raw_tail3.translate(_mask_table((idx >> 8) & 0xFF for idx in idxs)), "little")
         hits = (op_hits & hi_hits).to_bytes(len(raw), "little")
         submem = self.submem
         start = hits.find(1)

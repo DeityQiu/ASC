@@ -39,10 +39,18 @@ class DexBuilder:
         string_data_offs = []
         for s in self.im.str_restruct:
             string_data_offs.append(len(self.out))
-            # MUTF-8 length
-            s_bytes = encode_modified_utf8(s)
-            # 20260930: use utf-16-le length for string data. Follow-up to MG1937/ASC/issues/33.
-            self.out.extend(write_uleb128(len(s.encode('utf-16-le', 'surrogatepass')) // 2))
+            if s.isascii() and '\x00' not in s:
+                s_bytes = s.encode('ascii')
+                u16_len = len(s_bytes)
+            else:
+                # MUTF-8 length
+                s_bytes = encode_modified_utf8(s)
+                # 20260930: use utf-16-le length for string data. Follow-up to MG1937/ASC/issues/33.
+                u16_len = len(s.encode('utf-16-le', 'surrogatepass')) // 2
+            if u16_len < 0x80:
+                self.out.append(u16_len)
+            else:
+                self.out.extend(write_uleb128(u16_len))
             self.out.extend(s_bytes)
             self.out.append(0)
             

@@ -986,10 +986,10 @@ def handler_order(graph, first, second):
 
 
 def _overlap(first, second):
-    shared = first.region & second.region
-    return bool(shared) and not (
-        first.region <= second.region or second.region <= first.region
-    )
+    r1, r2 = first.region, second.region
+    if r1.isdisjoint(r2):
+        return False
+    return not (r1 <= r2 or r2 <= first.region)
 
 
 def _pieces(graph, protected):
@@ -1022,10 +1022,16 @@ def _split_overlapping(graph, idoms, groups):
     """
     groups = list(groups)
     for _ in range(16):
+        by_node = {}
+        for idx, g in enumerate(groups):
+            for n in g.region:
+                by_node.setdefault(n, []).append(idx)
         found = None
-        for first in groups:
-            for second in groups:
-                if first is second or not _overlap(first, second):
+        for i, first in enumerate(groups):
+            cands = sorted({j for n in first.region for j in by_node[n] if j != i})
+            for j in cands:
+                second = groups[j]
+                if not _overlap(first, second):
                     continue
                 for group in (first, second):
                     if any(hasattr(h, 'sync_enter') for h in group.handlers):
@@ -1040,13 +1046,14 @@ def _split_overlapping(graph, idoms, groups):
             if found:
                 break
         if found is None:
-            for first in groups:
+            for i, first in enumerate(groups):
                 if any(hasattr(h, 'sync_enter') for h in first.handlers):
                     continue
-                for second in groups:
+                cands = sorted({j for n in first.region for j in by_node[n] if j != i})
+                for j in cands:
+                    second = groups[j]
                     if (
-                        first is not second
-                        and second.region < first.region
+                        second.region < first.region
                         and handler_order(graph, first, second) == 1
                     ):
                         # `second` was cut into pieces and `first`, which the
@@ -1076,21 +1083,31 @@ def _separate(graph, idoms, groups):
     blocks cannot. The first then ends where the second begins.
     """
     blocked = {id(group): set() for group in groups}
+    by_node = {}
+    for idx, g in enumerate(groups):
+        for n in g.region:
+            by_node.setdefault(n, set()).add(idx)
     for _ in range(4):
         changed = False
-        for first in groups:
-            for second in groups:
-                if first is second:
+        for i, first in enumerate(groups):
+            cands = sorted({j for n in first.region for j in by_node.get(n, ()) if j != i})
+            for j in cands:
+                second = groups[j]
+                if first.region.isdisjoint(second.region):
+                    continue
+                if first.region <= second.region or second.region <= first.region:
                     continue
                 shared = first.region & second.region
-                if not shared or first.region <= second.region:
-                    continue
-                if second.region <= first.region:
-                    continue
-                if shared & first.core:
+                if not shared.isdisjoint(first.core):
                     continue  # (the other may give way; else they do overlap)
+                old_region = set(first.region)
                 blocked[id(first)] |= second.region - first.core
                 _close_region(graph, idoms, first, blocked[id(first)])
+                if first.region != old_region:
+                    for n in old_region - first.region:
+                        by_node[n].discard(i)
+                    for n in first.region - old_region:
+                        by_node.setdefault(n, set()).add(i)
                 changed = True
         if not changed:
             break

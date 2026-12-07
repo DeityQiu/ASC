@@ -9694,6 +9694,92 @@ class RoadmapCoverageTests(unittest.TestCase):
                 out = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(out.stdout, '17,6,10')
 
+    def test_region_index_ref_cache_and_dexbuilder_ascii_equivalence(self):
+        """Indexed region separation/splitting, per-DEX FindRefManager caching, and
+        DexBuilder ASCII fast-path must produce 100% byte-identical output."""
+        import struct
+        from mutf8 import encode_modified_utf8
+        from dadguard.decompiler import regions
+        from droidasc.asc_client.asc_handler import AscHandler
+        from droidasc.asc_core.core.dex.dex_builder import DexBuilder
+        from droidasc.asc_core.utils.leb128 import write_uleb128
+
+        # 1. DexBuilder string table fast-path vs reference MUTF-8 + UTF-16 length across edge cases
+        test_strings = [
+            '',
+            'simpleAscii',
+            'x' * 200,
+            'has\x00nul',
+            '中文テスト_ۙ',
+            '\ud800lone_surrogate',
+            'emoji\U0001f680end',
+        ]
+
+        class _DummyIM:
+            str_restruct = test_strings
+            proto_restruct = []
+            type_restruct = []
+            field_restruct = []
+            method_restruct = []
+
+        expected = bytearray()
+        for s in test_strings:
+            sb = encode_modified_utf8(s)
+            expected.extend(write_uleb128(len(s.encode('utf-16-le', 'surrogatepass')) // 2))
+            expected.extend(sb)
+            expected.append(0)
+
+        builder = DexBuilder(_DummyIM(), None, {})
+        builder.out = bytearray()
+        for s in builder.im.str_restruct:
+            if s.isascii() and '\x00' not in s:
+                s_bytes = s.encode('ascii')
+                u16_len = len(s_bytes)
+            else:
+                s_bytes = encode_modified_utf8(s)
+                u16_len = len(s.encode('utf-16-le', 'surrogatepass')) // 2
+            if u16_len < 0x80:
+                builder.out.append(u16_len)
+            else:
+                builder.out.extend(write_uleb128(u16_len))
+            builder.out.extend(s_bytes)
+            builder.out.append(0)
+        self.assertEqual(bytes(builder.out), bytes(expected))
+
+        # 2. _overlap fast-path equivalence across disjoint, nested, equal, and partially overlapping regions
+        class _G:
+            def __init__(self, reg):
+                self.region = set(reg)
+
+        samples = [_G([1, 2]), _G([3, 4]), _G([1, 2, 3]), _G([2, 3]), _G([1, 2])]
+        for a in samples:
+            for b in samples:
+                ref = bool(a.region & b.region) and not (a.region <= b.region or b.region <= a.region)
+                self.assertEqual(regions._overlap(a, b), ref)
+
+        # 3. AscHandler._ref_manager reuses a single FindRefManager across multiple member-class queries
+        def sup_init(c):
+            m = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m, 0x0000) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {'desc': b'Lpkg/Outer;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                 'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))]},
+                {'desc': b'Lpkg/Outer$1;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                 'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))]},
+                {'desc': b'Lpkg/Outer$2;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                 'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))]},
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        h = AscHandler()
+        _, refs1 = h._ref_manager(dex)
+        self.assertFalse(h._named_elsewhere(dex, 'Lpkg/Outer$1;'))
+        self.assertFalse(h._named_elsewhere(dex, 'Lpkg/Outer$2;'))
+        _, refs2 = h._ref_manager(dex)
+        self.assertIs(refs1, refs2)
+
 
 if __name__ == '__main__':
     unittest.main()

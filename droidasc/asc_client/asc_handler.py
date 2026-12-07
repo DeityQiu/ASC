@@ -119,6 +119,18 @@ class AscHandler:
         cls._signature_types_of = (key, frozenset(found))
         return cls._signature_types_of[1]
 
+    def _ref_manager(self, dex_buf):
+        """(parsed DEX, FindRefManager) cached per DEX buffer (capacity 8)."""
+        cache = self.__dict__.setdefault("_ref_managers", {})
+        key = (len(dex_buf), bytes(memoryview(dex_buf)[8:32]))
+        if key not in cache:
+            if len(cache) >= 8:
+                cache.clear()
+            _lazy_import()
+            dex = _DEX.parse(memoryview(dex_buf), "dex")
+            cache[key] = (dex, _FindRefManager(dex))
+        return cache[key]
+
     def _named_elsewhere(self, dex_buf, descriptor : str) -> bool:
         """
         Whether code outside the class a member class is written in refers
@@ -135,12 +147,9 @@ class AscHandler:
             return cache[descriptor]
         found = False
         try:
-            _lazy_import()
-            if "parsed" not in cache:
-                cache["parsed"] = _DEX.parse(memoryview(dex_buf), "dex")
-            dex = cache["parsed"]
+            dex, refs = self._ref_manager(dex_buf)
             query = {"type": descriptor}
-            _FindRefManager(dex).find_ref(query, True)
+            refs.find_ref(query, True)
             start = max(1, descriptor.rfind("/") + 1)
             cut = descriptor.find("$", start)
             # (the outermost class it is written in, and that one's members)
@@ -172,8 +181,8 @@ class AscHandler:
                 _lazy_import()
                 from droidasc.asc_client.constructions import Constructions
 
-                dex = _DEX.parse(memoryview(dex_buf), "dex")
-                cache[key] = Constructions(dex, _FindRefManager(dex))
+                dex, refs = self._ref_manager(dex_buf)
+                cache[key] = Constructions(dex, refs)
             except Exception:
                 cache[key] = None
         return cache[key]
