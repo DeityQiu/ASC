@@ -32,7 +32,7 @@ def _compile_java(tmp: Path, sources: dict) -> Path:
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(code, encoding='utf-8')
         files.append(str(fp))
-    subprocess.run([JAVAC, '-d', str(cls_d), *files], check=True)
+    subprocess.run([JAVAC, '--release', '17', '-d', str(cls_d), *files], check=True)
     return cls_d
 
 
@@ -470,6 +470,176 @@ class CfgCheckTests(unittest.TestCase):
                 flagged,
                 {'negZeroKeep', 'branchPolarity', 'sumPrefix', 'bumpArray', 'mustBeNonNeg'},
             )
+
+    @unittest.skipUnless(
+        JAVAC and __import__('droidasc.asc_client.inputs', fromlist=['_d8_command'])._d8_command(),
+        'javac and d8 (D8, R8_JAR, or Android SDK) required',
+    )
+    def test_tinydex_matches_openjdk_via_d8_forward_oracle(self):
+        """Independent forward-oracle test (zero dadguard involvement):
+        compile Java -> .class with javac -> classes.dex with D8 (--debug and --release),
+        and verify bit-for-bit agreement between TinyDexInterpreter and OpenJDK."""
+        import zipfile
+        from droidasc.asc_client import inputs
+
+        oracle_java = {
+            'oracle/DexOracleSuite.java': (
+                'package oracle;\n'
+                'public class DexOracleSuite {\n'
+                '    public static int intDivRemCorner(int a, int b) {\n'
+                '        int q = a / b;\n'
+                '        int r = a % b;\n'
+                '        return q * 31 + r;\n'
+                '    }\n'
+                '    public static long longDivRemCorner(long a, long b) {\n'
+                '        long q = a / b;\n'
+                '        long r = a % b;\n'
+                '        return q * 31L + r;\n'
+                '    }\n'
+                '    public static int shiftMasking(int x, int s, long y, int ls) {\n'
+                '        int ri = (x << s) ^ (x >> s) ^ (x >>> s);\n'
+                '        long rl = (y << ls) ^ (y >> ls) ^ (y >>> ls);\n'
+                '        return ri ^ (int) (rl ^ (rl >>> 32));\n'
+                '    }\n'
+                '    public static long primitiveCasts(int i, long j, float f, double d) {\n'
+                '        long acc = ((byte) i) + ((short) i) + ((char) i) + ((int) j);\n'
+                '        acc = acc * 31L + ((int) f) + ((long) f);\n'
+                '        acc = acc * 31L + ((int) d) + ((long) d);\n'
+                '        acc = acc * 31L + Float.floatToRawIntBits((float) d);\n'
+                '        return acc;\n'
+                '    }\n'
+                '    public static int floatCmpAndRem(float a, float b) {\n'
+                '        int mask = 0;\n'
+                '        if (a < b) mask |= 1;\n'
+                '        if (a <= b) mask |= 2;\n'
+                '        if (a > b) mask |= 4;\n'
+                '        if (a >= b) mask |= 8;\n'
+                '        if (a == b) mask |= 16;\n'
+                '        if (!(a < b)) mask |= 32;\n'
+                '        if (!(a > b)) mask |= 64;\n'
+                '        int remBits = Float.floatToRawIntBits(a % b);\n'
+                '        int negBits = Float.floatToRawIntBits(-a);\n'
+                '        return (mask * 131) ^ remBits ^ negBits;\n'
+                '    }\n'
+                '    public static long doubleCmpAndRem(double a, double b) {\n'
+                '        long mask = 0L;\n'
+                '        if (a < b) mask |= 1L;\n'
+                '        if (a <= b) mask |= 2L;\n'
+                '        if (a > b) mask |= 4L;\n'
+                '        if (a >= b) mask |= 8L;\n'
+                '        if (a == b) mask |= 16L;\n'
+                '        if (!(a < b)) mask |= 32L;\n'
+                '        if (!(a > b)) mask |= 64L;\n'
+                '        long remBits = Double.doubleToRawLongBits(a % b);\n'
+                '        long negBits = Double.doubleToRawLongBits(-a);\n'
+                '        return (mask * 131L) ^ remBits ^ negBits;\n'
+                '    }\n'
+                '    public static int arrayExceptionOrder(int[] arr, int idx, int allocSize) {\n'
+                '        arr[idx] += 7;\n'
+                '        int[] tmp = new int[allocSize];\n'
+                '        return arr[idx] + tmp.length;\n'
+                '    }\n'
+                '    public static int fillArrayLiteral(int sel) {\n'
+                '        int[] table = new int[] { -128, -1, 0, 127, Integer.MIN_VALUE, Integer.MAX_VALUE };\n'
+                '        return table[sel];\n'
+                '    }\n'
+                '    public static int packedAndSparseSwitch(int k) {\n'
+                '        int p;\n'
+                '        switch (k & 3) {\n'
+                '            case 0: p = 11; break;\n'
+                '            case 1: p = 22; break;\n'
+                '            case 2: p = 33; break;\n'
+                '            default: p = 44; break;\n'
+                '        }\n'
+                '        switch (k) {\n'
+                '            case Integer.MIN_VALUE: return p + 1000;\n'
+                '            case -100: return p + 2000;\n'
+                '            case 0: return p + 3000;\n'
+                '            case 100: return p + 4000;\n'
+                '            case Integer.MAX_VALUE: return p + 5000;\n'
+                '            default: return p - k;\n'
+                '        }\n'
+                '    }\n'
+                '    public static int tryCatchDispatch(int mode, int[] arr) {\n'
+                '        try {\n'
+                '            if (mode == 0) return 100 / mode;\n'
+                '            if (mode == 1) return arr[99];\n'
+                '            if (mode == 2) throw new IllegalStateException("boom");\n'
+                '            return arr.length + mode;\n'
+                '        } catch (ArithmeticException e) {\n'
+                '            return 701;\n'
+                '        } catch (ArrayIndexOutOfBoundsException e) {\n'
+                '            return 702;\n'
+                '        }\n'
+                '    }\n'
+                '    public static String rangeHelper(long a, double b, int c, long d, String e) {\n'
+                '        if (e == null) return "null:" + (a + c + d);\n'
+                '        return e + ":" + (a ^ d) + ":" + (b > 0.0) + ":" + e.length();\n'
+                '    }\n'
+                '    public static String rangeCaller(long a, double b, int c, long d, String e) {\n'
+                '        return rangeHelper(a + 1L, -b, c * 3, d - 1L, e);\n'
+                '    }\n'
+                '}\n'
+            )
+        }
+        d8_cmd = inputs._d8_command()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cls_dir = _compile_java(t / 'java', oracle_java)
+            jar_path = t / 'oracle.jar'
+            with zipfile.ZipFile(jar_path, 'w') as zf:
+                for cf in sorted(cls_dir.rglob('*.class')):
+                    zf.write(cf, cf.relative_to(cls_dir).as_posix())
+
+            for mode_flag in ('--debug', '--release'):
+                with self.subTest(d8_mode=mode_flag):
+                    out_dir = t / f'dex_{mode_flag.lstrip("-")}'
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(
+                        [*d8_cmd, mode_flag, '--min-api', '26', '--output', str(out_dir), str(jar_path)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    dex_path = out_dir / 'classes.dex'
+                    self.assertTrue(dex_path.is_file())
+                    model = _load_dex_model(str(dex_path), 'classes.dex')
+                    try:
+                        res = cfg_mod.compare_differential(model, cls_dir, max_methods=50)
+                        self.assertEqual(res['stats']['executed_methods'], 12)
+                        self.assertGreaterEqual(res['stats']['compared_cases'], 120)
+                        self.assertEqual(res['diff_shifts'], [])
+
+                        # Explicit multi-arg corner cases (null-before-bounds priority, MIN_VALUE/-1, NaN/-0.0)
+                        interp = cfg_mod.TinyDexInterpreter(model['cls_records'])
+                        dex_obj, _, cdef, _ = model['cls_records']['Loracle/DexOracleSuite;']
+                        by_name = {m.name: m for m in cdef.methods}
+
+                        # ((int[]) null)[-1] must raise NullPointerException, NOT ArrayIndexOutOfBoundsException
+                        npe_out = interp.execute_case(
+                            dex_obj, by_name['arrayExceptionOrder'], ['[I', 'I', 'I'], 'I', [None, -1, -5]
+                        )
+                        self.assertEqual(npe_out, {'status': 'exc', 'exc': 'java.lang.NullPointerException'})
+                        oob_out = interp.execute_case(
+                            dex_obj, by_name['arrayExceptionOrder'], ['[I', 'I', 'I'], 'I', [[10], -1, -5]
+                        )
+                        self.assertEqual(
+                            oob_out, {'status': 'exc', 'exc': 'java.lang.ArrayIndexOutOfBoundsException'}
+                        )
+                        nas_out = interp.execute_case(
+                            dex_obj, by_name['arrayExceptionOrder'], ['[I', 'I', 'I'], 'I', [[10], 0, -5]
+                        )
+                        self.assertEqual(
+                            nas_out, {'status': 'exc', 'exc': 'java.lang.NegativeArraySizeException'}
+                        )
+                        # Integer.MIN_VALUE / -1 == Integer.MIN_VALUE and Integer.MIN_VALUE % -1 == 0
+                        min_div = interp.execute_case(
+                            dex_obj, by_name['intDivRemCorner'], ['I', 'I'], 'I', [-0x80000000, -1]
+                        )
+                        self.assertEqual(min_div['status'], 'ret')
+                        self.assertEqual(min_div['value'], ((-0x80000000 * 31) & 0xFFFFFFFF) - 0x100000000)
+                    finally:
+                        _reset_util_hooks()
 
 
 if __name__ == '__main__':

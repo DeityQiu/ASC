@@ -344,6 +344,23 @@ python tests/java_cfg_check.py app.apk --classpath android.jar [--dex all] [--di
      `MT2.26.4` `--dex all`: `196,260` static CFG methods, `1,416` differential methods /
      `12,822` executed test vectors), `switch_shifts = 0`, `loop_shifts = 0`, and
      `diff_shifts = 0 / 12,822`.
+   - **Independent forward-oracle calibration & host ART limitation**: To rule out any
+     mirrored semantic blind spot between `TinyDexInterpreter` and `dadguard`,
+     `CfgCheckTests.test_tinydex_matches_openjdk_via_d8_forward_oracle` (`tests/test_cfg_check.py`)
+     compiles a 12-method Java reference suite covering two's-complement `MIN_VALUE / -1`
+     overflow, divide-by-zero, `int`/`long` shift-count masking (`& 31` vs `& 63`),
+     JLS §5.1.3 narrowing/saturation casts (`NaN -> 0`, `±Inf -> MIN/MAX`), IEEE-754
+     `cmpl-*`/`cmpg-*` (`-0.0` vs `+0.0`, `NaN`, subnormals) and `rem-float`/`rem-double`,
+     array null-before-bounds exception priority (`((int[]) null)[-1]` -> `NullPointerException`
+     before `ArrayIndexOutOfBoundsException` before `NegativeArraySizeException`),
+     `fill-array-data`, `packed-switch`/`sparse-switch`, `try`/`catch` dispatch, and
+     8-register `invoke-static/range` directly via `javac` + Google `D8` (`--debug` and
+     `--release`, `--min-api 26`, zero `dadguard` involvement) and asserts `0` differential
+     shifts against OpenJDK across `120+` test vectors. Note on live ART runtime testing:
+     the verification host has no attached Android device (`adb devices`), emulator, or
+     standalone host `dalvikvm`/ART binary, so live on-device ART execution cannot run
+     in this environment; `javac -> D8 -> TinyDexInterpreter` vs `javac -> OpenJDK`
+     provides the independent compiler-oracle verification of `TinyDexInterpreter`.
 
 
 `decompile_stats.py` reports classes that raised, methods emitted with a
