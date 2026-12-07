@@ -326,14 +326,21 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
         if loc < 0:
             continue
         created = graph.get_ins_from_loc(loc)
-        if not isinstance(created, AssignExpression) or not isinstance(
+        if isinstance(created, AssignExpression) and isinstance(
             created.rhs, NewInstance
         ):
+            new_rhs = created.rhs
+        elif isinstance(created, MoveExpression) and isinstance(
+            created.var_map.get(created.rhs), NewInstance
+        ):
+            new_rhs = created.var_map[created.rhs]
+        else:
             continue
         target_var = var
         target_uses = uses
         branch_copies = []
         self_moves = []
+        loop_cycle_vars = []
         calls, inside, others, copies = [], [], 0, []
         for use in uses:
             ins = graph.get_ins_from_loc(use)
@@ -371,6 +378,41 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             and copies
             and len(copies) + len(self_moves) == len(uses)
         ):
+            by_lhs = {}
+            for u_c, ins_c in copies:
+                by_lhs.setdefault(ins_c.lhs, []).append((u_c, ins_c))
+            if len(by_lhs) > 1:
+                use_set = set(uses)
+                base_self_locs = {u for u, _ in self_moves}
+                for cand_var, cand_list in list(by_lhs.items()):
+                    cand_locs = {u for u, _ in cand_list}
+                    cand_uses = {
+                        cu for cl in cand_locs for cu in def_uses.get((cand_var, cl), ())
+                    }
+                    if (
+                        cand_uses
+                        and all(
+                            isinstance(graph.get_ins_from_loc(cu), MoveExpression)
+                            and graph.get_ins_from_loc(cu).rhs == cand_var
+                            and graph.get_ins_from_loc(cu).lhs == var
+                            and set(use_defs.get((cand_var, cu), ())) <= cand_locs
+                            and set(def_uses.get((var, cu), ())) <= use_set
+                            for cu in cand_uses
+                        )
+                        and all(
+                            set(use_defs.get((var, cl), ()))
+                            <= ({loc} | base_self_locs | cand_uses)
+                            for cl in cand_locs
+                        )
+                    ):
+                        self_moves.extend(cand_list)
+                        for cu in sorted(cand_uses):
+                            self_moves.append((cu, graph.get_ins_from_loc(cu)))
+                        base_self_locs |= cand_locs | cand_uses
+                        loop_cycle_vars.append(cand_var)
+                        del by_lhs[cand_var]
+                if loop_cycle_vars:
+                    copies = [it for lst in by_lhs.values() for it in lst]
             copy_lhs_set = {ins.lhs for _, ins in copies}
             if len(copy_lhs_set) == 1:
                 cvar = next(iter(copy_lhs_set))
@@ -439,10 +481,12 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                 sm.silent = True
             need_assign = bool(others) or len(inside) > 1
             for _, call in inside:
-                call.late_new = created.rhs
+                call.late_new = new_rhs
                 # (read elsewhere as well: the variable gets its value
                 # where the object is made, `use(v = new T(a))`)
                 call.late_assign = need_assign
+            for lcv in loop_cycle_vars:
+                _drop_var_declaration(graph, lcv)
             if branch_copies:
                 _drop_var_declaration(graph, var)
                 if not need_assign:
@@ -463,13 +507,15 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             for _, sm in self_moves:
                 sm.silent = True
             for _, call in inside:
-                call.late_new = created.rhs
+                call.late_new = new_rhs
                 call.late_assign = bool(others)
             for ins, call in calls:
-                call.late_new = created.rhs
+                call.late_new = new_rhs
                 if others:
                     ins.lhs = target_var
                     ins.var_map[target_var] = call.var_map[target_var]
+            for lcv in loop_cycle_vars:
+                _drop_var_declaration(graph, lcv)
             if branch_copies:
                 _drop_var_declaration(graph, var)
             if (
@@ -511,7 +557,7 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             if early:
                 call_ins.followers = early
         for ins, call in calls:
-            call.late_new = created.rhs
+            call.late_new = new_rhs
             if others:
                 # The object is used after it is constructed (and only
                 # then: the verifier sees to that): the call is what gives
@@ -536,6 +582,8 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                         ins.followers = list(getattr(ins, 'followers', ())) + [
                             MoveExpression(old_var, target_obj, kind='L')
                         ]
+        for lcv in loop_cycle_vars:
+            _drop_var_declaration(graph, lcv)
         if branch_copies:
             _drop_var_declaration(graph, var)
             if not others:
@@ -543,7 +591,7 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
         elif (
             not others
             and not copies
-            and all(ins.lhs is not None and ins.lhs != target_var for ins, _ in calls)
+            and all(ins.lhs != target_var for ins, _ in calls)
         ):
             _drop_var_declaration(graph, target_var)
 

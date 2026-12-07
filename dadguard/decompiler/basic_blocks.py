@@ -219,10 +219,12 @@ def _track_uninitialized(opcode, lins, vmap, uninit, aliases, deferred):
     except Exception:
         written = None
     if isinstance(written, int):
-        lhs_var = getattr(ir, 'var_map', {}).get(written)
-        wide = getattr(ir, 'kind', None) == 'J' or (
-            lhs_var is not None and lhs_var.get_type() in ('J', 'D')
-        )
+        kind = getattr(ir, 'kind', None)
+        if kind is not None:
+            wide = kind == 'J'
+        else:
+            lhs_var = getattr(ir, 'var_map', {}).get(written)
+            wide = lhs_var is not None and lhs_var.get_type() in ('J', 'D')
         for reg in (written, written + 1) if wide else (written,):
             _reroot(lins, vmap, uninit, aliases, deferred, reg)
             uninit.discard(reg)

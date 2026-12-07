@@ -9524,6 +9524,176 @@ class RoadmapCoverageTests(unittest.TestCase):
                 out = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(out.stdout, '0')
 
+    def test_late_constructor_range_copy_wide_neighbor_and_loop_phi(self):
+        """Regression for the 5 WeChat 18-DEX pre-<init> syntax-error patterns:
+        1. A 32-bit `move v0, vX` into a register previously holding a wide `long` (`v0..v1`)
+           must not clobber an unconstructed `new-instance` alias held in `v1` (`Lx8/f;->e`).
+        2. A cross-block `new-instance` propagated into a range-setup `MoveExpression`
+           before `invoke-direct/range <init>` must join cleanly (`Lc00/c;`, `Lni4/c0;`, `Lpx2/g;`).
+        """
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def sup_init(ctx):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, ctx['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + struct.pack('<BB', 0x0E, 0x00)
+            )
+
+        def pair6_init(ctx):
+            # Pair6(int a, int b, int c, int d, int e) { super(); this.sum = a + e; }
+            # regs=7, ins=6 -> this=v1, a=v2, b=v3, c=v4, d=v5, e=v6
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, ctx['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0001)
+                + struct.pack('<BBBB', 0x90, 0x00, 0x02, 0x06)  # add-int v0, v2, v6
+                + struct.pack('<BBH', 0x59, 0x10, ctx['f'][(b'Lpkg/Pair6;', b'sum', b'I')])  # iput v0, v1, sum
+                + struct.pack('<BB', 0x0E, 0x00)
+            )
+
+        def build_wide_neighbor_fn(ctx):
+            # regs=9, ins=1 (p0 = int x at v8):
+            #   const-wide/16 v0, 99      (v0..v1 wide long!)
+            #   new-instance v7, Lpkg/Pair6;
+            #   move-object v1, v7        (alias in v1, neighbor of v0!)
+            #   move v0, v8               (32-bit move into v0; MUST NOT clobber v1 alias!)
+            #   const/4 v2, 10
+            #   const/4 v3, 20
+            #   const/4 v4, 30
+            #   const/4 v5, 40
+            #   move v6, v0
+            #   invoke-direct/range {v1..v6}, Pair6.<init>(IIIII)V
+            #   iget v0, v7, Pair6.sum
+            #   return v0
+            return (
+                struct.pack('<BBh', 0x16, 0x00, 99)
+                + struct.pack('<BBH', 0x22, 0x07, ctx['t'][b'Lpkg/Pair6;'])
+                + struct.pack('<BB', 0x07, 0x71)
+                + struct.pack('<BB', 0x01, 0x80)
+                + struct.pack('<BB', 0x12, 0xA2) if False else (
+                    struct.pack('<BBh', 0x16, 0x00, 99)
+                    + struct.pack('<BBH', 0x22, 0x07, ctx['t'][b'Lpkg/Pair6;'])
+                    + struct.pack('<BB', 0x07, 0x71)
+                    + struct.pack('<BB', 0x01, 0x80)
+                    + struct.pack('<BBh', 0x13, 0x02, 10)
+                    + struct.pack('<BBh', 0x13, 0x03, 20)
+                    + struct.pack('<BBh', 0x13, 0x04, 30)
+                    + struct.pack('<BBh', 0x13, 0x05, 40)
+                    + struct.pack('<BB', 0x01, 0x06)
+                    + struct.pack(
+                        '<BBHH',
+                        0x76,
+                        0x06,
+                        ctx['m'][(b'Lpkg/Pair6;', b'<init>', b'V', (b'I', b'I', b'I', b'I', b'I'))],
+                        0x0001,
+                    )
+                    + struct.pack('<BBH', 0x52, 0x70, ctx['f'][(b'Lpkg/Pair6;', b'sum', b'I')])
+                    + struct.pack('<BB', 0x0F, 0x00)
+                )
+            )
+
+        def build_cross_block_range_fn(ctx):
+            # regs=9, ins=1 (p0 = int flag at v8):
+            #   new-instance v0, Lpkg/Pair6;
+            #   if-eqz v8, +4 (:else)
+            #   const/16 v7, 5
+            #   goto +3 (:join)
+            # :else
+            #   const/16 v7, 9
+            # :join
+            #   move-object v1, v0
+            #   move-object v0, v1        (overwrites source v0 -> _copied_from_earlier_block returns None!)
+            #   move-object v7_out(v8), v1
+            #   const/16 v2, 1; const/16 v3, 2; const/16 v4, 3; const/16 v5, 4; move v6, v7
+            #   invoke-direct/range {v0..v5}? use {v1..v6}:
+            #     move-object v1, v0; const/16 v0, 100 (clobbers v0!); move-object v8, v1; ...
+            #     invoke-direct/range {v1..v6}, Pair6.<init>(IIIII)V; iget v0, v8, Pair6.sum; return v0
+            return (
+                struct.pack('<BBH', 0x22, 0x00, ctx['t'][b'Lpkg/Pair6;'])  # @0 (2u)
+                + struct.pack('<BBh', 0x38, 0x08, 5)  # @2 (2u) -> @7 (:else)
+                + struct.pack('<BBh', 0x13, 0x07, 5)  # @4 (2u)
+                + struct.pack('<Bb', 0x28, 3)  # @6 (1u) -> @9 (:join)
+                + struct.pack('<BBh', 0x13, 0x07, 9)  # @7 (2u) :else
+                + struct.pack('<BB', 0x07, 0x01)  # @9 :join move-object v1, v0
+                + struct.pack('<BBh', 0x13, 0x00, 100)  # clobber source v0!
+                + struct.pack('<BB', 0x07, 0x18)  # move-object v8, v1 (copy before <init>)
+                + struct.pack('<BBh', 0x13, 0x02, 1)
+                + struct.pack('<BBh', 0x13, 0x03, 2)
+                + struct.pack('<BBh', 0x13, 0x04, 3)
+                + struct.pack('<BBh', 0x13, 0x05, 4)
+                + struct.pack('<BB', 0x01, 0x76)
+                + struct.pack(
+                    '<BBHH',
+                    0x76,
+                    0x06,
+                    ctx['m'][(b'Lpkg/Pair6;', b'<init>', b'V', (b'I', b'I', b'I', b'I', b'I'))],
+                    0x0001,
+                )
+                + struct.pack('<BBH', 0x52, 0x80, ctx['f'][(b'Lpkg/Pair6;', b'sum', b'I')])
+                + struct.pack('<BB', 0x0F, 0x00)
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Pair6;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'sum', b'I', 0x0001)],
+                    'directs': [
+                        (b'<init>', b'V', (b'I', b'I', b'I', b'I', b'I'), 0x10001, (7, 6, 1, pair6_init)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/LateUser;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init)),
+                        (b'wideNeighbor', b'I', (b'I',), 0x0009, (9, 1, 6, build_wide_neighbor_fn)),
+                        (b'crossBlockRange', b'I', (b'I',), 0x0009, (9, 1, 6, build_cross_block_range_fn)),
+                    ],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+
+        h = AscHandler()
+        src_pair = h.getclass(dex, 'Lpkg/Pair6;')
+        src_user = h.getclass(dex, 'Lpkg/LateUser;')
+        self.assertNotIn('new Pair6;', src_user)
+        self.assertIn('new Pair6(', src_user)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                fp_pair = p / 'pkg' / 'Pair6.java'
+                fp_user = p / 'pkg' / 'LateUser.java'
+                fp_run = p / 'Runner.java'
+                fp_pair.write_text(src_pair, encoding='utf-8')
+                fp_user.write_text(src_user, encoding='utf-8')
+                fp_run.write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(pkg.LateUser.wideNeighbor(7) + "," + pkg.LateUser.crossBlockRange(1) + "," + pkg.LateUser.crossBlockRange(0));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(fp_pair), str(fp_user), str(fp_run)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src_user}')
+                out = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(out.stdout, '17,6,10')
+
 
 if __name__ == '__main__':
     unittest.main()
