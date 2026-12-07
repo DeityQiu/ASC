@@ -197,6 +197,28 @@ class _ConstantPool:
             self.index_of[('d', 0)] = idx
         return idx
 
+    def name_and_type(self, name: str, desc: str) -> int:
+        key = ('nt', name, desc)
+        idx = self.index_of.get(key)
+        if idx is None:
+            n_idx = self.utf8(name)
+            d_idx = self.utf8(desc)
+            idx = len(self.items)
+            self.items.append(b'\x0c' + struct.pack('>HH', n_idx, d_idx))
+            self.index_of[key] = idx
+        return idx
+
+    def methodref(self, cls_name: str, name: str, desc: str) -> int:
+        key = ('mr', cls_name, name, desc)
+        idx = self.index_of.get(key)
+        if idx is None:
+            c_idx = self.cls(cls_name)
+            nt_idx = self.name_and_type(name, desc)
+            idx = len(self.items)
+            self.items.append(b'\x0a' + struct.pack('>HH', c_idx, nt_idx))
+            self.index_of[key] = idx
+        return idx
+
     def pack(self) -> bytes:
         return struct.pack('>H', len(self.items)) + b''.join(self.items[1:])
 
@@ -1390,6 +1412,40 @@ def build_stubs(model: dict, stubs_dir: Path):
                 if ad_payload is not None:
                     ad_name_idx = cp.utf8('AnnotationDefault')
                     m_attrs.append(struct.pack('>HI', ad_name_idx, len(ad_payload)) + ad_payload)
+            if not (mflags & 0x0500):
+                # JVMS 4.7.3: non-abstract, non-native methods must carry a Code attribute
+                # so HotSpot runtime loading (differential testing) does not raise ClassFormatError.
+                p_slots = 0 if (mflags & 0x0008) else 1
+                pi = 1
+                pend = mdesc.index(')')
+                while pi < pend:
+                    ch = mdesc[pi]
+                    if ch == '[':
+                        while mdesc[pi] == '[':
+                            pi += 1
+                        if mdesc[pi] == 'L':
+                            pi = mdesc.index(';', pi) + 1
+                        else:
+                            pi += 1
+                        p_slots += 1
+                    elif ch == 'L':
+                        pi = mdesc.index(';', pi) + 1
+                        p_slots += 1
+                    elif ch in ('J', 'D'):
+                        pi += 1
+                        p_slots += 2
+                    else:
+                        pi += 1
+                        p_slots += 1
+                ule_cls = cp.cls('java/lang/UnsatisfiedLinkError')
+                ule_init = cp.methodref('java/lang/UnsatisfiedLinkError', '<init>', '()V')
+                stub_code = (
+                    b'\xbb' + struct.pack('>H', ule_cls)
+                    + b'\x59\xb7' + struct.pack('>H', ule_init)
+                    + b'\xbf'
+                )
+                code_payload = struct.pack('>HHI', 2, p_slots, len(stub_code)) + stub_code + b'\x00\x00\x00\x00'
+                m_attrs.append(struct.pack('>HI', cp.utf8('Code'), len(code_payload)) + code_payload)
             m_bytes.append(
                 struct.pack('>HHHH', mflags, cp.utf8(mname), cp.utf8(mdesc), len(m_attrs))
                 + b''.join(m_attrs)
@@ -1590,7 +1646,8 @@ def compile_clean_sources(
 
     cp_parts = [p for p in (classpath, str(stubs_dir)) if p]
     full_cp = os.pathsep.join(cp_parts)
-    chunks = [c_files[i : i + 300] for i in range(0, len(c_files), 300)]
+    chunk_sz = max(300, min(2500, (len(c_files) + max(1, jobs) * 2 - 1) // (max(1, jobs) * 2)))
+    chunks = [c_files[i : i + chunk_sz] for i in range(0, len(c_files), chunk_sz)]
 
     by_cls = {}
     for p in c_files:
@@ -2351,8 +2408,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                     cinvs.append((mk, unmap_bin(towner), tname, unmap_desc(tdesc)))
                         else:
                             kind, cowner, cname, cdesc = item
-                            if cname == 'asc_rethrow' or (
-                                cowner.endswith('$AscThrows') and cname == 'declared'
+                            if (
+                                cname == 'asc_rethrow'
+                                or (cowner.endswith('$AscThrows') and cname == 'declared')
+                                or (cowner.endswith('$AscCmp') and cname in ('cmpl', 'cmpg'))
                             ):
                                 m_noise['asc_helper'] += 1
                                 continue
@@ -2586,7 +2645,11 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             )
                         ):
                             return True
-                        if n == 'asc_rethrow' or (o.endswith('$AscThrows') and n == 'declared'):
+                        if (
+                            n == 'asc_rethrow'
+                            or (o.endswith('$AscThrows') and n == 'declared')
+                            or (o.endswith('$AscCmp') and n in ('cmpl', 'cmpg'))
+                        ):
                             return True
                         if is_string_builder(o, n) and (o_has_sb_c if side == 'dex' else o_has_sb_d):
                             return True

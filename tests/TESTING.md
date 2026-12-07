@@ -239,7 +239,7 @@ sample across all `sugar_equivalent` rules:
 | `enum_sugar` | `ordinal()I` / `values()[LE;` on `ACC_ENUM` types, and `[LE;.clone()Object` inside enum array copies (arbitrary `.clone()` calls are excluded) | `0 / 0 / 0` | `492 / 492 / 986` | 7/7 verified |
 | `r8_constructor_inline` | `new Sub(P)` (`/* by the constructor of Super: that of Sub is not run */`) where R8 inlined `Sub.<init>(P)` at the call site and invoked ancestor `Super.<init>(P)` with identical parameters | `43 / 43 / 43` | `247 / 247 / 388` | 8/8 verified |
 | `javac_nullcheck` | `Objects.requireNonNull(Object)` vs `Object.getClass()` emitted by `javac`/D8 for method-reference and inner-class receiver null checks | `32 / 32 / 46` | `224 / 224 / 256` | 8/8 verified |
-| `asc_helper` | `asc_rethrow`, `AscThrows.declared`, `AscStatic.<clinit>`, `Long`/`Float`/`Double.compare` for Dalvik `cmp*` instructions, `Array.getLength`, `dispatch` default `IllegalStateException()`, and `Class.forName(T.class.getName())` bounded 1-to-1 by R8 `InitClass` bare `new-instance T` count (with no `<init>` call) | `51 / 154 / 249` | `121 / 815 / 1,244` | 8/8 verified |
+| `asc_helper` | `asc_rethrow`, `AscThrows.declared`, `AscCmp.cmpl`/`cmpg`, `AscStatic.<clinit>`, `Long`/`Float`/`Double.compare` for Dalvik `cmp*` instructions, `Array.getLength`, `dispatch` default `IllegalStateException()`, and `Class.forName(T.class.getName())` bounded 1-to-1 by R8 `InitClass` bare `new-instance T` count (with no `<init>` call) | `51 / 154 / 249` | `121 / 815 / 1,244` | 8/8 verified |
 | `bridge_or_twin_rename` | `ACC_BRIDGE` (`0x0040`) erased-signature pairs, synthetic inner bridges (`0x1040`), `lambda$`->`lambda_`, and strict ASC twin suffixes (`_(?:bridge\|static\|\d+)+` only) | `3 / 46 / 54` | `63 / 424 / 728` | 7/7 verified |
 | `javac_implicit_super_init` | Implicit no-arg `super()` emitted by `javac` in `<init>` when R8 stripped a no-op superclass `<init>()V` call from DEX | `0 / 0 / 0` | `57 / 57 / 57` | 7/7 verified |
 | `boxing` | Box/unbox `T.valueOf(prim)` and `primValue()` on the 8 `java.lang` wrapper classes | `2 / 2 / 6` | `2 / 2 / 3` | 4/4 verified |
@@ -303,6 +303,47 @@ already holds `null` or a static subtype `S <= T` on all incoming paths (which
 cross-pairing with unrelated `Object` union downcasts while still catching any
 non-upcast cast-target shift. Both Clash (`11,555` methods) and
 MT (`--dex all`, `136,119` methods) achieve `field_shifts = 0` and `type_shifts = 0`.
+
+
+`java_cfg_check.py` adds static control-flow equivalence checks and optional
+differential DEX-vs-JVM bytecode execution across every compiled `.class` method:
+
+```sh
+python tests/java_cfg_check.py app.apk --classpath android.jar [--dex all] [--differential]
+```
+
+1. **Static CFG invariants** (`compare_cfg`):
+   - `cond_shifts`: Compares conditional-jump domain (`INT_OR_REF`, `LONG`, `FLOAT`,
+     `DOUBLE`) and kind (`EQ_NE`, `ORD`) multisets, guarding against dropped non-int
+     comparison domains (`domain_lost`, after filtering block-local compile-time
+     constant-folded `cmp*` operations) and single-branch `EQ_NE` <-> `ORD` mutations
+     (`single_cond_kind_shift`). `Long.compare(JJ)I` is tracked symmetrically on both
+     sides, and `AscCmp.cmpl`/`cmpg` maps to `FLOAT`/`DOUBLE` (`Float.compare` and
+     `Double.compare` are excluded so accidental conflation with IEEE-754 `fcmp`/`dcmp`
+     `-0.0`/`NaN` semantics is caught).
+   - `switch_shifts`: Verifies exact integer `packed-switch`/`sparse-switch` vs
+     `tableswitch`/`lookupswitch` non-default key sets (`case_keys_differ`) and checks
+     that unique per-case leading side-effect events never swap case arms (`case_body_swapped`).
+   - `loop_shifts`: Computes Tarjan strongly connected components (SCCs) over normal
+     (non-exception) basic-block edges (`norm_succs`) and flags dropped or invented
+     cyclic loops (`loop_lost` / `unexpected_loop_added`).
+   - `path_shifts`: Checks cross-branch reachability over all pairs of unique
+     side-effect events (`call`, `fput`, `aput`), flagging any mutually-exclusive
+     sibling-branch pair in DEX (`reach(A->B) == (False, False)`) that leaks into a
+     fallthrough path in `.class` (`branch_fallthrough_leak`) or any sequential
+     path whose reachability reverses (`sequential_order_reversed`).
+2. **Differential bytecode execution** (`compare_differential`, `--differential`):
+   - Runs pure static methods on boundary vectors (`0`, `±1`, `MIN_VALUE`, `MAX_VALUE`,
+     `±0.0`, `±Inf`, `NaN`, `null`/empty/populated arrays and strings) plus seeded
+     PRNG inputs inside both a pure-Python Dalvik interpreter (`TinyDexInterpreter`)
+     on the original DEX and OpenJDK (`AscDiffHarness`) on the `javac`-compiled
+     `.class` files (with JVMS §4.7.3 `Code` attributes on non-`abstract` stub methods),
+     comparing return values (exact IEEE-754 bit patterns and UTF-16 code units),
+     in-place array mutations, and thrown exception classes bit-for-bit (`diff_shifts`).
+   - Across all 5 pinned regression APKs (`Clash`, `Postern`, `KernelSU`, `reqable`,
+     `MT2.26.4` `--dex all`: `196,260` static CFG methods, `1,416` differential methods /
+     `12,822` executed test vectors), `switch_shifts = 0`, `loop_shifts = 0`, and
+     `diff_shifts = 0 / 12,822`.
 
 
 `decompile_stats.py` reports classes that raised, methods emitted with a

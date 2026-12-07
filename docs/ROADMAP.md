@@ -1465,3 +1465,18 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
 - ✅ **差分执行真虫捕获与修复：多处复用的独立 `cmpl-*` / `cmpg-*` 值表达式误用 `Float/Double.compare` 导致 `-0.0` 与 `NaN` 语义偏移**（`dadguard/decompiler/{instruction.py,writer.py,treewriter.py}`、`droidasc/asc_core/utils/{decompiler.py,imports.py}`）：
   - **成因**：当 `cmpl-float/double` 或 `cmpg-float/double` 的三值整数结果（`-1 / 0 / +1`）被两个以上分支或算术指令复用而保留为独立值表达式时（如 `Clash.apk` `androidx.core.app.NavUtils.pixelsToDimensionPixelSize(float)` 中 `cmpl-float v1, p1, 0.0f` 同时供 `if-nez v1` 与 `if-lez v1` 判断），旧 `Writer.visit_compare` 输出 `Float.compare(p1, 0.0f)`。但 `Float.compare(-0.0f, 0.0f) == -1`（全序把 `-0.0f` 排在 `+0.0f` 之前）且 `Float.compare(NaN, NaN) == 0` / `Float.compare(NaN, x) == +1`，与 Dalvik IEEE-754 `cmpl-float(-0.0f, 0.0f) == 0`、`cmpl-float(NaN, *) == -1` 相反，使 `pixelsToDimensionPixelSize(-0.0f)` 在原 DEX 返回 `0`、重编译 Java 误返回 `-1`。
   - **修复**：对独立 `cmpl-*` / `cmpg-*` 值表达式输出 `AscCmp.cmpl(a, b)` / `AscCmp.cmpg(a, b)`（按需在最外层类末尾附带一次 `static final class AscCmp`，精确执行 `(a > b) ? 1 : ((a == b) ? 0 : -1)` 与 `(a < b) ? -1 : ((a == b) ? 0 : 1)`，左到右单次求值且兼容接口/内部类/匿名类），使 `-0.0`、`+0.0`、`NaN` 与全部有限值同 DEX 字节码 100% 逐位等价。
+- ✅ **静态控制流等价门禁与 Dalvik-vs-JVM 差分执行器落地**（`tests/{java_cfg_check.py,test_cfg_check.py,java_invoke_check.py,TESTING.md}`）：
+  - **四项静态 CFG 门禁（`compare_cfg`）**：对全部零错编译生成的 `.class` 方法与原 DEX 方法逐一校验：(1) `cond_shifts`：条件跳转比较域（`INT_OR_REF` / `LONG` / `FLOAT` / `DOUBLE`）与判别类（`EQ_NE` / `ORD`）多重集一致性（对称跟踪 `Long.compare` 与 `AscCmp.cmpl/cmpg`，排除 `Float/Double.compare` 以防掩盖 `-0.0`/`NaN` 偏移，并过滤块内编译期常量折叠比较）；(2) `switch_shifts`：整型 `switch` 非默认 `case` 键集精确相等及各 `case` 首条唯一副作用事件归属无串分支；(3) `loop_shifts`：在非异常基本块图上求 Tarjan 强连通分量（SCC），禁止丢失循环（`loop_lost`）或凭空造环（`unexpected_loop_added`）；(4) `path_shifts`：对方法内成对唯一副作用事件校验跨分支互斥性（原 DEX 互斥兄弟分支在 `.class` 中不得串联穿透 `branch_fallthrough_leak`，顺序可达对不得方向反转）。
+  - **Dalvik-vs-JVM 差分字节码执行（`--differential`）**：内置纯 Python Dalvik 解释器 `TinyDexInterpreter`（支持全部算术/位运算/IEEE-754 单双精度与 `NaN` 偏置/一维数组原地变异/字符串与异常派发/跨静态方法调用）与 OpenJDK 批量反射执行器 `AscDiffHarness`（同步为 `build_stubs` 非抽象桩方法补齐 JVMS §4.7.3 `UnsatisfiedLinkError` `Code` 属性消除运行时加载 `ClassFormatError`），在边界向量（`0`、`±1`、`MIN/MAX`、`±0.0`、`±Inf`、`NaN`、`null`/空数组）+ 确定性随机向量上逐位比对返回值（IEEE-754 原始比特位）、原地修改后的数组内容与抛出异常类名；`tests/test_cfg_check.py` 以纯 Python 字节码夹具（零 `R8_JAR` 依赖）覆盖静态与差分正反向篡改检出。
+  - **5 个常驻回归 APK 实测总表（`196,260` 个静态 CFG 方法、`1,416` 个差分方法 / `12,822` 组执行用例）**：
+
+| 常驻回归 APK | 静态 CFG 比对方法数 | `cond_shifts` | `switch_shifts` | `loop_shifts` | `path_shifts` | 差分执行方法数（用例数） | **`diff_shifts`（差分偏移）** |
+| --- | ---: | :---: | :---: | :---: | :---: | ---: | :---: |
+| `Clash.apk` | 12,236 | `1`* | **`0`** | **`0`** | `1`* | 38 (`391`) | **`0`** |
+| `Postern_3.1.3_Apkpure.apk` | 2,970 | **`0`** | **`0`** | **`0`** | **`0`** | 13 (`138`) | **`0`** |
+| `KernelSU_v0.9.5_11872-release.apk` | 14,224 | `1`* | **`0`** | **`0`** | **`0`** | 165 (`1,668`) | **`0`** |
+| `reqable-app-android-arm64.apk` | 24,445 | **`0`** | **`0`** | **`0`** | **`0`** | 221 (`1,944`) | **`0`** |
+| `MT2.26.4.apk` (`--dex all`) | 142,385 | `1`* | **`0`** | **`0`** | `3`* | 979 (`8,681`) | **`0`** |
+| **合计（5 个常驻回归 APK）** | **196,260** | **`3`***（均跨指令常量折叠） | **`0`** | **`0`** | **`4`***（均纯条件相关分支） | **1,416 (`12,822`)** | **`0 / 12,822` (`100.00%`)** |
+
+  - 注：剩余 `3` 处 `cond_shifts`（`Clash` `Util.<clinit>`、`KernelSU` `u3/b_.<clinit>`、`MT` `l/_ۗۙۨ._ۢ`）均为跨方法/静态常量传播后 `javac` 编译期折叠常量长整型比较；剩余 `4` 处 `path_shifts`（如 `Clash` `StringsKt.contains`）均为纯无副作用局部条件在静态 CFG 中未经路径敏感谓词消解的表面边——**5 应用 `196,260` 个方法 `switch_shifts = 0`、`loop_shifts = 0`，且 `12,822` 组 Dalvik-vs-JVM 差分执行 `100%` 逐位零偏移（`diff_shifts = 0`）**。
