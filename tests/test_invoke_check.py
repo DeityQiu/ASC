@@ -1233,6 +1233,61 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(res['stats']['pre_super_empty_init_methods'], 1)
             self.assertEqual([(c, m) for c, m, *_ in res['order_shifts']], [('p/SubDirty', '<init>')])
 
+    def test_jar_stubs_preserve_dex_annotation_defaults_without_inventing_missing_ones(self):
+        r8_jar = Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar'
+        if not r8_jar.exists():
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src = t / 'src'
+            cls = t / 'cls'
+            dex_d = t / 'dex'
+            for d in (src / 'p', cls, dex_d):
+                d.mkdir(parents=True)
+            (src / 'p' / 'Tag.java').write_text(
+                'package p;\n'
+                'import java.lang.annotation.*;\n'
+                '@Retention(RetentionPolicy.RUNTIME)\n'
+                'public @interface Tag {\n'
+                '    String opt() default "x";\n'
+                '    int count() default 1;\n'
+                '    String[] items() default {};\n'
+                '    String req();\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '--release', '17', '-d', str(cls), str(src / 'p' / 'Tag.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', str(r8_jar), 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d), str(cls / 'p' / 'Tag.class')],
+                check=True,
+            )
+            stubs_jar = t / 'stubs.jar'
+            model = _load_dex_model(str(dex_d / 'classes.dex'), 'classes.dex')
+            try:
+                from tests.java_invoke_check import build_stubs
+                build_stubs(model, stubs_jar)
+            finally:
+                _reset_util_hooks()
+
+            use_ok = t / 'UseOk.java'
+            use_ok.write_text('package p;\n@Tag(req = "ok")\npublic class UseOk {}\n', encoding='utf-8')
+            out_d = t / 'out'
+            out_d.mkdir()
+            r_ok = subprocess.run(
+                [JAVAC, '--release', '17', '-cp', str(stubs_jar), '-d', str(out_d), str(use_ok)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+            use_bad = t / 'UseBad.java'
+            use_bad.write_text('package p;\n@Tag\npublic class UseBad {}\n', encoding='utf-8')
+            r_bad = subprocess.run(
+                [JAVAC, '--release', '17', '-cp', str(stubs_jar), '-d', str(out_d), str(use_bad)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn('req', r_bad.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

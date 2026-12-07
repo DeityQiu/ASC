@@ -163,6 +163,40 @@ class _ConstantPool:
             self.index_of[key] = idx
         return idx
 
+    def int_zero(self) -> int:
+        idx = self.index_of.get(('i', 0))
+        if idx is None:
+            idx = len(self.items)
+            self.items.append(b'\x03\x00\x00\x00\x00')
+            self.index_of[('i', 0)] = idx
+        return idx
+
+    def float_zero(self) -> int:
+        idx = self.index_of.get(('f', 0))
+        if idx is None:
+            idx = len(self.items)
+            self.items.append(b'\x04\x00\x00\x00\x00')
+            self.index_of[('f', 0)] = idx
+        return idx
+
+    def long_zero(self) -> int:
+        idx = self.index_of.get(('j', 0))
+        if idx is None:
+            idx = len(self.items)
+            self.items.append(b'\x05' + b'\x00' * 8)
+            self.items.append(b'')
+            self.index_of[('j', 0)] = idx
+        return idx
+
+    def double_zero(self) -> int:
+        idx = self.index_of.get(('d', 0))
+        if idx is None:
+            idx = len(self.items)
+            self.items.append(b'\x06' + b'\x00' * 8)
+            self.items.append(b'')
+            self.index_of[('d', 0)] = idx
+        return idx
+
     def pack(self) -> bytes:
         return struct.pack('>H', len(self.items)) + b''.join(self.items[1:])
 
@@ -997,7 +1031,7 @@ def _decompile_entry(job):
     return files
 
 
-def _load_dex_model(target: str, dex_arg: str):
+def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
     """Load DEX tables, naming maps, hierarchy, and thrown table for stubbing & comparison."""
     from dadguard.decompiler import util
     from droidasc.asc_client import siblings
@@ -1015,8 +1049,11 @@ def _load_dex_model(target: str, dex_arg: str):
         all_defined.update(list_dex_classes(buf))
         above_enums.update(enum_classes(buf))
         dex = DEX.parse(memoryview(buf), 'dex')
-        cons = Constructions(dex, FindRefManager(dex))
-        cons.app = app
+        if active_entries is None or entry in active_entries:
+            cons = Constructions(dex, FindRefManager(dex))
+            cons.app = app
+        else:
+            cons = None
         parsed_dexes.append((entry, buf, dex, cons))
 
     owners = siblings.bodies(above_enums)
@@ -1106,12 +1143,114 @@ def _reset_util_hooks():
     enums._tables.clear()
 
 
+def _read_uleb_fast(buf, pos: int):
+    result = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+
+
+def _skip_dex_encoded_value(buf, pos: int) -> int:
+    hdr = buf[pos]
+    pos += 1
+    vtype = hdr & 0x1F
+    varg = hdr >> 5
+    if vtype in (0x1E, 0x1F):
+        return pos
+    if vtype == 0x1C:
+        cnt, pos = _read_uleb_fast(buf, pos)
+        for _ in range(cnt):
+            pos = _skip_dex_encoded_value(buf, pos)
+        return pos
+    if vtype == 0x1D:
+        _, pos = _read_uleb_fast(buf, pos)
+        cnt, pos = _read_uleb_fast(buf, pos)
+        for _ in range(cnt):
+            _, pos = _read_uleb_fast(buf, pos)
+            pos = _skip_dex_encoded_value(buf, pos)
+        return pos
+    return pos + varg + 1
+
+
+def _dex_annotation_default_names(dex, cdef) -> set:
+    """Return the set of @interface element names declared in dalvik.annotation.AnnotationDefault."""
+    names = set()
+    try:
+        ann_dir_off = _I(dex.buf, cdef._class_def_off + 20)[0]
+        if not ann_dir_off:
+            return names
+        cls_ann_off = _I(dex.buf, ann_dir_off)[0]
+        if not cls_ann_off:
+            return names
+        aset_sz = _I(dex.buf, cls_ann_off)[0]
+        for i in range(aset_sz):
+            a_off = _I(dex.buf, cls_ann_off + 4 + (i << 2))[0]
+            pos = a_off + 1  # skip 1-byte visibility
+            t_idx, pos = _read_uleb_fast(dex.buf, pos)
+            n_el, pos = _read_uleb_fast(dex.buf, pos)
+            if dex.get_type(t_idx).descriptor == 'Ldalvik/annotation/AnnotationDefault;' and n_el >= 1:
+                _, pos = _read_uleb_fast(dex.buf, pos)
+                hdr = dex.buf[pos]
+                pos += 1
+                if (hdr & 0x1F) == 0x1D:
+                    _, pos = _read_uleb_fast(dex.buf, pos)
+                    inner_n, pos = _read_uleb_fast(dex.buf, pos)
+                    for _ in range(inner_n):
+                        m_idx, pos = _read_uleb_fast(dex.buf, pos)
+                        names.add(dex.get_string(m_idx))
+                        pos = _skip_dex_encoded_value(dex.buf, pos)
+    except Exception:
+        pass
+    return names
+
+
+def _stub_annotation_default_payload(cp: _ConstantPool, ret_mapped: str, ret_raw: str, cls_records: dict):
+    """Build a valid JVMS §4.7.22 element_value payload for an @interface method with a DEX default."""
+    from dadguard.decompiler import util
+
+    if ret_mapped.startswith('['):
+        return b'[\x00\x00'
+    if ret_mapped == 'Ljava/lang/String;':
+        return b's' + struct.pack('>H', cp.utf8(''))
+    if ret_mapped == 'Ljava/lang/Class;':
+        return b'c' + struct.pack('>H', cp.utf8('Ljava/lang/Object;'))
+    if ret_mapped in ('B', 'C', 'I', 'S', 'Z'):
+        return ret_mapped.encode('ascii') + struct.pack('>H', cp.int_zero())
+    if ret_mapped == 'J':
+        return b'J' + struct.pack('>H', cp.long_zero())
+    if ret_mapped == 'F':
+        return b'F' + struct.pack('>H', cp.float_zero())
+    if ret_mapped == 'D':
+        return b'D' + struct.pack('>H', cp.double_zero())
+    if ret_raw in cls_records:
+        _, _, r_cdef, r_flags = cls_records[ret_raw]
+        if r_flags & 0x4000:  # enum
+            for rf in r_cdef.fields:
+                if rf.access_flags & 0x4000:
+                    return b'e' + struct.pack('>HH', cp.utf8(ret_mapped), cp.utf8(util.field_name(rf.name)))
+        if r_flags & 0x2000:  # nested @interface
+            return b'@' + struct.pack('>HH', cp.utf8(ret_mapped), 0)
+    return None
+
+
 def build_stubs(model: dict, stubs_dir: Path):
-    """Emit minimal JVM .class header stubs for all DEX classes into stubs_dir."""
+    """Emit minimal JVM .class header stubs for all DEX classes into stubs_dir (or stubs.jar)."""
     from dadguard.decompiler import enums, util
 
-    shutil.rmtree(stubs_dir, ignore_errors=True)
-    stubs_dir.mkdir(parents=True, exist_ok=True)
+    is_jar = stubs_dir.suffix == '.jar'
+    zf_stubs = None
+    if is_jar:
+        stubs_dir.unlink(missing_ok=True)
+        stubs_dir.parent.mkdir(parents=True, exist_ok=True)
+        zf_stubs = zipfile.ZipFile(stubs_dir, 'w', compression=zipfile.ZIP_STORED)
+    else:
+        shutil.rmtree(stubs_dir, ignore_errors=True)
+        stubs_dir.mkdir(parents=True, exist_ok=True)
 
     cls_records = model['cls_records']
     bin_name_of = model['bin_name_of']
@@ -1174,6 +1313,8 @@ def build_stubs(model: dict, stubs_dir: Path):
         m_bytes = []
         seen_methods = set()
         is_itf = bool(cdef_flags & 0x0200)
+        is_anno = bool(cdef_flags & 0x2000)
+        anno_defaults = _dex_annotation_default_names(dex, cdef) if is_anno else ()
         is_enum = bool(cdef_flags & 0x4000) and sup_desc == 'Ljava/lang/Enum;'
 
         def add_method(
@@ -1211,6 +1352,18 @@ def build_stubs(model: dict, stubs_dir: Path):
                         f'>H{len(ex_cls_idxs)}H', len(ex_cls_idxs), *ex_cls_idxs
                     )
                     m_attrs.append(struct.pack('>HI', ex_name_idx, len(ex_payload)) + ex_payload)
+            if (
+                is_anno
+                and (orig_name or mname) in anno_defaults
+                and mdesc.startswith('()')
+                and not (mflags & 0x0008)
+            ):
+                ad_payload = _stub_annotation_default_payload(
+                    cp, mdesc[2:], mdesc_raw[2:], cls_records
+                )
+                if ad_payload is not None:
+                    ad_name_idx = cp.utf8('AnnotationDefault')
+                    m_attrs.append(struct.pack('>HI', ad_name_idx, len(ad_payload)) + ad_payload)
             m_bytes.append(
                 struct.pack('>HHHH', mflags, cp.utf8(mname), cp.utf8(mdesc), len(m_attrs))
                 + b''.join(m_attrs)
@@ -1372,9 +1525,14 @@ def build_stubs(model: dict, stubs_dir: Path):
             + b''.join(cls_attrs)
         )
         cls_bytes = b'\xca\xfe\xba\xbe\x00\x00\x00\x34' + cp.pack() + body
-        out_path = stubs_dir / (this_bin + '.class')
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(cls_bytes)
+        if zf_stubs is not None:
+            zf_stubs.writestr(this_bin + '.class', cls_bytes)
+        else:
+            out_path = stubs_dir / (this_bin + '.class')
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(cls_bytes)
+    if zf_stubs is not None:
+        zf_stubs.close()
 
 
 def compile_clean_sources(
