@@ -242,7 +242,7 @@ def simplify_imports(
                 if len(tok) >= 4 and tok[3]:
                     declared_descriptors.add(tok[3])
             elif kind == "ASC_HELPER":
-                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic"))
+                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp"))
             elif kind == "TYPE_PARAMETERS":
                 _extract_type_params(sval, cu_type_params)
             elif kind in (
@@ -277,13 +277,13 @@ def simplify_imports(
                 for d in seen_full_types.get(inner, ()):
                     supertypes.add(d)
             elif kind == "COMMENT" and ("AscRethrow" in sval or "AscThrows" in sval):
-                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic"))
+                nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp"))
 
     for sec in tree:
         if sec[0] == "PACKAGE":
             continue
         if sec[0] == "ASC_HELPER":
-            nested_declared.update(("AscRethrow", "AscThrows", "AscStatic"))
+            nested_declared.update(("AscRethrow", "AscThrows", "AscStatic", "AscCmp"))
         if isinstance(sec[1], list):
             scan_declarations(sec[1], sec[0] == "NESTED_CLASS")
 

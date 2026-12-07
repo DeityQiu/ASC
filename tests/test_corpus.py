@@ -9073,6 +9073,91 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'false,1')
 
+    def test_standalone_cmpl_cmpg_preserve_neg_zero_and_nan_bias(self):
+        """Multi-use standalone cmpl/cmpg (e.g. Clash NavUtils.pixelsToDimensionPixelSize) must preserve -0.0 == +0.0 (0) and NaN -> -1/+1."""
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Reproduces Clash.apk Landroidx/core/app/NavUtils;->pixelsToDimensionPixelSize(F)I
+        # plus cmpg-double multi-use test:
+        def px_fn(c):
+            # regs: v0=tmp, v1=f(p0)
+            return (
+                b'\x15\x00\x00\x3f'  # 0000: const/high16 v0, 0x3f000000 (0.5f)
+                + b'\xc6\x10'  # 0002: add-float/2addr v0, v1
+                + b'\x87\x00'  # 0003: float-to-int v0, v0
+                + b'\x38\x00\x03\x00'  # 0004: if-eqz v0, +3 -> 0007
+                + b'\x0f\x00'  # 0006: return v0
+                + b'\x12\x00'  # 0007: const/4 v0, 0
+                + b'\x2d\x01\x01\x00'  # 0008: cmpl-float v1, v1, v0
+                + b'\x39\x01\x04\x00'  # 000a: if-nez v1, +4 -> 000e
+                + b'\x12\x01'  # 000c: const/4 v1, 0
+                + b'\x0f\x01'  # 000d: return v1
+                + b'\x3d\x01\x04\x00'  # 000e: if-lez v1, +4 -> 0012
+                + b'\x12\x11'  # 0010: const/4 v1, 1
+                + b'\x0f\x01'  # 0011: return v1
+                + b'\x12\xf1'  # 0012: const/4 v1, -1
+                + b'\x0f\x01'  # 0013: return v1
+            )
+
+        def cmpg_d_fn(c):
+            # regs: v0=res, v1..v2=a(D), v3..v4=b(D) -> return cmpg-double(a, b) * 10
+            return (
+                b'\x30\x00\x01\x03'  # 0000: cmpg-double v0, v1, v3
+                + b'\xda\x00\x00\x0a'  # 0002: mul-int/lit8 v0, v0, 10
+                + b'\x0f\x00'  # 0004: return v0
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/FloatCmpVal;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'px', b'I', (b'F',), 0x0009, (2, 1, 0, px_fn)),
+                        (b'cmpg10', b'I', (b'D', b'D'), 0x0009, (5, 4, 0, cmpg_d_fn)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/FloatCmpVal;')
+        self.assertIn('AscCmp.cmpl(', src)
+        self.assertIn('AscCmp.cmpg(', src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'FloatCmpVal.java').write_text(src, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        int rNegZero = pkg.FloatCmpVal.px(-0.0f);\n'
+                    '        int rPosZero = pkg.FloatCmpVal.px(0.0f);\n'
+                    '        int rNanPx   = pkg.FloatCmpVal.px(Float.NaN);\n'
+                    '        int rTinyPos = pkg.FloatCmpVal.px(0.1f);\n'
+                    '        int rTinyNeg = pkg.FloatCmpVal.px(-0.1f);\n'
+                    '        int dNegZero = pkg.FloatCmpVal.cmpg10(-0.0, 0.0);\n'
+                    '        int dNan     = pkg.FloatCmpVal.cmpg10(Double.NaN, 1.0);\n'
+                    '        System.out.print(rNegZero + "," + rPosZero + "," + rNanPx + "," + rTinyPos + "," + rTinyNeg + "," + dNegZero + "," + dNan);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'FloatCmpVal.java'), str(p / 'Runner.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                # px(-0.0f) MUST be 0 (not -1 as Float.compare gave!), px(NaN) == -1, cmpg10(-0.0, 0.0) == 0, cmpg10(NaN, 1.0) == +10!
+                self.assertEqual(run.stdout, '0,0,-1,1,-1,0,10')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1315,6 +1315,10 @@ class BinaryCompExpression(BinaryExpression):
         if self.op == 'cmp' and hasattr(visitor, 'visit_compare'):
             # still the raw three-way compare: its result is used as a value
             # rather than tested by an if, so there is no operator to print
+            if self.nan_bias:
+                return visitor.visit_compare(
+                    self.type, v_m[self.arg1], v_m[self.arg2], self.nan_bias
+                )
             return visitor.visit_compare(
                 self.type, v_m[self.arg1], v_m[self.arg2]
             )

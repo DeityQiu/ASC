@@ -1433,12 +1433,17 @@ class Writer:
         self.write(' %s ' % op, data="COND_EXPRESSION")
         arg2.visit(self)
 
-    def visit_compare(self, atype, arg1, arg2):
-        # cmp-long / cmpl-* / cmpg-* as an expression. For floats the two
-        # opcodes differ only in how NaN orders; Float.compare is the nearest
-        # source form.
-        holder = {'J': 'Long', 'F': 'Float', 'D': 'Double'}.get(atype, 'Long')
-        self.write('%s.compare(' % holder, data="COMPARE_START")
+    def visit_compare(self, atype, arg1, arg2, nan_bias=0):
+        # cmp-long / cmpl-* / cmpg-* as an expression. Long.compare matches
+        # cmp-long bit-for-bit; for float/double, Float/Double.compare differs
+        # on -0.0 vs +0.0 (-1 instead of 0) and NaN (+1/0 instead of cmpl=-1,
+        # cmpg=+1), so emit AscCmp.cmpl / AscCmp.cmpg.
+        if atype in ('F', 'D') and nan_bias in (-1, 1):
+            fn = 'cmpl' if nan_bias == -1 else 'cmpg'
+            self.write('AscCmp.%s(' % fn, data="COMPARE_START")
+        else:
+            holder = {'J': 'Long', 'F': 'Float', 'D': 'Double'}.get(atype, 'Long')
+            self.write('%s.compare(' % holder, data="COMPARE_START")
         arg1.visit(self)
         self.write(', ', data="PARAM_SEPARATOR")
         arg2.visit(self)

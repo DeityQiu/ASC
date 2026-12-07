@@ -81,6 +81,22 @@ def throws_source() -> str:
     )
 
 
+CMP_HELPER = 'AscCmp'
+
+
+def cmp_source() -> str:
+    return (
+        '\n'
+        '    // ASC: not in the DEX. Exact Dalvik cmpl/cmpg (-0.0 == 0.0; NaN -> -1/+1).\n'
+        '    static final class %s {\n'
+        '        static int cmpl(float a, float b) { return (a > b) ? 1 : ((a == b) ? 0 : -1); }\n'
+        '        static int cmpg(float a, float b) { return (a < b) ? -1 : ((a == b) ? 0 : 1); }\n'
+        '        static int cmpl(double a, double b) { return (a > b) ? 1 : ((a == b) ? 0 : -1); }\n'
+        '        static int cmpg(double a, double b) { return (a < b) ? -1 : ((a == b) ? 0 : 1); }\n'
+        '    }\n' % CMP_HELPER
+    )
+
+
 def _normal(cond):
     """Push negations down to the tests: (leaf, negated) at the leaves."""
     kind = cond[0]
