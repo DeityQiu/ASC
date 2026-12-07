@@ -26,12 +26,52 @@ _PRIMITIVES = {
 }
 
 
+def _prescan_formal_type_params(text, start=0):
+    """Return ``(names_tuple, end_pos)`` for a ``<T:Bound;U::Iface;>`` header."""
+    if start >= len(text) or text[start] != '<':
+        return (), start
+    depth, pos, names = 0, start, []
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == '<':
+            if depth == 0:
+                pos += 1
+                name_start = pos
+                while pos < n and text[pos] != ':':
+                    pos += 1
+                if pos > name_start:
+                    names.append(text[name_start:pos])
+                depth = 1
+                continue
+            depth += 1
+        elif ch == '>':
+            depth -= 1
+            if depth == 0:
+                return tuple(names), pos + 1
+            if depth < 0:
+                return (), start
+        elif ch == ';' and depth == 1 and pos + 1 < n and text[pos + 1] not in ':>':
+            name_start = pos + 1
+            pos = name_start
+            while pos < n and text[pos] != ':':
+                pos += 1
+            if pos > name_start:
+                names.append(text[name_start:pos])
+            continue
+        pos += 1
+    return (), start
+
+
 class _Parser:
-    def __init__(self, text, type_bounds=None):
+    def __init__(self, text, type_bounds=None, strict_tvars=False):
         self.text = text
         self.pos = 0
         # name -> (dims, base_desc_or_None) representing javac's erasure
         self.bounds = dict(type_bounds) if type_bounds else {}
+        self.strict_tvars = bool(strict_tvars)
+        self._tvar_escape_depth = 0
+        self._saw_undeclared_tvar = False
 
     def peek(self):
         return self.text[self.pos] if self.pos < len(self.text) else ''
@@ -58,6 +98,11 @@ class _Parser:
         """``<T:Bound;U::Iface;>`` -> ``<T extends Bound, U extends Iface>``"""
         if self.peek() != '<':
             return ''
+        # Pre-seed declared type parameter names so F-bounded and forward-referenced
+        # bounds (e.g. `<T::Ljava/lang/Comparable<TT;>;>`) are in scope while parsing.
+        prescanned, _ = _prescan_formal_type_params(self.text, self.pos)
+        for tv_name in prescanned:
+            self.bounds[tv_name] = (0, None)
         self.take('<')
         parameters = []
         raw_defs = []
@@ -82,16 +127,23 @@ class _Parser:
         self.take('>')
         # Populate javac's erasure of each declared type parameter (leftmost
         # emitted bound, or java/lang/Object when unbounded). Resolve chains
-        # like <T:Bound;U:TT;> in declaration order, then one fixpoint pass.
+        # like <T:Bound;U:TT;> or <U:TT;T:Bound;> across fixpoint passes.
         for name, kept in raw_defs:
             self.bounds[name] = kept[0][1] if kept else (0, 'Ljava/lang/Object;')
-        for name, kept in raw_defs:
-            if kept and self.bounds[name][1] is None:
-                # Forward reference <U:TT;T:LBar;>: re-resolve if first bound was T...
-                first_txt = kept[0][0]
-                if first_txt in self.bounds:
-                    dims, base = self.bounds[first_txt]
-                    self.bounds[name] = (dims + kept[0][1][0], base)
+        for _ in range(len(raw_defs)):
+            changed = False
+            for name, kept in raw_defs:
+                if kept and self.bounds[name][1] is None:
+                    first_txt = kept[0][0].rstrip('[]')
+                    if first_txt in self.bounds and self.bounds[first_txt][1] is not None:
+                        dims, base = self.bounds[first_txt]
+                        self.bounds[name] = (dims + kept[0][1][0], base)
+                        changed = True
+            if not changed:
+                break
+        for name, _ in raw_defs:
+            if self.bounds[name][1] is None:
+                self.bounds[name] = (0, 'Ljava/lang/Object;')
         return '<%s>' % ', '.join(parameters)
 
     def java_type_info(self):
@@ -114,6 +166,11 @@ class _Parser:
             self.take()
             name = self.until(';')
             self.take(';')
+            if self.strict_tvars and name not in self.bounds:
+                if self._tvar_escape_depth > 0:
+                    self._saw_undeclared_tvar = True
+                else:
+                    raise ValueError('undeclared type variable %r' % (name,))
             return name, self.bounds.get(name, (0, None))
         if char == 'L':
             return self.class_type_info()
@@ -122,24 +179,69 @@ class _Parser:
     def reference_type(self):
         return self.reference_type_info()[0]
 
+    def _type_arguments_checked(self):
+        saved_bad = self._saw_undeclared_tvar
+        self._saw_undeclared_tvar = False
+        self._tvar_escape_depth += 1
+        try:
+            targs = self.type_arguments()
+            bad = self._saw_undeclared_tvar
+        finally:
+            self._tvar_escape_depth -= 1
+            self._saw_undeclared_tvar = saved_bad
+        return targs, bad
+
     def class_type_info(self):
         self.take('L')
         name = self.until('<;.')
-        text = util.get_type('L%s;' % name) + self.type_arguments()
+        targs0, bad0 = self._type_arguments_checked()
+        segments = [(util.get_type('L%s;' % name), targs0, bad0)]
         # Outer<A>.Inner<B>: members of a parameterised class
         while self.peek() == '.':
             self.take('.')
             inner = self.until('<;.')
             name += '$' + inner
             desc = 'L%s;' % name
+            in_apk = bool(
+                util._class_exists is not None and util._class_exists(desc)
+            )
             inner_shown = (
                 util.java_name(inner)
-                if desc.startswith(util._PLATFORM)
+                if (desc.startswith(util._PLATFORM) and not in_apk)
                 else util.member_name(desc)
             )
-            text += '.' + inner_shown + self.type_arguments()
+            targs_i, bad_i = self._type_arguments_checked()
+            segments.append((inner_shown, targs_i, bad_i))
         self.take(';')
-        return text, (0, 'L%s;' % name)
+        final_desc = 'L%s;' % name
+        final_in_apk = bool(
+            util._class_exists is not None and util._class_exists(final_desc)
+        )
+        is_apk_static_member = len(segments) > 1 and (
+            final_in_apk
+            or (
+                util.nested_parent(final_desc) is not None
+                and not final_desc.startswith(util._PLATFORM)
+            )
+        )
+        if is_apk_static_member:
+            # All APK member types are emitted as `static` (decompile.py), so JLS
+            # forbids parameterizing enclosing qualifiers (`Outer<T>.StaticInner`).
+            if self.strict_tvars and segments[-1][2]:
+                if self._tvar_escape_depth > 0:
+                    self._saw_undeclared_tvar = True
+                else:
+                    raise ValueError('undeclared type variable in %s' % final_desc)
+            prefix = '.'.join(seg[0] for seg in segments[:-1])
+            text = prefix + '.' + segments[-1][0] + segments[-1][1]
+        else:
+            if self.strict_tvars and any(seg[2] for seg in segments):
+                if self._tvar_escape_depth > 0:
+                    self._saw_undeclared_tvar = True
+                else:
+                    raise ValueError('undeclared type variable in %s' % final_desc)
+            text = '.'.join(seg[0] + seg[1] for seg in segments)
+        return text, (0, final_desc)
 
     def class_type(self):
         return self.class_type_info()[0]
@@ -207,9 +309,9 @@ def _split_method_descriptor(descriptor):
     return params, ret
 
 
-def _parse(text, production, type_bounds=None):
+def _parse(text, production, type_bounds=None, strict_tvars=False):
     try:
-        parser = _Parser(text, type_bounds=type_bounds)
+        parser = _Parser(text, type_bounds=type_bounds, strict_tvars=strict_tvars)
         result = production(parser)
         if not parser.at_end():
             return None
@@ -220,8 +322,12 @@ def _parse(text, production, type_bounds=None):
 
 def parse_field_signature(text, descriptor=None, type_bounds=None):
     """Java type text of a field signature, or None if malformed or stale vs DEX descriptor."""
+    strict = descriptor is not None or type_bounds is not None
     parsed = _parse(
-        text, lambda parser: parser.reference_type_info(), type_bounds=type_bounds
+        text,
+        lambda parser: parser.reference_type_info(),
+        type_bounds=type_bounds,
+        strict_tvars=strict,
     )
     if parsed is None:
         return None
@@ -256,7 +362,7 @@ def parse_class_signature_checked(text, declared=None, type_bounds=None):
             supers.append(parser.class_type_info())
         return parameters, supers, dict(parser.bounds)
 
-    parsed = _parse(text, production, type_bounds=type_bounds)
+    parsed = _parse(text, production, type_bounds=type_bounds, strict_tvars=True)
     if parsed is None:
         return '', {}, dict(type_bounds) if type_bounds else {}
     parameters, supers, bounds = parsed
@@ -288,7 +394,10 @@ def parse_method_signature(text, descriptor=None, type_bounds=None):
             thrown.append(parser.reference_type())
         return parameters, arguments, returned, thrown
 
-    parsed = _parse(text, production, type_bounds=type_bounds)
+    strict = descriptor is not None or type_bounds is not None
+    parsed = _parse(
+        text, production, type_bounds=type_bounds, strict_tvars=strict
+    )
     if parsed is None:
         return None
     parameters, arguments, (ret_text, ret_erased), thrown = parsed
@@ -342,38 +451,8 @@ def returns_unconstrained_type_variable(text):
     """Whether the method declares `<T:...>` and returns bare `TT;` without `TT;` in its parameters."""
     if not text or text[0] != '<':
         return False
-    depth, pos, names = 0, 0, set()
-    n = len(text)
-    while pos < n:
-        ch = text[pos]
-        if ch == '<':
-            if depth == 0:
-                pos += 1
-                start = pos
-                while pos < n and text[pos] != ':':
-                    pos += 1
-                if pos > start:
-                    names.add(text[start:pos])
-                depth = 1
-                continue
-            depth += 1
-        elif ch == '>':
-            depth -= 1
-            if depth == 0:
-                pos += 1
-                break
-            if depth < 0:
-                return False
-        elif ch == ';' and depth == 1 and pos + 1 < n and text[pos + 1] not in ':>':
-            start = pos + 1
-            pos = start
-            while pos < n and text[pos] != ':':
-                pos += 1
-            if pos > start:
-                names.add(text[start:pos])
-            continue
-        pos += 1
-    if not names or pos >= n or text[pos] != '(':
+    names, pos = _prescan_formal_type_params(text, 0)
+    if not names or pos >= len(text) or text[pos] != '(':
         return False
     close = text.find(')', pos)
     if close < 0:

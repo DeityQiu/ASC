@@ -864,12 +864,13 @@ class DvClass:
             dvmethod.in_interface = 'interface' in self.access
             method_idx = method.get_method_idx()
             raw_signature = self.method_signatures.get(method_idx)
-            class_bounds = self._class_signature_info()[2]
+            is_static_method = bool(method.get_access_flags() & 0x8)
+            method_bounds = {} if is_static_method else self._class_signature_info()[2]
             dvmethod.generic = (
                 parse_method_signature(
                     raw_signature,
                     descriptor=method.get_descriptor(),
-                    type_bounds=class_bounds,
+                    type_bounds=method_bounds,
                 )
                 if raw_signature
                 else None
@@ -1243,11 +1244,12 @@ class DvClass:
             access = [name for name in access if name not in notes]
             descriptor = field.get_descriptor()
             raw_signature = self.field_signatures.get(field.get_field_idx())
+            field_bounds = {} if 'static' in access else class_bounds
             f_type = (
                 parse_field_signature(
                     raw_signature,
                     descriptor=descriptor,
-                    type_bounds=class_bounds,
+                    type_bounds=field_bounds,
                 )
                 if raw_signature
                 else None
@@ -2073,7 +2075,10 @@ class DvClass:
                 or (
                     len(util.get_params_type(twin_descriptor)) == count
                     and (
-                        getattr(self, 'class_signature', None)
+                        bool(
+                            self._class_signature_info()[0]
+                            or self._class_signature_info()[1]
+                        )
                         # (or a class of the platform above has the typed
                         # method as well: `setAdapter(ListAdapter)` of an
                         # AdapterView<ListAdapter>. The compiler knows the

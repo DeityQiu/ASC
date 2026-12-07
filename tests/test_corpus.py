@@ -9892,6 +9892,119 @@ class RoadmapCoverageTests(unittest.TestCase):
                 out = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(out.stdout, '11,22')
 
+    def test_static_member_class_enclosing_tvar_and_outer_param_selection(self):
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        from dadguard.decompiler import signature as sig_mod, util
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # 1. Direct signature unit checks: undeclared tvars rejected, F-bounded kept, outer `<T>` stripped on static APK members
+        self.assertEqual(
+            sig_mod.parse_class_signature_checked(
+                '<T::Ljava/lang/Comparable<TT;>;>Ljava/lang/Object;',
+                declared=['Ljava/lang/Object;'],
+            )[0],
+            '<T extends Comparable<T>>',
+        )
+        saved_exists = util._class_exists
+        util.set_class_lookup(lambda d: d in ('Lpkg/Outer;', 'Lpkg/Outer$Inner;'))
+        try:
+            self.assertIsNone(
+                sig_mod.parse_field_signature('TT;', descriptor='Ljava/lang/Object;', type_bounds={})
+            )
+            self.assertIsNone(
+                sig_mod.parse_method_signature('(TT;)TT;', descriptor='(Ljava/lang/Object;)Ljava/lang/Object;', type_bounds={})
+            )
+            # Outer<T>.Inner<String> drops outer `<T>` even when `T` is out of scope on `static class Inner`
+            self.assertEqual(
+                sig_mod.parse_field_signature(
+                    'Lpkg/Outer<TT;>.Inner<Ljava/lang/String;>;',
+                    descriptor='Lpkg/Outer$Inner;',
+                    type_bounds={},
+                ),
+                'pkg.Outer.Inner<String>',
+            )
+            # Undeclared `U` on `.Inner<TU;>` itself is still rejected
+            self.assertIsNone(
+                sig_mod.parse_field_signature(
+                    'Lpkg/Outer<Ljava/lang/String;>.Inner<TU;>;',
+                    descriptor='Lpkg/Outer$Inner;',
+                    type_bounds={},
+                )
+            )
+        finally:
+            util.set_class_lookup(saved_exists)
+
+        # 2. End-to-end javac -> D8 -> decompile -> javac -> java round-trip (when R8/D8 + javac present)
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                src_in = p / 'in' / 'pkg'
+                src_in.mkdir(parents=True)
+                (src_in / 'Outer.java').write_text(
+                    'package pkg;\n'
+                    'public class Outer<T extends CharSequence> {\n'
+                    '    public volatile Inner current;\n'
+                    '    public Inner make(T v) { current = new Inner(v); return current; }\n'
+                    '    public class Inner implements Comparable<T> {\n'
+                    '        public final T item;\n'
+                    '        public Inner(T item) { this.item = item; }\n'
+                    '        @Override public int compareTo(T other) {\n'
+                    '            return this.item.length() - other.length();\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_in = p / 'cls_in'
+                cls_in.mkdir()
+                subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_in), str(src_in / 'Outer.java')],
+                    check=True, capture_output=True, text=True,
+                )
+                dex_dir = p / 'dex'
+                dex_dir.mkdir()
+                subprocess.run(
+                    ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir)]
+                    + [str(cf) for cf in cls_in.rglob('*.class')],
+                    check=True, capture_output=True, text=True,
+                )
+                dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+                decompiled = AscHandler().getclass(dex_bytes, 'Lpkg/Outer;')
+                self.assertNotIn('Outer<T>.Inner', decompiled)
+                self.assertIn('Outer.Inner', decompiled)
+
+                src_out = p / 'out_src' / 'pkg'
+                src_out.mkdir(parents=True)
+                (src_out / 'Outer.java').write_text(decompiled, encoding='utf-8')
+                (p / 'out_src' / 'Main.java').write_text(
+                    'import pkg.Outer;\n'
+                    'public class Main {\n'
+                    '    @SuppressWarnings("unchecked")\n'
+                    '    public static void main(String[] args) {\n'
+                    '        Outer<String> o = new Outer<>();\n'
+                    '        Comparable c = o.make("hello");\n'
+                    '        System.out.print(c.compareTo("hi"));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_out = p / 'cls_out'
+                cls_out.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_out), str(src_out / 'Outer.java'), str(p / 'out_src' / 'Main.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{decompiled}')
+                run_out = subprocess.run(
+                    ['java', '-cp', str(cls_out), 'Main'],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(run_out.stdout, '3')
+
 
 if __name__ == '__main__':
     unittest.main()
