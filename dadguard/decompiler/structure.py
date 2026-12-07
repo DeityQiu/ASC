@@ -1943,6 +1943,8 @@ def _falls(statements, label):
         return first
     if then is True and orelse is True:
         return True if _pure_cond_tree(cond) else None
+    if not _pure_cond_tree(cond):
+        return None
     return ('or', first, second)
 
 

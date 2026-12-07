@@ -8973,6 +8973,106 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'NullPointerException,23.0')
 
+    def test_falls_break_tree_does_not_duplicate_impure_condition_call(self):
+        """structure._falls must not duplicate an impure condition (e.g. KernelSU Lo3/g;->a()Z getAllowSu()) into (c && A) || (!c && B)."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Reproduces KernelSU Lo3/g;->a()Z:
+        #   boolean v0 = false;
+        #   if (p.check()) { if (!p.useRoot()) v0 = true; }
+        #   else           { if (!p.useNonRoot()) v0 = true; }
+        #   return v0;
+        # `p.check()` MUST be called at most ONCE per invocation even when `p.check()` is false and `p.useNonRoot()` is true!
+        def check_fn(c):
+            f_cnt = c['f'][(b'Lpkg/ImpureFalls;', b'calls', b'I')]
+            return (
+                b'\x52\x10' + struct.pack('<H', f_cnt)  # 0000: iget v0, p0, calls
+                + b'\xd8\x00\x00\x01'  # 0002: add-int/lit8 v0, v0, 1
+                + b'\x59\x10' + struct.pack('<H', f_cnt)  # 0004: iput v0, p0, calls
+                + b'\x55\x10' + struct.pack('<H', c['f'][(b'Lpkg/ImpureFalls;', b'allow', b'Z')])  # 0006: iget-boolean v0, p0, allow
+                + b'\x0f\x00'  # 0008: return v0
+            )
+
+        def bool_true(c):
+            return b'\x12\x10\x0f\x00'  # const/4 v0, 1; return v0
+
+        def eval_exact(c):
+            m_chk = c['m'][(b'Lpkg/ImpureFalls;', b'check', b'Z', ())]
+            m_root = c['m'][(b'Lpkg/ImpureFalls;', b'useRoot', b'Z', ())]
+            m_non = c['m'][(b'Lpkg/ImpureFalls;', b'useNonRoot', b'Z', ())]
+            return (
+                b'\x12\x00'  # 0000: const/4 v0, 0
+                + b'\x6e\x10' + struct.pack('<H', m_chk) + b'\x03\x00'  # 0001..0004
+                + b'\x0a\x01'  # 0004..0005
+                + b'\x12\x12'  # 0005..0006
+                + b'\x38\x01\x0a\x00'  # 0006..0008: if-eqz v1, +10 -> 0010
+                + b'\x6e\x10' + struct.pack('<H', m_root) + b'\x03\x00'  # 0008..000b
+                + b'\x0a\x01'  # 000b..000c
+                + b'\x39\x01\x0b\x00'  # 000c..000e: if-nez v1, +11 -> 0017
+                + b'\x01\x20'  # 000e..000f: move v0, v2
+                + b'\x28\x08'  # 000f..0010: goto +8 -> 0017
+                + b'\x6e\x10' + struct.pack('<H', m_non) + b'\x03\x00'  # 0010..0013
+                + b'\x0a\x01'  # 0013..0014
+                + b'\x39\x01\x03\x00'  # 0014..0016: if-nez v1, +3 -> 0017
+                + b'\x28\xf8'  # 0016..0017: goto -8 -> 000e
+                + b'\x0f\x00'  # 0017..0018: return v0
+            )
+
+        def init_fn(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return b'\x70\x10' + struct.pack('<H', m_obj) + b'\x00\x00\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/ImpureFalls;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'calls', b'I', 0x0001), (b'allow', b'Z', 0x0001)],
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, init_fn))],
+                    'virtuals': [
+                        (b'check', b'Z', (), 0x0001, (2, 1, 0, check_fn)),
+                        (b'useRoot', b'Z', (), 0x0001, (1, 1, 0, bool_true)),
+                        (b'useNonRoot', b'Z', (), 0x0001, (1, 1, 0, bool_true)),
+                        (b'eval', b'Z', (), 0x0001, (4, 1, 1, eval_exact)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/ImpureFalls;')
+        self.assertEqual(src.count('.check()'), 1, src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'ImpureFalls.java').write_text(src, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        pkg.ImpureFalls obj = new pkg.ImpureFalls();\n'
+                    '        obj.allow = false;\n'
+                    '        boolean res = obj.eval();\n'
+                    '        System.out.print(res + "," + obj.calls);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'ImpureFalls.java'), str(p / 'Runner.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'false,1')
+
 
 if __name__ == '__main__':
     unittest.main()
