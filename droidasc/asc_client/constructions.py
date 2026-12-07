@@ -1092,3 +1092,165 @@ class Constructions:
             result = ('Ljava/lang/Throwable;',) if unknown else ()
         cache[key] = result
         return result
+
+    def _declared_instance_methods(self, descriptor):
+        """[(name, param_tuple, ret_desc, is_bridge)] of non-static methods declared on `descriptor`."""
+        cache = self.__dict__.setdefault('_inst_methods', {})
+        if descriptor in cache:
+            return cache[descriptor]
+        from droidasc.asc_client.platform_api import parameters as parse_params
+
+        found = None
+        index = self._type_index(descriptor)
+        if index is not None:
+            cls_obj = self.dex.get_class(descriptor)
+            found = []
+            if cls_obj is not None:
+                for m in cls_obj.methods:
+                    if m.access_flags & 0x0008:
+                        continue
+                    pr = self.dex.get_prototype(m.proto_idx)
+                    ps = tuple(one.descriptor for one in pr.parameters_type)
+                    rs = self.dex.get_type(pr.return_type_idx).descriptor
+                    found.append((m.name, ps, rs, bool(m.access_flags & 0x0040)))
+        else:
+            plat_m = self.platform.methods(descriptor)
+            if plat_m is not None:
+                found = [
+                    (mn, tuple(mp), mr, 'b' in mf)
+                    for mn, mp, mr, mf in plat_m
+                    if 's' not in mf
+                ]
+            elif self.app is not None:
+                try:
+                    out = self.app.outline(descriptor)
+                except Exception:
+                    out = None
+                if out is not None:
+                    found = []
+                    for mn, msig, mfl in out[2]:
+                        if mfl & 0x0008:
+                            continue
+                        clean = msig.replace(' ', '')
+                        found.append(
+                            (
+                                mn,
+                                parse_params(clean),
+                                clean[clean.index(')') + 1 :],
+                                bool(mfl & 0x0040),
+                            )
+                        )
+        cache[descriptor] = found
+        return found
+
+    def interface_super_qualifier(self, caller_desc, target_desc, name, descriptor):
+        """Return direct superinterface `LDirectItf;` for JLS 15.12.1 `DirectItf.super.m(...)`,
+        or `None` when `super.m(...)` applies."""
+        if (
+            not caller_desc
+            or not target_desc
+            or self.is_interface(target_desc) is not True
+        ):
+            return None
+        from droidasc.asc_client.platform_api import parameters as parse_params
+
+        out = self.outline(caller_desc)
+        if out is None:
+            return None
+        sup_desc, direct_itfs, _ = out
+        if not direct_itfs:
+            return None
+        cands = [
+            di
+            for di in direct_itfs
+            if di == target_desc or self.is_a(di, target_desc) is True
+        ]
+        if not cands:
+            return None
+        clean_desc = descriptor.replace(' ', '')
+        params = parse_params(clean_desc)
+
+        # JLS 15.12.3: if a superclass implementing `target_desc` declares `(name, params)`,
+        # `DirectItf.super.name(...)` is rejected by javac as overridden in that superclass.
+        if self.is_interface(caller_desc) is not True:
+            cur = sup_desc
+            seen = set()
+            while cur and cur != OBJECT and cur not in seen:
+                seen.add(cur)
+                if self.is_a(cur, target_desc) is True:
+                    decl = self._declared_instance_methods(cur)
+                    if decl and any(mn == name and mp == params for mn, mp, _, _ in decl):
+                        return None
+                ab = self.above(cur)
+                cur = ab[0] if ab else None
+
+        # JLS 15.12.1: pick a most-specific direct superinterface (never a redundant base
+        # interface already extended by another direct superinterface of `caller_desc`).
+        minimal = [
+            di
+            for di in cands
+            if not any(
+                other != di and self.is_a(other, di) is True
+                for other in direct_itfs
+            )
+        ]
+        pool = minimal or cands
+        return target_desc if target_desc in pool else pool[0]
+
+    def redundant_default_interface_bridge(self, caller_desc, target_desc, name, descriptor):
+        """Whether an `ACC_BRIDGE | ACC_SYNTHETIC` same-signature `invoke-super TargetItf->m`
+        forwarding method is a redundant Kotlin `-Xjvm-default=all-compatibility` stub."""
+        if (
+            not caller_desc
+            or not target_desc
+            or caller_desc == target_desc
+            or self.is_interface(target_desc) is not True
+        ):
+            return False
+        from droidasc.asc_client.platform_api import parameters as parse_params
+
+        out = self.outline(caller_desc)
+        if out is None:
+            return False
+        sup_desc, direct_itfs, _ = out
+        clean_desc = descriptor.replace(' ', '')
+        params = parse_params(clean_desc)
+
+        # Never drop a method that could be resolving a diamond conflict between two
+        # unrelated superinterfaces declaring `(name, params)`.
+        seen_anc = set()
+        todo = list(direct_itfs) + ([sup_desc] if sup_desc and sup_desc != OBJECT else [])
+        while todo and len(seen_anc) < 128:
+            anc = todo.pop()
+            if not anc or anc in seen_anc or anc == OBJECT:
+                continue
+            seen_anc.add(anc)
+            if (
+                self.is_interface(anc) is True
+                and anc != target_desc
+                and self.is_a(anc, target_desc) is not True
+                and self.is_a(target_desc, anc) is not True
+            ):
+                decl = self._declared_instance_methods(anc)
+                if decl and any(mn == name and mp == params for mn, mp, _, _ in decl):
+                    return False
+            todo.extend(self.above(anc) or ())
+
+        if self.is_interface(caller_desc) is True:
+            return self.is_a(caller_desc, target_desc) is True
+
+        if not sup_desc or sup_desc == OBJECT or self.is_a(sup_desc, target_desc) is not True:
+            return False
+        cur = sup_desc
+        seen_sup = set()
+        while cur and cur != OBJECT and cur not in seen_sup:
+            seen_sup.add(cur)
+            decl = self._declared_instance_methods(cur)
+            if decl is None:
+                return False
+            for mn, mp, _, is_br in decl:
+                if mn == name and mp == params and not is_br:
+                    return False
+            ab = self.above(cur)
+            cur = ab[0] if ab else None
+        return True

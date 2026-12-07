@@ -7115,6 +7115,8 @@ def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
     for cs in class_specs:
         type_set.add(cs['desc'])
         type_set.add(cs['super'])
+        for itf_t in cs.get('interfaces', ()):
+            type_set.add(itf_t)
         for fn, ft, _ in cs.get('sfields', ()):
             field_set.add((cs['desc'], fn, ft))
         for fn, ft, _ in cs.get('ifields', ()):
@@ -7180,15 +7182,19 @@ def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
     data_off = len(buf)
 
     tlist_offs = {}
-    non_empty_params = sorted({p[2] for p in protos if p[2]}, key=lambda ps: [tidx[x] for x in ps])
-    if non_empty_params:
+    non_empty_tlists = sorted(
+        {p[2] for p in protos if p[2]}
+        | {tuple(cs.get('interfaces', ())) for cs in class_specs if cs.get('interfaces')},
+        key=lambda ps: [tidx[x] for x in ps],
+    )
+    if non_empty_tlists:
         buf.extend(b'\0' * (-len(buf) % 4))
         first_tl = len(buf)
-        for params in non_empty_params:
+        for params in non_empty_tlists:
             buf.extend(b'\0' * (-len(buf) % 4))
             tlist_offs[params] = len(buf)
             buf.extend(struct.pack('<I', len(params)) + b''.join(struct.pack('<H', tidx[x]) for x in params))
-        sections.append((0x1001, len(non_empty_params), first_tl))
+        sections.append((0x1001, len(non_empty_tlists), first_tl))
     for i, (sh, ret, params) in enumerate(protos):
         struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[ret], tlist_offs.get(params, 0))
 
@@ -7309,10 +7315,11 @@ def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
         sections.append((0x2000, len(cdata_blobs), first_cd))
 
     for ci, cs in enumerate(class_specs):
+        itf_tup = tuple(cs.get('interfaces', ()))
         struct.pack_into(
             '<IIIIIIII', buf, class_defs + 32 * ci,
             tidx[cs['desc']], cs['access'], tidx[cs['super']],
-            0, 0xFFFFFFFF, 0, cdata_offs.get(ci, 0), 0,
+            tlist_offs.get(itf_tup, 0), 0xFFFFFFFF, 0, cdata_offs.get(ci, 0), 0,
         )
 
     buf.extend(b'\0' * (-len(buf) % 4))
@@ -9157,6 +9164,142 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
                 # px(-0.0f) MUST be 0 (not -1 as Float.compare gave!), px(NaN) == -1, cmpg10(-0.0, 0.0) == 0, cmpg10(NaN, 1.0) == +10!
                 self.assertEqual(run.stdout, '0,0,-1,1,-1,0,10')
+
+    def test_interface_default_invoke_super_emits_qualified_super_and_drops_redundant_subclass_bridge(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def obj_init(c):
+            mid = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, mid, 0x0000) + b'\x0e\x00'
+
+        def sup_init(sup_desc):
+            def fn(c):
+                mid = c['m'][(sup_desc, b'<init>', b'V', ())]
+                return struct.pack('<BBHH', 0x70, 0x10, mid, 0x0000) + b'\x0e\x00'
+            return fn
+
+        def const_ret(val):
+            def fn(c):
+                return struct.pack('<BBh', 0x13, 0x00, val) + b'\x0f\x00'
+            return fn
+
+        def fwd_itf_super(mname):
+            def fn(c):
+                mid = c['m'][(b'Lpkg/BaseItf;', mname, b'I', ())]
+                return (
+                    struct.pack('<BBHH', 0x6F, 0x10, mid, 0x0001)  # invoke-super {v1=this}, BaseItf->m()I
+                    + b'\x0a\x00'  # move-result v0
+                    + b'\x0f\x00'  # return v0
+                )
+            return fn
+
+        def root_val_plus_100(c):
+            mid = c['m'][(b'Lpkg/BaseItf;', b'val', b'I', ())]
+            return (
+                struct.pack('<BBHH', 0x6F, 0x10, mid, 0x0001)  # invoke-super {v1=this}, BaseItf->val()I
+                + b'\x0a\x00'  # move-result v0
+                + b'\xd8\x00\x00\x64'  # add-int/lit8 v0, v0, 100
+                + b'\x0f\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/BaseItf;',
+                    'access': 0x0601,
+                    'super': b'Ljava/lang/Object;',
+                    'virtuals': [
+                        (b'val', b'I', (), 0x0001, (2, 1, 0, const_ret(11))),
+                        (b'defOnly', b'I', (), 0x0001, (2, 1, 0, const_ret(22))),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/SubItf;',
+                    'access': 0x0601,
+                    'super': b'Ljava/lang/Object;',
+                    'interfaces': (b'Lpkg/BaseItf;',),
+                    'virtuals': [
+                        # Redundant Kotlin -Xjvm-default=all-compatibility bridge on sub-interface
+                        (b'defOnly', b'I', (), 0x1041, (2, 1, 1, fwd_itf_super(b'defOnly'))),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/UnrelatedBase;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, obj_init))],
+                    'virtuals': [
+                        # Unrelated superclass method of same signature: plain `super.val()` would silently call this (999)!
+                        (b'val', b'I', (), 0x0001, (2, 1, 0, const_ret(999))),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/RootImpl;',
+                    'access': 0x0001,
+                    'super': b'Lpkg/UnrelatedBase;',
+                    'interfaces': (b'Lpkg/SubItf;', b'Lpkg/BaseItf;'),
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init(b'Lpkg/UnrelatedBase;')))],
+                    'virtuals': [
+                        (b'val', b'I', (), 0x0001, (2, 1, 1, root_val_plus_100)),
+                        (b'defOnly', b'I', (), 0x1041, (2, 1, 1, fwd_itf_super(b'defOnly'))),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/ChildImpl;',
+                    'access': 0x0001,
+                    'super': b'Lpkg/RootImpl;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init(b'Lpkg/RootImpl;')))],
+                    'virtuals': [
+                        # Redundant subclass bridge where superclass already implements BaseItf
+                        (b'defOnly', b'I', (), 0x1041, (2, 1, 1, fwd_itf_super(b'defOnly'))),
+                    ],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+
+        h = AscHandler()
+        srcs = {
+            name: h.getclass(dex, f'Lpkg/{name};')
+            for name in ('BaseItf', 'SubItf', 'UnrelatedBase', 'RootImpl', 'ChildImpl')
+        }
+        # Most-specific direct superinterface `SubItf.super` must be chosen over redundant `BaseItf.super` and plain `super`
+        self.assertIn('SubItf.super.val()', srcs['RootImpl'])
+        self.assertIn('SubItf.super.defOnly()', srcs['RootImpl'])
+        # Redundant sub-interface and subclass `-Xjvm-default=all-compatibility` bridges omitted
+        self.assertNotIn('defOnly', srcs['SubItf'])
+        self.assertNotIn('defOnly', srcs['ChildImpl'])
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                java_files = []
+                for name, code in srcs.items():
+                    fp = p / 'pkg' / f'{name}.java'
+                    fp.write_text(code, encoding='utf-8')
+                    java_files.append(str(fp))
+                runner = p / 'Runner.java'
+                runner.write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        pkg.ChildImpl c = new pkg.ChildImpl();\n'
+                    '        System.out.print(c.val() + "," + c.defOnly());\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                java_files.append(str(runner))
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(['javac', '-d', str(cls_d)] + java_files, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{srcs}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '111,22')
 
 
 if __name__ == '__main__':

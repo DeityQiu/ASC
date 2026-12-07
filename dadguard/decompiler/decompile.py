@@ -2048,9 +2048,37 @@ class DvClass:
                 util.method_alias(above, called.get_name(), target)
                 != util.method_alias(self.thisclass, name, descriptor)
                 or target.rpartition(')')[0] != parameters
-                or target == descriptor
             ):
                 return False
+            if target == descriptor:
+                if (
+                    (encoded.get_access_flags() & 0x1040) != 0x1040
+                    or code[0].get_op_value() not in (0x6F, 0x75)
+                    or any(not (0x0A <= ins.get_op_value() <= 0x0C) for ins in code[1:-1])
+                    or not hasattr(known, 'redundant_default_interface_bridge')
+                ):
+                    return False
+                cobj = encoded.get_code()
+                exp_regs = list(
+                    range(cobj.registers_size - cobj.ins_size, cobj.registers_size)
+                )
+                if code[0].get_op_value() == 0x6F:
+                    act_regs = [
+                        code[0].C,
+                        code[0].D,
+                        code[0].E,
+                        code[0].F,
+                        code[0].G,
+                    ][: code[0].A]
+                else:
+                    act_regs = list(range(code[0].CCCC, code[0].NNNN + 1))
+                if act_regs != exp_regs:
+                    return False
+                if enums.instance_twin_name(above, called.get_name(), target) is not None:
+                    return False
+                return known.redundant_default_interface_bridge(
+                    self.thisclass, above, name, descriptor
+                )
             if above != self.thisclass and known.is_a(self.thisclass, above) is not True:
                 return False
             if enums.instance_twin_name(above, called.get_name(), target) is not None:

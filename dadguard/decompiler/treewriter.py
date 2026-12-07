@@ -1234,7 +1234,17 @@ class TreeWriter(Writer):
                         owner = 'L%s;' % owner
                     if not isinstance(node, InvokeStaticInstruction) and name != '<init>':
                         base = (getattr(node, 'var_map', None) or {}).get(node.base)
-                        if not (isinstance(base, BaseClass) and base.cls == 'super'):
+                        if isinstance(base, BaseClass) and base.cls == 'super':
+                            if hasattr(known, 'interface_super_qualifier'):
+                                qual = known.interface_super_qualifier(
+                                    getattr(self.method, 'cls_name', None),
+                                    owner,
+                                    name,
+                                    desc,
+                                )
+                                if qual is not None:
+                                    owner = qual
+                        else:
                             actual = base.get_type() if base is not None else None
                             if actual and actual[:1] == 'L' and known.is_a(actual, owner) is True:
                                 owner = actual

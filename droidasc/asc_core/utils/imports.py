@@ -397,9 +397,9 @@ def simplify_imports(
                 continue
             if m.start() > 0 and sval[m.start() - 1] == "@":
                 continue
-            # Class literals (`Foo.class`, `Foo.Inner.class`) are Primary, not AmbiguousName
+            # Class literals (`Foo.class`, `Foo.Inner.class`) and `Itf.super.m()` are Primary/TypeName, not AmbiguousName
             full_chain_after = sval[m.start() :] + (next_sval if m.end() == len(sval) else "")
-            if re.match(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.class\b", full_chain_after):
+            if re.match(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:class|super)\b", full_chain_after):
                 continue
             if following.startswith(".") or (
                 following.startswith("::") and not following.startswith("::new")

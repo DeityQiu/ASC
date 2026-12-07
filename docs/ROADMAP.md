@@ -1407,6 +1407,19 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
 18. ✅ **剥离跨 DEX 抽样桩测量假象：`build_stubs` 补齐 JVMS §4.7.9 `Signature` 泛型属性并重测全部 7 个抽样大应用**（`tests/{java_invoke_check.py,test_invoke_check.py}`）：
    - **成因**：此前跨 DEX 抽样模式生成的 `stubs.jar` 仅合成擦除类/字段/方法头而未携带 JVMS `Signature` 属性，既把跨 DEX 泛型类（如 `tiktok-44-3-1` 前 500 个类中有 `496` 个带泛型签名）误报为 `type X does not take parameters` 假错，又使跨 DEX 原生 raw 方法调用跳过泛型实参检查。
    - **修复与实测重测对照**：在 `build_stubs` 中从 DEX 二进制读取 `Ldalvik/annotation/Signature;`，复用 `dadguard.decompiler.signature` 做擦除一致性校验（拒绝 R8 陈旧签名），校验类型变量作用域并将 `ACC_STATIC` 成员类签名重写为 `LOuter$StaticInner<U>;` 后写入类/字段/方法 JVMS `Signature` 属性——重测全部 7 个抽样大应用后，`type X does not take parameters` 假错 **100% 清零**，**14 应用零错编译文件净增 `+7,992` 个（`154,527 → 162,519 / 194,089`，`79.62% → 83.73%`），语义错误净减 `-66,038` 条（`200,726 → 134,688`，`-32.9%`）**：`BNApp64` `82.93% → 89.85%`（`+1,025` 文件）、`rednote` `74.30% → 78.83%`（`+956` 文件）、`tiktok-30-9-4` `68.15% → 74.65%`（`+1,181` 文件）、`tiktok-44-3-1` **`56.79% → 68.21%`（`+11.42pp`，`+2,319` 文件，错误减半 `39,118 → 19,747`）**、`musically_44.4.3` **`58.23% → 70.49%`（`+12.26pp`，`+2,544` 文件，错误减半 `33,097 → 16,685`）**、`meituan` `77.61% → 79.14%`（`+258` 文件）；而 `weixin8080` 因跨 DEX 泛型方法恢复严格类型推断（不再走 raw 免检转换，暴露跨 DEX `<T> T` 多态返回未消歧 `reference to M is ambiguous` `661` 条）由 `95.90%` 修正为真实编译率 **`95.08%`**（与全量 18-DEX 实测 `95.42%` 仅差 `0.34pp`）。
+19. ✅ **Java 8 默认接口方法 `invoke-super` 限定 `DirectItf.super.m()` 还原与冗余兼容转发桥方法剥离**（`droidasc/asc_client/constructions.py`、`dadguard/decompiler/{writer.py,treewriter.py,decompile.py}`、`droidasc/asc_core/utils/imports.py`）：
+   - **成因**：`weixin8080` 全量 18-DEX 门禁检出的 `35` 处真实 `overload_shifts` 源于 `opcode_ins.invokesuper` / `invokesuperrange` 对接口默认方法的 `invoke-super {this}, LItf;->m(...)` 一律生成了无限定 `BaseClass('super')`（输出 `super.m(...)`），使 `javac` 误绑定至父类方法而非默认接口实现（甚至在父类未声明 `m` 时直接触发 `cannot find symbol: method m(...) in super` 编译错误）；同时按 JLS §15.12.1 与 §15.12.3：(1) 限定符必须取当前类直接声明的 `implements` 接口（若同时声明 `SubItf` 与 `BaseItf` 且 `SubItf extends BaseItf`，必须选最具体的非冗余直接子接口 `SubItf.super.m()`）；(2) 若父类已实现该接口并覆写 `m`，子类中出现的 `ACC_BRIDGE | ACC_SYNTHETIC` 同描述符 `invoke-super` 1:1 转发桩（`kotlinc -Xjvm-default=all-compatibility` 生成）在源码层既多余又被 JLS §15.12.3 禁止写 `Itf.super.m()`（而菱形多接口冲突消歧桥则必须保留）。
+   - **修复**：新增 `Constructions.interface_super_qualifier`（按 JLS §15.12.1/§15.12.3 校验父类未覆写并选取唯一最具体的非冗余直接父接口）与 `redundant_default_interface_bridge`（在 `DvClass._bridge_to_above` 中仅剥离父类或单父接口已提供实现的冗余 `ACC_BRIDGE | ACC_SYNTHETIC` 1:1 转发桩，完整保留根实现类桥与多接口菱形消歧方法），在 `Writer.visit_invoke` 输出 `<DirectItf>.super.m(...)` 并同步对齐 `TreeWriter._javac_thrown_in_try` 与 `imports.py` `Type.super` 类型名识别。
+   - **14 应用抽样集与全包 213 个 DEX 受影响点位全量普查**：抽样集共 **`128` 处**（`128` 个方法），全包 213 个 DEX 共 **`413` 处**（`409` 个方法，`0` 处非桥父类冲突）：
+     - `Clash`、`MT2.26.4`、`Postern`、`luckin`、`reqable`、`meituan`：抽样 **`0`** / 全包 **`0`**；
+     - `KernelSU`：抽样 **`1`**（`1` 方法） / 全包 **`1`**（`1` 方法：`LU/d;->getOrDefault` → `h0_.super.getOrDefault`）；
+     - `app-release`：抽样 **`102`**（`102` 方法） / 全包 **`102`**（`102` 方法：`25` 处 `DirectItf.super` + `14` 处父类继承 `super` + `63` 处冗余兼容桥剥离，**零错编译文件净增 `+32`：`9,698 → 9,730 / 11,546 = 84.27%`**）；
+     - `BNApp64`：抽样 **`0`** / 全包 **`3`**（`3` 方法，全为 `DirectItf.super`）；
+     - `rednote-9-41-0`：抽样 **`2`**（`2` 方法） / 全包 **`9`**（`9` 方法：`6` 处 `DirectItf.super` + `3` 处 `super`）；
+     - `tiktok-30-9-4`：抽样 **`3`**（`3` 方法） / 全包 **`7`**（`7` 方法，全为 `DirectItf.super`）；
+     - `tiktok-44-3-1`：抽样 **`1`**（`1` 方法） / 全包 **`24`**（`24` 方法：`20` 处 `DirectItf.super` + `4` 处 `super`）；
+     - `com.zhiliaoapp.musically_44.4.3`：抽样 **`0`** / 全包 **`22`**（`22` 方法：`18` 处 `DirectItf.super` + `4` 处 `super`）；
+     - `weixin8080`：抽样 **`19`**（`19` 方法） / 全包 **`245`**（`241` 方法：`167` 处 `DirectItf.super` + `28` 处 `super` + `50` 处冗余兼容桥剥离，彻底消除全 DEX 门禁检出的 `35` 处 `overload_shifts`）。
 
 ### 14 应用全量 / 大应用抽样 DEX 泛化验证总表（2026-12-07，含大应用抽样 DEX）
 

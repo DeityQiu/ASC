@@ -955,7 +955,29 @@ class Writer:
                 assigned = True
             late_new.visit(self)  # `new T`, see _join_late_constructors
         elif not own_static:
-            base.visit(self)
+            itf_qual = None
+            if (
+                name != '<init>'
+                and isinstance(base, BaseClass)
+                and base.cls == 'super'
+                and invokeInstr is not None
+                and getattr(invokeInstr, 'triple', None)
+                and util.constructions is not None
+                and hasattr(util.constructions, 'interface_super_qualifier')
+            ):
+                itf_qual = util.constructions.interface_super_qualifier(
+                    getattr(self.method, 'cls_name', None),
+                    'L%s;' % invokeInstr.triple[0],
+                    name,
+                    invokeInstr.triple[2],
+                )
+            if itf_qual is not None:
+                shown_itf = get_type(itf_qual)
+                self.visit_base_class(shown_itf, data=itf_qual)
+                self.write('.super')
+                self.write_ext(('SUPER_QUALIFIER', '.super'))
+            else:
+                base.visit(self)
         if isinstance(base, ThisParam):
             # `super` only names the constructor call; later uses of the same
             # parameter (this.field = ...) must print as `this` again
