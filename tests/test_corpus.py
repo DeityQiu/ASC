@@ -9780,6 +9780,118 @@ class RoadmapCoverageTests(unittest.TestCase):
         _, refs2 = h._ref_manager(dex)
         self.assertIs(refs1, refs2)
 
+    def test_multi_hop_diamond_copy_before_late_init(self):
+        """Multi-hop diamond pure-copy chains (`v0 = new Box` -> diamond 1 `v1 = v0`
+        -> diamond 2 `v2 = v1` -> `v2.<init>(arg)`) must collapse cleanly into `new Box(arg)`."""
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def sup_init(c):
+            m = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m, 0x0000) + b'\x0e\x00'
+
+        def box_init(c):
+            m = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            f = c['f'][(b'Lpkg/Box2;', b'val', b'I')]
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, m, 0x0001)
+                + struct.pack('<BBH', 0x59, 0x12, f)
+                + b'\x0e\x00'
+            )
+
+        def build_two_hop_diamond(c):
+            # registers_size=6, ins_size=2 -> p0=v4, p1=v5
+            # 0000: new-instance v0, Lpkg/Box2;         (2u)
+            # 0002: if-eqz v4, +5 -> 0007               (2u)
+            # 0004: move-object v1, v0                  (1u)
+            # 0005: const/4 v3, 1                       (1u)
+            # 0006: goto +3 -> 0009                     (1u)
+            # 0007: move-object v1, v0                  (1u)
+            # 0008: const/4 v3, 2                       (1u)
+            # 0009: add-int/lit8 v0, v3, 0              (2u, clobber v0!)
+            # 000b: if-eqz v5, +5 -> 0010               (2u)
+            # 000d: move-object v2, v1                  (1u)
+            # 000e: add-int/lit8 v3, v3, 10             (2u) -> wait: 1+2+1=4u -> +6!
+            t_box = c['t'][b'Lpkg/Box2;']
+            m_init = c['m'][(b'Lpkg/Box2;', b'<init>', b'V', (b'I',))]
+            f_val = c['f'][(b'Lpkg/Box2;', b'val', b'I')]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_box)           # 0000 (2u): new-instance v0, Box2
+                + struct.pack('<BBh', 0x38, 0x04, 5)             # 0002 (2u): if-eqz v4, +5 -> 0007
+                + b'\x07\x01'                                    # 0004 (1u): move-object v1, v0
+                + b'\x12\x13'                                    # 0005 (1u): const/4 v3, 1
+                + b'\x28\x03'                                    # 0006 (1u): goto +3 -> 0009
+                + b'\x07\x01'                                    # 0007 (1u): move-object v1, v0
+                + b'\x12\x23'                                    # 0008 (1u): const/4 v3, 2
+                + b'\xd8\x00\x03\x00'                            # 0009 (2u): add-int/lit8 v0, v3, 0 (overwrite v0)
+                + struct.pack('<BBh', 0x38, 0x05, 6)             # 000b (2u): if-eqz v5, +6 -> 0011
+                + b'\x07\x12'                                    # 000d (1u): move-object v2, v1
+                + b'\xd8\x03\x03\x0a'                            # 000e (2u): add-int/lit8 v3, v3, 10
+                + b'\x28\x04'                                    # 0010 (1u): goto +4 -> 0014
+                + b'\x07\x12'                                    # 0011 (1u): move-object v2, v1
+                + b'\xd8\x03\x03\x14'                            # 0012 (2u): add-int/lit8 v3, v3, 20
+                + b'\x12\x01'                                    # 0014 (1u): const/4 v1, 0 (overwrite v1)
+                + struct.pack('<BBHH', 0x70, 0x20, m_init, 0x0032)  # 0015 (3u): invoke-direct {v2, v3}, Box2.<init>(I)V
+                + struct.pack('<BBH', 0x52, 0x20, f_val)         # 0018 (2u): iget v0, v2, Box2.val
+                + b'\x0f\x00'                                    # 001a (1u): return v0
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Box2;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'val', b'I', 0x0001)],
+                    'directs': [(b'<init>', b'V', (b'I',), 0x10001, (3, 2, 1, box_init))],
+                },
+                {
+                    'desc': b'Lpkg/Hop2;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init)),
+                        (b'make', b'I', (b'I', b'I'), 0x0009, (6, 2, 2, build_two_hop_diamond)),
+                    ],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+
+        h = AscHandler()
+        src_box = h.getclass(dex, 'Lpkg/Box2;')
+        src_hop = h.getclass(dex, 'Lpkg/Hop2;')
+        self.assertNotIn('new Box2;', src_hop)
+        self.assertIn('new Box2(', src_hop)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'Box2.java').write_text(src_box, encoding='utf-8')
+                (p / 'pkg' / 'Hop2.java').write_text(src_hop, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(pkg.Hop2.make(1, 1) + "," + pkg.Hop2.make(0, 0));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'Box2.java'), str(p / 'pkg' / 'Hop2.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src_hop}')
+                out = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(out.stdout, '11,22')
+
 
 if __name__ == '__main__':
     unittest.main()

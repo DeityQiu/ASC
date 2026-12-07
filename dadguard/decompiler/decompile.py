@@ -368,8 +368,8 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                 inside.extend((ins, ch) for ch in nested)
             else:
                 others += 1
-        # Diamond / multi-branch copy before `<init>`:
-        # `v10 = new T; if (c) { v20 = v10; ... } else { v20 = v10; ... } use(v20.<init>(...))`
+        # Diamond / multi-hop pure-copy cone before `<init>`:
+        # `v10 = new T; if (c1) { v20 = v10; } else { v20 = v10; } if (c2) { v30 = v20; } else { v30 = v20; } use(v30.<init>(...))`
         if (
             use_defs is not None
             and calls is not None
@@ -378,46 +378,62 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
             and copies
             and len(copies) + len(self_moves) == len(uses)
         ):
-            by_lhs = {}
-            for u_c, ins_c in copies:
-                by_lhs.setdefault(ins_c.lhs, []).append((u_c, ins_c))
-            if len(by_lhs) > 1:
-                use_set = set(uses)
-                base_self_locs = {u for u, _ in self_moves}
-                for cand_var, cand_list in list(by_lhs.items()):
-                    cand_locs = {u for u, _ in cand_list}
-                    cand_uses = {
-                        cu for cl in cand_locs for cu in def_uses.get((cand_var, cl), ())
-                    }
-                    if (
-                        cand_uses
-                        and all(
-                            isinstance(graph.get_ins_from_loc(cu), MoveExpression)
-                            and graph.get_ins_from_loc(cu).rhs == cand_var
-                            and graph.get_ins_from_loc(cu).lhs == var
-                            and set(use_defs.get((cand_var, cu), ())) <= cand_locs
-                            and set(def_uses.get((var, cu), ())) <= use_set
-                            for cu in cand_uses
-                        )
-                        and all(
-                            set(use_defs.get((var, cl), ()))
-                            <= ({loc} | base_self_locs | cand_uses)
-                            for cl in cand_locs
-                        )
-                    ):
-                        self_moves.extend(cand_list)
-                        for cu in sorted(cand_uses):
-                            self_moves.append((cu, graph.get_ins_from_loc(cu)))
-                        base_self_locs |= cand_locs | cand_uses
-                        loop_cycle_vars.append(cand_var)
-                        del by_lhs[cand_var]
-                if loop_cycle_vars:
-                    copies = [it for lst in by_lhs.values() for it in lst]
-            copy_lhs_set = {ins.lhs for _, ins in copies}
-            if len(copy_lhs_set) == 1:
+            cur_var = var
+            cur_def_locs = {loc}
+            cur_uses = list(uses)
+            cur_copies = list(copies)
+            cur_self_moves = list(self_moves)
+            acc_branch_copies = []
+            acc_self_moves = list(self_moves)
+            acc_loop_vars = []
+            acc_inter_vars = []
+            seen_chain_vars = {var}
+            for _hop in range(8):
+                hop_self_moves = []
+                hop_loop_vars = []
+                by_lhs = {}
+                for u_c, ins_c in cur_copies:
+                    by_lhs.setdefault(ins_c.lhs, []).append((u_c, ins_c))
+                if len(by_lhs) > 1:
+                    use_set = set(cur_uses)
+                    base_self_locs = {u for u, _ in cur_self_moves}
+                    for cand_var, cand_list in list(by_lhs.items()):
+                        cand_locs = {u for u, _ in cand_list}
+                        cand_uses = {
+                            cu for cl in cand_locs for cu in def_uses.get((cand_var, cl), ())
+                        }
+                        if (
+                            cand_uses
+                            and all(
+                                isinstance(graph.get_ins_from_loc(cu), MoveExpression)
+                                and graph.get_ins_from_loc(cu).rhs == cand_var
+                                and graph.get_ins_from_loc(cu).lhs == cur_var
+                                and set(use_defs.get((cand_var, cu), ())) <= cand_locs
+                                and set(def_uses.get((cur_var, cu), ())) <= use_set
+                                for cu in cand_uses
+                            )
+                            and all(
+                                set(use_defs.get((cur_var, cl), ()))
+                                <= (cur_def_locs | base_self_locs | cand_uses)
+                                for cl in cand_locs
+                            )
+                        ):
+                            hop_self_moves.extend(cand_list)
+                            for cu in sorted(cand_uses):
+                                hop_self_moves.append((cu, graph.get_ins_from_loc(cu)))
+                            base_self_locs |= cand_locs | cand_uses
+                            hop_loop_vars.append(cand_var)
+                            del by_lhs[cand_var]
+                    if hop_loop_vars:
+                        cur_copies = [it for lst in by_lhs.values() for it in lst]
+                copy_lhs_set = {ins.lhs for _, ins in cur_copies}
+                if len(copy_lhs_set) != 1:
+                    break
                 cvar = next(iter(copy_lhs_set))
-                copy_locs = {u for u, _ in copies}
-                self_move_locs = {u for u, _ in self_moves}
+                if cvar in seen_chain_vars:
+                    break
+                copy_locs = {u for u, _ in cur_copies}
+                cur_self_locs = {u for u, _ in cur_self_moves} | {u for u, _ in hop_self_moves}
                 c_uses = sorted(
                     {cu for cl in copy_locs for cu in def_uses.get((cvar, cl), ())}
                 )
@@ -428,49 +444,73 @@ def _join_late_constructors(graph, def_uses, use_defs=None) -> None:
                     and graph.get_ins_from_loc(cu).rhs == cvar
                     and graph.get_ins_from_loc(cu).lhs == cvar
                 }
-                if c_uses and all(
-                    set(use_defs.get((cvar, cu), ())) <= (copy_locs | c_self_locs)
-                    for cu in c_uses
-                ) and all(
-                    set(use_defs.get((var, cl), ())) <= ({loc} | self_move_locs)
-                    for cl in copy_locs
+                if not (
+                    c_uses
+                    and all(
+                        set(use_defs.get((cvar, cu), ())) <= (copy_locs | c_self_locs)
+                        for cu in c_uses
+                    )
+                    and all(
+                        set(use_defs.get((cur_var, cl), ())) <= (cur_def_locs | cur_self_locs)
+                        for cl in copy_locs
+                    )
                 ):
-                    c_calls, c_inside, c_others, c_copies, c_self_moves = [], [], 0, [], []
-                    for cu in c_uses:
-                        cins = graph.get_ins_from_loc(cu)
-                        if isinstance(cins, MoveExpression) and cins.rhs == cvar:
-                            if cins.lhs == cvar:
-                                c_self_moves.append((cu, cins))
-                                continue
-                            c_copies.append((cu, cins))
-                        ccall = getattr(cins, 'rhs', None)
-                        if (
-                            isinstance(cins, AssignExpression)
-                            and isinstance(ccall, InvokeInstruction)
-                            and ccall.name == '<init>'
-                            and ccall.base == cvar
-                        ):
-                            if cvar in ccall.args:
-                                c_calls = None
-                                break
-                            c_calls.append((cins, ccall))
+                    break
+                c_calls, c_inside, c_others, c_copies, c_self_moves = [], [], 0, [], []
+                for cu in c_uses:
+                    cins = graph.get_ins_from_loc(cu)
+                    if isinstance(cins, MoveExpression) and cins.rhs == cvar:
+                        if cins.lhs == cvar:
+                            c_self_moves.append((cu, cins))
                             continue
-                        cnested = _constructor_calls_in(cins, cvar)
-                        if cnested:
-                            c_inside.extend((cins, ch) for ch in cnested)
-                        else:
-                            c_others += 1
-                    if c_calls is not None and (c_calls or c_inside):
-                        target_var = cvar
-                        target_uses = c_uses
-                        branch_copies = [ins for _, ins in copies]
-                        self_moves.extend(c_self_moves)
-                        calls, inside, others, copies = (
-                            c_calls,
-                            c_inside,
-                            c_others,
-                            c_copies,
-                        )
+                        c_copies.append((cu, cins))
+                    ccall = getattr(cins, 'rhs', None)
+                    if (
+                        isinstance(cins, AssignExpression)
+                        and isinstance(ccall, InvokeInstruction)
+                        and ccall.name == '<init>'
+                        and ccall.base == cvar
+                    ):
+                        if cvar in ccall.args:
+                            c_calls = None
+                            break
+                        c_calls.append((cins, ccall))
+                        continue
+                    cnested = _constructor_calls_in(cins, cvar)
+                    if cnested:
+                        c_inside.extend((cins, ch) for ch in cnested)
+                    else:
+                        c_others += 1
+                if c_calls is None:
+                    break
+                if c_calls or c_inside:
+                    target_var = cvar
+                    target_uses = c_uses
+                    branch_copies = acc_branch_copies + [ins for _, ins in cur_copies]
+                    self_moves = acc_self_moves + hop_self_moves + c_self_moves
+                    loop_cycle_vars = acc_loop_vars + hop_loop_vars + acc_inter_vars
+                    calls, inside, others, copies = (
+                        c_calls,
+                        c_inside,
+                        c_others,
+                        c_copies,
+                    )
+                    break
+                if c_copies and len(c_copies) + len(c_self_moves) == len(c_uses):
+                    acc_branch_copies.extend(ins for _, ins in cur_copies)
+                    acc_self_moves.extend(hop_self_moves)
+                    acc_self_moves.extend(c_self_moves)
+                    acc_loop_vars.extend(hop_loop_vars)
+                    if cur_var != var:
+                        acc_inter_vars.append(cur_var)
+                    seen_chain_vars.add(cvar)
+                    cur_var = cvar
+                    cur_def_locs = copy_locs
+                    cur_uses = c_uses
+                    cur_copies = c_copies
+                    cur_self_moves = c_self_moves
+                else:
+                    break
         if calls is not None and inside and not calls:
             if any(target_var in call.args for _, call in inside):
                 continue
