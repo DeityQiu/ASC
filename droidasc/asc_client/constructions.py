@@ -351,7 +351,7 @@ class Constructions:
         if len(unique) == 1:
             return unique[0]
         if OBJECT in unique or any(d[:1] == '[' for d in unique):
-            if all(d[:1] == '[' for d in unique):
+            if all(d[:1] == '[' and d[1:2] in 'L[' for d in unique):
                 sub = self.common_type([d[1:] for d in unique])
                 return ('[' + sub) if sub[:1] in 'L[' else OBJECT
             return OBJECT

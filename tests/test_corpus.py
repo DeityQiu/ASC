@@ -1323,7 +1323,7 @@ class CatchVariableTests(unittest.TestCase):
         body = squeeze(control('sharedHandler'))
         # declared in front of the try (as what both types are), assigned
         # in each catch block
-        self.assertIn('Throwable v3_5; try {', body)
+        self.assertIn('RuntimeException v3_5; try {', body)
         self.assertIn(
             'catch (IllegalStateException caught1) { v3_5 = caught1; this.count = (this.count + 1); } '
             'catch (ArrayIndexOutOfBoundsException caught2) { v3_5 = caught2; } '
@@ -5792,7 +5792,7 @@ class HandlerOrderTests(unittest.TestCase):
         w2 = treewriter.TreeWriter(dummy_graph, DummyMethod(), [try_stmt], {me1, me2})
         w2._write_body()
         out2 = ''.join(w2.buffer)
-        self.assertLess(out2.index('Throwable v0_9;'), out2.index('try {'))
+        self.assertLess(out2.index('java.io.IOException v0_9;'), out2.index('try {'))
 
     def test_instance_twin_override_keeps_supertype_and_platform_name(self):
         from dadguard.decompiler import decompile as dad
@@ -7202,23 +7202,56 @@ def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
     for i, off in enumerate(soffs):
         struct.pack_into('<I', buf, string_ids + 4 * i, off)
 
+    def sleb(v: int) -> bytes:
+        out = bytearray()
+        more = True
+        while more:
+            b = v & 0x7F
+            v >>= 7
+            if (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0):
+                more = False
+            else:
+                b |= 0x80
+            out.append(b)
+        return bytes(out)
+
     code_items = []
     for cs in class_specs:
         for grp in ('directs', 'virtuals'):
             for mn, ret, params, acc, body_spec in cs.get(grp, ()):
                 if body_spec is not None:
                     regs, ins_sz, outs_sz, fn = body_spec
-                    insns = fn(ctx)
-                    code_items.append(((cs['desc'], mn, ret, tuple(params)), regs, ins_sz, outs_sz, insns))
+                    raw_body = fn(ctx)
+                    if isinstance(raw_body, tuple):
+                        insns, tries = raw_body
+                    else:
+                        insns, tries = raw_body, ()
+                    code_items.append(((cs['desc'], mn, ret, tuple(params)), regs, ins_sz, outs_sz, insns, tries))
 
     code_offs = {}
     if code_items:
         buf.extend(b'\0' * (-len(buf) % 4))
         first_code = len(buf)
-        for mkey, regs, ins_sz, outs_sz, insns in code_items:
+        for mkey, regs, ins_sz, outs_sz, insns, tries in code_items:
             buf.extend(b'\0' * (-len(buf) % 4))
             code_offs[mkey] = len(buf)
-            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, 0, 0, len(insns) // 2) + insns)
+            u_cnt = len(insns) // 2
+            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, len(tries), 0, u_cnt) + insns)
+            if tries:
+                if u_cnt & 1:
+                    buf.extend(b'\x00\x00')
+                handlers_blob = bytearray(uleb(len(tries)))
+                try_rows = bytearray()
+                for s_u, c_u, pairs, catch_all in tries:
+                    h_off = len(handlers_blob)
+                    sz = -len(pairs) if catch_all is not None else len(pairs)
+                    handlers_blob.extend(sleb(sz))
+                    for t_idx_h, h_addr in pairs:
+                        handlers_blob.extend(uleb(t_idx_h) + uleb(h_addr))
+                    if catch_all is not None:
+                        handlers_blob.extend(uleb(catch_all))
+                    try_rows.extend(struct.pack('<IHH', s_u, c_u, h_off))
+                buf.extend(try_rows + handlers_blob)
         sections.append((0x2001, len(code_items), first_code))
 
     cdata_blobs = []
@@ -8724,6 +8757,153 @@ class RoadmapCoverageTests(unittest.TestCase):
                 # When frac=NaN, cmpg-float(NaN, 0f)=+1 (>=0) and cmpl-float(NaN, 1f)=-1 (<=0), so bytecode falls
                 # through both guards and returns NaN (NOT 20f or 10f!).
                 self.assertEqual(run.stdout, 'true,15.0,10.0,20.0')
+
+    def test_escaping_multicatch_exception_and_mixed_primitive_array_lub(self):
+        """Escaping multi-catch locals keep their Exception LUB, and 1D primitive+reference array merges stay Object (JLS 4.10.3)."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client import constructions, siblings
+        from droidasc.asc_client.asc_handler import AscHandler
+        from droidasc.asc_core.findrefs.findrefs_manager import FindRefManager
+        from droidasc.asc_core.utils.tinydex import DEX as TinyDEX
+
+        def wrap_exc(c):
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_init = c['m'][
+                (
+                    b'Ljava/lang/RuntimeException;',
+                    b'<init>',
+                    b'V',
+                    (b'Ljava/lang/String;', b'Ljava/lang/Throwable;'),
+                )
+            ]
+            return (
+                b'\x22\x00' + struct.pack('<H', t_re)
+                + b'\x70\x30' + struct.pack('<H', m_init) + b'\x10\x02'
+                + b'\x11\x00'
+            )
+
+        def wrap_obj(c):
+            return b'\x12\x00\x0f\x00'
+
+        def may_fail(c):
+            t_iae = c['t'][b'Ljava/lang/IllegalAccessException;']
+            m_iae = c['m'][(b'Ljava/lang/IllegalAccessException;', b'<init>', b'V', ())]
+            t_ite = c['t'][b'Ljava/lang/reflect/InvocationTargetException;']
+            m_ite = c['m'][(b'Ljava/lang/reflect/InvocationTargetException;', b'<init>', b'V', (b'Ljava/lang/Throwable;',))]
+            return (
+                b'\x38\x02\x08\x00'
+                + b'\x22\x00' + struct.pack('<H', t_iae)
+                + b'\x70\x10' + struct.pack('<H', m_iae) + b'\x00\x00'
+                + b'\x27\x00'
+                + b'\x12\x01'
+                + b'\x22\x00' + struct.pack('<H', t_ite)
+                + b'\x70\x20' + struct.pack('<H', m_ite) + b'\x10\x00'
+                + b'\x27\x00'
+            )
+
+        def caller_multicatch(c):
+            m_fail = c['m'][(b'Lpkg/LubReg;', b'mayFail', b'V', (b'I',))]
+            m_wrap = c['m'][
+                (
+                    b'Lpkg/LubReg;',
+                    b'wrap',
+                    b'Ljava/lang/RuntimeException;',
+                    (b'Ljava/lang/String;', b'Ljava/lang/Exception;'),
+                )
+            ]
+            s_msg = c['s'][b'boom']
+            insns = (
+                b'\x71\x10' + struct.pack('<H', m_fail) + b'\x02\x00'
+                + b'\x1a\x00' + struct.pack('<H', s_msg)
+                + b'\x11\x00'
+                + b'\x0d\x00'
+                + b'\x28\x02'
+                + b'\x0d\x00'
+                + b'\x1a\x01' + struct.pack('<H', s_msg)
+                + b'\x71\x20' + struct.pack('<H', m_wrap) + b'\x01\x00'
+                + b'\x0c\x00'
+                + b'\x27\x00'
+            )
+            tries = [
+                (
+                    0x0000,
+                    0x0005,
+                    [
+                        (c['t'][b'Ljava/lang/reflect/InvocationTargetException;'], 0x0006),
+                        (c['t'][b'Ljava/lang/IllegalAccessException;'], 0x0008),
+                    ],
+                    None,
+                )
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/LubReg;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'mayFail', b'V', (b'I',), 0x0009, (3, 1, 2, may_fail)),
+                        (
+                            b'wrap',
+                            b'Ljava/lang/RuntimeException;',
+                            (b'Ljava/lang/String;', b'Ljava/lang/Exception;'),
+                            0x0009,
+                            (3, 2, 3, wrap_exc),
+                        ),
+                        (
+                            b'wrap',
+                            b'Z',
+                            (b'Ljava/lang/Object;', b'Ljava/lang/Object;'),
+                            0x0009,
+                            (3, 2, 0, wrap_obj),
+                        ),
+                        (b'run', b'Ljava/lang/String;', (b'I',), 0x0009, (3, 1, 2, caller_multicatch)),
+                    ],
+                    'extra_strings': [b'boom'],
+                    'extra_types': [b'[Z', b'[I', b'[[Z', b'[[I', b'[Ljava/lang/Object;', b'[Ljava/lang/String;'],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', (b'Ljava/lang/String;', b'Ljava/lang/Throwable;')),
+                (b'Ljava/lang/IllegalAccessException;', b'<init>', b'V', ()),
+                (b'Ljava/lang/reflect/InvocationTargetException;', b'<init>', b'V', (b'Ljava/lang/Throwable;',)),
+            ],
+        )
+
+        td = TinyDEX(dex)
+        cons = constructions.Constructions(td, FindRefManager(dex, debug=False))
+        self.assertEqual(cons.common_type(['[Z', '[Ljava/lang/Object;']), 'Ljava/lang/Object;')
+        self.assertEqual(cons.common_type(['[Z', '[I']), 'Ljava/lang/Object;')
+        self.assertEqual(cons.common_type(['[[Z', '[[I']), '[Ljava/lang/Object;')
+        self.assertEqual(cons.common_type(['[Ljava/lang/String;', '[Ljava/lang/Object;']), '[Ljava/lang/Object;')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            dex_file = p / 'classes.dex'
+            dex_file.write_bytes(dex)
+            h = AscHandler()
+            h.siblings = siblings.of_apk(str(dex_file))
+            h.siblings.tables()
+            h.siblings.thrown()
+            h.siblings.wanted('')
+            src = h.getclass(dex, 'Lpkg/LubReg;')
+            self.assertNotIn('Throwable v0', src)
+            if shutil.which('javac'):
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'LubReg.java').write_text(src, encoding='utf-8')
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '-d', str(cls_d), str(p / 'pkg' / 'LubReg.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src}')
 
 
 if __name__ == '__main__':

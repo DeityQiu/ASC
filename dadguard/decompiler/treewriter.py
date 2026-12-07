@@ -213,7 +213,20 @@ class TreeWriter(Writer):
             elif len(first) == 1 and first[0] and all(each == first for each in found):
                 escaping[key] = first[0]
             else:
-                escaping[key] = 'Ljava/lang/Throwable;'
+                all_caught = [t or THROWABLE for each in found for t in each]
+                if ref_types:
+                    all_caught.extend(ref_types)
+                lub = known.common_type(all_caught) if known is not None else THROWABLE
+                escaping[key] = (
+                    lub
+                    if (
+                        lub != 'Ljava/lang/Object;'
+                        and (known is None or known.is_a(lub, THROWABLE) is True)
+                    )
+                    else THROWABLE
+                )
+            if var is not None:
+                var.set_type(escaping[key])
         return escaping
 
     def _declare_everything(self):
