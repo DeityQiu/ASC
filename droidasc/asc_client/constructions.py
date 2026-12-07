@@ -468,7 +468,8 @@ class Constructions:
 
     def field_names(self, descriptor):
         """The names of the fields the DEX knows of a class: those it
-        declares, for a class of the DEX. Empty for a class not known."""
+        declares, for a class of the DEX (or of another DEX of the app,
+        where `self.app` knows it). Empty for a class not known."""
         table = self.__dict__.get('_fields')
         if table is None:
             table = self._fields = {}
@@ -480,12 +481,31 @@ class Constructions:
             self._field_names = {}
         index = self._type_index(descriptor)
         if index is None:
-            return ()
+            return self.app.field_names(descriptor) if self.app is not None else ()
         found = self._field_names.get(index)
         if found is None:
             found = self._field_names[index] = tuple(
                 self.dex.get_string(name) for name in table.get(index, ())
             )
+        return found
+
+    def all_field_names(self, descriptor):
+        """Declared and inherited field names of `descriptor` across its
+        superclass and interface hierarchy."""
+        cache = self.__dict__.setdefault('_all_field_names', {})
+        found = cache.get(descriptor)
+        if found is None:
+            names = set()
+            seen = set()
+            todo = [descriptor]
+            while todo and len(seen) < 64:
+                cur = todo.pop()
+                if not cur or cur in seen or cur == 'Ljava/lang/Object;':
+                    continue
+                seen.add(cur)
+                names.update(self.field_names(cur))
+                todo.extend(self.above(cur) or ())
+            found = cache[descriptor] = tuple(names)
         return found
 
     def field_owner(self, start, name, kind=None, shown=None):

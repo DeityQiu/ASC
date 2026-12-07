@@ -1084,7 +1084,26 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
             )
             itfs = [dex.get_type(ti).descriptor for ti in cdef.interface_type_idxs]
             supers_of[desc] = tuple(([sup] if sup else []) + itfs)
-    util.set_field_lookup(fields_by_cls.get)
+
+    all_fields_cache = {}
+
+    def all_fields_of(d: str):
+        res = all_fields_cache.get(d)
+        if res is None:
+            names = set()
+            seen = set()
+            todo = [d]
+            while todo and len(seen) < 64:
+                cur = todo.pop()
+                if not cur or cur in seen or cur == 'Ljava/lang/Object;':
+                    continue
+                seen.add(cur)
+                names.update(fields_by_cls.get(cur, ()))
+                todo.extend(supers_of.get(cur, ()))
+            res = all_fields_cache[d] = tuple(names)
+        return res
+
+    util.set_field_lookup(all_fields_of)
 
     bin_name_of = {}
     dex_desc_of_bin = {}

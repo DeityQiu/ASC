@@ -512,7 +512,7 @@ class AscHandler:
         except Exception:
             util.set_thrown(None)
         util.set_field_lookup(
-            constructions.field_names if constructions is not None else None
+            constructions.all_field_names if constructions is not None else None
         )
         # (how resource ids are called, if whoever opened the APK said so)
         util.set_resource_names(getattr(self, "resource_names", None))

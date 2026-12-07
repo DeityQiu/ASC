@@ -8325,6 +8325,160 @@ class RoadmapCoverageTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_inherited_member_type_and_inherited_field_shadowing_jls_6_5_2(self):
+        """JLS §6.5.2: inherited member types shadow root_descriptor, and inherited fields shadow member classes."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def obj_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def sub_cls_init(super_desc):
+            def _fn(c):
+                return (
+                    struct.pack('<BBHH', 0x70, 0x10, c['m'][(super_desc, b'<init>', b'V', ())], 0x0000)
+                    + b'\x0e\x00'
+                )
+            return _fn
+
+        def get_self_cls(c):
+            return struct.pack('<BBH', 0x1c, 0x00, c['t'][b'Lpkg/C;']) + b'\x11\x00'
+
+        def get_self_tag(c):
+            return struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/C;', b'TAG', b'I')]) + b'\x0f\x00'
+
+        def read_deep_val(c):
+            return struct.pack('<BBH', 0x60, 0x00, c['f'][(b'Lpkg/Outer$a$a;', b'VAL', b'I')]) + b'\x0f\x00'
+
+        def outer_clinit(c):
+            return (
+                struct.pack('<BBH', 0x13, 0x00, 77)
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/C;', b'TAG', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def super_member_clinit(c):
+            return (
+                struct.pack('<BBH', 0x13, 0x00, 999)
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lsup/U$C;', b'TAG', b'I')])
+                + b'\x0e\x00'
+            )
+
+        def deep_clinit(c):
+            return (
+                struct.pack('<BBH', 0x13, 0x00, 42)
+                + struct.pack('<BBH', 0x67, 0x00, c['f'][(b'Lpkg/Outer$a$a;', b'VAL', b'I')])
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lsup/U;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, obj_init))],
+                },
+                {
+                    'desc': b'Lsup/U$C;',
+                    'access': 0x0009,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'TAG', b'I', 0x0009)],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (1, 0, 0, super_member_clinit)),
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, obj_init)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/C;',
+                    'access': 0x0001,
+                    'super': b'Lsup/U;',
+                    'sfields': [(b'TAG', b'I', 0x0009)],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (1, 0, 0, outer_clinit)),
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, sub_cls_init(b'Lsup/U;'))),
+                        (b'selfClass', b'Ljava/lang/Class;', (), 0x0009, (1, 0, 0, get_self_cls)),
+                        (b'selfTag', b'I', (), 0x0009, (1, 0, 0, get_self_tag)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/Outer;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'a', b'Lpkg/Outer$a;', 0x0009)],
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, obj_init))],
+                },
+                {
+                    'desc': b'Lpkg/Outer$a;',
+                    'access': 0x0009,
+                    'super': b'Lpkg/Outer;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, sub_cls_init(b'Lpkg/Outer;'))),
+                        (b'getDeep', b'I', (), 0x0009, (1, 0, 0, read_deep_val)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/Outer$a$a;',
+                    'access': 0x0009,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'VAL', b'I', 0x0009)],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (1, 0, 0, deep_clinit)),
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, obj_init)),
+                    ],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        h = AscHandler()
+        s_u = h.getclass(dex, 'Lsup/U;')
+        s_c = h.getclass(dex, 'Lpkg/C;')
+        s_outer = h.getclass(dex, 'Lpkg/Outer;')
+        # pkg.C.class and pkg.C.TAG must remain package-qualified inside pkg.C extends sup.U (which declares U.C)
+        self.assertIn('pkg.C.class', s_c)
+        self.assertIn('pkg.C.TAG', s_c)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'sup').mkdir()
+                (p / 'pkg').mkdir()
+                (p / 'sup' / 'U.java').write_text(s_u, encoding='utf-8')
+                (p / 'pkg' / 'C.java').write_text(s_c, encoding='utf-8')
+                (p / 'pkg' / 'Outer.java').write_text(s_outer, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(pkg.C.selfClass().getName() + "," + pkg.C.selfTag() + "," + pkg.Outer.a_.getDeep());\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    [
+                        'javac',
+                        '-d',
+                        str(cls_d),
+                        str(p / 'sup' / 'U.java'),
+                        str(p / 'pkg' / 'C.java'),
+                        str(p / 'pkg' / 'Outer.java'),
+                        str(p / 'Runner.java'),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'pkg.C,77,42')
+
 
 if __name__ == '__main__':
     unittest.main()

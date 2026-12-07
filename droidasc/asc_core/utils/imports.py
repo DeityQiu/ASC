@@ -453,7 +453,7 @@ def simplify_imports(
                 continue
         if simple in cu_type_params:
             continue
-        if top_desc != root_descriptor and simple in inherited_member_types:
+        if simple in inherited_member_types:
             continue
         if top_full in ambiguous_tops:
             if simple in cu_value_names:

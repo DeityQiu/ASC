@@ -193,6 +193,33 @@ class Siblings:
             self._outlines[descriptor] = found
         return self._outlines[descriptor]
 
+    def field_names(self, descriptor):
+        """Tuple of field names declared by a class `cls` knows, or `()`."""
+        if self.cls(descriptor) is None:
+            return ()
+        cache = self.__dict__.setdefault('_fields', {})
+        if descriptor not in cache:
+            found = ()
+            try:
+                from droidasc.asc_client import asc_handler
+
+                asc_handler._lazy_import()
+                place = self._where[descriptor]
+                dex = self._parsed.get(place)
+                if dex is None:
+                    buffer = self.buffer(place)
+                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
+                    while len(self._parsed) >= self.kept:
+                        del self._parsed[next(iter(self._parsed))]
+                    self._parsed[place] = dex
+                cls_obj = dex.get_class(descriptor)
+                if cls_obj is not None:
+                    found = tuple(f.name for f in cls_obj.fields)
+            except Exception:
+                found = ()
+            cache[descriptor] = found
+        return cache[descriptor]
+
     def _hierarchy(self):
         every, named, shared, where = {}, set(), {}, {}
         for index in range(len(self.loaders)):
