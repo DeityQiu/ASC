@@ -574,7 +574,7 @@ def enum_of_body(atype: str):
 
 def _dex_parent(atype: str, excluded=()):
     """nested_parent going by the name the DEX has."""
-    start = atype.rfind('/') + 1
+    start = max(1, atype.rfind('/') + 1)
     cut = atype.rfind('$')
     while cut > start:
         parent = atype[:cut] + ';'
@@ -629,7 +629,7 @@ def _class_shown_as(shown: str, depth: int = 0):
     if depth > 16:
         return None
     # a member, not called anything else, of a class that is
-    start = shown.rfind('/') + 1
+    start = max(1, shown.rfind('/') + 1)
     cut = shown.rfind('$')
     while cut > start:
         outer = _class_shown_as(shown[:cut] + ';', depth + 1)
@@ -667,7 +667,7 @@ def nested_parent(atype: str):
     if alias is None:
         found = _inner_or_dex_parent(atype)
     else:
-        start = alias.rfind('/') + 1
+        start = max(1, alias.rfind('/') + 1)
         cut = alias.rfind('$')
         while cut > start:
             if alias[cut + 1 : -1]:
@@ -682,7 +682,7 @@ def nested_parent(atype: str):
         owner = _body_owner(atype)
         if owner is not None and owner != atype and _class_exists(owner):
             shown = alias or atype
-            found = (owner, shown[shown.rfind('/') + 1 : -1])
+            found = (owner, shown[max(1, shown.rfind('/') + 1) : -1])
     _parents[atype] = found
     return found
 
@@ -697,16 +697,30 @@ def member_name(atype: str) -> str:
     alias = class_alias(atype)
     if nested is None:
         shown = alias or atype
-        if '/' not in shown or shown.startswith(_PLATFORM):
-            return java_name(shown[shown.rfind('/') + 1 : -1])
-        return class_name(shown[shown.rfind('/') + 1 : -1])
+        raw = (
+            shown[max(1, shown.rfind('/') + 1) : -1]
+            if shown.startswith('L') and shown.endswith(';')
+            else shown
+        )
+        if shown.startswith(_PLATFORM):
+            return java_name(raw)
+        return class_name(raw)
     name = class_name(nested[1])
     taken = set()
     outer = nested[0]
     while outer is not None:
         parent = nested_parent(outer)
         if parent is None:
-            taken.add(java_name(outer[outer.rfind('/') + 1 : -1]))
+            raw_outer = (
+                outer[max(1, outer.rfind('/') + 1) : -1]
+                if outer.startswith('L') and outer.endswith(';')
+                else outer
+            )
+            taken.add(
+                java_name(raw_outer)
+                if outer.startswith(_PLATFORM)
+                else class_name(raw_outer)
+            )
             break
         taken.add(member_name(outer))
         outer = parent[0]
@@ -775,7 +789,7 @@ def _get_type(atype: str, size: int = None) -> str:
                 else:
                     res = _java_class_name(
                         atype[1:-1].replace('/', '.'),
-                        '/' in atype and not atype.startswith(_PLATFORM),
+                        not atype.startswith(_PLATFORM),
                     )
             if (
                 '$' in res

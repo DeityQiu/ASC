@@ -141,7 +141,7 @@ class AscHandler:
             dex = cache["parsed"]
             query = {"type": descriptor}
             _FindRefManager(dex).find_ref(query, True)
-            start = descriptor.rfind("/") + 1
+            start = max(1, descriptor.rfind("/") + 1)
             cut = descriptor.find("$", start)
             # (the outermost class it is written in, and that one's members)
             home = descriptor[: cut if cut > 0 else -1]
@@ -570,7 +570,7 @@ class AscHandler:
                     if "." in rem:
                         simple = rem.split(".", 1)[0]
                         top_full = f"{pkg}.{simple}"
-                        raw_head = shown[shown.rfind("/") + 1 : -1].split("$", 1)[0]
+                        raw_head = shown[max(1, shown.rfind("/") + 1) : -1].split("$", 1)[0]
                         top_desc = f"L{raw_pkg}/{raw_head};"
                     else:
                         simple = rem

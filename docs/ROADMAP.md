@@ -1342,3 +1342,13 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
    - 回归：6 个 APK 共 72,789 个类 0 类错误、0 失败方法；Clash 语法错误类仍为 3；javac 语义检查
      无错文件 1,435 → 1,436，语义错误 321 → 307（少掉的都是 catch 变量那一类），没有新增。
      规则开/关的耗时在 MT（28,523 个类）上没有可测的差别。
+
+## 泛化验证（2026-12-06）
+
+为排除在 Clash 与 MT 两个基准应用上的过拟合风险，将 `~/Downloads` 中其余 12 个跨技术栈真实应用（经典原生、现代 Kotlin + Jetpack Compose、Flutter 宿主、React Native + Hermes、R8 `-repackageclasses ""` 无名包混淆、奇虎 360 加固壳、以及千万行级商业超大型多 DEX 应用）纳入同一套 `javac` 语法/语义与四道字节码等价门禁（含 `order_shifts`）体系，并按“一成因一提交 + Clash/MT 回归零退化”逐项消灭新发现的跨应用根因：
+
+### 泛化验证新发现与独立修复记录
+
+1. ✅ **无名默认包（无 `/` 描述符 `La00;`）类名切片越界与包根遮蔽转义**（`dadguard/decompiler/{util.py,writer.py}`、`droidasc/asc_client/{asc_handler.py,names.py,siblings.py,apk/dex_reader.py}`）：
+   - **成因**：ProGuard / R8 开启 `-repackageclasses ""` 后会将数千个类迁入无名默认包（描述符如 `La00;`、`Lio;`，不含 `/`）。此前 `util.member_name` 等处以 `shown[shown.rfind('/') + 1 : -1]` 提取简单名，在 `'/' not in shown` 时 `rfind('/') == -1`，切出带前导 `'L'` 的 `'La00'`（类头输出 `public class La00` 而构造器输出 `public a00(...)`），且默认包类跳过 `class_name` 包根碰撞转义使 `class io` 遮蔽同应用 `io.reactivex.*` 包根。
+   - **修复与实测效果**：统一对 `L...;` 描述符取 `max(1, rfind('/') + 1)` 起始偏移，并对非平台默认包类同样启用 `class_name` 包根碰撞转义（`Lio;` → `class io_`）及 `names.rename_class` 无名包前缀保护；**`app-release.apk`（`11,546` 文件）`javac` 语法未解析文件由 `4,304 → 3`（`-4,301`），零错文件由 `2,790 → 8,662`（`24.16% → 75.02%`，`+5,872`），语义错误由 `71,271 → 25,715`（`-45,556`），对齐校验方法由 `5,145 → 31,345`（`order_shifts = 0, const_shifts = 0, field_shifts = 0`）**；Clash 与 MT 均不含无名包类（输出逐字节零变化，514 项测试全绿）。

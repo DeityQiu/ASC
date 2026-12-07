@@ -112,7 +112,7 @@ class Siblings:
                     outer = enclosing[name][0]
                     if outer in every:
                         places[outer] = every[outer]
-                start = name.rfind('/') + 1
+                start = max(1, name.rfind('/') + 1)
                 cut = name.find('$', start)
                 if cut < 0:
                     continue

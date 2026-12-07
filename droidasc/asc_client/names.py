@@ -174,7 +174,7 @@ class Names:
         found = self.classes.get(descriptor)
         if found is not None:
             return found
-        start = descriptor.rfind("/") + 1
+        start = max(1, descriptor.rfind("/") + 1)
         cut = descriptor.rfind("$")
         while cut > start:
             outer = self.classes.get(descriptor[:cut] + ";")
@@ -201,9 +201,9 @@ class Names:
             elif "." in new_name or "/" in new_name:
                 target = class_descriptor(new_name)
             else:
-                cut = max(before.rfind("/"), before.rfind("$"))
+                cut = max(0, before.rfind("/"), before.rfind("$"))
                 target = before[: cut + 1] + new_name + ";"
-            simple = target[max(target.rfind("/"), target.rfind("$")) + 1 : -1]
+            simple = target[max(0, target.rfind("/"), target.rfind("$")) + 1 : -1]
             if not all(
                 re.fullmatch(r"[^\W\d][\w$-]*", part) for part in target[1:-1].split("/")
             ) or not simple:

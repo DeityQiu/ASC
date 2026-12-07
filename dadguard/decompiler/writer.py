@@ -251,7 +251,7 @@ class Writer:
                 before = [('DECLARATION_TEXT', before)] if before else []
             slot[1][slot[3]] = ('DECLARATION', before + declared)
         inline.used.add(info.descriptor)
-        binary = info.descriptor[info.descriptor.rfind('/') + 1 : -1]
+        binary = info.descriptor[max(1, info.descriptor.rfind('/') + 1) : -1]
         if info.lambda_form is not None:
             # One method, one expression: a lambda. Its parameters get
             # names of their own (a lambda may not reuse a name of the

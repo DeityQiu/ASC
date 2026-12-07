@@ -409,7 +409,7 @@ def inner_class_info(buf):
                     if cname.startswith(prefix) and cname[len(prefix) : -1]:
                         simple = cname[len(prefix) : -1]
                     else:
-                        simple = inner_name or cname[cname.rfind("/") + 1 : -1]
+                        simple = inner_name or cname[max(1, cname.rfind("/") + 1) : -1]
                 seen_in_outer.add((enc_desc, simple))
                 enclosing[cname] = (enc_desc, simple)
                 children.setdefault(enc_desc, []).append(cname)
@@ -421,7 +421,7 @@ def inner_class_info(buf):
     for cname, flags in cls_flags.items():
         if cname in has_inner_meta or (flags & 0x1000):
             continue
-        start = cname.rfind("/") + 1
+        start = max(1, cname.rfind("/") + 1)
         if "$" not in cname[start:-1]:
             continue
         short = cname[start:-1]

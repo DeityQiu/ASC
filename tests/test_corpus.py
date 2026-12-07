@@ -7528,6 +7528,96 @@ class RoadmapCoverageTests(unittest.TestCase):
             self.assertEqual(r_stop.stdout, '10')
             self.assertEqual(r_cont.stdout, '99')
 
+    def test_default_package_classes_strip_leading_L_and_escape_package_roots(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+
+        def init_obj(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def call_helper(c):
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, c['m'][(b'Lio/sub/Helper;', b'ping', b'I', ())], 0x0000)
+                + b'\x0a\x00\x0f\x00'
+            )
+
+        def ret_77(_c):
+            return struct.pack('<BBh', 0x13, 0x00, 77) + b'\x0f\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'La00;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, init_obj)),
+                        (b'go', b'I', (), 0x0009, (1, 0, 0, call_helper)),
+                    ],
+                },
+                {
+                    'desc': b'Lio;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, init_obj))],
+                },
+                {
+                    'desc': b'Lio/sub/Helper;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'ping', b'I', (), 0x0009, (1, 0, 0, ret_77))],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        h = AscHandler()
+        src_a00 = h.getclass(dex, 'La00;')
+        src_io = h.getclass(dex, 'Lio;')
+        src_hlp = h.getclass(dex, 'Lio/sub/Helper;')
+        self.assertIn('public class a00', src_a00)
+        self.assertNotIn('class La00', src_a00)
+        self.assertIn('public a00()', src_a00)
+        self.assertIn('public class io_', src_io)
+        self.assertIn('public io_()', src_io)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'io' / 'sub').mkdir(parents=True)
+            (p / 'a00.java').write_text(src_a00, encoding='utf-8')
+            (p / 'io_.java').write_text(src_io, encoding='utf-8')
+            (p / 'io' / 'sub' / 'Helper.java').write_text(src_hlp, encoding='utf-8')
+            (p / 'Runner.java').write_text(
+                'public class Runner {\n'
+                '    public static void main(String[] args) {\n'
+                '        new io_();\n'
+                '        new a00();\n'
+                '        System.out.print(a00.go());\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_d = p / 'cls'
+            cls_d.mkdir()
+            res = subprocess.run(
+                [
+                    'javac', '--release', '17', '-d', str(cls_d),
+                    str(p / 'a00.java'), str(p / 'io_.java'),
+                    str(p / 'io' / 'sub' / 'Helper.java'), str(p / 'Runner.java'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + '\n' + src_a00 + '\n' + src_io)
+            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, '77')
+
 
 if __name__ == '__main__':
     unittest.main()
