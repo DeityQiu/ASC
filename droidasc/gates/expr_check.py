@@ -266,6 +266,13 @@ def _eval_const_fold(op_name: str, lhs_tag, rhs_tag=None):
             out_v = wrap(lv >> (rv & sh_m))
         elif sub == 'USHR':
             out_v = wrap((lv & mask) >> (rv & sh_m))
+        elif sub == 'DIV' and rv != 0:
+            q_abs = abs(lv) // abs(rv)
+            out_v = wrap(-q_abs if ((lv < 0) ^ (rv < 0)) else q_abs)
+        elif sub == 'REM' and rv != 0:
+            q_abs = abs(lv) // abs(rv)
+            q_s = -q_abs if ((lv < 0) ^ (rv < 0)) else q_abs
+            out_v = wrap(lv - q_s * rv)
         if out_v is not None:
             return (frozenset({'NULL_ZERO' if out_v == 0 else 'CONST'}), _lit_l(out_v) if is_l else _lit_i(out_v))
     return _folded_entry(lhs_tag) if rhs_tag is None else _folded_entry(lhs_tag, rhs_tag)
@@ -1636,6 +1643,7 @@ def _scan_jvm_method(
         'edge_ret': {},
         'norm_succs': {bi_s: tuple(sorted(ss)) for bi_s, ss in norm_succs.items()},
         'pure_bool_expr_cond_bis': pure_bool_expr_cond_bis,
+        'exc_handler_bis': frozenset(hb_e for _, _, hp_e, _ in exc_table if (hb_e := find_block(hp_e)) is not None),
     }
     for _, _, _, ct in exc_table:
         if ct != 0:
@@ -3189,6 +3197,9 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
         'edge_ret': {},
         'norm_succs': {bi_s: tuple(sorted(ss)) for bi_s, ss in d_norm_succs.items()},
         'pure_bool_expr_cond_bis': d_pure_bool_expr_cond_bis,
+        'exc_handler_bis': frozenset(
+            hb_e for _, _, hps_e in tries_list for _, ha_e in hps_e if (hb_e := find_block(ha_e)) is not None
+        ),
     }
     for _, _, h_pairs in tries_list:
         for tdesc, h_addr in h_pairs:
@@ -4238,15 +4249,51 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         _FLIP_OP = {'LT': 'GT', 'LE': 'GE', 'GT': 'LT', 'GE': 'LE', 'EQ': 'EQ', 'NE': 'NE'}
 
                         def _canon_branches(scan_dict, is_cls_side: bool):
-                            sig_fn = _build_outcome_fn(scan_dict, is_cls_side)
+                            raw_cbrs = scan_dict.get('cond_branches', ())
+                            eff_scan = scan_dict
+                            reach_bis = None
+                            const_outcome_of_bi = {}
+                            for bi_c, dom_c, opk_c, l_it_c, r_it_c, tb_c, fb_c in raw_cbrs:
+                                lp_c0 = l_it_c[0] if is_cls_side else shift_d_p(l_it_c[0])
+                                rp_c0 = r_it_c[0] if is_cls_side else shift_d_p(r_it_c[0])
+                                cv_c = _eval_const_cmp_pair(dom_c, opk_c, (lp_c0, l_it_c[1]), (rp_c0, r_it_c[1]))
+                                if (
+                                    cv_c is None
+                                    and dom_c in ('INT', 'REF', 'LONG')
+                                    and opk_c in ('EQ', 'NE')
+                                    and lp_c0 == frozenset({'NULL_ZERO'})
+                                    and rp_c0 == frozenset({'NULL_ZERO'})
+                                ):
+                                    cv_c = opk_c == 'EQ'
+                                if cv_c is not None:
+                                    const_outcome_of_bi[bi_c] = (cv_c, tb_c if cv_c else fb_c)
+                            if const_outcome_of_bi:
+                                eff_succs = dict(scan_dict.get('norm_succs', {}))
+                                for bi_f, (_, live_t) in const_outcome_of_bi.items():
+                                    eff_succs[bi_f] = (live_t,)
+                                eff_scan = {**scan_dict, 'norm_succs': eff_succs}
+                                reach_bis = set()
+                                q_r = collections.deque({0} | set(scan_dict.get('exc_handler_bis', ())))
+                                while q_r:
+                                    cur_r = q_r.popleft()
+                                    if cur_r in reach_bis:
+                                        continue
+                                    reach_bis.add(cur_r)
+                                    for nx_r in eff_succs.get(cur_r, ()):
+                                        if nx_r not in reach_bis:
+                                            q_r.append(nx_r)
+
+                            sig_fn = _build_outcome_fn(eff_scan, is_cls_side)
                             pure_b = scan_dict.get('pure_bool_expr_cond_bis', set())
                             items_out = []
-                            for bi_b, dom_b, opk_b, l_it_b, r_it_b, tb_b, fb_b in scan_dict.get('cond_branches', ()):
+                            for bi_b, dom_b, opk_b, l_it_b, r_it_b, tb_b, fb_b in raw_cbrs:
+                                if reach_bis is not None and bi_b not in reach_bis:
+                                    continue
+                                if bi_b in const_outcome_of_bi:
+                                    continue
                                 lp_b = l_it_b[0] if is_cls_side else shift_d_p(l_it_b[0])
                                 rp_b = r_it_b[0] if is_cls_side else shift_d_p(r_it_b[0])
                                 lt_b, rt_b = l_it_b[1], r_it_b[1]
-                                if _eval_const_cmp_pair(dom_b, opk_b, (lp_b, lt_b), (rp_b, rt_b)) is not None:
-                                    continue
                                 is_int_dom = dom_b in ('INT', 'REF', 'LONG')
                                 liv = _tag_int_val(lt_b) if (is_int_dom and _is_single_const(lp_b)) else None
                                 riv = _tag_int_val(rt_b) if (is_int_dom and _is_single_const(rp_b)) else None

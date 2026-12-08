@@ -2138,7 +2138,207 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'cmpJoinFlip', 'zeroLhsFlip'})
 
+    def test_gate16_jls_const_dead_arm_reachability_and_div_rem_const_fold(self):
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_false(_c):
+            return b'\x12\x00\x0f\x00'
+
+        def fn_clinit(c):
+            m_d = c['m'][(b'Lp/ExprProbe;', b'computeFalse', b'Z', ())]
+            f_dyn = c['f'][(b'Lp/ExprProbe;', b'DYN_FALSE', b'Z')]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_d, 0)
+                + b'\x0a\x00'
+                + struct.pack('<BBH', 0x6A, 0x00, f_dyn)
+                + b'\x0e\x00'
+            )
+
+        # Chromium GEN_JNI pattern:
+        #   if (TESTING_FALSE) {
+        #       if (MOCK != null) return MOCK;
+        #   }
+        #   onMiss(); return new Object();
+        # Note: TESTING_FALSE has static_values_off == 0 (trailing zero omitted in DEX) and zero <clinit> sput!
+        def fn_gen_jni(c):
+            f_tf = c['f'][(b'Lp/ExprProbe;', b'TESTING_FALSE', b'Z')]
+            f_mk = c['f'][(b'Lp/ExprProbe;', b'MOCK', b'Ljava/lang/Object;')]
+            m_ms = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            t_ob = c['t'][b'Ljava/lang/Object;']
+            m_oi = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x63, 0x00, f_tf)             # u=0..1: sget-boolean v0, TESTING_FALSE
+                + b'\x38\x00\x07\x00'                             # u=2..3: if-eqz v0, +7 -> u=9
+                + struct.pack('<BBH', 0x62, 0x00, f_mk)           # u=4..5: sget-object v0, MOCK
+                + b'\x38\x00\x03\x00'                             # u=6..7: if-eqz v0, +3 -> u=9 (dead branch under TESTING_FALSE!)
+                + b'\x11\x00'                                     # u=8: return-object v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_ms, 0)       # u=9..11: onMiss()
+                + struct.pack('<BBH', 0x22, 0x00, t_ob)           # u=12..13: new-instance v0, Object
+                + struct.pack('<BBHH', 0x70, 0x10, m_oi, 0)       # u=14..16: invoke-direct {v0}, Object.<init>
+                + b'\x11\x00'                                     # u=17: return-object v0
+            )
+
+        # Negative counterexample: DYN_FALSE is assigned in <clinit> (NOT a JLS 4.12.4 compile-time constant),
+        # so hardcoding `if (false)` in Java drops a live runtime branch and MUST fire!
+        def fn_dyn_jni(c):
+            f_df = c['f'][(b'Lp/ExprProbe;', b'DYN_FALSE', b'Z')]
+            f_mk = c['f'][(b'Lp/ExprProbe;', b'MOCK', b'Ljava/lang/Object;')]
+            m_ms = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            t_ob = c['t'][b'Ljava/lang/Object;']
+            m_oi = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x63, 0x00, f_df)
+                + b'\x38\x00\x07\x00'
+                + struct.pack('<BBH', 0x62, 0x00, f_mk)
+                + b'\x38\x00\x03\x00'
+                + b'\x11\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_ms, 0)
+                + struct.pack('<BBH', 0x22, 0x00, t_ob)
+                + struct.pack('<BBHH', 0x70, 0x10, m_oi, 0)
+                + b'\x11\x00'
+            )
+
+        # JLS 15.17.2 truncation-toward-zero long DIV & REM constant folding:
+        #   q = (-17L) / 5L == -3L; r = (-17L) % 5L == -2L
+        def fn_div_rem(c):
+            m_h = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_m = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            # regs=7, ins=1 -> v6=p0(I)
+            return (
+                struct.pack('<BBh', 0x16, 0x00, -17)              # u=0..1: const-wide/16 v0, -17
+                + struct.pack('<BBh', 0x16, 0x02, 5)              # u=2..3: const-wide/16 v2, 5
+                + b'\x9e\x04\x00\x02'                             # u=4..5: div-long v4, v0, v2 (-3L)
+                + struct.pack('<BBh', 0x16, 0x00, -3)             # u=6..7: const-wide/16 v0, -3
+                + b'\x31\x00\x04\x00'                             # u=8..9: cmp-long v0, v4, v0 (0)
+                + b'\x39\x00\x12\x00'                             # u=10..11: if-nez v0, +18 -> u=28 (onMiss)
+                + struct.pack('<BBh', 0x16, 0x00, -17)            # u=12..13: const-wide/16 v0, -17
+                + b'\x9f\x04\x00\x02'                             # u=14..15: rem-long v4, v0, v2 (-2L)
+                + struct.pack('<BBh', 0x16, 0x00, -2)             # u=16..17: const-wide/16 v0, -2
+                + b'\x31\x00\x04\x00'                             # u=18..19: cmp-long v0, v4, v0 (0)
+                + b'\x39\x00\x08\x00'                             # u=20..21: if-nez v0, +8 -> u=28 (onMiss)
+                + b'\x38\x06\x06\x00'                             # u=22..23: if-eqz v6(p0), +6 -> u=28
+                + struct.pack('<BBHH', 0x71, 0x00, m_h, 0)        # u=24..26: onHit()
+                + b'\x0e\x00'                                     # u=27: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_m, 0)        # u=28..30: onMiss()
+                + b'\x0e\x00'                                     # u=31: return-void
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [
+                        (b'DYN_FALSE', b'Z', 0x0019),
+                        (b'MOCK', b'Ljava/lang/Object;', 0x0009),
+                        (b'TESTING_FALSE', b'Z', 0x0019),
+                    ],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (1, 0, 0, fn_clinit)),
+                        (b'computeFalse', b'Z', (), 0x0009, (1, 0, 0, fn_false)),
+                        (b'onHit', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onMiss', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'genJniDead', b'Ljava/lang/Object;', (), 0x0009, (1, 0, 0, fn_gen_jni)),
+                        (b'dynJniLive', b'Ljava/lang/Object;', (), 0x0009, (1, 0, 0, fn_dyn_jni)),
+                        (b'divRemFold', b'V', (b'I',), 0x0009, (7, 1, 0, fn_div_rem)),
+                        (b'divRemFlip', b'V', (b'I',), 0x0009, (7, 1, 0, fn_div_rem)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_jls_dead_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            eq_cls = _compile_java(
+                work / 'eq',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static final boolean DYN_FALSE;\n'
+                    '    public static Object MOCK;\n'
+                    '    public static final boolean TESTING_FALSE = false;\n'
+                    '    static { DYN_FALSE = computeFalse(); }\n'
+                    '    public static boolean computeFalse() { return false; }\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static Object genJniDead() {\n'
+                    '        if (TESTING_FALSE) {\n'
+                    '            if (MOCK != null) return MOCK;\n'
+                    '        }\n'
+                    '        onMiss();\n'
+                    '        return new Object();\n'
+                    '    }\n'
+                    '    public static Object dynJniLive() {\n'
+                    '        if (DYN_FALSE) {\n'
+                    '            if (MOCK != null) return MOCK;\n'
+                    '        }\n'
+                    '        onMiss();\n'
+                    '        return new Object();\n'
+                    '    }\n'
+                    '    public static void divRemFold(int x) {\n'
+                    '        if ((-17L / 5L) == -3L && (-17L % 5L) == -2L && x != 0) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void divRemFlip(int x) {\n'
+                    '        if ((-17L / 5L) == -3L && (-17L % 5L) == -2L && x != 0) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                eq_res = compare_expr_and_scopes(model, eq_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(eq_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static final boolean DYN_FALSE;\n'
+                    '    public static Object MOCK;\n'
+                    '    public static final boolean TESTING_FALSE = false;\n'
+                    '    static { DYN_FALSE = computeFalse(); }\n'
+                    '    public static boolean computeFalse() { return false; }\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static Object genJniDead() {\n'
+                    '        if (TESTING_FALSE) {\n'
+                    '            if (MOCK != null) return MOCK;\n'
+                    '        }\n'
+                    '        onMiss();\n'
+                    '        return new Object();\n'
+                    '    }\n'
+                    '    public static Object dynJniLive() {\n'
+                    '        onMiss();\n'
+                    '        return new Object();\n'
+                    '    }\n'
+                    '    public static void divRemFold(int x) {\n'
+                    '        if ((-17L / 5L) == -3L && (-17L % 5L) == -2L && x != 0) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void divRemFlip(int x) {\n'
+                    '        if ((-17L / 5L) == -3L && (-17L % 5L) == -2L && x == 0) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'dynJniLive', 'divRemFlip'})
+
 
 if __name__ == '__main__':
     unittest.main()
+
 
