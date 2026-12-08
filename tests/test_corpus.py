@@ -12598,6 +12598,105 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true:true:true')
 
+    def test_param_snapshot_is_not_propagated_across_param_mutation(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # TimeUtils.printField(char[] buf, int amt, int pos) core pattern:
+        #   v1 = v5(pos)            <-- snapshot of parameter `pos` before `pos++`
+        #   if (amt > 99) {
+        #       v0 = amt / 100;
+        #       buf[pos] = (char)(v0 + 48);
+        #       pos++;              <-- mutates parameter `pos`!
+        #       amt -= v0 * 100;
+        #   }
+        #   if (amt > 9 || v1 != pos) {
+        #       v0 = amt / 10;
+        #       buf[pos] = (char)(v0 + 48);
+        #       pos++;
+        #       amt -= v0 * 10;
+        #   }
+        #   buf[pos] = (char)(amt + 48);
+        #   return pos + 1;
+        # For amt = 105, pos = 0: must write "105" and return 3 (NOT "15" / 2!).
+        def fn_print_num(_c):
+            # regs=6, ins=3 -> v3=buf([C), v4=amt(I), v5=pos(I)
+            return (
+                b'\x01\x51'                         # 0000 (1u): move v1, v5(pos)
+                + struct.pack('<BBh', 0x13, 0x02, 99)   # 0001 (2u): const/16 v2, 99
+                + struct.pack('<BBh', 0x37, 0x24, 14)   # 0003 (2u): if-le v4, v2, +14 -> 0011
+                + struct.pack('<BBBB', 0xDB, 0x00, 0x04, 100)  # 0005 (2u): div-int/lit8 v0, v4, 100
+                + struct.pack('<BBBB', 0xD8, 0x02, 0x00, 48)   # 0007 (2u): add-int/lit8 v2, v0, 48
+                + b'\x8e\x22'                       # 0009 (1u): int-to-char v2, v2
+                + struct.pack('<BBBB', 0x50, 0x02, 0x03, 0x05) # 000a (2u): aput-char v2, v3, v5
+                + struct.pack('<BBBB', 0xD8, 0x05, 0x05, 1)    # 000c (2u): add-int/lit8 v5, v5, 1
+                + struct.pack('<BBBB', 0xDA, 0x02, 0x00, 100)  # 000e (2u): mul-int/lit8 v2, v0, 100
+                + b'\xb1\x24'                       # 0010 (1u): sub-int/2addr v4, v2
+                + struct.pack('<BBh', 0x13, 0x02, 9)    # 0011 (2u): const/16 v2, 9
+                + struct.pack('<BBh', 0x36, 0x24, 4)    # 0013 (2u): if-gt v4, v2, +4 -> 0017
+                + struct.pack('<BBh', 0x32, 0x51, 14)   # 0015 (2u): if-eq v1, v5, +14 -> 0023
+                + struct.pack('<BBBB', 0xDB, 0x00, 0x04, 10)   # 0017 (2u): div-int/lit8 v0, v4, 10
+                + struct.pack('<BBBB', 0xD8, 0x02, 0x00, 48)   # 0019 (2u): add-int/lit8 v2, v0, 48
+                + b'\x8e\x22'                       # 001b (1u): int-to-char v2, v2
+                + struct.pack('<BBBB', 0x50, 0x02, 0x03, 0x05) # 001c (2u): aput-char v2, v3, v5
+                + struct.pack('<BBBB', 0xD8, 0x05, 0x05, 1)    # 001e (2u): add-int/lit8 v5, v5, 1
+                + struct.pack('<BBBB', 0xDA, 0x02, 0x00, 10)   # 0020 (2u): mul-int/lit8 v2, v0, 10
+                + b'\xb1\x24'                       # 0022 (1u): sub-int/2addr v4, v2
+                + struct.pack('<BBBB', 0xD8, 0x02, 0x04, 48)   # 0023 (2u): add-int/lit8 v2, v4, 48
+                + b'\x8e\x22'                       # 0025 (1u): int-to-char v2, v2
+                + struct.pack('<BBBB', 0x50, 0x02, 0x03, 0x05) # 0026 (2u): aput-char v2, v3, v5
+                + struct.pack('<BBBB', 0xD8, 0x05, 0x05, 1)    # 0028 (2u): add-int/lit8 v5, v5, 1
+                + b'\x0f\x05'                       # 002a (1u): return v5
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/NumFmt;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'printNum', b'I', (b'[C', b'I', b'I'), 0x0009, (6, 3, 0, fn_print_num)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/NumFmt;')
+        self.assertNotIn('p2 != p2', src)
+        self.assertNotIn('p2 == p2', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'NumFmt.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.NumFmt;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        char[] b = new char[8];\n'
+                    '        int n1 = NumFmt.printNum(b, 105, 0);\n'
+                    '        String s1 = new String(b, 0, n1);\n'
+                    '        int n2 = NumFmt.printNum(b, 7, 0);\n'
+                    '        String s2 = new String(b, 0, n2);\n'
+                    '        System.out.print(s1 + ":" + s2);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'NumFmt.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '105:7')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -27,7 +27,7 @@ def _replace_nested(v_m, old, new):
     behind while its definition was removed.
     """
     for key, child in list(v_m.items()):
-        if key == old or child.is_ident() or child.is_const():
+        if key == old or child.is_ident() or (child.is_const() and not child.get_used_vars()):
             continue
         if old in child.get_used_vars():
             child.replace(old, new)

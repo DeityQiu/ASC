@@ -625,19 +625,16 @@ def register_propagation(graph, du, ud):
                         if len(du[var, loc]) > 1:
                             continue
 
-                        # We check that the propagation is safe for all the
-                        # variables that are used in the instruction.
-                        # The propagation is not safe if there is a side effect
-                        # along the path from the definition of the variable
-                        # to its use in the instruction, or if the variable may
-                        # be redifined along this path.
+                    # Even when `orig_ins.get_rhs().is_const()` is True (because
+                    # `Param.is_const()` and `CastExpression(Param).is_const()`
+                    # return True), every referenced register/parameter `var2`
+                    # must not be redefined along any path from `loc` to `i`.
+                    orig_ins_used_vars = orig_ins.get_used_vars()
+                    if orig_ins_used_vars:
                         safe = True
                         orig_throws_or_se = orig_ins.has_side_effect() or _expr_may_throw(orig_ins)
                         check_se = orig_throws_or_se or not never_throws(orig_ins)
-                        orig_ins_used_vars = orig_ins.get_used_vars()
                         for var2 in orig_ins_used_vars:
-                            # loc is the location of the defined variable
-                            # i is the location of the current instruction
                             if not clear_path(
                                 graph,
                                 var2,
@@ -668,26 +665,26 @@ def register_propagation(graph, du, ud):
                     ud[var, i].remove(loc)
                     if len(ud[var, i]) == 0:
                         ud.pop((var, i))
-                    for var2 in orig_ins.get_used_vars():
-                        # We update the UD chain of the variables we
-                        # propagate. We also have to take the
-                        # definition points of all the variables used
-                        # by the instruction and update the DU chain
-                        # with this information.
+                    new_du = du[var, loc]
+                    is_last_use = len(new_du) == 1
+                    seen_u2 = set()
+                    for var2 in orig_ins_used_vars:
+                        if var2 in seen_u2:
+                            continue
+                        seen_u2.add(var2)
                         old_ud = ud.get((var2, loc))
-                        # If the instruction use the same variable
-                        # multiple times, the second+ time the ud chain
-                        # will be None because already treated.
                         if old_ud is None:
                             continue
-                        ud[var2, i].extend(old_ud)
-                        ud.pop((var2, loc))
-
                         for def_loc in old_ud:
-                            du[var2, def_loc].remove(loc)
-                            du[var2, def_loc].append(i)
+                            if def_loc not in ud[var2, i]:
+                                ud[var2, i].append(def_loc)
+                            if i not in du[var2, def_loc]:
+                                du[var2, def_loc].append(i)
+                            if is_last_use and loc in du[var2, def_loc]:
+                                du[var2, def_loc].remove(loc)
+                        if is_last_use:
+                            ud.pop((var2, loc), None)
 
-                    new_du = du[var, loc]
                     new_du.remove(i)
                     if not new_du:
                         du.pop((var, loc))
