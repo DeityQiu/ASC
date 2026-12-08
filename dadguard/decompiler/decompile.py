@@ -1529,6 +1529,7 @@ class DvClass:
             access = util.get_access_field(field.get_access_flags())
             # not Java modifiers: keep them visible as a comment
             notes = [name for name in access if name in ('synthetic', 'enum')]
+            final_omitted = False
             if 'final' in access and (
                 field.get_name() in self._reassigned()
                 # (or Java could not tell that it is assigned once)
@@ -1537,6 +1538,7 @@ class DvClass:
                 # final to the VM, but R8 moved its initialisation out of
                 # the constructor, where Java does not allow it
                 notes.append('final')
+                final_omitted = True
             access = [name for name in access if name not in notes]
             descriptor = field.get_descriptor()
             raw_signature = self.field_signatures.get(field.get_field_idx())
@@ -1559,6 +1561,14 @@ class DvClass:
             ):
                 tokens.append(('ANNOTATION', '    %s\n' % annotation))
             tokens.append(('FIELD_INDENT', '    '))
+            if final_omitted:
+                tokens.append(
+                    (
+                        'COMMENT',
+                        '// ASC: DEX ACC_FINAL omitted for javac definite-assignment\n',
+                    )
+                )
+                tokens.append(('FIELD_INDENT', '    '))
             if notes:
                 tokens.append(('COMMENT', '/* %s */ ' % ' '.join(notes)))
             if access:

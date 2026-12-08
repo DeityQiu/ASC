@@ -2009,7 +2009,15 @@ class FinalFieldTests(unittest.TestCase):
     def test_a_field_assigned_in_two_places_is_not_written_final(self):
         source = decompile('corpus.dex', 'Flow$Fin')
         self.assertIn('    final int a;\n', source)
-        self.assertIn('    /* final */ int b;\n', source)
+        self.assertIn(
+            '    // ASC: DEX ACC_FINAL omitted for javac definite-assignment\n'
+            '    /* final */ int b;\n',
+            source,
+        )
+        self.assertEqual(
+            source.count('// ASC: DEX ACC_FINAL omitted for javac definite-assignment'),
+            1,
+        )
         self.assertIn('    static final Object LOCK;\n', source)
 
     def test_a_constant_the_initialiser_does_not_assign_has_its_value(self):
@@ -10740,7 +10748,11 @@ class RoadmapCoverageTests(unittest.TestCase):
 
         h = AscHandler()
         src_robust = h.getclass(dex, 'Lpkg/RobustInit;')
-        self.assertIn('/* final */ public ArrayList list;', src_robust)
+        self.assertIn(
+            '    // ASC: DEX ACC_FINAL omitted for javac definite-assignment\n'
+            '    /* final */ public ArrayList list;',
+            src_robust,
+        )
         self.assertIn('public final String checked;', src_robust)
 
         src_proven = h.getclass(dex, 'Lpkg/LocalProof;')

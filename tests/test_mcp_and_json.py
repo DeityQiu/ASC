@@ -570,6 +570,54 @@ class McpAndJsonTests(unittest.TestCase):
         self.assertTrue(m_info["confidence"].get("has_asc_synthetic"))
         self.assertIn(expected_marker, m_info["confidence"].get("asc_markers", []))
 
+    def test_omitted_final_field_emits_asc_marker_and_list_fields_preserves_final(self):
+        """Omitted ACC_FINAL emits // ASC: comment + /* final */ in source while list_fields keeps final."""
+        import struct
+        from droidasc.mcp_server import AgentSession
+        from test_corpus import _build_custom_dex
+
+        # Constructor has early return on p1 == 0 before assigning `final int count`
+        def init_early_ret(c):
+            m_obj_init = c["m"][(b"Ljava/lang/Object;", b"<init>", b"V", ())]
+            f_cnt = c["f"][(b"Lpkg/FinalGap;", b"count", b"I")]
+            return (
+                struct.pack("<BBHH", 0x70, 0x10, m_obj_init, 0x0000)
+                + struct.pack("<BBh", 0x39, 0x01, 3)  # if-nez p1, +3 -> iput
+                + b"\x0e\x00"  # return-void before assigning count!
+                + struct.pack("<BBH", 0x59, 0x01, f_cnt)  # iput p1, p0, count
+                + b"\x0e\x00"
+            )
+
+        fg_dex = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lpkg/FinalGap;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "ifields": [(b"count", b"I", 0x0011)],  # ACC_PUBLIC | ACC_FINAL
+                    "directs": [(b"<init>", b"V", (b"I",), 0x10001, (2, 2, 1, init_early_ret))],
+                }
+            ],
+            extra_methods=[(b"Ljava/lang/Object;", b"<init>", b"V", ())],
+        )
+        fg_apk = self.tmp / "final_gap.apk"
+        with zipfile.ZipFile(fg_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("classes.dex", fg_dex)
+
+        fsess = AgentSession(str(fg_apk), threads=1)
+        cls_res = fsess.get_class_source("Lpkg/FinalGap;")
+        marker = "// ASC: DEX ACC_FINAL omitted for javac definite-assignment"
+        self.assertIn(marker, cls_res["source"])
+        self.assertIn("/* final */ public int count;", cls_res["source"])
+        self.assertTrue(cls_res["confidence"].get("has_asc_synthetic"))
+        self.assertIn(marker, cls_res["confidence"].get("asc_markers", []))
+
+        fields_compact = fsess.list_fields("Lpkg/FinalGap;")
+        self.assertEqual(len(fields_compact["fields"]), 1)
+        self.assertIn("final", fields_compact["fields"][0]["access"].split())
+        fields_verbose = fsess.list_fields("Lpkg/FinalGap;", verbose=True)
+        self.assertIn("final", fields_verbose["fields"][0]["access"].split())
+
 
 if __name__ == "__main__":
     unittest.main()
