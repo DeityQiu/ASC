@@ -209,6 +209,22 @@ def _is_single_const(p) -> bool:
     return bool(p) and len(p) == 1 and p <= _CONST_ONLY_PROV
 
 
+def _has_const_phi_arm(p) -> bool:
+    """True iff provenance set p is (or derives from) a Phi merge mixing constant-only arm(s) with dynamic arm(s)."""
+    return bool(p) and (
+        'CONST_PHI' in p or (bool(p & _CONST_ONLY_PROV) and not (p <= _CONST_ONLY_PROV))
+    )
+
+
+def _arith_computed_entry(*ps):
+    return (
+        frozenset({'COMPUTED', 'CONST_PHI'})
+        if any(_has_const_phi_arm(p) for p in ps)
+        else frozenset({'COMPUTED'}),
+        None,
+    )
+
+
 def _const_fold_depth(tag):
     if isinstance(tag, tuple) and len(tag) == 2:
         if tag[0] in ('LIT_I', 'LIT_L', 'LIT_F', 'LIT_D'):
@@ -333,12 +349,12 @@ def _join_prov_tag(a_it, b_it, _depth: int = 0):
 
 def _canon_arith(op_name: str, lhs_p, rhs_p=None, lhs_tag=None, rhs_tag=None):
     """Canonicalize an arithmetic/bitwise operation and filter JLS §15.28 constant-foldable literals."""
-    lp = lhs_p or frozenset({'COMPUTED'})
+    lp = (frozenset(lhs_p - {'CONST_PHI'}) if lhs_p else None) or frozenset({'COMPUTED'})
     if op_name in _UNARY_OPS:
         if _is_foldable_const(lp, lhs_tag):
             return None
         return (op_name, lp, None)
-    rp = rhs_p or frozenset({'COMPUTED'})
+    rp = (frozenset(rhs_p - {'CONST_PHI'}) if rhs_p else None) or frozenset({'COMPUTED'})
     if _is_foldable_const(lp, lhs_tag) and _is_foldable_const(rp, rhs_tag):
         return None
     # Two's-complement integer additive identity `x + 0 == 0 + x == x - 0 == x`
@@ -1329,7 +1345,7 @@ def _scan_jvm_method(
                     stk.append((r_it[0], 'Z_VAL' if _is_z_compatible_tag(r_it[1]) else None))
                 else:
                     zb_j = _z01_bitwise_join(op_nm_j, l_it, r_it)
-                    stk.append(zb_j if zb_j is not None else (frozenset({'COMPUTED'}), None))
+                    stk.append(zb_j if zb_j is not None else _arith_computed_entry(l_it[0], r_it[0]))
             elif op in _JVM_BIN_WIDE_OPS:
                 r_it = pop2_wide()
                 l_it = pop2_wide()
@@ -1341,7 +1357,7 @@ def _scan_jvm_method(
                 e = (
                     _eval_const_fold(op_nm_w, l_it[1], r_it[1])
                     if (_is_foldable_const(l_it[0], l_it[1]) and _is_foldable_const(r_it[0], r_it[1]))
-                    else (frozenset({'COMPUTED'}), None)
+                    else _arith_computed_entry(l_it[0], r_it[0])
                 )
                 stk.extend((e, e))
             elif op in _JVM_SHIFT_WIDE_OPS:
@@ -1355,7 +1371,7 @@ def _scan_jvm_method(
                 e = (
                     _eval_const_fold(op_nm_sw, l_it[1], r_it[1])
                     if (_is_foldable_const(l_it[0], l_it[1]) and _is_foldable_const(r_it[0], r_it[1]))
-                    else (frozenset({'COMPUTED'}), None)
+                    else _arith_computed_entry(l_it[0], r_it[0])
                 )
                 stk.extend((e, e))
             elif op in _JVM_UNARY_OPS:
@@ -1365,7 +1381,7 @@ def _scan_jvm_method(
                     ca = _canon_arith(op_nm_u, s_it[0], lhs_tag=s_it[1])
                     if ca is not None:
                         record_out['arith_ops'].append(ca)
-                e = _eval_const_fold(op_nm_u, s_it[1]) if _is_foldable_const(s_it[0], s_it[1]) else (frozenset({'COMPUTED'}), None)
+                e = _eval_const_fold(op_nm_u, s_it[1]) if _is_foldable_const(s_it[0], s_it[1]) else _arith_computed_entry(s_it[0])
                 if op in (0x75, 0x77):
                     stk.extend((e, e))
                 else:
@@ -1430,7 +1446,7 @@ def _scan_jvm_method(
                     ca = _canon_arith('I_ADD' if delta > 0 else 'I_SUB', old_it[0], frozenset({'CONST'}), old_it[1], _lit_i(abs(delta)))
                     if ca is not None:
                         record_out['arith_ops'].append(ca)
-                cur_loc[sl] = _eval_const_fold('I_ADD', old_it[1], _lit_i(delta)) if (delta != 0 and _is_foldable_const(old_it[0], old_it[1])) else (old_it if delta == 0 else (frozenset({'COMPUTED'}), None))
+                cur_loc[sl] = _eval_const_fold('I_ADD', old_it[1], _lit_i(delta)) if (delta != 0 and _is_foldable_const(old_it[0], old_it[1])) else (old_it if delta == 0 else _arith_computed_entry(old_it[0]))
             elif op in (0x95, 0x96):
                 r_cmp, l_cmp = pop1(), pop1()
                 cp_f = (l_cmp[0] or frozenset()) | (r_cmp[0] or frozenset())
@@ -3342,7 +3358,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         ca = _canon_arith(uop, sb_it[0], lhs_tag=sb_it[1])
                         if ca is not None:
                             record_out['arith_ops'].append(ca)
-                    e = _eval_const_fold(uop, sb_it[1]) if _is_foldable_const(sb_it[0], sb_it[1]) else (frozenset({'COMPUTED'}), None)
+                    e = _eval_const_fold(uop, sb_it[1]) if _is_foldable_const(sb_it[0], sb_it[1]) else _arith_computed_entry(sb_it[0])
                 elif op == 0x81 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
                     iv_l = _tag_int_val(sb_it[1])
                     e = (frozenset({'NULL_ZERO' if iv_l == 0 else 'CONST'}), _lit_l(iv_l))
@@ -3406,7 +3422,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         e = lb_it
                     else:
                         zb_d = _z01_bitwise_join(op_nm, lb_it, rc_it)
-                        e = zb_d if zb_d is not None else (frozenset({'COMPUTED'}), None)
+                        e = zb_d if zb_d is not None else _arith_computed_entry(lb_it[0], rc_it[0])
                     cur_regs[a] = e
                     if op_nm.startswith(('L_', 'D_')):
                         cur_regs[a + 1] = e
@@ -3451,7 +3467,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         cur_regs[a] = _eval_const_fold('I_SUB' if op_nm == 'I_RSUB' else op_nm, lit_tag if op_nm == 'I_RSUB' else lb_it[1], lb_it[1] if op_nm == 'I_RSUB' else lit_tag)
                     else:
                         zb_dl = _z01_bitwise_join(op_nm, lb_it, (lit_p, lit_tag))
-                        cur_regs[a] = zb_dl if zb_dl is not None else (frozenset({'COMPUTED'}), None)
+                        cur_regs[a] = zb_dl if zb_dl is not None else _arith_computed_entry(lb_it[0])
             else:
                 last_res = (None, None)
 
@@ -4958,6 +4974,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             if ad[0] == ac[0]:
                                 if ad[0] in ('EV', 'RET_V', 'RET_LIT', 'RET_FBITS', 'RET_DBITS', 'RET_NULL', 'PASS'):
                                     return ad == ac
+                                if ('CONST_PHI' in ad[1] and bool(ac[1]) and ac[1] <= _CONST_ONLY_PROV) or (
+                                    'CONST_PHI' in ac[1] and bool(ad[1]) and ad[1] <= _CONST_ONLY_PROV
+                                ):
+                                    return True
                                 return prov_compatible(ad[1], ac[1], is_ref=cm_ret.startswith(('L', '[')), slot_desc=cm_ret)
                             # Shared post-dominator variable/void return vs duplicated arm variable/void return
                             if {ad[0], ac[0]} in ({'PASS', 'RET_P'}, {'PASS', 'RET_V'}):
@@ -4970,6 +4990,16 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             if cm_ret == 'Z' and {ad[0], ac[0]} == {'RET_LIT', 'RET_P'}:
                                 lit_a = ad if ad[0] == 'RET_LIT' else ac
                                 return lit_a[1] in (0, 1)
+                            # Shared post-Phi arithmetic return (`v = cond ? const : dyn; return op(v);`) vs
+                            # tail-duplicated constant-folded return arm (`return op(const);`)
+                            if (
+                                (cm_ret in ('B', 'S', 'C', 'I', 'J') and {ad[0], ac[0]} == {'RET_LIT', 'RET_P'})
+                                or (cm_ret == 'F' and {ad[0], ac[0]} == {'RET_FBITS', 'RET_P'})
+                                or (cm_ret == 'D' and {ad[0], ac[0]} == {'RET_DBITS', 'RET_P'})
+                            ):
+                                rp_a = ad if ad[0] == 'RET_P' else ac
+                                if 'CONST_PHI' in rp_a[1]:
+                                    return True
                             return False
 
                         _RET_01_PAIR = frozenset({('RET_LIT', 0), ('RET_LIT', 1)})

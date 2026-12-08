@@ -3583,6 +3583,171 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'limitGt1', 'twoVarSc'})
 
+    def test_gate16_shared_post_phi_arith_return_vs_folded_arm_and_counterexamples(self):
+        # 1) `n/D.d` pattern: `long v = (p0 == 0) ? 0L : calcLong(p0); return v * 1000000L;`
+        #    matches tail-duplicated `if (p0 == 0) return 0L; return calcLong(p0) * 1000000L;`
+        # 2) `s0/a_.n` pattern: `float v = (p0 == 0) ? 0.0f : calcFloat(p0); return Float.valueOf(-v);`
+        #    matches tail-duplicated `if (p0 == 0) return Float.valueOf(-0.0f); return Float.valueOf(-calcFloat(p0));`
+        # 3) Negative counterexamples:
+        #    - Flipping `p0 == 0` -> `p0 != 0` on shared Phi return MUST trigger `polarity_shifts`.
+        #    - Flipping `p0 == 0` -> `p0 != 0` on unshared `(p1 + 1L) * 1000000L` vs `0L` MUST trigger `polarity_shifts`
+        #      (ordinary dynamic arithmetic with a constant literal does NOT produce `CONST_PHI`).
+        #    - Collapsing `sharedPhiLongCollapsed` to `return 42L;` MUST still trigger Gate 13 `return_shifts`.
+        def fn_calc_long(_c):
+            return b'\x16\x00\x05\x00\x10\x00'
+
+        def fn_calc_float(_c):
+            return b'\x12\x00\x0f\x00'
+
+        def fn_shared_phi_long(c):
+            m_cl = c['m'][(b'Lp/ExprProbe;', b'calcLong', b'J', (b'I',))]
+            # regs=5, ins=1 -> v4=p0(I)
+            return (
+                b'\x38\x04\x07\x00'                           # u=0..1: if-eqz v4, +7 -> u=7
+                + struct.pack('<BBHH', 0x71, 0x10, m_cl, 4)   # u=2..4: calcLong(v4)
+                + b'\x0b\x00'                                 # u=5: move-result-wide v0
+                + b'\x28\x03'                                 # u=6: goto +3 -> u=9
+                + b'\x16\x00\x00\x00'                         # u=7..8: const-wide/16 v0, 0
+                + struct.pack('<BBi', 0x17, 0x02, 1000000)    # u=9..11: const-wide/32 v2, 1000000
+                + b'\xbd\x20'                                 # u=12: mul-long/2addr v0, v2
+                + b'\x10\x00'                                 # u=13: return-wide v0
+            )
+
+        def fn_shared_phi_boxed_float(c):
+            m_cf = c['m'][(b'Lp/ExprProbe;', b'calcFloat', b'F', (b'I',))]
+            m_fvo = c['m'][(b'Ljava/lang/Float;', b'valueOf', b'Ljava/lang/Float;', (b'F',))]
+            # regs=3, ins=1 -> v2=p0(I)
+            return (
+                b'\x38\x02\x07\x00'                           # u=0..1: if-eqz v2, +7 -> u=7
+                + struct.pack('<BBHH', 0x71, 0x10, m_cf, 2)   # u=2..4: calcFloat(v2)
+                + b'\x0a\x00'                                 # u=5: move-result v0
+                + b'\x28\x02'                                 # u=6: goto +2 -> u=8
+                + b'\x12\x00'                                 # u=7: const/4 v0, 0 (+0.0f)
+                + b'\x7f\x00'                                 # u=8: neg-float v0, v0
+                + struct.pack('<BBHH', 0x71, 0x10, m_fvo, 0)  # u=9..11: Float.valueOf(v0)
+                + b'\x0c\x00'                                 # u=12: move-result-object v0
+                + b'\x11\x00'                                 # u=13: return-object v0
+            )
+
+        def fn_unshared_arith_long(_c):
+            # regs=7, ins=3 -> v4=p0(I), v5..v6=p1(J)
+            return (
+                b'\x39\x04\x05\x00'                           # u=0..1: if-nez v4, +5 -> u=5
+                + b'\x16\x00\x00\x00'                         # u=2..3: const-wide/16 v0, 0
+                + b'\x10\x00'                                 # u=4: return-wide v0
+                + b'\x16\x00\x01\x00'                         # u=5..6: const-wide/16 v0, 1
+                + b'\xbb\x50'                                 # u=7: add-long/2addr v0, v5
+                + struct.pack('<BBi', 0x17, 0x02, 1000000)    # u=8..10: const-wide/32 v2, 1000000
+                + b'\xbd\x20'                                 # u=11: mul-long/2addr v0, v2
+                + b'\x10\x00'                                 # u=12: return-wide v0
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'calcLong', b'J', (b'I',), 0x0009, (2, 1, 0, fn_calc_long)),
+                        (b'calcFloat', b'F', (b'I',), 0x0009, (1, 1, 0, fn_calc_float)),
+                        (b'sharedPhiLong', b'J', (b'I',), 0x0009, (5, 1, 0, fn_shared_phi_long)),
+                        (b'sharedPhiLongFlip', b'J', (b'I',), 0x0009, (5, 1, 0, fn_shared_phi_long)),
+                        (b'sharedPhiLongCollapsed', b'J', (b'I',), 0x0009, (5, 1, 0, fn_shared_phi_long)),
+                        (b'sharedPhiBoxedFloat', b'Ljava/lang/Float;', (b'I',), 0x0009, (3, 1, 0, fn_shared_phi_boxed_float)),
+                        (b'unsharedArithFlip', b'J', (b'I', b'J'), 0x0009, (7, 3, 0, fn_unshared_arith_long)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/Float;', b'valueOf', b'Ljava/lang/Float;', (b'F',))],
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_const_phi_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static long calcLong(int x) { return 5L; }\n'
+                    '    public static float calcFloat(int x) { return 0.0f; }\n'
+                    '    public static long sharedPhiLong(int x) {\n'
+                    '        if (x == 0) return 0L;\n'
+                    '        return calcLong(x) * 1000000L;\n'
+                    '    }\n'
+                    '    public static long sharedPhiLongFlip(int x) {\n'
+                    '        if (x == 0) return 0L;\n'
+                    '        return calcLong(x) * 1000000L;\n'
+                    '    }\n'
+                    '    public static long sharedPhiLongCollapsed(int x) {\n'
+                    '        if (x == 0) return 0L;\n'
+                    '        return calcLong(x) * 1000000L;\n'
+                    '    }\n'
+                    '    public static Float sharedPhiBoxedFloat(int x) {\n'
+                    '        if (x == 0) return Float.valueOf(-0.0f);\n'
+                    '        return Float.valueOf(-calcFloat(x));\n'
+                    '    }\n'
+                    '    public static long unsharedArithFlip(int x, long y) {\n'
+                    '        if (x == 0) return 0L;\n'
+                    '        return (y + 1L) * 1000000L;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+            self.assertEqual(ok_res['return_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static long calcLong(int x) { return 5L; }\n'
+                    '    public static float calcFloat(int x) { return 0.0f; }\n'
+                    '    public static long sharedPhiLong(int x) {\n'
+                    '        if (x == 0) return 0L;\n'
+                    '        return calcLong(x) * 1000000L;\n'
+                    '    }\n'
+                    '    public static long sharedPhiLongFlip(int x) {\n'
+                    '        if (x != 0) return 0L;\n'
+                    '        return calcLong(x) * 1000000L;\n'
+                    '    }\n'
+                    '    public static long sharedPhiLongCollapsed(int x) {\n'
+                    '        return 42L;\n'
+                    '    }\n'
+                    '    public static Float sharedPhiBoxedFloat(int x) {\n'
+                    '        if (x == 0) return Float.valueOf(-0.0f);\n'
+                    '        return Float.valueOf(-calcFloat(x));\n'
+                    '    }\n'
+                    '    public static long unsharedArithFlip(int x, long y) {\n'
+                    '        if (x != 0) return 0L;\n'
+                    '        return (y + 1L) * 1000000L;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(
+                {m for _, m, _, _ in bad_res['polarity_shifts']},
+                {'sharedPhiLongFlip', 'unsharedArithFlip', 'sharedPhiLongCollapsed'},
+            )
+            self.assertEqual(
+                {m for _, m, _, _ in bad_res['return_shifts']},
+                {'sharedPhiLongCollapsed'},
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
