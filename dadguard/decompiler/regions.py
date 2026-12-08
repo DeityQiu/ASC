@@ -169,10 +169,15 @@ def drop_needless_protection(graph):
         except Exception:
             harmless = False
         if harmless:
+            sync_companions = set()
+            for h in handlers:
+                if hasattr(h, 'sync_enter'):
+                    sync_companions.update(getattr(h, 'sync_outside', ()))
             for handler in list(handlers):
-                if hasattr(handler, 'sync_enter'):
-                    # being locked is not about throwing: the node stays
-                    # in its synchronized block
+                if hasattr(handler, 'sync_enter') or handler in sync_companions:
+                    # being locked is not about throwing: the node (and any
+                    # post-unlock catch paired with this lock) stays bound
+                    # to its synchronized block
                     continue
                 handlers.remove(handler)
                 graph.reverse_catch_edges[handler].remove(node)
@@ -409,7 +414,7 @@ def _monitor_handler(graph, handler):
                 return None, None, None, ()
         before = [ins for ins in before if ins not in moved]
         after = [ins for ins in after if ins not in moved]
-        if others and (before or after):
+        if others and before:
             return None, None, None, ()
     held_at_unlock = {caught.ref}
     for ins in instructions[1 : unlocks[0]]:
@@ -978,6 +983,7 @@ def mark_synchronized(graph):
                 ):
                     further.append(catcher)
         kept, outside = list(live_nodes), False
+        kept_outside_nodes = []
         if between:
             # the handler stays, as a catch block
             further = []
@@ -990,7 +996,26 @@ def mark_synchronized(graph):
             if between == 'locked':
                 kept, chain = chain, []
             else:
-                outside, chain = True, []
+                chain_set = set(chain)
+                cur_n = handler
+                while (
+                    cur_n is not None
+                    and cur_n in chain_set
+                    and cur_n not in kept_outside_nodes
+                ):
+                    kept_outside_nodes.append(cur_n)
+                    sc = graph.sucs(cur_n)
+                    cur_n = sc[0] if len(sc) == 1 else None
+                for n in kept_outside_nodes:
+                    for dead_h in chain:
+                        if dead_h is not handler and dead_h in graph.catch_edges.get(
+                            n, ()
+                        ):
+                            graph.catch_edges[n].remove(dead_h)
+                            if n in graph.reverse_catch_edges.get(dead_h, ()):
+                                graph.reverse_catch_edges[dead_h].remove(n)
+                outside = True
+                chain = [n for n in chain if n not in kept_outside_nodes]
         protected = []
         for entry_h in (handler, *beside, *live_nodes):
             for node in graph.reverse_catch_edges.get(entry_h, ()):
@@ -1130,7 +1155,11 @@ def mark_synchronized(graph):
         markers = []
         again = []
         matched_exits_by_site = (
-            [(None, set(kept))] if between == 'locked' else []
+            [(None, set(kept))]
+            if between == 'locked'
+            else [(None, set(kept_outside_nodes))]
+            if between == 'unlocked'
+            else []
         )
         for site in sites:
             # the nodes locked by this enter: forward until the unlock
@@ -1268,16 +1297,26 @@ def mark_synchronized(graph):
             marker.sync_enter = enter
             marker.sync_site = site
             # the catch blocks of the same try are around the block
+            if outside:
+                for r_node in released:
+                    if r_node not in claimed and handler in graph.catch_edges.get(
+                        r_node, ()
+                    ):
+                        graph.catch_edges[r_node].remove(handler)
+                        if r_node in graph.reverse_catch_edges.get(handler, ()):
+                            graph.reverse_catch_edges[handler].remove(r_node)
             marker.sync_inner = outside
+            marker.sync_outside = {handler} if outside else set()
             # the handlers the exception goes on to once the lock is
             # given back: their clauses are around the block
             marker.sync_after = set(further)
             graph.add_node(marker)
+            extra_companions = ([handler] if outside else []) + list(further)
             for node in sorted(region, key=graph.nodes.index):
                 tried = graph.catch_edges[node]
                 positions = [
                     tried.index(one)
-                    for one in (*chain, *further)
+                    for one in (*chain, *extra_companions)
                     if one in tried
                 ]
                 at = min(positions) if positions else len(tried)
@@ -1285,7 +1324,7 @@ def mark_synchronized(graph):
                     tried.insert(at, marker)
                     graph.reverse_catch_edges[marker].append(node)
                     at += 1
-                for catcher in further:
+                for catcher in extra_companions:
                     if catcher not in tried:
                         tried.insert(at, catcher)
                         graph.reverse_catch_edges[catcher].append(node)

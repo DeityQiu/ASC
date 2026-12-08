@@ -13168,6 +13168,119 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '1:2')
 
+    def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for tiktok-30-9-4 `MethodCollector.o(id)` x41 (`AFKeystoreWrapper.values`,
+        # `CronetUrlRequest.LIZ`, etc.): when an unlock-and-rethrow handler calls an
+        # instrumentation hook *after* `monitor-exit` (`between == 'unlocked'`), that hook must
+        # run in an outer `catch` *outside* `synchronized`, with `Thread.holdsLock(LOCK) == false`.
+        def fn_on_exit(c):
+            f_lk = c['f'][(b'Lpkg/SyncPostUnlock;', b'LOCK', b'Ljava/lang/Object;')]
+            f_hl = c['f'][(b'Lpkg/SyncPostUnlock;', b'heldOnExit', b'Z')]
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBH', 0x62, 0x00, f_lk)              # sget-object v0, LOCK
+                + struct.pack('<BBHH', 0x71, 0x10, m_hl, 0)        # Thread.holdsLock(v0)
+                + b'\x0a\x00'                                      # move-result v0
+                + struct.pack('<BBH', 0x6A, 0x00, f_hl)            # sput-boolean v0, heldOnExit
+                + b'\x0e\x00'                                      # return-void
+            )
+
+        def fn_boom(c):
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_re)              # new-instance v0, RuntimeException
+                + struct.pack('<BBHH', 0x70, 0x10, m_re, 0)        # RuntimeException.<init>(v0)
+                + b'\x27\x00'                                      # throw v0
+            )
+
+        def fn_run_traced(c):
+            f_lk = c['f'][(b'Lpkg/SyncPostUnlock;', b'LOCK', b'Ljava/lang/Object;')]
+            m_bm = c['m'][(b'Lpkg/SyncPostUnlock;', b'boom', b'V', ())]
+            m_ex = c['m'][(b'Lpkg/SyncPostUnlock;', b'onExit', b'V', ())]
+            # Include both a throwing block (boom) AND a harmless interior block + retry stub R
+            # so `drop_needless_protection` and multi-entry `after` are exercised together!
+            insns = (
+                struct.pack('<BBH', 0x62, 0x02, f_lk)              # 0000 (2u): sget-object v2, LOCK
+                + b'\x1d\x02'                                      # 0002 (1u): monitor-enter v2
+                + b'\x12\x11'                                      # 0003 (1u): const/4 v1, 1
+                + b'\x28\x01'                                      # 0004 (1u): goto +1 -> 0005 (harmless interior block!)
+                + struct.pack('<BBHH', 0x71, 0x00, m_bm, 0)        # 0005 (3u): boom() [try 0005..0008 -> H 000c]
+                + b'\x1e\x02'                                      # 0008 (1u): monitor-exit v2 [try 0008..0009 -> R 0012]
+                + struct.pack('<BBHH', 0x71, 0x00, m_ex, 0)        # 0009 (3u): onExit()
+                + b'\x0e\x00'                                      # 000c? wait: 9+3=c!
+                + b'\x0d\x00'                                      # 000d (1u): H: move-exception v0 -> jump to 000f
+                + b'\x1e\x02'                                      # 000e (1u): U: monitor-exit v2 [try 000e..000f -> R 0013]
+                + struct.pack('<BBHH', 0x71, 0x00, m_ex, 0)        # 000f (3u): onExit() (AFTER monitor-exit!)
+                + b'\x27\x00'                                      # 0012 (1u): throw v0
+                + b'\x0d\x00'                                      # 0013 (1u): R: move-exception v0
+                + b'\x28\xfa'                                      # 0014 (1u): goto -6 -> 000e (U)
+            )
+            tries = [
+                (0x0005, 0x0003, [], 0x000D),                      # 0005..0008 -> H (000d)
+                (0x0008, 0x0001, [], 0x0013),                      # 0008..0009 -> R (0013)
+                (0x000E, 0x0001, [], 0x0013),                      # 000e..000f -> R (0013)
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SyncPostUnlock;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [
+                        (b'LOCK', b'Ljava/lang/Object;', 0x0009),
+                        (b'heldOnExit', b'Z', 0x0009),
+                    ],
+                    'directs': [
+                        (b'onExit', b'V', (), 0x0009, (1, 0, 1, fn_on_exit)),
+                        (b'boom', b'V', (), 0x0009, (1, 0, 1, fn_boom)),
+                        (b'runTraced', b'V', (), 0x0009, (3, 0, 0, fn_run_traced)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/SyncPostUnlock;')
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('synchronized (', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SyncPostUnlock.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.SyncPostUnlock;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        SyncPostUnlock.LOCK = new Object();\n'
+                    '        SyncPostUnlock.heldOnExit = true;\n'
+                    '        try { SyncPostUnlock.runTraced(); } catch (RuntimeException expected) {}\n'
+                    '        System.out.print(SyncPostUnlock.heldOnExit);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SyncPostUnlock.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'false', src)
+
 
 if __name__ == '__main__':
     unittest.main()
