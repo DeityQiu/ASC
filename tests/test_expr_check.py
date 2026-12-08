@@ -1787,6 +1787,211 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'phiBoolFlip', 'phiNonBool02', 'twoBoolParams'})
 
+    def test_gate16_pure_return_trampoline_store_and_narrowing_closure(self):
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        # tryPreinitBool(int p0): if (p0 <= 0) return false; if (!checkA()) return false; return true;
+        # Uses an explicit DEX `goto` trampoline in front of shared `return v0`.
+        def fn_try_preinit(c):
+            m_a = c['m'][(b'Lp/ExprProbe;', b'checkA', b'Z', ())]
+            # regs=2, ins=1 -> v1=p0
+            return (
+                b'\x3d\x01\x0a\x00'    # u=0: if-lez v1, +10 (u=10: const 0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_a, 0)  # u=2..4
+                + b'\x0a\x00'          # u=5: move-result v0
+                + b'\x38\x00\x04\x00'  # u=6: if-eqz v0, +4 (u=10: const 0)
+                + b'\x12\x10'          # u=8: const/4 v0, 1
+                + b'\x28\x02'          # u=9: goto +2 (u=11 trampoline)
+                + b'\x12\x00'          # u=10: const/4 v0, 0 -> falls to u=11 trampoline
+                + b'\x28\x01'          # u=11: goto +1 (u=12 return)
+                + b'\x0f\x00'          # u=12: return v0
+            )
+
+        def fn_ternary_store(c):
+            m_a = c['m'][(b'Lp/ExprProbe;', b'checkA', b'Z', ())]
+            m_b = c['m'][(b'Lp/ExprProbe;', b'checkB', b'Z', ())]
+            return (
+                b'\x3d\x01\x10\x00'    # u=0: if-lez v1, +16 (u=16: const 0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_a, 0)  # u=2..4
+                + b'\x0a\x00'          # u=5: move-result v0
+                + b'\x38\x00\x0a\x00'  # u=6: if-eqz v0, +10 (u=16: const 0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_b, 0)  # u=8..10
+                + b'\x0a\x00'          # u=11: move-result v0
+                + b'\x38\x00\x04\x00'  # u=12: if-eqz v0, +4 (u=16: const 0)
+                + b'\x12\x10'          # u=14: const/4 v0, 1
+                + b'\x28\x02'          # u=15: goto +2 (u=17)
+                + b'\x12\x00'          # u=16: const/4 v0, 0
+                + b'\x0f\x00'          # u=17: return v0
+            )
+
+        def fn_narrow_byte(_c):
+            return (
+                b'\x3d\x01\x04\x00'    # u=0: if-lez v1, +4 (u=4: const -1)
+                + b'\x12\x70'          # u=2: const/4 v0, 7
+                + b'\x28\x02'          # u=3: goto +2 (u=5)
+                + b'\x12\xf0'          # u=4: const/4 v0, -1
+                + b'\x8d\x00'          # u=5: int-to-byte v0, v0
+                + b'\x0f\x00'          # u=6: return v0
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'checkA', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'checkB', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'tryPreinitBool', b'Z', (b'I',), 0x0009, (2, 1, 0, fn_try_preinit)),
+                        (b'tryPreinitBoolFlip', b'Z', (b'I',), 0x0009, (2, 1, 0, fn_try_preinit)),
+                        (b'ternaryStoreBool', b'Z', (b'I',), 0x0009, (2, 1, 0, fn_ternary_store)),
+                        (b'ternaryStoreBoolFlip', b'Z', (b'I',), 0x0009, (2, 1, 0, fn_ternary_store)),
+                        (b'narrowByteRet', b'B', (b'I',), 0x0009, (2, 1, 0, fn_narrow_byte)),
+                        (b'narrowByteRetWrong', b'B', (b'I',), 0x0009, (2, 1, 0, fn_narrow_byte)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_ret_tramp_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+
+            eq_cls = _compile_java(
+                work / 'eq',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean checkA() { return true; }\n'
+                    '    public static boolean checkB() { return true; }\n'
+                    '    public static boolean tryPreinitBool(int x) {\n'
+                    '        boolean v = true;\n'
+                    '        if (x > 0) {\n'
+                    '            try {\n'
+                    '                if (!checkA()) { v = false; }\n'
+                    '                return v;\n'
+                    '            } catch (RuntimeException e) {}\n'
+                    '        }\n'
+                    '        return false;\n'
+                    '    }\n'
+                    '    public static boolean tryPreinitBoolFlip(int x) {\n'
+                    '        boolean v = true;\n'
+                    '        if (x > 0) {\n'
+                    '            try {\n'
+                    '                if (!checkA()) { v = false; }\n'
+                    '                return v;\n'
+                    '            } catch (RuntimeException e) {}\n'
+                    '        }\n'
+                    '        return false;\n'
+                    '    }\n'
+                    '    public static boolean ternaryStoreBool(int x) {\n'
+                    '        boolean v;\n'
+                    '        if (x > 0) {\n'
+                    '            v = (checkA() && checkB()) ? true : false;\n'
+                    '        } else {\n'
+                    '            v = false;\n'
+                    '        }\n'
+                    '        return v;\n'
+                    '    }\n'
+                    '    public static boolean ternaryStoreBoolFlip(int x) {\n'
+                    '        boolean v;\n'
+                    '        if (x > 0) {\n'
+                    '            v = (checkA() && checkB()) ? true : false;\n'
+                    '        } else {\n'
+                    '            v = false;\n'
+                    '        }\n'
+                    '        return v;\n'
+                    '    }\n'
+                    '    public static byte narrowByteRet(int x) {\n'
+                    '        int r = -1;\n'
+                    '        if (x > 0) { r = 263; }\n'
+                    '        return (byte) r;\n'
+                    '    }\n'
+                    '    public static byte narrowByteRetWrong(int x) {\n'
+                    '        int r = -1;\n'
+                    '        if (x > 0) { r = 263; }\n'
+                    '        return (byte) r;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                eq_res = compare_expr_and_scopes(model, eq_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(eq_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean checkA() { return true; }\n'
+                    '    public static boolean checkB() { return true; }\n'
+                    '    public static boolean tryPreinitBool(int x) {\n'
+                    '        boolean v = true;\n'
+                    '        if (x > 0) {\n'
+                    '            try {\n'
+                    '                if (!checkA()) { v = false; }\n'
+                    '                return v;\n'
+                    '            } catch (RuntimeException e) {}\n'
+                    '        }\n'
+                    '        return false;\n'
+                    '    }\n'
+                    '    public static boolean tryPreinitBoolFlip(int x) {\n'
+                    '        boolean v = true;\n'
+                    '        if (x > 0) {\n'
+                    '            try {\n'
+                    '                if (checkA()) { v = false; }\n'
+                    '                return v;\n'
+                    '            } catch (RuntimeException e) {}\n'
+                    '        }\n'
+                    '        return false;\n'
+                    '    }\n'
+                    '    public static boolean ternaryStoreBool(int x) {\n'
+                    '        boolean v;\n'
+                    '        if (x > 0) {\n'
+                    '            v = (checkA() && checkB()) ? true : false;\n'
+                    '        } else {\n'
+                    '            v = false;\n'
+                    '        }\n'
+                    '        return v;\n'
+                    '    }\n'
+                    '    public static boolean ternaryStoreBoolFlip(int x) {\n'
+                    '        boolean v;\n'
+                    '        if (x > 0) {\n'
+                    '            v = (checkA() && !checkB()) ? true : false;\n'
+                    '        } else {\n'
+                    '            v = false;\n'
+                    '        }\n'
+                    '        return v;\n'
+                    '    }\n'
+                    '    public static byte narrowByteRet(int x) {\n'
+                    '        int r = -1;\n'
+                    '        if (x > 0) { r = 263; }\n'
+                    '        return (byte) r;\n'
+                    '    }\n'
+                    '    public static byte narrowByteRetWrong(int x) {\n'
+                    '        int r = -1;\n'
+                    '        if (x > 0) { r = 264; }\n'
+                    '        return (byte) r;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'tryPreinitBoolFlip', 'ternaryStoreBoolFlip', 'narrowByteRetWrong'})
+
 
 if __name__ == '__main__':
     unittest.main()

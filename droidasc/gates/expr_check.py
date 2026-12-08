@@ -275,6 +275,19 @@ def _is_z_compatible_tag(t) -> bool:
     return t == 'Z_VAL' or (isinstance(t, tuple) and t[0] == 'LIT_I' and t[1] in (0, 1))
 
 
+def _narrow_int_it(it_v, narrow_op: int):
+    if _is_foldable_const(it_v[0], it_v[1]):
+        iv_n = _tag_int_val(it_v[1])
+        if iv_n is not None:
+            cv_n = (
+                ((iv_n + 128) % 256 - 128)
+                if narrow_op in (0x91, 0x8D)
+                else ((iv_n & 0xFFFF) if narrow_op in (0x92, 0x8E) else ((iv_n + 32768) % 65536 - 32768))
+            )
+            return (frozenset({'NULL_ZERO' if cv_n == 0 else 'CONST'}), _lit_i(cv_n))
+    return (it_v[0] or frozenset({'COMPUTED'}), None)
+
+
 def _z01_bitwise_join(op_nm: str, l_it, r_it):
     if op_nm in ('I_AND', 'I_OR', 'I_XOR') and _is_z_compatible_tag(l_it[1]) and _is_z_compatible_tag(r_it[1]):
         u_p = (l_it[0] or frozenset()) | (r_it[0] or frozenset())
@@ -807,8 +820,26 @@ def _scan_jvm_method(
                 return (frozenset({'NULL_ZERO' if ce[1] else 'CONST'}), ce[2])
         return None
 
-    # Identify pure 1-instruction `*return` and 2-instruction `(*load slot | *const); *return` blocks
-    # so pre-join arms carry exact return outcomes before shared return merges.
+    def _jvm_store_slot_of(ins_tup):
+        op_s = ins_tup[2]
+        if 0x36 <= op_s <= 0x3A:
+            return code_bytes[ins_tup[0] + 1]
+        if 0x3B <= op_s <= 0x3E:
+            return op_s - 0x3B
+        if 0x3F <= op_s <= 0x42:
+            return op_s - 0x3F
+        if 0x43 <= op_s <= 0x46:
+            return op_s - 0x43
+        if 0x47 <= op_s <= 0x4A:
+            return op_s - 0x47
+        if 0x4B <= op_s <= 0x4E:
+            return op_s - 0x4B
+        if op_s == 0xC4 and 0x36 <= code_bytes[ins_tup[0] + 1] <= 0x3A:
+            return struct.unpack_from('>H', code_bytes, ins_tup[0] + 2)[0]
+        return None
+
+    # Identify pure `*return`, `(*load slot | *const); [i2b/i2c/i2s]; *return` blocks and close backward
+    # over `goto` trampolines and `*store slot -> *load slot; *return` joins so pre-join arms retain exact outcomes.
     jvm_all_pure_ret_bis = {}
     for bi_r, bins_r in enumerate(block_insns):
         if len(bins_r) == 1 and bins_r[0][2] in (0xAC, 0xAD, 0xAE, 0xAF, 0xB0):
@@ -817,10 +848,65 @@ def _scan_jvm_method(
             l_sl = _jvm_load_slot_of(bins_r[0])
             if l_sl is not None:
                 jvm_all_pure_ret_bis[bi_r] = (bins_r[1][2], l_sl)
+            elif bins_r[1][2] == 0xAC and bins_r[0][2] in (0x91, 0x92, 0x93):
+                jvm_all_pure_ret_bis[bi_r] = (0xAC, ('NARROW_TOS', bins_r[0][2]))
             else:
                 c_it_r = _jvm_const_it_of(bins_r[0])
                 if c_it_r is not None:
                     jvm_all_pure_ret_bis[bi_r] = (bins_r[1][2], ('CONST_IT', c_it_r))
+        elif len(bins_r) == 3 and bins_r[2][2] == 0xAC and bins_r[1][2] in (0x91, 0x92, 0x93):
+            l_sl = _jvm_load_slot_of(bins_r[0])
+            if l_sl is not None:
+                jvm_all_pure_ret_bis[bi_r] = (0xAC, ('NARROW_SLOT', l_sl, bins_r[1][2]))
+            else:
+                c_it_r = _jvm_const_it_of(bins_r[0])
+                if c_it_r is not None:
+                    jvm_all_pure_ret_bis[bi_r] = (0xAC, ('CONST_IT', _narrow_int_it(c_it_r, bins_r[1][2])))
+    chg_jret = True
+    while chg_jret:
+        chg_jret = False
+        for bi_g, bins_g in enumerate(block_insns):
+            if bi_g in jvm_all_pure_ret_bis or not bins_g or len(norm_succs[bi_g]) != 1:
+                continue
+            nxt_g = next(iter(norm_succs[bi_g]))
+            if nxt_g not in jvm_all_pure_ret_bis:
+                continue
+            rop_n, spec_n = jvm_all_pure_ret_bis[nxt_g]
+            if len(bins_g) == 1 and bins_g[0][2] in (0xA7, 0xC8):
+                jvm_all_pure_ret_bis[bi_g] = (rop_n, spec_n)
+                chg_jret = True
+                continue
+            if len(bins_g) == 1 or (len(bins_g) == 2 and bins_g[1][2] in (0xA7, 0xC8)):
+                l_sl_g = _jvm_load_slot_of(bins_g[0])
+                if l_sl_g is not None:
+                    if spec_n is None:
+                        jvm_all_pure_ret_bis[bi_g] = (rop_n, l_sl_g)
+                        chg_jret = True
+                    elif isinstance(spec_n, tuple) and spec_n[0] == 'NARROW_TOS':
+                        jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_SLOT', l_sl_g, spec_n[1]))
+                        chg_jret = True
+                    continue
+                st_sl_g = _jvm_store_slot_of(bins_g[0])
+                if st_sl_g is not None:
+                    if isinstance(spec_n, int) and spec_n == st_sl_g:
+                        jvm_all_pure_ret_bis[bi_g] = (rop_n, None)
+                        chg_jret = True
+                    elif isinstance(spec_n, tuple) and spec_n[0] == 'NARROW_SLOT' and spec_n[1] == st_sl_g:
+                        jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_TOS', spec_n[2]))
+                        chg_jret = True
+                    continue
+                if bins_g[0][2] in (0x91, 0x92, 0x93) and rop_n == 0xAC and spec_n is None:
+                    jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_TOS', bins_g[0][2]))
+                    chg_jret = True
+                    continue
+                c_it_g = _jvm_const_it_of(bins_g[0])
+                if c_it_g is not None:
+                    if spec_n is None:
+                        jvm_all_pure_ret_bis[bi_g] = (rop_n, ('CONST_IT', c_it_g))
+                        chg_jret = True
+                    elif isinstance(spec_n, tuple) and spec_n[0] == 'NARROW_TOS':
+                        jvm_all_pure_ret_bis[bi_g] = (0xAC, ('CONST_IT', _narrow_int_it(c_it_g, spec_n[1])))
+                        chg_jret = True
     jvm_pure_ireturn_bis = {bi_r for bi_r, (rop_k, l_sl) in jvm_all_pure_ret_bis.items() if rop_k == 0xAC and l_sl is None}
 
     def _is_jvm_bool_ret_join(j_b, sl_b) -> bool:
@@ -1496,7 +1582,13 @@ def _scan_jvm_method(
                             ret_it_jr = (rcat_jr, stk[-1][0], stk[-1][1])
                         elif isinstance(l_sl_jr, tuple) and l_sl_jr[0] == 'CONST_IT':
                             ret_it_jr = (rcat_jr, l_sl_jr[1][0], l_sl_jr[1][1])
-                        elif l_sl_jr is not None:
+                        elif isinstance(l_sl_jr, tuple) and l_sl_jr[0] == 'NARROW_TOS' and stk:
+                            nw_jr = _narrow_int_it(stk[-1], l_sl_jr[1])
+                            ret_it_jr = (rcat_jr, nw_jr[0], nw_jr[1])
+                        elif isinstance(l_sl_jr, tuple) and l_sl_jr[0] == 'NARROW_SLOT':
+                            nw_jr = _narrow_int_it(cur_loc.get(l_sl_jr[1], (frozenset({'COMPUTED'}), None)), l_sl_jr[2])
+                            ret_it_jr = (rcat_jr, nw_jr[0], nw_jr[1])
+                        elif isinstance(l_sl_jr, int):
                             v_loc_jr = cur_loc.get(l_sl_jr, (frozenset({'COMPUTED'}), None))
                             ret_it_jr = (rcat_jr, v_loc_jr[0], v_loc_jr[1])
                         if ret_it_jr is not None:
@@ -2219,7 +2311,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             elif len(bins_d) == 2 and l_op == 0x0F:
                 bc0 = _dex_bool_const(bins_d[0])
                 if bc0 is not None and buf[bins_d[1][2] + 1] == bc0[1]:
-                    d_bool_sole_succ[bi_d] = [(bc0[0], 'RET', None)]
+                    d_bool_sole_succ[bi_d] = [(bc0[0], 'RET', bc0[1])]
 
     has_switch_loop = False
     for sw_u in switch_us:
@@ -2318,15 +2410,64 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 for cb in fc:
                     d_cond_feeds_arms[cb].add(b_arm)
 
+    def _dex_move_dst_src(ins_t):
+        ip_m, op_m = ins_t[2], ins_t[3]
+        if op_m in (0x01, 0x04, 0x07):
+            b1_m = buf[ip_m + 1]
+            return (b1_m & 0xF, b1_m >> 4)
+        if op_m in (0x02, 0x05, 0x08):
+            return (buf[ip_m + 1], _H(buf, ip_m + 2)[0])
+        if op_m in (0x03, 0x06, 0x09):
+            return (_H(buf, ip_m + 2)[0], _H(buf, ip_m + 4)[0])
+        return None
+
     dex_all_pure_ret_bis = {}
-    dex_pure_ret_bis = {}
     for bi_r, bins_r in enumerate(block_insns):
         if len(bins_r) == 1 and bins_r[0][3] in (0x0F, 0x10, 0x11):
-            rop_dr = bins_r[0][3]
-            rreg_dr = buf[bins_r[0][2] + 1]
-            dex_all_pure_ret_bis[bi_r] = (rop_dr, rreg_dr)
-            if rop_dr == 0x0F:
-                dex_pure_ret_bis[bi_r] = rreg_dr
+            dex_all_pure_ret_bis[bi_r] = (bins_r[0][3], buf[bins_r[0][2] + 1])
+        elif len(bins_r) == 2 and bins_r[1][3] in (0x0F, 0x10, 0x11):
+            rop_dr = bins_r[1][3]
+            rreg_dr = buf[bins_r[1][2] + 1]
+            mv_ds = _dex_move_dst_src(bins_r[0])
+            if mv_ds is not None and mv_ds[0] == rreg_dr:
+                dex_all_pure_ret_bis[bi_r] = (rop_dr, mv_ds[1])
+            elif rop_dr == 0x0F and bins_r[0][3] in (0x8D, 0x8E, 0x8F):
+                b1_n = buf[bins_r[0][2] + 1]
+                if (b1_n & 0xF) == rreg_dr:
+                    dex_all_pure_ret_bis[bi_r] = (0x0F, ('NARROW_REG', b1_n >> 4, bins_r[0][3]))
+    chg_dret = True
+    while chg_dret:
+        chg_dret = False
+        for bi_g, bins_g in enumerate(block_insns):
+            if bi_g in dex_all_pure_ret_bis or not bins_g or len(d_norm_succs[bi_g]) != 1:
+                continue
+            nxt_g = next(iter(d_norm_succs[bi_g]))
+            if nxt_g not in dex_all_pure_ret_bis:
+                continue
+            rop_dn, spec_dn = dex_all_pure_ret_bis[nxt_g]
+            if len(bins_g) == 1 and bins_g[0][3] in (0x28, 0x29, 0x2A):
+                dex_all_pure_ret_bis[bi_g] = (rop_dn, spec_dn)
+                chg_dret = True
+                continue
+            if len(bins_g) == 1 or (len(bins_g) == 2 and bins_g[1][3] in (0x28, 0x29, 0x2A)):
+                mv_g = _dex_move_dst_src(bins_g[0])
+                if mv_g is not None:
+                    if isinstance(spec_dn, int) and spec_dn == mv_g[0]:
+                        dex_all_pure_ret_bis[bi_g] = (rop_dn, mv_g[1])
+                        chg_dret = True
+                    elif isinstance(spec_dn, tuple) and spec_dn[0] == 'NARROW_REG' and spec_dn[1] == mv_g[0]:
+                        dex_all_pure_ret_bis[bi_g] = (0x0F, ('NARROW_REG', mv_g[1], spec_dn[2]))
+                        chg_dret = True
+                elif rop_dn == 0x0F and bins_g[0][3] in (0x8D, 0x8E, 0x8F) and isinstance(spec_dn, int):
+                    b1_gn = buf[bins_g[0][2] + 1]
+                    if (b1_gn & 0xF) == spec_dn:
+                        dex_all_pure_ret_bis[bi_g] = (0x0F, ('NARROW_REG', b1_gn >> 4, bins_g[0][3]))
+                        chg_dret = True
+    dex_pure_ret_bis = {
+        bi_r: sp_r
+        for bi_r, (rop_r, sp_r) in dex_all_pure_ret_bis.items()
+        if rop_r == 0x0F and isinstance(sp_r, int)
+    }
     dex_bool_ret_lit_of_blk = {}
     for bi_d, entries_d in d_bool_sole_succ.items():
         for cv_d, j_d, reg_d in entries_d:
@@ -2999,7 +3140,10 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     if nxt_dr in dex_all_pure_ret_bis:
                         rop_dr2, rreg_dr2 = dex_all_pure_ret_bis[nxt_dr]
                         rcat_dr2 = {0x0F: 'I32', 0x10: 'W64', 0x11: 'REF'}[rop_dr2]
-                        rv_dr2 = get_r(rreg_dr2)
+                        if isinstance(rreg_dr2, tuple) and rreg_dr2[0] == 'NARROW_REG':
+                            rv_dr2 = _narrow_int_it(get_r(rreg_dr2[1]), rreg_dr2[2])
+                        else:
+                            rv_dr2 = get_r(rreg_dr2)
                         rtag_dr2 = _lit_i(dex_bool_ret_lit_of_blk[bi]) if (rop_dr2 == 0x0F and bi in dex_bool_ret_lit_of_blk) else rv_dr2[1]
                         ret_it_dr = (rcat_dr2, rv_dr2[0], rtag_dr2)
                         record_out['edge_ret'][(bi, nxt_dr)] = ret_it_dr
