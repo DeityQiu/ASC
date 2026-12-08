@@ -3213,7 +3213,11 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             elif op in (0x20, 0x21):
                 cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'COMPUTED'}), 'Z_VAL' if op == 0x20 else None)
             elif op == 0x22:
-                cur_regs[buf[ipos + 1]] = (frozenset({'NEW'}), None)
+                nt_d = dex.get_type(_H(buf, ipos + 2)[0]).descriptor
+                cur_regs[buf[ipos + 1]] = (
+                    frozenset({'NEW'}),
+                    'SB_INST' if nt_d == 'Ljava/lang/StringBuilder;' else None,
+                )
             elif op == 0x23:
                 cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'NEW'}), 'NEW_ARR')
             elif op in (0x24, 0x25):
@@ -3330,9 +3334,11 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         cur_regs[ar] = (old_ar[0], None)
                 pos_r = 0
                 if ikind != 'static':
-                    recv_p = get_r(arg_regs[0])[0] if arg_regs else frozenset({'COMPUTED'})
+                    recv_it_d = get_r(arg_regs[0]) if arg_regs else (frozenset({'COMPUTED'}), None)
+                    recv_p = recv_it_d[0]
                     pos_r = 1
                 else:
+                    recv_it_d = (None, None)
                     recv_p = None
                 arg_its_d = []
                 arg_ps = []
@@ -3375,7 +3381,23 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         rp = frozenset({'CALL_RET', 'IFIELD', 'SFIELD'})
                     else:
                         rp = frozenset({'CALL_RET'})
-                    last_res = (rp, 'Z_VAL' if r_str == 'Z' else None)
+                    last_res = (
+                        rp,
+                        'Z_VAL'
+                        if r_str == 'Z'
+                        else ('SB_INST' if r_str == 'Ljava/lang/StringBuilder;' else None),
+                    )
+                eff_owner_int = (
+                    'java/lang/StringBuilder'
+                    if (
+                        ikind == 'virtual'
+                        and owner_int == 'java/lang/Object'
+                        and dm_c.name == 'toString'
+                        and call_desc == '()Ljava/lang/String;'
+                        and recv_it_d[1] == 'SB_INST'
+                    )
+                    else owner_int
+                )
                 is_this_obj_init = (
                     this_reg >= 0
                     and op in (0x70, 0x76)
@@ -3387,9 +3409,9 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     and arg_regs[0] == this_reg
                 )
                 if not is_this_obj_init:
-                    ev_for_scope = ('call', ikind, owner_int, dm_c.name, call_desc)
+                    ev_for_scope = ('call', ikind, eff_owner_int, dm_c.name, call_desc)
                     if record_out is not None:
-                        record_out['calls'].append((ikind, owner_int, dm_c.name, call_desc))
+                        record_out['calls'].append((ikind, eff_owner_int, dm_c.name, call_desc))
             elif 0x7B <= op <= 0x8F:
                 a = buf[ipos + 1] & 0xF
                 b = (buf[ipos + 1] >> 4) & 0xF

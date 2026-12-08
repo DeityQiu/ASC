@@ -4005,6 +4005,160 @@ class ExprCheckTests(unittest.TestCase):
                 {'checkcastCopyFlip', 'dexConstFlip'},
             )
 
+    def test_gate16_r8_object_tostring_on_stringbuilder_and_non_sb_counterexample(self):
+        # R8 method-pool canonicalization rewrites `StringBuilder.toString()` to `Object.toString()`
+        # when the receiver is a `new StringBuilder()` / `StringBuilder.append(...)` result (`SB_INST`).
+        # Positive: `if (m == null) throw new IllegalArgumentException(sb.toString()); return m;`
+        # Negative counterexamples:
+        #   - `sbToStringFlip`: flips `m == null` -> `m != null` -> MUST trigger `polarity_shifts`.
+        #   - `objToStringNotSb`: DEX calls `Object.toString()` on an `Object` parameter (NOT `StringBuilder`)
+        #     on one arm while Java drops it / swaps arms -> MUST trigger `polarity_shifts`!
+        def fn_r8_sb_throw(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_sbi = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_sba = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/Object;',))]
+            m_ots = c['m'][(b'Ljava/lang/Object;', b'toString', b'Ljava/lang/String;', ())]
+            t_iae = c['t'][b'Ljava/lang/IllegalArgumentException;']
+            m_iae = c['m'][(b'Ljava/lang/IllegalArgumentException;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            s_msg = c['s'][b'missing: ']
+            # regs=3, ins=1 -> v2=p0(Object)
+            return (
+                b'\x38\x02\x03\x00'                            # u=0..1: if-eqz v2(p0), +3 -> u=3
+                + b'\x11\x02'                                  # u=2: return-object v2
+                + struct.pack('<BBH', 0x22, 0x00, t_sb)        # u=3..4: new-instance v0, StringBuilder
+                + struct.pack('<BBH', 0x1A, 0x01, s_msg)       # u=5..6: const-string v1, "missing: "
+                + struct.pack('<BBHH', 0x70, 0x20, m_sbi, 0x0010)  # u=7..9: sb.<init>(v0, v1)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_sba, 0x0020)  # u=10..12: sb.append(v0, v2)
+                + struct.pack('<BBH', 0x22, 0x01, t_iae)       # u=13..14: new-instance v1, IAE
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ots, 0x0000)  # u=15..17: Object.toString(v0) (R8 canonicalized!)
+                + b'\x0c\x00'                                  # u=18: move-result-object v0
+                + struct.pack('<BBHH', 0x70, 0x20, m_iae, 0x0001)  # u=19..21: IAE.<init>(v1, v0)
+                + b'\x27\x01'                                  # u=22: throw v1
+            )
+
+        def fn_non_sb_obj_tostring(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_sbi = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_ots = c['m'][(b'Ljava/lang/Object;', b'toString', b'Ljava/lang/String;', ())]
+            t_iae = c['t'][b'Ljava/lang/IllegalArgumentException;']
+            m_iae = c['m'][(b'Ljava/lang/IllegalArgumentException;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            s_msg = c['s'][b'missing: ']
+            # regs=4, ins=2 -> v2=p0(I), v3=p1(Object)
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)          # u=0..1: new-instance v0, StringBuilder (makes has_sb_d=True)
+                + struct.pack('<BBH', 0x1A, 0x01, s_msg)       # u=2..3: const-string v1, "missing: "
+                + struct.pack('<BBHH', 0x70, 0x20, m_sbi, 0x0010)  # u=4..6: sb.<init>(v0, v1)
+                + b'\x38\x02\x03\x00'                          # u=7..8: if-eqz v2(p0), +3 -> u=10
+                + b'\x11\x03'                                  # u=9: return-object v3
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ots, 0x0003)  # u=10..12: p1.toString() (NOT StringBuilder!)
+                + b'\x0c\x00'                                  # u=13: move-result-object v0
+                + struct.pack('<BBH', 0x22, 0x01, t_iae)       # u=14..15: new-instance v1, IAE
+                + struct.pack('<BBHH', 0x70, 0x20, m_iae, 0x0001)  # u=16..18: IAE.<init>(v1, v0)
+                + b'\x27\x01'                                  # u=19: throw v1
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_strings': [b'missing: '],
+                    'directs': [
+                        (b'sbToStringOk', b'Ljava/lang/Object;', (b'Ljava/lang/Object;',), 0x0009, (3, 1, 0, fn_r8_sb_throw)),
+                        (b'sbToStringFlip', b'Ljava/lang/Object;', (b'Ljava/lang/Object;',), 0x0009, (3, 1, 0, fn_r8_sb_throw)),
+                        (b'nonSbObjToString', b'Ljava/lang/Object;', (b'I', b'Ljava/lang/Object;'), 0x0009, (4, 2, 0, fn_non_sb_obj_tostring)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/Object;',)),
+                (b'Ljava/lang/Object;', b'toString', b'Ljava/lang/String;', ()),
+                (b'Ljava/lang/IllegalArgumentException;', b'<init>', b'V', (b'Ljava/lang/String;',)),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_r8_sb_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static Object sbToStringOk(Object m) {\n'
+                    '        if (m == null) {\n'
+                    '            StringBuilder sb = new StringBuilder("missing: ");\n'
+                    '            sb.append(m);\n'
+                    '            throw new IllegalArgumentException(sb.toString());\n'
+                    '        }\n'
+                    '        return m;\n'
+                    '    }\n'
+                    '    public static Object sbToStringFlip(Object m) {\n'
+                    '        if (m == null) {\n'
+                    '            StringBuilder sb = new StringBuilder("missing: ");\n'
+                    '            sb.append(m);\n'
+                    '            throw new IllegalArgumentException(sb.toString());\n'
+                    '        }\n'
+                    '        return m;\n'
+                    '    }\n'
+                    '    public static Object nonSbObjToString(int c, Object o) {\n'
+                    '        StringBuilder sb = new StringBuilder("missing: ");\n'
+                    '        if (c == 0) throw new IllegalArgumentException(o.toString());\n'
+                    '        return o;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static Object sbToStringOk(Object m) {\n'
+                    '        if (m == null) {\n'
+                    '            StringBuilder sb = new StringBuilder("missing: ");\n'
+                    '            sb.append(m);\n'
+                    '            throw new IllegalArgumentException(sb.toString());\n'
+                    '        }\n'
+                    '        return m;\n'
+                    '    }\n'
+                    '    public static Object sbToStringFlip(Object m) {\n'
+                    '        if (m != null) {\n'
+                    '            StringBuilder sb = new StringBuilder("missing: ");\n'
+                    '            sb.append(m);\n'
+                    '            throw new IllegalArgumentException(sb.toString());\n'
+                    '        }\n'
+                    '        return m;\n'
+                    '    }\n'
+                    '    public static Object nonSbObjToString(int c, Object o) {\n'
+                    '        StringBuilder sb = new StringBuilder("missing: ");\n'
+                    '        if (c == 0) throw new IllegalArgumentException(sb.toString());\n'
+                    '        return o;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(
+                {m for _, m, _, _ in bad_res['polarity_shifts']},
+                {'sbToStringFlip', 'nonSbObjToString'},
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
