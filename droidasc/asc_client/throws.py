@@ -352,16 +352,17 @@ def scan(dex_buf, _intern=None):
 
                     uninit_this = {regs_sz - ins_sz} if key[1] == '<init>' else set()
                     held = {}
+                    arr_held = {}
                     if ins_sz:
                         preg = regs_sz - ins_sz
                         if not (m_flags & 0x0008):
-                            held[preg] = cls_name
                             preg += 1
                         for pt in m_ptypes[m_idx]:
-                            if pt[:1] in 'L[':
-                                held[preg] = pt
+                            if pt[:1] == '[':
+                                arr_held[preg] = pt
                             preg += 2 if pt in ('J', 'D') else 1
                     returned = None
+                    arr_returned = None
                     sites = []
                     positions = {} if ranges else None
                     code_pcs = [] if ranges else None
@@ -398,7 +399,7 @@ def scan(dex_buf, _intern=None):
                                     and named == ('Ljava/lang/Object;', 'clone', '()Ljava/lang/Object;')
                                 ):
                                     recv_r = (insns[pc + 2] & 0xF) if op == 0x6E else insns[pc + 2]
-                                    recv_t = held.get(recv_r)
+                                    recv_t = arr_held.get(recv_r) or held.get(recv_r)
                                     if isinstance(recv_t, str) and recv_t[:1] == '[':
                                         named = (recv_t, 'clone', '()Ljava/lang/Object;')
                                 call_kind = 'call_super' if uninit_this else 'call'
@@ -411,6 +412,7 @@ def scan(dex_buf, _intern=None):
                                 ):
                                     uninit_this.clear()
                                 returned = descriptor.rsplit(')', 1)[1]
+                                arr_returned = returned if returned[:1] == '[' else None
                                 if (
                                     op in (0x71, 0x77)
                                     and descriptor.endswith(';Ljava/lang/Throwable;)V')
@@ -422,25 +424,38 @@ def scan(dex_buf, _intern=None):
                                     if isinstance(resource, str) and resource[:1] == 'L':
                                         sites.append((byte_off, call_kind, (resource, 'close', '()V')))
                             elif op in (0x22, 0x1F):  # new-instance, check-cast
-                                held[hi] = types[insns[pc + 1]]
+                                t_s = types[insns[pc + 1]]
+                                held[hi] = t_s
+                                arr_held[hi] = t_s if t_s[:1] == '[' else None
                             elif op == 0x23:  # new-array
-                                held[hi & 0xF] = types[insns[pc + 1]]
+                                arr_held[hi & 0xF] = types[insns[pc + 1]]
+                                held.pop(hi & 0xF, None)
                             elif op in (0x24, 0x25):  # filled-new-array(/range)
-                                returned = types[insns[pc + 1]]
+                                arr_returned = types[insns[pc + 1]]
+                                returned = None
                             elif op == 0x46:  # aget-object
-                                arr_t = held.get(insns[pc + 1] & 0xFF)
-                                held[hi] = arr_t[1:] if isinstance(arr_t, str) and arr_t[:1] == '[' else None
+                                arr_t = arr_held.get(insns[pc + 1] & 0xFF)
+                                sub_t = arr_t[1:] if isinstance(arr_t, str) and arr_t[:1] == '[' else None
+                                arr_held[hi] = sub_t if (sub_t and sub_t[:1] == '[') else None
+                                held.pop(hi, None)
                             elif op == 0x54:  # iget-object
-                                held[hi & 0xF] = f_types[insns[pc + 1]]
+                                ft_s = f_types[insns[pc + 1]]
+                                arr_held[hi & 0xF] = ft_s if ft_s[:1] == '[' else None
+                                held.pop(hi & 0xF, None)
                             elif op == 0x62:  # sget-object
-                                held[hi] = f_types[insns[pc + 1]]
+                                ft_s = f_types[insns[pc + 1]]
+                                arr_held[hi] = ft_s if ft_s[:1] == '[' else None
+                                held.pop(hi, None)
                             elif op == 0x0D:  # move-exception
                                 held[hi] = None
+                                arr_held[hi] = None
                             elif op == 0x0C:  # move-result-object
                                 held[hi] = returned
+                                arr_held[hi] = arr_returned
                             elif op == 0x07:
                                 rA, rB = hi & 0xF, hi >> 4
                                 held[rA] = held.get(rB)
+                                arr_held[rA] = arr_held.get(rB)
                                 if uninit_this:
                                     if rB in uninit_this:
                                         uninit_this.add(rA)
@@ -449,6 +464,7 @@ def scan(dex_buf, _intern=None):
                             elif op == 0x08:
                                 rB = insns[pc + 1]
                                 held[hi] = held.get(rB)
+                                arr_held[hi] = arr_held.get(rB)
                                 if uninit_this:
                                     if rB in uninit_this:
                                         uninit_this.add(hi)
@@ -457,6 +473,7 @@ def scan(dex_buf, _intern=None):
                             elif op == 0x09:
                                 rA, rB = insns[pc + 1], insns[pc + 2]
                                 held[rA] = held.get(rB)
+                                arr_held[rA] = arr_held.get(rB)
                                 if uninit_this:
                                     if rB in uninit_this:
                                         uninit_this.add(rA)

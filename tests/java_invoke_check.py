@@ -4176,6 +4176,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                     def _expand_prov(pset, is_ref_slot: bool, p_d: str, side: str):
                         e = set(pset)
+                        if side == 'dex' and 'CONST_EXPR' in e:
+                            # JLS 15.28: arithmetic on literals/fields is COMPUTED (or folded CONST), even when autoboxed to Object
+                            e.update(('COMPUTED', 'CONST', 'NULL_ZERO'))
                         if not is_ref_slot:
                             if 'NULL_ZERO' in e and 'CONST' in e:
                                 e.add('COMPUTED')
@@ -4184,9 +4187,6 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             if side == 'dex' and 'SFIELD' in e:
                                 # JLS 4.12.4: javac inlines static final primitive constants (e.g. R.id.*)
                                 e.update(('CONST', 'NULL_ZERO'))
-                            if side == 'dex' and 'CONST_EXPR' in e:
-                                # JLS 15.28: javac folds arithmetic on literals/constant fields to CONST
-                                e.update(('COMPUTED', 'CONST', 'NULL_ZERO'))
                         else:
                             if (
                                 side == 'dex'
