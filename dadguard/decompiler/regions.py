@@ -47,6 +47,8 @@ from dadguard.decompiler.instruction import (
     NewInstance,
     NopExpression,
     ReturnInstruction,
+    StaticExpression,
+    StaticInstruction,
     SwitchExpression,
     ThisParam,
     ThrowExpression,
@@ -1025,9 +1027,49 @@ def _split_group(graph, idoms, group, pieces):
     return [part for part in parts if part.handlers]
 
 
+def _node_touches_shared_state(node) -> bool:
+    """Return True if `node` reads or writes fields/arrays, calls, throws, or touches monitors.
+
+    Prevents `_close_region` from pulling post-`monitorexit` shared-memory operations
+    back inside a `synchronized` block across the JMM monitor-release barrier.
+    """
+    _SHARED = (
+        InstanceInstruction,
+        StaticInstruction,
+        InstanceExpression,
+        StaticExpression,
+        ArrayLoadExpression,
+        ArrayStoreInstruction,
+        FillArrayExpression,
+        FilledArrayExpression,
+        InvokeInstruction,
+        ThrowExpression,
+        MonitorEnterExpression,
+        MonitorExitExpression,
+    )
+
+    def walk(form):
+        if form is None or isinstance(form, (Variable, Constant, ThisParam)):
+            return False
+        if isinstance(form, _SHARED):
+            return True
+        if isinstance(form, AssignExpression) and walk(form.rhs):
+            return True
+        for child in (getattr(form, 'var_map', None) or {}).values():
+            if child is not form and walk(child):
+                return True
+        return False
+
+    try:
+        return any(walk(ins) for ins in (node.get_ins() or ()))
+    except Exception:
+        return True
+
+
 def _close_region(graph, idoms, group, blocked=frozenset()):
     """blocked: nodes the region may not grow into (see _separate)."""
     handlers = set(group.handlers)
+    sync_refs = {h.sync_enter.ref for h in handlers if hasattr(h, 'sync_enter')}
     entry = None
     for node in group.protected:
         entry = common_dom(idoms, entry, node)
@@ -1062,6 +1104,19 @@ def _close_region(graph, idoms, group, blocked=frozenset()):
                 # start of that try, after this block: taking it in would
                 # make the two overlap)
                 if set(graph.catch_edges.get(suc, ())) - handlers:
+                    continue
+                if (
+                    sync_refs
+                    and suc in graph.sucs(node)
+                    and (
+                        node not in group.core
+                        or any(
+                            isinstance(ins, MonitorExitExpression) and ins.ref in sync_refs
+                            for ins in (node.get_ins() or ())
+                        )
+                    )
+                    and _node_touches_shared_state(suc)
+                ):
                     continue
                 if all(pred in region for pred in graph.all_preds(suc)):
                     region.add(suc)

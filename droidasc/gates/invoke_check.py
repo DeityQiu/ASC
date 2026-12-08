@@ -3340,8 +3340,33 @@ def _load_targeted_dex_model(
                 top_key = desc.split('$', 1)[0] + ';' if '$' in desc else desc
                 top_groups[top_key].append(desc)
 
+        fields_by_cls = {}
+        all_fields_cache = {}
+
+        def _init_all_fields_of(d: str):
+            res = all_fields_cache.get(d)
+            if res is None:
+                names = set()
+                seen = set()
+                todo = [d]
+                while todo and len(seen) < 64:
+                    cur = todo.pop()
+                    if not cur or cur in seen or cur == 'Ljava/lang/Object;':
+                        continue
+                    seen.add(cur)
+                    fnames = fields_by_cls.get(cur)
+                    if fnames is None:
+                        rec = raw_cls.get(cur)
+                        fnames = [f.name for f in rec[2].fields] if rec is not None else []
+                        fields_by_cls[cur] = fnames
+                    names.update(fnames)
+                    todo.extend(supers_of.get(cur, ()))
+                res = all_fields_cache[d] = tuple(names)
+            return res
+
         util.set_class_lookup(lambda d: d in all_defined)
         util.set_body_lookup(owners.get)
+        util.set_field_lookup(_init_all_fields_of)
         if inner_lookup is not None:
             util.set_inner_lookup(inner_lookup)
             util.set_package_roots(*pkg_roots)
@@ -3394,8 +3419,8 @@ def _load_targeted_dex_model(
             'entry_of_desc': entry_of_desc,
             'supers_of': supers_of,
             'top_groups': top_groups,
-            'fields_by_cls': {},
-            'all_fields_cache': {},
+            'fields_by_cls': fields_by_cls,
+            'all_fields_cache': all_fields_cache,
             'bin_name_of': bin_name_of,
             'dex_desc_of_bin': dex_desc_of_bin,
             'nested_info': nested_info,
@@ -3527,9 +3552,9 @@ def _load_targeted_dex_model(
         if rd in raw_cls:
             _add_with_hierarchy_and_parents(rd)
 
-    # Expand 3-hop member signature & thrown types so overload parameter types on receiver hierarchies are stubbed
+    # Expand 4-hop member signature & thrown types so overload parameter types on receiver hierarchies are stubbed
     expanded_sig_cls = set()
-    for _hop in range(3):
+    for _hop in range(4):
         frontier = [d for d in stub_descs if d not in expanded_sig_cls]
         if not frontier:
             break

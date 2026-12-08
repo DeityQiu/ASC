@@ -1,6 +1,7 @@
-"""Bytecode and CFG equivalence gates packaged inside droidasc."""
+"""Bytecode, CFG, and expression/scope equivalence gates packaged inside droidasc."""
 from droidasc.gates.cfg_check import compare_cfg
 from droidasc.gates.const_check import compare_consts
+from droidasc.gates.expr_check import compare_expr_and_scopes
 from droidasc.gates.field_type_check import compare_fields_and_types
 from droidasc.gates.invoke_check import (
     _load_dex_model,
@@ -17,6 +18,7 @@ __all__ = [
     'build_stubs',
     'compare_cfg',
     'compare_consts',
+    'compare_expr_and_scopes',
     'compare_fields_and_types',
     'compare_invokes',
 ]
