@@ -275,6 +275,14 @@ def _is_z_compatible_tag(t) -> bool:
     return t == 'Z_VAL' or (isinstance(t, tuple) and t[0] == 'LIT_I' and t[1] in (0, 1))
 
 
+def _z01_bitwise_join(op_nm: str, l_it, r_it):
+    if op_nm in ('I_AND', 'I_OR', 'I_XOR') and _is_z_compatible_tag(l_it[1]) and _is_z_compatible_tag(r_it[1]):
+        u_p = (l_it[0] or frozenset()) | (r_it[0] or frozenset())
+        non_c = u_p - _CONST_ONLY_PROV
+        return (frozenset(non_c or u_p or {'COMPUTED'}), 'Z_VAL')
+    return None
+
+
 def _join_prov_tag(a_it, b_it):
     ap = a_it[0] if a_it else frozenset()
     bp = b_it[0] if b_it else frozenset()
@@ -283,7 +291,7 @@ def _join_prov_tag(a_it, b_it):
     mp = _prov_join(ap, bp)
     if at == bt:
         return (mp, at)
-    if (at == 'Z_VAL' or bt == 'Z_VAL') and _is_z_compatible_tag(at) and _is_z_compatible_tag(bt):
+    if a_it is not None and b_it is not None and _is_z_compatible_tag(at) and _is_z_compatible_tag(bt):
         return (mp, 'Z_VAL')
     if (isinstance(at, tuple) and at[0] == 'FOLD') or (isinstance(bt, tuple) and bt[0] == 'FOLD'):
         mp = mp | frozenset({'COMPUTED'})
@@ -1099,11 +1107,12 @@ def _scan_jvm_method(
                 elif op == 0x64 and _is_single_const(r_it[0]) and _tag_is_int_zero(r_it[1]):
                     stk.append(l_it)
                 elif op == 0x82 and _tag_is_pos_one(r_it[1]) and l_it[0]:
-                    stk.append((l_it[0], 'Z_VAL' if l_it[1] == 'Z_VAL' else None))
+                    stk.append((l_it[0], 'Z_VAL' if _is_z_compatible_tag(l_it[1]) else None))
                 elif op == 0x82 and _tag_is_pos_one(l_it[1]) and r_it[0]:
-                    stk.append((r_it[0], 'Z_VAL' if r_it[1] == 'Z_VAL' else None))
+                    stk.append((r_it[0], 'Z_VAL' if _is_z_compatible_tag(r_it[1]) else None))
                 else:
-                    stk.append((frozenset({'COMPUTED'}), None))
+                    zb_j = _z01_bitwise_join(op_nm_j, l_it, r_it)
+                    stk.append(zb_j if zb_j is not None else (frozenset({'COMPUTED'}), None))
             elif op in _JVM_BIN_WIDE_OPS:
                 r_it = pop2_wide()
                 l_it = pop2_wide()
@@ -2201,14 +2210,16 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 d_norm_preds[fb_d].add(bi_d)
         d_blk_ends_cond[bi_d] = 0x32 <= l_op <= 0x3D
         if bi_d != 0:
-            bc0 = _dex_bool_const(bins_d[0])
-            if bc0 is not None:
-                if len(d_norm_succs[bi_d]) == 1 and (
-                    len(bins_d) == 1 or (len(bins_d) == 2 and l_op in (0x28, 0x29, 0x2A))
-                ):
-                    d_bool_sole_succ[bi_d] = (bc0[0], next(iter(d_norm_succs[bi_d])), bc0[1])
-                elif len(bins_d) == 2 and l_op == 0x0F and buf[bins_d[1][2] + 1] == bc0[1]:
-                    d_bool_sole_succ[bi_d] = (bc0[0], 'RET', None)
+            body_ins_d = bins_d[:-1] if (len(bins_d) >= 2 and l_op in (0x28, 0x29, 0x2A)) else bins_d
+            if len(d_norm_succs[bi_d]) == 1 and 1 <= len(body_ins_d) <= 4:
+                bcs_d = [_dex_bool_const(ins_t) for ins_t in body_ins_d]
+                if all(x is not None for x in bcs_d):
+                    j_succ_d = next(iter(d_norm_succs[bi_d]))
+                    d_bool_sole_succ[bi_d] = [(cv_x, j_succ_d, ra_x) for cv_x, ra_x in bcs_d]
+            elif len(bins_d) == 2 and l_op == 0x0F:
+                bc0 = _dex_bool_const(bins_d[0])
+                if bc0 is not None and buf[bins_d[1][2] + 1] == bc0[1]:
+                    d_bool_sole_succ[bi_d] = [(bc0[0], 'RET', None)]
 
     has_switch_loop = False
     for sw_u in switch_us:
@@ -2275,11 +2286,12 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
 
     d_by_join = collections.defaultdict(lambda: {0: [], 1: []})
     d_ep_of_arm = {}
-    for bi_d, (cv_d, j_d, reg_d) in d_bool_sole_succ.items():
+    for bi_d, entries_d in d_bool_sole_succ.items():
         ep_d = _d_eff_preds(bi_d)
         if ep_d and any(d_blk_ends_cond.get(p, False) for p in ep_d):
             d_ep_of_arm[bi_d] = ep_d
-            d_by_join[(j_d, reg_d)][cv_d].append(bi_d)
+            for cv_d, j_d, reg_d in entries_d:
+                d_by_join[(j_d, reg_d)][cv_d].append(bi_d)
 
     d_bool_arm_conds = {}
     d_cond_feeds_arms = collections.defaultdict(set)
@@ -2290,7 +2302,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             if seed_ps_d:
                 fc = _d_collect_cond_chain(seed_ps_d, all_arms_d)
                 for b_a in all_arms_d:
-                    d_bool_arm_conds[b_a] = fc
+                    d_bool_arm_conds[(b_a, reg_d)] = fc
                 for cb in fc:
                     d_cond_feeds_arms[cb].update(all_arms_d)
         elif j_d != 'RET' and (len(arms_d[0]) + len(arms_d[1]) == 1):
@@ -2302,7 +2314,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 j_d in _d_eff_succs(p) or _d_eff_succs(p) <= (ep_arm | {b_arm, j_d}) for p in ep_arm
             ):
                 fc = _d_collect_cond_chain(ep_arm, {b_arm, j_d})
-                d_bool_arm_conds[b_arm] = fc
+                d_bool_arm_conds[(b_arm, reg_d)] = fc
                 for cb in fc:
                     d_cond_feeds_arms[cb].add(b_arm)
 
@@ -2316,15 +2328,16 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             if rop_dr == 0x0F:
                 dex_pure_ret_bis[bi_r] = rreg_dr
     dex_bool_ret_lit_of_blk = {}
-    for bi_d, (cv_d, j_d, reg_d) in d_bool_sole_succ.items():
-        if j_d == 'RET' or (j_d in dex_pure_ret_bis and dex_pure_ret_bis[j_d] == reg_d):
-            dex_bool_ret_lit_of_blk[bi_d] = cv_d
+    for bi_d, entries_d in d_bool_sole_succ.items():
+        for cv_d, j_d, reg_d in entries_d:
+            if j_d == 'RET' or (j_d in dex_pure_ret_bis and dex_pure_ret_bis[j_d] == reg_d):
+                dex_bool_ret_lit_of_blk[bi_d] = cv_d
     d_pure_bool_expr_cond_bis = {
         cb
         for (j_d, reg_d), arms_d in d_by_join.items()
         if j_d != 'RET' and not (j_d in dex_pure_ret_bis and dex_pure_ret_bis[j_d] == reg_d) and (arms_d[0] or arms_d[1])
         for b_a in (arms_d[0] + arms_d[1])
-        for cb in d_bool_arm_conds.get(b_a, ())
+        for cb in d_bool_arm_conds.get((b_a, reg_d), ())
     }
 
     # Classify DEX `tdesc is None` catch-all handlers:
@@ -2563,8 +2576,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             elif op in (0x01, 0x04, 0x07):
                 a = buf[ipos + 1] & 0xF
                 b = (buf[ipos + 1] >> 4) & 0xF
-                if idx_in_b == 0 and op == 0x01 and b in blk0_bool_regs and bi in d_bool_arm_conds:
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
+                if op == 0x01 and b in blk0_bool_regs and (bi, a) in d_bool_arm_conds:
+                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
                     cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if blk0_bool_regs[b] == 0 else {'CONST'})), 'Z_VAL')
                 else:
@@ -2574,8 +2587,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             elif op in (0x02, 0x05, 0x08):
                 a = buf[ipos + 1]
                 b = _H(buf, ipos + 2)[0]
-                if idx_in_b == 0 and op == 0x02 and b in blk0_bool_regs and bi in d_bool_arm_conds:
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
+                if op == 0x02 and b in blk0_bool_regs and (bi, a) in d_bool_arm_conds:
+                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
                     cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if blk0_bool_regs[b] == 0 else {'CONST'})), 'Z_VAL')
                 else:
@@ -2600,8 +2613,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 a = buf[ipos + 1] & 0xF
                 s_lit = _b(buf, ipos + 1)[0] >> 4
                 u_lit = (buf[ipos + 1] >> 4) & 0xF
-                if idx_in_b == 0 and u_lit in (0, 1) and bi in d_bool_arm_conds:
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
+                if u_lit in (0, 1) and (bi, a) in d_bool_arm_conds:
+                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
                     cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if u_lit == 0 else {'CONST'})), 'Z_VAL')
                 else:
@@ -2609,8 +2622,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             elif op == 0x13:
                 a = buf[ipos + 1]
                 v = _h(buf, ipos + 2)[0]
-                if idx_in_b == 0 and v in (0, 1) and bi in d_bool_arm_conds:
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
+                if v in (0, 1) and (bi, a) in d_bool_arm_conds:
+                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
                     cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if v == 0 else {'CONST'})), 'Z_VAL')
                 else:
@@ -2885,7 +2898,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 lb_it, rc_it = get_r(b), get_r(c)
                 if op_nm == 'I_XOR' and (_tag_is_pos_one(rc_it[1]) or _tag_is_pos_one(lb_it[1])):
                     other_it = lb_it if _tag_is_pos_one(rc_it[1]) else rc_it
-                    cur_regs[a] = (other_it[0], 'Z_VAL' if other_it[1] == 'Z_VAL' else None)
+                    cur_regs[a] = (other_it[0], 'Z_VAL' if _is_z_compatible_tag(other_it[1]) else None)
                     if record_out is not None:
                         record_out['xor1_ops'].append(('I_XOR', other_it[0], frozenset({'CONST'})))
                 else:
@@ -2902,7 +2915,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     elif op_nm in ('I_SUB', 'L_SUB') and _is_single_const(rc_it[0]) and _tag_is_int_zero(rc_it[1]):
                         e = lb_it
                     else:
-                        e = (frozenset({'COMPUTED'}), None)
+                        zb_d = _z01_bitwise_join(op_nm, lb_it, rc_it)
+                        e = zb_d if zb_d is not None else (frozenset({'COMPUTED'}), None)
                     cur_regs[a] = e
                     if op_nm.startswith(('L_', 'D_')):
                         cur_regs[a + 1] = e
@@ -2930,7 +2944,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 lit_tag = _lit_i(lit)
                 if op_nm == 'I_XOR' and lit == 1:
                     # Dalvik boolean negation `!z` (`xor-int/lit8 vA, vB, 1`) compiles to branch diamond in javac
-                    cur_regs[a] = (lb_it[0], 'Z_VAL' if lb_it[1] == 'Z_VAL' else None)
+                    cur_regs[a] = (lb_it[0], 'Z_VAL' if _is_z_compatible_tag(lb_it[1]) else None)
                     if record_out is not None:
                         record_out['xor1_ops'].append(('I_XOR', lb_it[0], frozenset({'CONST'})))
                 else:
@@ -2946,7 +2960,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     elif _is_foldable_const(lb_it[0], lb_it[1]):
                         cur_regs[a] = _eval_const_fold('I_SUB' if op_nm == 'I_RSUB' else op_nm, lit_tag if op_nm == 'I_RSUB' else lb_it[1], lb_it[1] if op_nm == 'I_RSUB' else lit_tag)
                     else:
-                        cur_regs[a] = (frozenset({'COMPUTED'}), None)
+                        zb_dl = _z01_bitwise_join(op_nm, lb_it, (lit_p, lit_tag))
+                        cur_regs[a] = zb_dl if zb_dl is not None else (frozenset({'COMPUTED'}), None)
             else:
                 last_res = (None, None)
 
@@ -4245,11 +4260,18 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         return True
                                 return False
                             if bd[0] == 'LIT':
-                                _, pk_d, lp_d, bnd_d, ref_d, outs_d, _, _, eouts_d = bd
-                                _, pk_c, lp_c, bnd_c, ref_c, outs_c, _, _, eouts_c = bc
+                                _, pk_d, lp_d, bnd_d, ref_d, outs_d, _, is_z_d, eouts_d = bd
+                                _, pk_c, lp_c, bnd_c, ref_c, outs_c, _, is_z_c, eouts_c = bc
                                 if pk_d != pk_c or bnd_d != bnd_c:
                                     return False
-                                if not prov_compatible(lp_d, lp_c, is_ref=(ref_d or ref_c)):
+                                is_phi_bool_flag = (
+                                    is_z_d
+                                    and is_z_c
+                                    and pk_d == 'EQ_LIT'
+                                    and bnd_d == 0
+                                    and (lp_d == _CONST_ONLY_PROV or lp_c == _CONST_ONLY_PROV)
+                                )
+                                if not is_phi_bool_flag and not prov_compatible(lp_d, lp_c, is_ref=(ref_d or ref_c)):
                                     return False
                                 return _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c)
                             _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _, eouts_d = bd
@@ -4284,7 +4306,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         return True
                                     if (
                                         is_z_c
-                                        and cm_ret in ('I', 'B', 'S', 'C', 'J')
+                                        and (cm_ret in ('I', 'B', 'S', 'C', 'J') or (cm_ret == 'Z' and method_has_d_zret))
                                         and pk_c == 'EQ_LIT'
                                         and bnd_c == 0
                                         and outs_c == (frozenset({('RET_LIT', 0)}), frozenset({('RET_LIT', 1)}))

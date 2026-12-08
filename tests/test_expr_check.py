@@ -1610,6 +1610,183 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'liveRegIf', 'divThrowIf'})
 
+    def test_gate16_z01_phi_and_bitwise_closure_and_nonbool_counterexamples(self):
+        # 1) `{0, 1}` Phi join across multi-statement arm: `v = 0; if (a > 5) { work(); v = 1; } if (v == 1) onHit else onMiss`
+        #    matches `boolean v = false; ... if (v) onHit(); else onMiss();`
+        # 2) `{0, 1}` bitwise `or-int` `return callA() | callB();` matches `(callA() | callB())` / `!= 0`
+        # 3) Counterexamples:
+        #    - Non-boolean `{0, 2}` Phi (`v = 0; if (a > 5) { work(); v = 2; } if (v == 1) ...` vs `if (v != 0) ...`) MUST fire!
+        #    - Flipped `{0, 1}` Phi (`if (!v) onHit(); else onMiss();`) MUST fire!
+        #    - Wrong boolean parameter (`if (b)` instead of `if (a)`) MUST fire!
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_phi_bool01(c):
+            m_w = c['m'][(b'Lp/ExprProbe;', b'work', b'V', ())]
+            m_h = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_m = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            # regs=3, ins=1 -> v2=p0(I)
+            return (
+                b'\x12\x00'            # u=0: const/4 v0, 0
+                + b'\x12\x51'          # u=1: const/4 v1, 5
+                + b'\x37\x12\x06\x00'  # u=2..3: if-le v2(p0), v1 -> u=8 (test_v0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_w, 0)  # u=4..6: work()
+                + b'\x12\x10'          # u=7: const/4 v0, 1
+                + b'\x12\x11'          # u=8: const/4 v1, 1
+                + b'\x33\x10\x06\x00'  # u=9..10: if-ne v0, v1 -> u=15 (onMiss)
+                + struct.pack('<BBHH', 0x71, 0x00, m_h, 0)  # u=11..13: onHit()
+                + b'\x0e\x00'          # u=14: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_m, 0)  # u=15..17: onMiss()
+                + b'\x0e\x00'          # u=18: return-void
+            )
+
+        def fn_phi_nonbool02(c):
+            m_w = c['m'][(b'Lp/ExprProbe;', b'work', b'V', ())]
+            m_h = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_m = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            return (
+                b'\x12\x00'            # const/4 v0, 0
+                + b'\x12\x51'          # const/4 v1, 5
+                + b'\x37\x12\x06\x00'  # if-le v2(p0), v1 -> u=8
+                + struct.pack('<BBHH', 0x71, 0x00, m_w, 0)
+                + b'\x12\x20'          # const/4 v0, 2 (NOT in {0, 1}!)
+                + b'\x12\x11'          # const/4 v1, 1
+                + b'\x33\x10\x06\x00'  # if-ne v0, v1 -> onMiss
+                + struct.pack('<BBHH', 0x71, 0x00, m_h, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_m, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_bool_or_ret(c):
+            m_a = c['m'][(b'Lp/ExprProbe;', b'callA', b'Z', ())]
+            m_b = c['m'][(b'Lp/ExprProbe;', b'callB', b'Z', ())]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_a, 0)
+                + b'\x0a\x00'          # move-result v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_b, 0)
+                + b'\x0a\x01'          # move-result v1
+                + b'\xb6\x10'          # or-int/2addr v0, v1
+                + b'\x0f\x00'          # return v0
+            )
+
+        def fn_two_bool_params(c):
+            m_h = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_m = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            # regs=2, ins=2 -> v0=p0(Z), v1=p1(Z)
+            return (
+                b'\x38\x00\x06\x00'    # if-eqz v0(p0) -> onMiss
+                + struct.pack('<BBHH', 0x71, 0x00, m_h, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_m, 0)
+                + b'\x0e\x00'
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'work', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onHit', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onMiss', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'callA', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'callB', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'phiBool01', b'V', (b'I',), 0x0009, (3, 1, 0, fn_phi_bool01)),
+                        (b'phiBoolFlip', b'V', (b'I',), 0x0009, (3, 1, 0, fn_phi_bool01)),
+                        (b'phiNonBool02', b'V', (b'I',), 0x0009, (3, 1, 0, fn_phi_nonbool02)),
+                        (b'boolOrRet', b'I', (), 0x0009, (2, 0, 0, fn_bool_or_ret)),
+                        (b'twoBoolParams', b'V', (b'Z', b'Z'), 0x0009, (2, 2, 0, fn_two_bool_params)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'z01.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void work() {}\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static boolean callA() { return true; }\n'
+                    '    public static boolean callB() { return true; }\n'
+                    '    public static void phiBool01(int a) {\n'
+                    '        boolean v = false;\n'
+                    '        if (a > 5) { work(); v = true; }\n'
+                    '        if (v) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void phiBoolFlip(int a) {\n'
+                    '        boolean v = false;\n'
+                    '        if (a > 5) { work(); v = true; }\n'
+                    '        if (v) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void phiNonBool02(int a) {\n'
+                    '        int v = 0;\n'
+                    '        if (a > 5) { work(); v = 2; }\n'
+                    '        if (v == 1) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static int boolOrRet() { return (callA() | callB()) ? 1 : 0; }\n'
+                    '    public static void twoBoolParams(boolean a, boolean b) { if (a) onHit(); else onMiss(); }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void work() {}\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static boolean callA() { return true; }\n'
+                    '    public static boolean callB() { return true; }\n'
+                    '    public static void phiBool01(int a) {\n'
+                    '        boolean v = false;\n'
+                    '        if (a > 5) { work(); v = true; }\n'
+                    '        if (v) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void phiBoolFlip(int a) {\n'
+                    '        boolean v = false;\n'
+                    '        if (a > 5) { work(); v = true; }\n'
+                    '        if (!v) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void phiNonBool02(int a) {\n'
+                    '        int v = 0;\n'
+                    '        if (a > 5) { work(); v = 2; }\n'
+                    '        if (v != 0) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static int boolOrRet() { return (callA() | callB()) ? 1 : 0; }\n'
+                    '    public static void twoBoolParams(boolean a, boolean b) { if (b) onHit(); else onMiss(); }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'phiBoolFlip', 'phiNonBool02', 'twoBoolParams'})
+
 
 if __name__ == '__main__':
     unittest.main()
