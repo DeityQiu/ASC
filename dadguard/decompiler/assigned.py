@@ -41,12 +41,40 @@ from collections import deque
 from dadguard.decompiler import structure
 from dadguard.decompiler.instruction import (
     AssignExpression,
+    Constant,
     IRForm,
+    MoveExpression,
+    MoveResultExpression,
     ReturnInstruction,
     ThrowExpression,
     Variable,
 )
 from dadguard.decompiler.regions import never_throws
+
+_VM_ERROR_CATCH_TYPES = frozenset({
+    None,
+    'Ljava/lang/Throwable;',
+    'Ljava/lang/Error;',
+    'Ljava/lang/VirtualMachineError;',
+    'Ljava/lang/OutOfMemoryError;',
+})
+
+
+def _only_throws_vm_error(ins) -> bool:
+    """True when ``ins`` can at most raise a VM ``Error`` (e.g. ``const-string``), never ``Exception``."""
+    if never_throws(ins):
+        return True
+    if isinstance(ins, Constant):
+        return ins.type == 'Ljava/lang/String;'
+    if isinstance(ins, AssignExpression):
+        return _only_throws_vm_error(ins.rhs)
+    if isinstance(ins, MoveExpression) and not isinstance(ins, MoveResultExpression):
+        return all(
+            _only_throws_vm_error(child)
+            for child in (getattr(ins, 'var_map', None) or {}).values()
+            if child is not ins
+        )
+    return False
 
 
 def _written(ins):
@@ -296,7 +324,10 @@ def cfg_proven_initialized(graph, candidates):
         for orig_ins in node.get_ins() or ():
             for ins in (orig_ins, *getattr(orig_ins, 'followers', ())):
                 if catches and not never_throws(ins):
+                    vm_err_only = _only_throws_vm_error(ins)
                     for handler in catches:
+                        if vm_err_only and getattr(handler, 'catch_type', None) not in _VM_ERROR_CATCH_TYPES:
+                            continue
                         prev = must_in.get(handler)
                         merged = state if prev is None else (prev & state)
                         if prev is None or merged != prev:

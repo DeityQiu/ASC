@@ -10735,6 +10735,167 @@ class RoadmapCoverageTests(unittest.TestCase):
                     self.assertNotEqual(rc_neg.returncode, 0, f'Expected javac failure for {fname}:\n{bad_src}')
                     self.assertIn('might not have been initialized', rc_neg.stderr)
 
+    def test_unnamed_package_import_shadowing_and_exact_final_cfg(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from dadguard.decompiler import assigned, instruction as ir
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.node import Node
+
+        # 1. Unnamed-package `La;` referencing both `Lb;` and `Lpkg/b;` when package `b.*` exists
+        #    (`Lb;` -> `b_`, `Lpkg/b;` -> `pkg.b_`). Single-type `import pkg.b_;` MUST NOT be emitted,
+        #    otherwise JLS §6.4.1/§7.5.1 shadows unnamed-package `b_` (`checkcast Lb;` -> `Lpkg/b;`).
+        def a_cast_fn(c):
+            return (
+                struct.pack('<BBH', 0x1F, 0x01, c['t'][b'Lb;'])       # check-cast v1, Lb;
+                + struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lpkg/b;']) # new-instance v0, Lpkg/b;
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lpkg/b;', b'<init>', b'V', ())], 0x0000)
+                + b'\x11\x01',                                        # return-object v1
+                [],
+            )
+
+        def plain_init_fn(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00',
+                [],
+            )
+
+        # 2. Constructor with `try { p1.hashCode(); } catch (RuntimeException e) { throw e; } this.val = p1;`
+        #    Out-of-line catch handler at higher offset only throws (never returns), so `final` is preserved.
+        def try_rethrow_ctor(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0001)  # 0..2
+                + struct.pack('<BBHH', 0x6E, 0x10, c['m'][(b'Ljava/lang/Object;', b'hashCode', b'I', ())], 0x0002)  # 3..5 (in try)
+                + struct.pack('<BBH', 0x5B, 0x12, c['f'][(b'Lpkg/TryFinal;', b'val', b'Ljava/lang/Object;')])   # 6..7 iput-object v2, v1, val
+                + b'\x0e\x00'                                                                                    # 8 return-void
+                + b'\x0d\x00\x27\x00',                                                                           # 9..10 move-exception v0; throw v0
+                [(3, 3, [(c['t'][b'Ljava/lang/RuntimeException;'], 9)], None)],
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'La;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, plain_init_fn)),
+                        (b'cast', b'Ljava/lang/Object;', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 1, a_cast_fn)),
+                    ],
+                },
+                {
+                    'desc': b'Lb;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, plain_init_fn))],
+                },
+                {
+                    'desc': b'Lpkg/b;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, plain_init_fn))],
+                },
+                {
+                    'desc': b'Lb/x;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, plain_init_fn))],
+                },
+                {
+                    'desc': b'Lpkg/TryFinal;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'val', b'Ljava/lang/Object;', 0x0011)],  # ACC_PUBLIC | ACC_FINAL
+                    'directs': [
+                        (b'<init>', b'V', (b'Ljava/lang/Object;',), 0x10001, (3, 2, 1, try_rethrow_ctor)),
+                    ],
+                },
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Object;', b'hashCode', b'I', ()),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+            ],
+        )
+
+        h = AscHandler()
+        src_a = h.getclass(dex, 'La;')
+        self.assertNotIn('import pkg.b_;', src_a)
+        self.assertIn('new pkg.b_()', src_a)
+        self.assertIn('((b_) p1)', src_a)
+
+        src_tf = h.getclass(dex, 'Lpkg/TryFinal;')
+        self.assertIn('public final Object val;', src_tf)
+
+        # 3. `const-string` cannot throw `java.lang.Exception`, only VM `Error`/`Throwable`
+        class _CatchNode(Node):
+            def __init__(self, name, ins_list, catch_type=None):
+                super().__init__(name)
+                self._ins = list(ins_list)
+                self.catch_type = catch_type
+
+            def get_ins(self):
+                return self._ins
+
+        v_str, v_int, v_out = ir.Variable(1), ir.Variable(2), ir.Variable(3)
+        c_hello = ir.Constant('hi', 'Ljava/lang/String;')
+        c_one = ir.Constant(1, 'I')
+        m_str = ir.MoveExpression(v_str, c_hello)
+        m_int = ir.MoveExpression(v_int, c_one)
+        n_try = _CatchNode('try', [m_str, m_int, ir.ReturnInstruction(v_int)])
+        n_exc = _CatchNode('catch_exc', [ir.MoveExpression(v_out, v_int), ir.ReturnInstruction(v_out)], 'Ljava/lang/Exception;')
+        g_exc = Graph()
+        g_exc.entry = n_try
+        g_exc.add_node(n_try)
+        g_exc.add_node(n_exc)
+        g_exc.catch_edges[n_try] = [n_exc]
+        self.assertEqual(assigned.cfg_proven_initialized(g_exc, {v_int.v}), {v_int.v})
+
+        n_thr = _CatchNode('catch_thr', [ir.MoveExpression(v_out, v_int), ir.ReturnInstruction(v_out)], 'Ljava/lang/Throwable;')
+        g_thr = Graph()
+        g_thr.entry = n_try
+        g_thr.add_node(n_try)
+        g_thr.add_node(n_thr)
+        g_thr.catch_edges[n_try] = [n_thr]
+        self.assertEqual(assigned.cfg_proven_initialized(g_thr, {v_int.v}), set())
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'a.java').write_text(src_a, encoding='utf-8')
+                (p / 'b_.java').write_text(h.getclass(dex, 'Lb;'), encoding='utf-8')
+                (p / 'pkg' / 'b_.java').write_text(h.getclass(dex, 'Lpkg/b;'), encoding='utf-8')
+                (p / 'pkg' / 'TryFinal.java').write_text(src_tf, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        b_ inst = new b_();\n'
+                    '        Object out = a.cast(inst);\n'
+                    '        pkg.TryFinal tf = new pkg.TryFinal("ok");\n'
+                    '        System.out.print((out == inst) + ":" + tf.val);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    [
+                        'javac', '--release', '17', '-d', str(cls_d),
+                        str(p / 'a.java'), str(p / 'b_.java'),
+                        str(p / 'pkg' / 'b_.java'), str(p / 'pkg' / 'TryFinal.java'),
+                        str(p / 'Run.java'),
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{src_a}\n{src_tf}')
+                out = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(out.stdout, 'true:ok')
+
 
 if __name__ == '__main__':
     unittest.main()

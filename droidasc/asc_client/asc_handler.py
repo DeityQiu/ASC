@@ -634,6 +634,7 @@ class AscHandler:
             util.set_field_names(names.field)
         seen_top_info = {}
         seen_full_types = {}
+        seen_unnamed_simples = set()
         in_collector = [False]
 
         def collect_type(atype, res):
@@ -652,12 +653,16 @@ class AscHandler:
                     top_d = parent[0]
                 if top_d != atype:
                     top_full = util.get_type(top_d)
-                    if "." in top_full:
+                    if "." in top_full and not top_full.startswith("asc_unnamed."):
                         pkg, simple = top_full.rsplit(".", 1)
                         seen_top_info.setdefault(top_full, (top_d, pkg, simple))
+                    elif not top_full.startswith("asc_unnamed."):
+                        seen_unnamed_simples.add(top_full.split(".", 1)[0])
                 else:
                     shown = util.class_alias(atype) or atype
                     if "/" not in shown:
+                        if not res.startswith("asc_unnamed."):
+                            seen_unnamed_simples.add(res.split(".", 1)[0])
                         return
                     raw_pkg = shown[1 : shown.rfind("/")]
                     pkg = ".".join(util.java_name(seg) for seg in raw_pkg.split("/"))
@@ -730,6 +735,8 @@ class AscHandler:
                     return found
 
                 def can_import_external(top_desc, cu_pkg_dot, simple):
+                    if simple in seen_unnamed_simples:
+                        return False
                     if cu_pkg_dot:
                         same_cand = "L%s/%s;" % (cu_pkg_dot.replace(".", "/"), simple)
                         orig_same = (

@@ -386,12 +386,19 @@ def simplify_imports(
             if ftxt == t1 or ftxt.startswith(p):
                 prefix_blocked.add(t1)
 
+    unnamed_used_simples = {
+        seen_top_info[tf][2]
+        for tf in used_tops
+        if tf in seen_top_info and not seen_top_info[tf][1]
+    }
     by_simple = {}
     for top_full in sorted(used_tops):
         if top_full in prefix_blocked:
             continue
         top_desc, pkg, simple = seen_top_info[top_full]
         if not pkg or pkg == "java.lang" or not _IDENT_RE.match(simple):
+            continue
+        if simple in unnamed_used_simples:
             continue
         same_pkg = pkg == cu_pkg
         if not same_pkg:

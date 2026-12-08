@@ -2730,10 +2730,32 @@ class DvClass:
         code = encoded.get_code()
         this = code.get_registers_size() - code.get_ins_size()
         this_aliases = {this}
-        places, reads, jumps, switches, returns, offset = {}, {}, [], [], [], 0
+        places, reads, switches, returns = {}, {}, set(), set()
+        succs = {}
+        offset = 0
         found = {}
         for ins in encoded.get_instructions():
             opcode = ins.get_op_value()
+            next_off = offset + ins.get_length()
+            if opcode == 0x00 and ins.get_length() > 2:
+                succs[offset] = ()
+            elif 0x0E <= opcode <= 0x11:
+                returns.add(offset)
+                succs[offset] = ()
+            elif opcode == 0x27:
+                succs[offset] = ()
+            elif opcode in (0x28, 0x29, 0x2A):
+                jump = ins.AA if opcode == 0x28 else ins.AAAA if opcode == 0x29 else ins.AAAAAAAA
+                succs[offset] = (offset + jump * 2,)
+            elif 0x32 <= opcode <= 0x3D:
+                jump = ins.CCCC if opcode <= 0x37 else ins.BBBB
+                succs[offset] = (next_off, offset + jump * 2)
+            elif opcode in (0x2B, 0x2C):
+                switches.add(offset)
+                succs[offset] = (next_off,)
+            else:
+                succs[offset] = (next_off,)
+
             if constructor and opcode in (0x07, 0x08, 0x09):
                 dst, src = (
                     (ins.A, ins.B)
@@ -2753,25 +2775,15 @@ class DvClass:
             elif constructor and 0x52 <= opcode <= 0x58:
                 cls, _, field = ins.cm.get_field(ins.CCCC)
                 if cls == self.thisclass and ins.B == this:
-                    reads.setdefault(field, []).append(offset)
+                    reads.setdefault(field, set()).add(offset)
             elif not constructor and 0x60 <= opcode <= 0x66:
                 cls, _, field = ins.cm.get_field(ins.BBBB)
                 if cls == self.thisclass:
-                    reads.setdefault(field, []).append(offset)
+                    reads.setdefault(field, set()).add(offset)
             elif not constructor and 0x67 <= opcode <= 0x6D:
                 cls, _, field = ins.cm.get_field(ins.BBBB)
                 if cls == self.thisclass:
                     places.setdefault(field, []).append(offset)
-            elif 0x0E <= opcode <= 0x11:
-                returns.append(offset)
-            elif opcode in (0x28, 0x29, 0x2A):
-                jump = ins.AA if opcode == 0x28 else ins.AAAA if opcode == 0x29 else ins.AAAAAAAA
-                jumps.append((offset, offset + jump * 2))
-            elif 0x32 <= opcode <= 0x3D:
-                jump = ins.CCCC if opcode <= 0x37 else ins.BBBB
-                jumps.append((offset, offset + jump * 2))
-            elif opcode in (0x2B, 0x2C):
-                switches.append(offset)
             elif constructor and opcode in (0x70, 0x76):
                 called = ins.cm.get_method_ref(ins.BBBB)
                 argc = ins.A if opcode == 0x70 else ins.AA
@@ -2782,12 +2794,13 @@ class DvClass:
                     and receiver in this_aliases
                 ):
                     found[None] = 1
-            offset += ins.get_length()
+            offset = next_off
         raw_tries = code.get_tries() or ()
         tries = [
             (item.get_start_addr() * 2, (item.get_start_addr() + item.get_insn_count()) * 2)
             for item in raw_tries
         ]
+        catch_succs = {}
         if raw_tries:
             try:
                 h_list = code.get_handlers()
@@ -2795,33 +2808,61 @@ class DvClass:
                 by_off = {hc.get_off(): hc for hc in h_list.get_list()}
                 for item in raw_tries:
                     t_start = item.get_start_addr() * 2
+                    t_end = (item.get_start_addr() + item.get_insn_count()) * 2
                     hc = by_off.get(item.get_handler_off() + base_off)
                     if hc is None:
                         continue
-                    for h in hc.get_handlers():
-                        jumps.append((t_start, h.get_addr() * 2))
+                    h_addrs = [h.get_addr() * 2 for h in hc.get_handlers()]
                     if hc.get_size() <= 0:
-                        jumps.append((t_start, hc.get_catch_all_addr() * 2))
+                        h_addrs.append(hc.get_catch_all_addr() * 2)
+                    if h_addrs:
+                        for off in succs:
+                            if t_start <= off < t_end:
+                                catch_succs.setdefault(off, []).extend(h_addrs)
             except Exception:
                 pass
         for field, offsets in places.items():
             plain = len(offsets) == 1
             if plain:
                 at = offsets[0]
-                plain = not (
-                    any(start <= at < end for start, end in tries)
-                    # (an early return before it leaves the field unassigned)
-                    or any(ret < at for ret in returns)
-                    # (a switch before it may go anywhere)
-                    or any(switch < at for switch in switches)
-                    # over it, or back to before it (including catch edges)
-                    or any(
-                        source < at < target or target <= at <= source
-                        for source, target in jumps
-                    )
-                    # or read before it is assigned
-                    or any(r < at for r in reads.get(field, ()))
-                )
+                if any(start <= at < end for start, end in tries):
+                    plain = False
+                else:
+                    before_at = set()
+                    at_reached = (at == 0)
+                    work = [] if at == 0 else [0]
+                    while work:
+                        cur = work.pop()
+                        if cur == at:
+                            at_reached = True
+                            continue
+                        if cur in before_at or cur not in succs:
+                            continue
+                        before_at.add(cur)
+                        work.extend(succs[cur])
+                        if cur in catch_succs:
+                            work.extend(catch_succs[cur])
+                    if (
+                        not at_reached
+                        or (before_at & returns)
+                        or (before_at & switches)
+                        or (before_at & reads.get(field, set()))
+                    ):
+                        plain = False
+                    else:
+                        after_at = set()
+                        work = list(succs.get(at, ()))
+                        while work:
+                            cur = work.pop()
+                            if cur == at:
+                                plain = False
+                                break
+                            if cur in after_at or cur not in succs:
+                                continue
+                            after_at.add(cur)
+                            work.extend(succs[cur])
+                            if cur in catch_succs:
+                                work.extend(catch_succs[cur])
             found[field] = 1 if plain else 2
         return found
 
