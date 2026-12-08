@@ -1119,6 +1119,158 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'sharedRet1', 'sharedCleanup', 'sameCallCollapse'})
 
+    def test_gate16_cmp_pair_long_compare_multi_branch_and_counterexamples(self):
+        # 1) Multi-block `cmp-long v0, a, b; if-ltz v0 ...; if-gtz v0 ...` vs `int c = Long.compare(a, b);`
+        # 2) `cmp-long` against constant `100L` vs `Long.compare(a, 100L)` (counterexample `101L` and `<= 0`)
+        # 3) `cmpl-float` multi-branch vs `$AscCmp.cmpl` (counterexample `Float.compare` must fire due to NaN/-0.0f!)
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_cmp_long_multi(c):
+            m_lt = c['m'][(b'Lp/ExprProbe;', b'onLt', b'V', ())]
+            m_gt = c['m'][(b'Lp/ExprProbe;', b'onGt', b'V', ())]
+            m_eq = c['m'][(b'Lp/ExprProbe;', b'onEq', b'V', ())]
+            # regs=5, ins=4 -> v1..v2=p0(J), v3..v4=p1(J)
+            return (
+                b'\x31\x00\x01\x03'  # u=0..1: cmp-long v0, v1, v3
+                + b'\x3a\x00\x0a\x00'  # u=2..3: if-ltz v0 -> u=12 (onLt)
+                + b'\x3c\x00\x0c\x00'  # u=4..5: if-gtz v0 -> u=16 (onGt)
+                + struct.pack('<BBHH', 0x71, 0x00, m_eq, 0)  # u=6..8: onEq()
+                + b'\x0e\x00'          # u=9: return-void
+                + b'\x00\x00\x00\x00'  # u=10..11: nop; nop
+                + struct.pack('<BBHH', 0x71, 0x00, m_lt, 0)  # u=12..14: onLt()
+                + b'\x0e\x00'          # u=15: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_gt, 0)  # u=16..18: onGt()
+                + b'\x0e\x00'          # u=19: return-void
+            )
+
+        def fn_cmp_long_const(c):
+            m_lt = c['m'][(b'Lp/ExprProbe;', b'onLt', b'V', ())]
+            m_gt = c['m'][(b'Lp/ExprProbe;', b'onGt', b'V', ())]
+            # regs=5, ins=2 -> v3..v4=p0(J)
+            return (
+                b'\x16\x01\x64\x00'    # const-wide/16 v1, 100
+                + b'\x31\x00\x03\x01'  # cmp-long v0, v3, v1
+                + b'\x3a\x00\x06\x00'  # if-ltz v0 -> +6 (onLt)
+                + struct.pack('<BBHH', 0x71, 0x00, m_gt, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_lt, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_cmp_float_multi(c):
+            m_lt = c['m'][(b'Lp/ExprProbe;', b'onLt', b'V', ())]
+            m_gt = c['m'][(b'Lp/ExprProbe;', b'onGt', b'V', ())]
+            m_eq = c['m'][(b'Lp/ExprProbe;', b'onEq', b'V', ())]
+            # regs=3, ins=2 -> v1=p0(F), v2=p1(F)
+            return (
+                b'\x2d\x00\x01\x02'    # u=0..1: cmpl-float v0, v1, v2
+                + b'\x3a\x00\x08\x00'  # u=2..3: if-ltz v0 -> u=10 (onLt)
+                + b'\x3c\x00\x0a\x00'  # u=4..5: if-gtz v0 -> u=14 (onGt)
+                + struct.pack('<BBHH', 0x71, 0x00, m_eq, 0)  # u=6..8: onEq()
+                + b'\x0e\x00'          # u=9: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_lt, 0)  # u=10..12: onLt()
+                + b'\x0e\x00'          # u=13: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_gt, 0)  # u=14..16: onGt()
+                + b'\x0e\x00'          # u=17: return-void
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'onLt', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onGt', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onEq', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'cmpLongMulti', b'V', (b'J', b'J'), 0x0009, (5, 4, 0, fn_cmp_long_multi)),
+                        (b'cmpLongConst', b'V', (b'J',), 0x0009, (5, 2, 0, fn_cmp_long_const)),
+                        (b'cmpLongLe', b'V', (b'J',), 0x0009, (5, 2, 0, fn_cmp_long_const)),
+                        (b'cmpFloatMulti', b'V', (b'F', b'F'), 0x0009, (3, 2, 0, fn_cmp_float_multi)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'cmp_pair.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    static final class $AscCmp {\n'
+                    '        static int cmpl(float a, float b) { return a < b ? -1 : (a == b ? 0 : (a > b ? 1 : -1)); }\n'
+                    '    }\n'
+                    '    public static void onLt() {}\n'
+                    '    public static void onGt() {}\n'
+                    '    public static void onEq() {}\n'
+                    '    public static void cmpLongMulti(long a, long b) {\n'
+                    '        int c = Long.compare(a, b);\n'
+                    '        if (c < 0) onLt(); else if (c > 0) onGt(); else onEq();\n'
+                    '    }\n'
+                    '    public static void cmpLongConst(long a) {\n'
+                    '        int c = Long.compare(a, 100L);\n'
+                    '        if (c < 0) onLt(); else onGt();\n'
+                    '    }\n'
+                    '    public static void cmpLongLe(long a) {\n'
+                    '        int c = Long.compare(a, 100L);\n'
+                    '        if (c < 0) onLt(); else onGt();\n'
+                    '    }\n'
+                    '    public static void cmpFloatMulti(float a, float b) {\n'
+                    '        int c = $AscCmp.cmpl(a, b);\n'
+                    '        if (c < 0) onLt(); else if (c > 0) onGt(); else onEq();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onLt() {}\n'
+                    '    public static void onGt() {}\n'
+                    '    public static void onEq() {}\n'
+                    '    public static void cmpLongMulti(long a, long b) {\n'
+                    '        int c = Long.compare(b, a);\n'
+                    '        if (c < 0) onLt(); else if (c > 0) onGt(); else onEq();\n'
+                    '    }\n'
+                    '    public static void cmpLongConst(long a) {\n'
+                    '        int c = Long.compare(a, 101L);\n'
+                    '        if (c < 0) onLt(); else onGt();\n'
+                    '    }\n'
+                    '    public static void cmpLongLe(long a) {\n'
+                    '        int c = Long.compare(a, 100L);\n'
+                    '        if (c <= 0) onLt(); else onGt();\n'
+                    '    }\n'
+                    '    public static void cmpFloatMulti(float a, float b) {\n'
+                    '        int c = Float.compare(a, b);\n'
+                    '        if (c < 0) onLt(); else if (c > 0) onGt(); else onEq();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'cmpLongMulti', 'cmpLongConst', 'cmpLongLe', 'cmpFloatMulti'})
+
 
 if __name__ == '__main__':
     unittest.main()

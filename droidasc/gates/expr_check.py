@@ -1143,25 +1143,30 @@ def _scan_jvm_method(
                 cur_loc[sl] = _eval_const_fold('I_ADD', old_it[1], _lit_i(delta)) if (delta != 0 and _is_foldable_const(old_it[0], old_it[1])) else (old_it if delta == 0 else (frozenset({'COMPUTED'}), None))
             elif op in (0x95, 0x96):
                 r_cmp, l_cmp = pop1(), pop1()
-                last_cmp_prov = (l_cmp[0] or frozenset()) | (r_cmp[0] or frozenset())
+                cp_f = (l_cmp[0] or frozenset()) | (r_cmp[0] or frozenset())
+                last_cmp_prov = cp_f
                 last_cmp_pair = ('FLOAT', l_cmp, r_cmp)
-                stk.append((frozenset({'COMPUTED'}), None))
+                stk.append((cp_f or frozenset({'COMPUTED'}), ('CMP_PAIR', 'FLOAT', l_cmp, r_cmp)))
             elif op in (0x94, 0x97, 0x98):
                 r_cmp, l_cmp = pop2_wide(), pop2_wide()
-                last_cmp_prov = (l_cmp[0] or frozenset()) | (r_cmp[0] or frozenset())
-                last_cmp_pair = ('LONG' if op == 0x94 else 'DOUBLE', l_cmp, r_cmp)
-                stk.append((frozenset({'COMPUTED'}), None))
+                cp_w = (l_cmp[0] or frozenset()) | (r_cmp[0] or frozenset())
+                cdom_w = 'LONG' if op == 0x94 else 'DOUBLE'
+                last_cmp_prov = cp_w
+                last_cmp_pair = (cdom_w, l_cmp, r_cmp)
+                stk.append((cp_w or frozenset({'COMPUTED'}), ('CMP_PAIR', cdom_w, l_cmp, r_cmp)))
             elif (0x99 <= op <= 0x9E) or op in (0xC6, 0xC7):
                 p1 = pop1()
-                cp_u = last_cmp_prov if (0x99 <= op <= 0x9E and last_cmp_prov is not None) else (p1[0] or frozenset())
+                p1_cmp = p1[1] if (0x99 <= op <= 0x9E and isinstance(p1[1], tuple) and len(p1[1]) == 4 and p1[1][0] == 'CMP_PAIR') else None
+                eff_cmp = (p1_cmp[1], p1_cmp[2], p1_cmp[3]) if p1_cmp is not None else (last_cmp_pair if 0x99 <= op <= 0x9E else None)
+                cp_u = ((eff_cmp[1][0] or frozenset()) | (eff_cmp[2][0] or frozenset())) if eff_cmp is not None else (p1[0] or frozenset())
                 if record_out is not None and jtargets:
                     tb_j = find_block(jtargets[0])
                     fb_j = find_block(npc) if (falls and npc < n) else None
                     if tb_j is not None and fb_j is not None and tb_j != fb_j:
                         if 0x99 <= op <= 0x9E:
                             opk_j = {0x99: 'EQ', 0x9A: 'NE', 0x9B: 'LT', 0x9C: 'GE', 0x9D: 'GT', 0x9E: 'LE'}[op]
-                            if last_cmp_pair is not None:
-                                record_out['cond_branches'].append((bi, last_cmp_pair[0], opk_j, last_cmp_pair[1], last_cmp_pair[2], tb_j, fb_j))
+                            if eff_cmp is not None:
+                                record_out['cond_branches'].append((bi, eff_cmp[0], opk_j, eff_cmp[1], eff_cmp[2], tb_j, fb_j))
                             else:
                                 record_out['cond_branches'].append((bi, 'INT', opk_j, p1, (frozenset({'NULL_ZERO'}), _lit_i(0)), tb_j, fb_j))
                         else:
@@ -1186,7 +1191,15 @@ def _scan_jvm_method(
                     if tb_j is not None and fb_j is not None and tb_j != fb_j:
                         if op <= 0xA4:
                             opk_j = {0x9F: 'EQ', 0xA0: 'NE', 0xA1: 'LT', 0xA2: 'GE', 0xA3: 'GT', 0xA4: 'LE'}[op]
-                            record_out['cond_branches'].append((bi, 'INT', opk_j, l_br, r_br, tb_j, fb_j))
+                            if isinstance(l_br[1], tuple) and len(l_br[1]) == 4 and l_br[1][0] == 'CMP_PAIR' and _is_single_const(r_br[0]) and _tag_is_int_zero(r_br[1]):
+                                _, cd_j, cl_j, cr_j = l_br[1]
+                                record_out['cond_branches'].append((bi, cd_j, opk_j, cl_j, cr_j, tb_j, fb_j))
+                            elif isinstance(r_br[1], tuple) and len(r_br[1]) == 4 and r_br[1][0] == 'CMP_PAIR' and _is_single_const(l_br[0]) and _tag_is_int_zero(l_br[1]):
+                                _, cd_j, cl_j, cr_j = r_br[1]
+                                flip_j = {'LT': 'GT', 'LE': 'GE', 'GT': 'LT', 'GE': 'LE', 'EQ': 'EQ', 'NE': 'NE'}[opk_j]
+                                record_out['cond_branches'].append((bi, cd_j, flip_j, cl_j, cr_j, tb_j, fb_j))
+                            else:
+                                record_out['cond_branches'].append((bi, 'INT', opk_j, l_br, r_br, tb_j, fb_j))
                         else:
                             opk_j = 'EQ' if op == 0xA5 else 'NE'
                             record_out['cond_branches'].append((bi, 'REF', opk_j, l_br, r_br, tb_j, fb_j))
@@ -1317,13 +1330,29 @@ def _scan_jvm_method(
                     recv_p = rit_c[0]
                 else:
                     recv_p = None
-                if c_own.endswith('$AscCmp') and c_nm in ('cmpl', 'cmpg') and len(arg_its) == 2:
-                    cdom_a = 'DOUBLE' if c_params[0] == 'D' else ('FLOAT' if c_params[0] == 'F' else 'LONG')
+                is_exact_int_long_cmp = (
+                    kind == 'static'
+                    and (c_own, c_nm, desc) in (
+                        ('java/lang/Long', 'compare', '(JJ)I'),
+                        ('java/lang/Integer', 'compare', '(II)I'),
+                    )
+                    and len(arg_its) == 2
+                )
+                is_asc_cmp_call = c_own.endswith('$AscCmp') and c_nm in ('cmpl', 'cmpg') and len(arg_its) == 2
+                if is_asc_cmp_call or is_exact_int_long_cmp:
+                    cdom_a = (
+                        'DOUBLE'
+                        if c_params[0] == 'D'
+                        else ('FLOAT' if c_params[0] == 'F' else ('LONG' if c_params[0] == 'J' else 'INT'))
+                    )
                     last_cmp_prov = (arg_ps[0] or frozenset()) | (arg_ps[1] or frozenset())
                     last_cmp_pair = (cdom_a, arg_its[0], arg_its[1])
                 r_s = 0 if c_ret == 'V' else (2 if c_ret in ('J', 'D') else 1)
                 if r_s:
-                    rtag_c = 'Z_VAL' if c_ret == 'Z' else None
+                    if is_asc_cmp_call or is_exact_int_long_cmp:
+                        rtag_c = ('CMP_PAIR', last_cmp_pair[0], last_cmp_pair[1], last_cmp_pair[2])
+                    else:
+                        rtag_c = 'Z_VAL' if c_ret == 'Z' else None
                     if is_boxing(c_own, c_nm, desc) or (
                         c_own in _UNBOX_NUMBER_OWNERS and (c_nm, desc) in _UNBOX_NUMBER_METHODS
                     ):
@@ -1340,7 +1369,9 @@ def _scan_jvm_method(
                         rp = arg_ps[0]
                     elif c_own.endswith('$AscClass') and c_nm == 'of' and desc == '(Ljava/lang/String;)Ljava/lang/Class;':
                         rp = frozenset({'CONST'})
-                    elif (c_own.endswith('$AscCmp') and c_nm in ('cmpl', 'cmpg')) or (
+                    elif is_asc_cmp_call or is_exact_int_long_cmp:
+                        rp = last_cmp_prov or frozenset({'COMPUTED'})
+                    elif (
                         c_own, c_nm, desc
                     ) == ('java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'):
                         rp = frozenset({'COMPUTED'})
@@ -2000,19 +2031,28 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                         fb_d = find_block(nu) if (falls and nu < insns_size) else None
                         if tb_d is not None and fb_d is not None and tb_d != fb_d:
                             opk_d = {0x32: 'EQ', 0x33: 'NE', 0x34: 'LT', 0x35: 'GE', 0x36: 'GT', 0x37: 'LE'}[op]
-                            record_out['cond_branches'].append((bi, 'INT', opk_d, it1, it2, tb_d, fb_d))
+                            if isinstance(it1[1], tuple) and len(it1[1]) == 4 and it1[1][0] == 'CMP_PAIR' and _is_single_const(it2[0]) and _tag_is_int_zero(it2[1]):
+                                _, cd_d, cl_d, cr_d = it1[1]
+                                record_out['cond_branches'].append((bi, cd_d, opk_d, cl_d, cr_d, tb_d, fb_d))
+                            elif isinstance(it2[1], tuple) and len(it2[1]) == 4 and it2[1][0] == 'CMP_PAIR' and _is_single_const(it1[0]) and _tag_is_int_zero(it1[1]):
+                                _, cd_d, cl_d, cr_d = it2[1]
+                                flip_d = {'LT': 'GT', 'LE': 'GE', 'GT': 'LT', 'GE': 'LE', 'EQ': 'EQ', 'NE': 'NE'}[opk_d]
+                                record_out['cond_branches'].append((bi, cd_d, flip_d, cl_d, cr_d, tb_d, fb_d))
+                            else:
+                                record_out['cond_branches'].append((bi, 'INT', opk_d, it1, it2, tb_d, fb_d))
                 else:
                     r1 = buf[ipos + 1]
                     it1 = get_r(r1)
-                    cp_d = d_cmp_regs.get(r1) or it1[0]
+                    it1_cmp = it1[1] if (isinstance(it1[1], tuple) and len(it1[1]) == 4 and it1[1][0] == 'CMP_PAIR') else None
+                    eff_dc = (it1_cmp[1], it1_cmp[2], it1_cmp[3]) if it1_cmp is not None else d_cmp_pairs.get(r1)
+                    cp_d = ((eff_dc[1][0] or frozenset()) | (eff_dc[2][0] or frozenset())) if eff_dc is not None else (d_cmp_regs.get(r1) or it1[0])
                     if record_out is not None and jtargets:
                         tb_d = find_block(jtargets[0])
                         fb_d = find_block(nu) if (falls and nu < insns_size) else None
                         if tb_d is not None and fb_d is not None and tb_d != fb_d:
                             opk_d = {0x38: 'EQ', 0x39: 'NE', 0x3A: 'LT', 0x3B: 'GE', 0x3C: 'GT', 0x3D: 'LE'}[op]
-                            if r1 in d_cmp_pairs:
-                                cdom_d, cl_d, cr_d = d_cmp_pairs[r1]
-                                record_out['cond_branches'].append((bi, cdom_d, opk_d, cl_d, cr_d, tb_d, fb_d))
+                            if eff_dc is not None:
+                                record_out['cond_branches'].append((bi, eff_dc[0], opk_d, eff_dc[1], eff_dc[2], tb_d, fb_d))
                             else:
                                 record_out['cond_branches'].append((bi, 'INT', opk_d, it1, (frozenset({'NULL_ZERO'}), _lit_i(0)), tb_d, fb_d))
                 if record_out is None:
@@ -2257,32 +2297,48 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                     pos_r = 1
                 else:
                     recv_p = None
+                arg_its_d = []
                 arg_ps = []
                 for pd in p_types:
-                    arg_ps.append(get_r(arg_regs[pos_r])[0] if pos_r < len(arg_regs) else frozenset({'COMPUTED'}))
+                    ait_d = get_r(arg_regs[pos_r]) if pos_r < len(arg_regs) else (frozenset({'COMPUTED'}), None)
+                    arg_its_d.append(ait_d)
+                    arg_ps.append(ait_d[0])
                     pos_r += 2 if pd in ('J', 'D') else 1
-                if is_boxing(owner_int, dm_c.name, call_desc) or (
-                    owner_int in _UNBOX_NUMBER_OWNERS and (dm_c.name, call_desc) in _UNBOX_NUMBER_METHODS
-                ):
-                    if ikind != 'static':
-                        rp = recv_p
-                    elif arg_ps and arg_ps[0]:
-                        rp = frozenset((arg_ps[0] - {'NULL_ZERO'}) or {'CONST'})
+                is_dex_int_long_cmp = (
+                    ikind == 'static'
+                    and (owner_int, dm_c.name, call_desc) in (
+                        ('java/lang/Long', 'compare', '(JJ)I'),
+                        ('java/lang/Integer', 'compare', '(II)I'),
+                    )
+                    and len(arg_its_d) == 2
+                )
+                if is_dex_int_long_cmp:
+                    cdom_dc = 'LONG' if p_types[0] == 'J' else 'INT'
+                    rp = (arg_ps[0] or frozenset()) | (arg_ps[1] or frozenset()) or frozenset({'COMPUTED'})
+                    last_res = (rp, ('CMP_PAIR', cdom_dc, arg_its_d[0], arg_its_d[1]))
+                else:
+                    if is_boxing(owner_int, dm_c.name, call_desc) or (
+                        owner_int in _UNBOX_NUMBER_OWNERS and (dm_c.name, call_desc) in _UNBOX_NUMBER_METHODS
+                    ):
+                        if ikind != 'static':
+                            rp = recv_p
+                        elif arg_ps and arg_ps[0]:
+                            rp = frozenset((arg_ps[0] - {'NULL_ZERO'}) or {'CONST'})
+                        else:
+                            rp = frozenset({'CALL_RET'})
+                    elif (owner_int, dm_c.name, call_desc) == (
+                        'java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;'
+                    ) and arg_ps:
+                        rp = arg_ps[0]
+                    elif (owner_int, dm_c.name, call_desc) == (
+                        'java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'
+                    ):
+                        rp = frozenset({'COMPUTED'})
+                    elif dm_c.name.startswith('access$') or (owner_int, dm_c.name, call_desc) in synth_methods:
+                        rp = frozenset({'CALL_RET', 'IFIELD', 'SFIELD'})
                     else:
                         rp = frozenset({'CALL_RET'})
-                elif (owner_int, dm_c.name, call_desc) == (
-                    'java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;'
-                ) and arg_ps:
-                    rp = arg_ps[0]
-                elif (owner_int, dm_c.name, call_desc) == (
-                    'java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'
-                ):
-                    rp = frozenset({'COMPUTED'})
-                elif dm_c.name.startswith('access$') or (owner_int, dm_c.name, call_desc) in synth_methods:
-                    rp = frozenset({'CALL_RET', 'IFIELD', 'SFIELD'})
-                else:
-                    rp = frozenset({'CALL_RET'})
-                last_res = (rp, 'Z_VAL' if r_str == 'Z' else None)
+                    last_res = (rp, 'Z_VAL' if r_str == 'Z' else None)
                 is_this_obj_init = (
                     this_reg >= 0
                     and op in (0x70, 0x76)
@@ -2359,10 +2415,11 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
             elif 0x2D <= op <= 0x31:
                 a, b, c = buf[ipos + 1], buf[ipos + 2], buf[ipos + 3]
                 it_b, it_c = get_r(b), get_r(c)
-                d_cmp_regs[a] = it_b[0] | it_c[0]
+                cp_cx = it_b[0] | it_c[0]
+                d_cmp_regs[a] = cp_cx
                 cdom_x = 'FLOAT' if op in (0x2D, 0x2E) else ('DOUBLE' if op in (0x2F, 0x30) else 'LONG')
                 d_cmp_pairs[a] = (cdom_x, it_b, it_c)
-                cur_regs[a] = (frozenset({'COMPUTED'}), None)
+                cur_regs[a] = (cp_cx or frozenset({'COMPUTED'}), ('CMP_PAIR', cdom_x, it_b, it_c))
             elif (0xD0 <= op <= 0xD7) or (0xD8 <= op <= 0xE2):
                 if op <= 0xD7:
                     a = buf[ipos + 1] & 0xF
@@ -3070,6 +3127,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     if is_boxing(uo, n, ud) or (uo in _UNBOX_NUMBER_OWNERS and (n, ud) in _UNBOX_NUMBER_METHODS):
                         return None
                     if (uo, n, ud) in (
+                        ('java/lang/Integer', 'compare', '(II)I'),
                         ('java/lang/Long', 'compare', '(JJ)I'),
                         ('java/lang/Float', 'compare', '(FF)I'),
                         ('java/lang/Double', 'compare', '(DD)I'),
