@@ -1102,6 +1102,10 @@ class Constructions:
         from droidasc.asc_client.platform_api import parameters
 
         descriptor = descriptor.replace(' ', '')
+        if owner and owner[0] == '[':
+            if name == 'clone' and descriptor == '()Ljava/lang/Object;':
+                return ()
+            return self.declared_throws(OBJECT, name, descriptor)
         key = (owner, name, descriptor)
         cache = self.__dict__.setdefault('_declared_throws', {})
         if key in cache:

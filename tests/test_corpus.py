@@ -11021,6 +11021,102 @@ class RoadmapCoverageTests(unittest.TestCase):
                 out = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(out.stdout, 'true:ok')
 
+    def test_l_prefixed_package_and_array_clone_do_not_emit_spurious_checked_rethrow_or_throws(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client import platform_api, throws
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def check_fn(c):
+            m_npe = c['m'][(b'Ljava/lang/NullPointerException;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBh', 0x38, 0x01, 3)  # if-eqz p0(v1), +3 -> 0003: new-instance
+                + b'\x0e\x00'  # 0002: return-void
+                + struct.pack('<BBH', 0x22, 0x00, c['t'][b'Ljava/lang/NullPointerException;'])
+                + struct.pack('<BBHH', 0x70, 0x10, m_npe, 0x0000)
+                + b'\x27\x00'  # throw v0
+            )
+
+        def copy_arr_fn(c):
+            m_chk = c['m'][(b'LL2/k;', b'check', b'V', (b'Ljava/lang/Object;',))]
+            m_obj_clone = c['m'][(b'Ljava/lang/Object;', b'clone', b'Ljava/lang/Object;', ())]
+            t_sarr = c['t'][b'[Ljava/lang/String;']
+            return (
+                struct.pack('<BBHH', 0x71, 0x10, m_chk, 0x0001)  # invoke-static {p0}, LL2/k;->check
+                + struct.pack('<BBHH', 0x6E, 0x10, m_obj_clone, 0x0001)  # invoke-virtual {p0}, Object.clone()
+                + b'\x0c\x00'  # move-result-object v0
+                + struct.pack('<BBH', 0x1F, 0x00, t_sarr)  # check-cast v0, [Ljava/lang/String;
+                + b'\x11\x00'  # return-object v0
+            )
+
+        def values_arr_fn(c):
+            f_arr = c['f'][(b'Lpkg/Caller;', b'ITEMS', b'[Ljava/lang/String;')]
+            m_arr_clone = c['m'][(b'[Ljava/lang/String;', b'clone', b'Ljava/lang/Object;', ())]
+            t_sarr = c['t'][b'[Ljava/lang/String;']
+            return (
+                struct.pack('<BBH', 0x62, 0x00, f_arr)  # sget-object v0, ITEMS:[Ljava/lang/String;
+                + struct.pack('<BBHH', 0x6E, 0x10, m_arr_clone, 0x0000)  # invoke-virtual {v0}, [String.clone()
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x1F, 0x00, t_sarr)
+                + b'\x11\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'LL2/k;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'check', b'V', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 1, check_fn)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/Caller;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'ITEMS', b'[Ljava/lang/String;', 0x0009)],
+                    'directs': [
+                        (b'copy', b'[Ljava/lang/String;', (b'[Ljava/lang/String;',), 0x0009, (2, 1, 1, copy_arr_fn)),
+                        (b'values', b'[Ljava/lang/String;', (), 0x0009, (1, 0, 1, values_arr_fn)),
+                    ],
+                },
+            ],
+            extra_methods=[
+                (b'Ljava/lang/NullPointerException;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Object;', b'clone', b'Ljava/lang/Object;', ()),
+                (b'[Ljava/lang/String;', b'clone', b'Ljava/lang/Object;', ()),
+            ],
+        )
+
+        solved = throws.solve([throws.scan(dex)], platform_api.PlatformApi())
+        self.assertEqual(solved, {})
+
+        h = AscHandler()
+        src_k = h.getclass(dex, 'LL2/k;')
+        src_caller = h.getclass(dex, 'Lpkg/Caller;')
+        for src in (src_k, src_caller):
+            self.assertNotIn('catches undeclared checked exception', src)
+            self.assertNotIn('CloneNotSupportedException', src)
+
+        if shutil.which('javac'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'L2').mkdir()
+                (p / 'pkg').mkdir()
+                (p / 'L2' / 'k.java').write_text(src_k, encoding='utf-8')
+                (p / 'pkg' / 'Caller.java').write_text(src_caller, encoding='utf-8')
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'L2' / 'k.java'), str(p / 'pkg' / 'Caller.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{src_k}\n{src_caller}')
+
 
 if __name__ == '__main__':
     unittest.main()

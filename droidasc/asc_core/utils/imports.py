@@ -228,7 +228,11 @@ def simplify_imports(
             elif kind in ("NAME_SUPERCLASS", "NAME_INTERFACE") and len(tok) >= 3 and tok[2]:
                 raw = str(tok[2]).strip()
                 if raw:
-                    desc = raw if raw.startswith("L") else ("L%s;" % raw.replace(".", "/"))
+                    desc = (
+                        raw
+                        if (raw.startswith("[") or (raw.startswith("L") and raw.endswith(";")))
+                        else ("L%s;" % raw.replace(".", "/"))
+                    )
                     supertypes.add(desc)
             elif kind == "NEW_ANONYMOUS":
                 # `new pkg.Sup(` -> capture anonymous base type descriptor if known

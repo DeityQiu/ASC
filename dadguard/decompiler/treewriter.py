@@ -1302,8 +1302,19 @@ class TreeWriter(Writer):
                         out.add(THROWABLE)
                 else:
                     owner, name, desc = triple[0], triple[1], triple[2]
-                    if owner and owner[0] not in 'L[':
-                        owner = 'L%s;' % owner
+                    cls_text = getattr(node, 'cls', None)
+                    if isinstance(cls_text, str) and cls_text.endswith('[]'):
+                        if isinstance(owner, str) and (
+                            owner.startswith('[') and owner.endswith(';')
+                        ):
+                            pass
+                        elif isinstance(owner, str) and 'L' in owner:
+                            owner = '[%s;' % owner
+                        else:
+                            owner = '[' * cls_text.count('[]') + 'I'
+                    elif isinstance(owner, str) and owner and not owner.startswith('['):
+                        if not (owner.startswith('L') and owner.endswith(';')):
+                            owner = 'L%s;' % owner
                     if not isinstance(node, InvokeStaticInstruction) and name != '<init>':
                         base = (getattr(node, 'var_map', None) or {}).get(node.base)
                         if isinstance(base, BaseClass) and base.cls == 'super':
@@ -1318,7 +1329,7 @@ class TreeWriter(Writer):
                                     owner = qual
                         else:
                             actual = base.get_type() if base is not None else None
-                            if actual and actual[:1] == 'L' and known.is_a(actual, owner) is True:
+                            if actual and actual[:1] in 'L[' and known.is_a(actual, owner) is True:
                                 owner = actual
                     out.update(known.declared_throws(owner, name, desc))
             elif isinstance(node, ThrowExpression):

@@ -65,14 +65,12 @@ def _restore_sys_modules(snapshot):
 def format_class_name(name : str) -> str:
     if not name:
         raise ValueError("Class name cannot be empty")
-    if name.startswith("L") and name.endswith(";") and "/" in name:
-        return name
-    name = name.replace(".", "/")
-    if not name.startswith("L"):
-        name = f"L{name}"
-    if not name.endswith(";"):
-        name = f"{name};"
-    return name
+    name = name.strip()
+    if name.startswith("["):
+        return name.replace(".", "/")
+    if name.startswith("L") and name.endswith(";"):
+        return name.replace(".", "/")
+    return f"L{name.replace('.', '/')};"
 
 
 def dalvik_to_dot(name : str) -> str:

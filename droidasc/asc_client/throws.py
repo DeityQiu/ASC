@@ -35,7 +35,7 @@ from droidasc.asc_client.apk.dex_reader import _decode_name, _read_string_data_b
 
 THROWABLE = 'Ljava/lang/Throwable;'
 _INVOKES = frozenset(range(0x6E, 0x73)) | frozenset(range(0x74, 0x79))
-VERSION = 10
+VERSION = 11
 
 _U32 = struct.Struct('<I').unpack_from
 _U16 = struct.Struct('<H').unpack_from
@@ -214,6 +214,8 @@ def scan(dex_buf, _intern=None):
     type_ids_off = _U32(buf, 0x44)[0]
     proto_ids_size = _U32(buf, 0x48)[0]
     proto_ids_off = _U32(buf, 0x4C)[0]
+    field_ids_size = _U32(buf, 0x50)[0]
+    field_ids_off = _U32(buf, 0x54)[0]
     method_ids_size = _U32(buf, 0x58)[0]
     method_ids_off = _U32(buf, 0x5C)[0]
     class_defs_size = _U32(buf, 0x60)[0]
@@ -232,27 +234,32 @@ def scan(dex_buf, _intern=None):
         return s
 
     types = [get_str(_U32(buf, type_ids_off + (i << 2))[0]) for i in range(type_ids_size)]
+    f_types = [types[_U16(buf, field_ids_off + (i << 3) + 2)[0]] for i in range(field_ids_size)]
 
     protos = [None] * proto_ids_size
+    proto_params = [()] * proto_ids_size
     for i in range(proto_ids_size):
         p_off = proto_ids_off + i * 12
         ret_s = types[_U32(buf, p_off + 4)[0]]
         params_off = _U32(buf, p_off + 8)[0]
         if params_off:
             p_cnt = _U32(buf, params_off)[0]
-            p_str = ''.join(types[_U16(buf, params_off + 4 + (j << 1))[0]] for j in range(p_cnt))
-            desc = f'({p_str}){ret_s}'
+            p_tup = tuple(types[_U16(buf, params_off + 4 + (j << 1))[0]] for j in range(p_cnt))
+            proto_params[i] = p_tup
+            desc = f"({''.join(p_tup)}){ret_s}"
         else:
             desc = f'(){ret_s}'
         protos[i] = intern(desc, desc)
 
     m_triples = [None] * method_ids_size
+    m_ptypes = [()] * method_ids_size
     for i in range(method_ids_size):
         m_off = method_ids_off + (i << 3)
         c_idx = _U16(buf, m_off)[0]
         p_idx = _U16(buf, m_off + 2)[0]
         n_idx = _U32(buf, m_off + 4)[0]
         m_triples[i] = (types[c_idx], get_str(n_idx), protos[p_idx])
+        m_ptypes[i] = proto_params[p_idx]
 
     handles = set()
     if map_off and map_off + 4 <= len(buf):
@@ -345,6 +352,15 @@ def scan(dex_buf, _intern=None):
 
                     uninit_this = {regs_sz - ins_sz} if key[1] == '<init>' else set()
                     held = {}
+                    if ins_sz:
+                        preg = regs_sz - ins_sz
+                        if not (m_flags & 0x0008):
+                            held[preg] = cls_name
+                            preg += 1
+                        for pt in m_ptypes[m_idx]:
+                            if pt[:1] in 'L[':
+                                held[preg] = pt
+                            preg += 2 if pt in ('J', 'D') else 1
                     returned = None
                     sites = []
                     positions = {} if ranges else None
@@ -377,6 +393,14 @@ def scan(dex_buf, _intern=None):
                             if op in _INVOKES:
                                 named = m_triples[insns[pc + 1]]
                                 descriptor = named[2]
+                                if (
+                                    op in (0x6E, 0x74)
+                                    and named == ('Ljava/lang/Object;', 'clone', '()Ljava/lang/Object;')
+                                ):
+                                    recv_r = (insns[pc + 2] & 0xF) if op == 0x6E else insns[pc + 2]
+                                    recv_t = held.get(recv_r)
+                                    if isinstance(recv_t, str) and recv_t[:1] == '[':
+                                        named = (recv_t, 'clone', '()Ljava/lang/Object;')
                                 call_kind = 'call_super' if uninit_this else 'call'
                                 sites.append((byte_off, call_kind, named))
                                 if (
@@ -399,6 +423,17 @@ def scan(dex_buf, _intern=None):
                                         sites.append((byte_off, call_kind, (resource, 'close', '()V')))
                             elif op in (0x22, 0x1F):  # new-instance, check-cast
                                 held[hi] = types[insns[pc + 1]]
+                            elif op == 0x23:  # new-array
+                                held[hi & 0xF] = types[insns[pc + 1]]
+                            elif op in (0x24, 0x25):  # filled-new-array(/range)
+                                returned = types[insns[pc + 1]]
+                            elif op == 0x46:  # aget-object
+                                arr_t = held.get(insns[pc + 1] & 0xFF)
+                                held[hi] = arr_t[1:] if isinstance(arr_t, str) and arr_t[:1] == '[' else None
+                            elif op == 0x54:  # iget-object
+                                held[hi & 0xF] = f_types[insns[pc + 1]]
+                            elif op == 0x62:  # sget-object
+                                held[hi] = f_types[insns[pc + 1]]
                             elif op == 0x0D:  # move-exception
                                 held[hi] = None
                             elif op == 0x0C:  # move-result-object
@@ -693,6 +728,13 @@ def solve(scans, platform):
         if res is not False:
             return res
         cls, name, descriptor = named
+        if cls and cls[0] == '[':
+            if name == 'clone' and descriptor == '()Ljava/lang/Object;':
+                resolved[named] = ('platform', ())
+                return ('platform', ())
+            res_obj = resolve(('Ljava/lang/Object;', name, descriptor))
+            resolved[named] = res_obj
+            return res_obj
         m_sig = (name, descriptor)
         parameters, found = None, None
         if cls in classes:

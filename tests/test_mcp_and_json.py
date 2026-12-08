@@ -618,6 +618,41 @@ class McpAndJsonTests(unittest.TestCase):
         fields_verbose = fsess.list_fields("Lpkg/FinalGap;", verbose=True)
         self.assertIn("final", fields_verbose["fields"][0]["access"].split())
 
+    def test_l_prefixed_package_name_normalization_in_mcp_and_cli(self):
+        """Packages/classes starting with capital L (e.g. L2.k) normalize to LL2/k;, not L2/k;."""
+        from droidasc.cli import _format_class_name
+        from droidasc.mcp_server import AgentSession, _format_class_descriptor
+        from test_corpus import _build_custom_dex
+
+        for fn in (_format_class_descriptor, _format_class_name):
+            self.assertEqual(fn("L2.k"), "LL2/k;")
+            self.assertEqual(fn("L2/k"), "LL2/k;")
+            self.assertEqual(fn("LL2/k;"), "LL2/k;")
+            self.assertEqual(fn("LinearLayout"), "LLinearLayout;")
+            self.assertEqual(fn("La;"), "La;")
+            self.assertEqual(fn("[LL2/k;"), "[LL2/k;")
+
+        l2_dex = _build_custom_dex(
+            [
+                {
+                    "desc": b"LL2/k;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [(b"ping", b"I", (), 0x0009, (1, 0, 0, lambda _c: b"\x12\x70\x0f\x00"))],
+                }
+            ]
+        )
+        l2_apk = self.tmp / "l2_pkg.apk"
+        with zipfile.ZipFile(l2_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("classes.dex", l2_dex)
+
+        lsess = AgentSession(str(l2_apk), threads=1)
+        res_dot = lsess.get_class_source("L2.k")
+        res_slash = lsess.get_class_source("L2/k")
+        self.assertEqual(res_dot["class_id"], "LL2/k;")
+        self.assertEqual(res_slash["class_id"], "LL2/k;")
+        self.assertIn("return 7;", res_dot["source"])
+
 
 if __name__ == "__main__":
     unittest.main()

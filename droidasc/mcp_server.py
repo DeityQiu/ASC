@@ -70,14 +70,11 @@ def _format_class_descriptor(name: str) -> str:
     if not name:
         raise ValueError("Class name cannot be empty")
     name = name.strip()
+    if name.startswith("["):
+        return name.replace(".", "/")
     if name.startswith("L") and name.endswith(";"):
         return name.replace(".", "/")
-    name = name.replace(".", "/")
-    if not name.startswith("L"):
-        name = "L" + name
-    if not name.endswith(";"):
-        name = name + ";"
-    return name
+    return "L" + name.replace(".", "/") + ";"
 
 
 def _confidence_of(text: str, compile_info: dict = None) -> dict:
