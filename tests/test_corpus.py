@@ -11788,6 +11788,126 @@ class RoadmapCoverageTests(unittest.TestCase):
             run = subprocess.run(['java', '-cp', str(out_cls), 'Run'], capture_output=True, text=True, check=True)
             self.assertEqual(run.stdout, 'true|item#7|3|s1|true')
 
+    def test_enum_filled_new_array_fieldless_constants_and_inlined_creations(self):
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Enum `pkg.Kind` with 3 constants created via `filled-new-array` into synthetic `$VALUES` (`Z`):
+        # - `ALPHA(10)` (fieldless: R8 removed its ACC_ENUM field, inlined into filled-new-array)
+        # - `k_(20)`    (surviving ACC_ENUM field `k`)
+        # - `GAMMA(30)` (fieldless: R8 removed its ACC_ENUM field, SECOND inlined creation on the same FilledArrayExpression!)
+        def kind_init(c):
+            m_enum_init = c['m'][(b'Ljava/lang/Enum;', b'<init>', b'V', (b'Ljava/lang/String;', b'I'))]
+            f_code = c['f'][(b'Lpkg/Kind;', b'code', b'I')]
+            # regs=4, ins=4 (v0=this, v1=name, v2=ord, v3=code)
+            return (
+                struct.pack('<BBHH', 0x70, 0x30, m_enum_init, 0x0210)
+                + struct.pack('<BBH', 0x59, 0x03, f_code)
+                + b'\x0e\x00'
+            )
+
+        def kind_values(c):
+            f_z = c['f'][(b'Lpkg/Kind;', b'Z', b'[Lpkg/Kind;')]
+            m_clone = c['m'][(b'[Lpkg/Kind;', b'clone', b'Ljava/lang/Object;', ())]
+            t_arr = c['t'][b'[Lpkg/Kind;']
+            return (
+                struct.pack('<BBH', 0x62, 0x00, f_z)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_clone, 0x0000)
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x1F, 0x00, t_arr)
+                + b'\x11\x00'
+            )
+
+        def kind_clinit(c):
+            t_k = c['t'][b'Lpkg/Kind;']
+            t_arr = c['t'][b'[Lpkg/Kind;']
+            m_init = c['m'][(b'Lpkg/Kind;', b'<init>', b'V', (b'Ljava/lang/String;', b'I', b'I'))]
+            f_k = c['f'][(b'Lpkg/Kind;', b'k', b'Lpkg/Kind;')]
+            f_z = c['f'][(b'Lpkg/Kind;', b'Z', b'[Lpkg/Kind;')]
+            # regs=6 (v0=ALPHA, v1=k, v2=GAMMA, v3=name, v4=ord, v5=code)
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_k)
+                + struct.pack('<BBH', 0x1A, 0x03, c['s'][b'ALPHA'])
+                + b'\x12\x04'
+                + struct.pack('<BBh', 0x13, 0x05, 10)
+                + struct.pack('<BBHH', 0x70, 0x40, m_init, 0x5430)
+                + struct.pack('<BBH', 0x22, 0x01, t_k)
+                + struct.pack('<BBH', 0x1A, 0x03, c['s'][b'BETA'])
+                + b'\x12\x14'
+                + struct.pack('<BBh', 0x13, 0x05, 20)
+                + struct.pack('<BBHH', 0x70, 0x40, m_init, 0x5431)
+                + struct.pack('<BBH', 0x69, 0x01, f_k)
+                + struct.pack('<BBH', 0x22, 0x02, t_k)
+                + struct.pack('<BBH', 0x1A, 0x03, c['s'][b'GAMMA'])
+                + b'\x12\x24'
+                + struct.pack('<BBh', 0x13, 0x05, 30)
+                + struct.pack('<BBHH', 0x70, 0x40, m_init, 0x5432)
+                # filled-new-array {v0, v1, v2}, [Lpkg/Kind;
+                + struct.pack('<BBHH', 0x24, 0x30, t_arr, 0x0210)
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x69, 0x00, f_z)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/Kind;',
+                    'access': 0x4011,  # public final enum
+                    'super': b'Ljava/lang/Enum;',
+                    'extra_strings': [b'ALPHA', b'BETA', b'GAMMA'],
+                    'extra_types': [b'[Lpkg/Kind;'],
+                    'sfields': [
+                        (b'k', b'Lpkg/Kind;', 0x4019),      # public static final enum
+                        (b'Z', b'[Lpkg/Kind;', 0x101A),     # private static final synthetic $VALUES
+                    ],
+                    'ifields': [(b'code', b'I', 0x0011)],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (6, 0, 4, kind_clinit)),
+                        (b'<init>', b'V', (b'Ljava/lang/String;', b'I', b'I'), 0x10002, (4, 4, 3, kind_init)),
+                        (b'values', b'[Lpkg/Kind;', (), 0x0009, (1, 0, 1, kind_values)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Enum;', b'<init>', b'V', (b'Ljava/lang/String;', b'I')),
+                (b'[Lpkg/Kind;', b'clone', b'Ljava/lang/Object;', ()),
+            ],
+        )
+
+        src = AscHandler().getclass(dex, 'Lpkg/Kind;')
+        self.assertNotIn('new Kind(', src)
+        self.assertIn('ALPHA(10), k(20), GAMMA(30);', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'Kind.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.Kind;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        Kind[] vs = Kind.values();\n'
+                    '        System.out.print(vs.length + ":" + vs[0].name() + "=" + vs[0].code + "," + Kind.k.ordinal() + "=" + Kind.k.code + "," + vs[2].name() + "=" + vs[2].code);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'Kind.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '3:ALPHA=10,1=20,GAMMA=30')
+
 
 if __name__ == '__main__':
     unittest.main()

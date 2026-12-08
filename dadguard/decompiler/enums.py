@@ -35,6 +35,7 @@ from dadguard.decompiler.instruction import (
     ArrayStoreInstruction,
     AssignExpression,
     Constant,
+    FilledArrayExpression,
     InvokeInstruction,
     InvokeStaticInstruction,
     IRForm,
@@ -435,6 +436,7 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
         return variable
 
     places = {}  # constant name -> its place in the $VALUES array
+    direct_filled = []
     for ins in instructions:
         if not isinstance(ins, StaticInstruction):
             continue
@@ -445,6 +447,11 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
             result.skip.add(ins)
             if type(value) is Variable:
                 arrays.add(ins.rhs)
+                orig_arr = original(ins.rhs)
+                if orig_arr != ins.rhs:
+                    arrays.add(orig_arr)
+            elif isinstance(value, FilledArrayExpression):
+                direct_filled.append((ins, value))
             continue
         if ins.name not in wanted:
             continue
@@ -466,7 +473,7 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
         result.skip.add(ins)
         if creator is not ins:
             named[creator] = ins.name
-        result.creations[creator] = ins.name
+        result.creations.setdefault(creator, []).append(ins.name)
         result.calls[ins.name] = value
         result.arguments[ins.name] = created[0]
         if created[1] is not None:
@@ -475,57 +482,93 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
         return None
     # A constant nothing refers to by name has no field left (R8 removes
     # it): it is made, and put into the $VALUES array, and that is all.
-    # What it is called is the first argument of its constructor. It is
-    # made in a variable of its own, or where it is stored.
-    for ins in instructions:
-        if not (isinstance(ins, ArrayStoreInstruction) and ins.array in arrays):
-            continue
-        place = ins.var_map.get(ins.index)
-        place = place.cst if isinstance(place, Constant) else None
-        stored = ins.var_map.get(ins.rhs)
+    # What it is called is the name argument of its constructor. It is
+    # made in a variable of its own, or where it is stored (via aput-object
+    # or filled-new-array / filled-new-array/range).
+    shown_taken = {util.field_name(n) for n in result.calls}
+
+    def _record_array_slot(place, elem_key, stored, default_creator):
         if type(stored) is Variable:
-            variable = original(ins.rhs)
+            variable = original(elem_key)
             defined = definitions.get(variable, [])
             if len(defined) != 1:
-                return None
+                return False
             creator = defined[0]
             if creator in named:
                 places[named[creator]] = place
-                holders.add(ins.rhs)
-                result.held[ins.rhs] = named[creator]
-                continue
+                holders.update((elem_key, variable))
+                result.held[elem_key] = result.held[variable] = named[creator]
+                return True
             value = creator.get_rhs()
         elif isinstance(stored, InvokeInstruction):
-            variable, creator, value = None, ins, stored
+            variable, creator, value = None, default_creator, stored
+        elif (
+            isinstance(stored, StaticExpression)
+            and stored.clsdesc == class_descriptor
+            and stored.name in result.calls
+        ):
+            places[stored.name] = place
+            return True
         else:
-            continue
+            return True
         created = _creation(value, class_descriptor, methods, constructors)
         if created is None:
-            return None
-        first = value.var_map.get(value.args[0]) if value.args else None
+            return False
+        own_ext = (
+            (constructors or {}).get(key(value.triple[2]))
+            if getattr(value, 'triple', None) and value.triple[0] == class_descriptor[1:-1]
+            else None
+        )
+        name_idx = own_ext[0] if own_ext else 0
+        first = value.var_map.get(value.args[name_idx]) if len(value.args) > name_idx else None
         name = first.cst if isinstance(first, Constant) else None
         if not isinstance(name, str) or not name:
-            return None
+            return False
         if name.startswith(("'", '"')):
             name = name[1:-1]
-        if not name.isidentifier() or name in result.calls:
-            return None
+        shown_nm = util.field_name(name)
+        if not shown_nm or not shown_nm.isidentifier() or name in result.calls or shown_nm in shown_taken:
+            return False
+        shown_taken.add(shown_nm)
         if variable is not None:
-            holders.update((ins.rhs, variable))
-            result.held[ins.rhs] = result.held[variable] = name
+            holders.update((elem_key, variable))
+            result.held[elem_key] = result.held[variable] = name
         result.skip.add(creator)
-        result.creations[creator] = name
+        result.creations.setdefault(creator, []).append(name)
         result.calls[name] = value
         result.arguments[name] = created[0]
         places[name] = place
         if created[1] is not None:
             result.bodies[name] = created[1]
+        return True
+
+    for ins in instructions:
+        if isinstance(ins, ArrayStoreInstruction) and ins.array in arrays:
+            place = ins.var_map.get(ins.index)
+            place = place.cst if isinstance(place, Constant) else None
+            if not _record_array_slot(place, ins.rhs, ins.var_map.get(ins.rhs), ins):
+                return None
+        elif isinstance(ins, (AssignExpression, MoveExpression)) and ins.lhs in arrays:
+            rhs_val = ins.get_rhs()
+            if isinstance(rhs_val, FilledArrayExpression):
+                for place, arg_k in enumerate(rhs_val.args):
+                    if not _record_array_slot(place, arg_k, rhs_val.var_map.get(arg_k), ins):
+                        return None
+    for ins_fa, fa_val in direct_filled:
+        for place, arg_k in enumerate(fa_val.args):
+            if not _record_array_slot(place, arg_k, fa_val.var_map.get(arg_k), ins_fa):
+                return None
     if not result.calls and not (arrays or result.skip):
         # (an enum without a constant, which is one way to write a class
         # nothing is made of, still has its empty array)
         return None
-    made = {name: position for position, creator in enumerate(instructions)
-            for name in [result.creations.get(creator)] if name is not None}
+    made = {}
+    for position, creator in enumerate(instructions):
+        c_names = result.creations.get(creator)
+        if isinstance(c_names, str):
+            c_names = (c_names,)
+        for name in c_names or ():
+            made[name] = position
     result.order = sorted(result.calls, key=lambda name: made.get(name, len(made)))
     if all(isinstance(places.get(name), int) for name in result.calls) and len(
         set(places.values())

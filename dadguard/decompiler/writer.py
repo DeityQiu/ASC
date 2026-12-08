@@ -639,19 +639,22 @@ class Writer:
         if plan is not None and ins in plan.skip:
             # how the compiler builds an enum (enums.py): not written; a
             # constant's own constructor arguments go to the class header
-            name = plan.creations.get(ins)
-            if name is not None:
-                saved = self.buffer, self.buffer2
-                self.buffer, self.buffer2 = [], []
-                try:
-                    self._write_operands(enums.own_arguments(plan, name))
-                    text = ''.join(str(part) for part in self.buffer)
-                finally:
-                    self.buffer, self.buffer2 = saved
+            c_names = plan.creations.get(ins)
+            if isinstance(c_names, str):
+                c_names = (c_names,)
+            if c_names:
                 values = getattr(self.method, 'enum_values', None)
                 if values is None:
                     values = self.method.enum_values = {}
-                values[name] = text
+                for name in c_names:
+                    saved = self.buffer, self.buffer2
+                    self.buffer, self.buffer2 = [], []
+                    try:
+                        self._write_operands(enums.own_arguments(plan, name))
+                        text = ''.join(str(part) for part in self.buffer)
+                    finally:
+                        self.buffer, self.buffer2 = saved
+                    values[name] = text
             return
         if getattr(ins, 'silent', False):
             return  # an allocation written with its constructor call
