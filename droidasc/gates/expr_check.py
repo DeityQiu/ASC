@@ -1532,7 +1532,411 @@ def _scan_jvm_method(
         sim_block(bi, record_out=out)
     out['try_events'] = dict(out['try_events'])
     out['blk_events'] = dict(out['blk_events'])
+    _prune_dead_noop_jvm_conds(out, block_insns, code_bytes, cp, exc_table, in_states, find_block)
     return out
+
+
+def _jvm_insn_local_use_def(code_bytes, pc: int, op: int):
+    if op in (0x15, 0x17, 0x19):
+        return (code_bytes[pc + 1],), ()
+    if op in (0x16, 0x18):
+        s = code_bytes[pc + 1]
+        return (s, s + 1), ()
+    if 0x1A <= op <= 0x1D:
+        return (op - 0x1A,), ()
+    if 0x1E <= op <= 0x21:
+        s = op - 0x1E
+        return (s, s + 1), ()
+    if 0x22 <= op <= 0x25:
+        return (op - 0x22,), ()
+    if 0x26 <= op <= 0x29:
+        s = op - 0x26
+        return (s, s + 1), ()
+    if 0x2A <= op <= 0x2D:
+        return (op - 0x2A,), ()
+    if op in (0x36, 0x38, 0x3A):
+        return (), (code_bytes[pc + 1],)
+    if op in (0x37, 0x39):
+        s = code_bytes[pc + 1]
+        return (), (s, s + 1)
+    if 0x3B <= op <= 0x3E:
+        return (), (op - 0x3B,)
+    if 0x3F <= op <= 0x42:
+        s = op - 0x3F
+        return (), (s, s + 1)
+    if 0x43 <= op <= 0x46:
+        return (), (op - 0x43,)
+    if 0x47 <= op <= 0x4A:
+        s = op - 0x47
+        return (), (s, s + 1)
+    if 0x4B <= op <= 0x4E:
+        return (), (op - 0x4B,)
+    if op == 0x84:
+        s = code_bytes[pc + 1]
+        return (s,), (s,)
+    if op == 0xC4:
+        sub = code_bytes[pc + 1]
+        s = struct.unpack_from('>H', code_bytes, pc + 2)[0]
+        if sub in (0x15, 0x17, 0x19):
+            return (s,), ()
+        if sub in (0x16, 0x18):
+            return (s, s + 1), ()
+        if sub in (0x36, 0x38, 0x3A):
+            return (), (s,)
+        if sub in (0x37, 0x39):
+            return (), (s, s + 1)
+        if sub == 0x84:
+            return (s,), (s,)
+    return (), ()
+
+
+def _is_pure_nonthrowing_jvm_op(code_bytes, pc: int, op: int, cp) -> bool:
+    if (
+        op in (0x00, 0xA7, 0xC6, 0xC7, 0xC8)
+        or (0x01 <= op <= 0x11)
+        or (0x15 <= op <= 0x2D)
+        or (0x36 <= op <= 0x4E)
+        or (0x57 <= op <= 0x5F)
+        or (0x99 <= op <= 0xA6)
+    ):
+        return True
+    if op in (0x12, 0x13, 0x14):
+        ci = code_bytes[pc + 1] if op == 0x12 else struct.unpack_from('>H', code_bytes, pc + 1)[0]
+        ce = cp[ci] if ci < len(cp) else None
+        return bool(ce is not None and ce[0] in (3, 4, 5, 6, 8))
+    if (0x60 <= op <= 0x6B) or (0x74 <= op <= 0x98):
+        return True
+    if op == 0xC4:
+        return code_bytes[pc + 1] in (0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x84)
+    return False
+
+
+def _prune_dead_noop_jvm_conds(out: dict, block_insns: list, code_bytes, cp, exc_table: list, in_states: dict, find_block):
+    cbrs = out.get('cond_branches')
+    if not cbrs:
+        return
+    cur_succs = dict(out['norm_succs'])
+    collapsed_bis = set()
+
+    def _follow_goto(b_id):
+        cur = b_id
+        for _ in range(4):
+            bins_g = block_insns[cur]
+            if len(bins_g) == 1 and bins_g[0][2] in (0xA7, 0xC8) and len(cur_succs.get(cur, ())) == 1:
+                nxt = cur_succs[cur][0]
+                if nxt == cur:
+                    break
+                cur = nxt
+            elif cur in collapsed_bis and not bins_g[:-1] and len(cur_succs.get(cur, ())) == 1:
+                nxt = cur_succs[cur][0]
+                if nxt == cur:
+                    break
+                cur = nxt
+            else:
+                break
+        return cur
+
+    def _join_has_empty_stack(join_b) -> bool:
+        st_j = in_states.get(join_b)
+        return st_j is not None and len(st_j[1]) == 0
+
+    def _blk_pure_candidate(b_id, join_b) -> bool:
+        if b_id == join_b or b_id in out['blk_events'] or b_id in out['blk_ret']:
+            return False
+        if not _join_has_empty_stack(join_b):
+            return False
+        ss = cur_succs.get(b_id, ())
+        if len(ss) != 1 or _follow_goto(ss[0]) != join_b:
+            return False
+        ins_slice = block_insns[b_id][:-1] if b_id in collapsed_bis else block_insns[b_id]
+        return all(_is_pure_nonthrowing_jvm_op(code_bytes, ins_t[0], ins_t[2], cp) for ins_t in ins_slice)
+
+    has_cand = False
+    for bi_x, _, _, _, _, tb_x, fb_x in cbrs:
+        te_x, fe_x = _follow_goto(tb_x), _follow_goto(fb_x)
+        if (te_x == fe_x and _join_has_empty_stack(te_x)) or _blk_pure_candidate(te_x, fe_x) or _blk_pure_candidate(fe_x, te_x):
+            has_cand = True
+            break
+    if not has_cand:
+        return
+
+    exc_succs = collections.defaultdict(set)
+    if exc_table:
+        for b_i, bins_i in enumerate(block_insns):
+            if not bins_i:
+                continue
+            b_p0, b_p1 = bins_i[0][0], bins_i[-1][1]
+            for sp, ep, hp, _ in exc_table:
+                if b_p0 < ep and sp < b_p1:
+                    hb = find_block(hp)
+                    if hb is not None:
+                        exc_succs[b_i].add(hb)
+
+    n_blks = len(block_insns)
+    for _ in range(3):
+        blk_gen = [set() for _ in range(n_blks)]
+        blk_kill = [set() for _ in range(n_blks)]
+        for b_i, bins_i in enumerate(block_insns):
+            ins_eff = bins_i[:-1] if b_i in collapsed_bis else bins_i
+            g_s, k_s = set(), set()
+            for pc_i, _, op_i, _, _, _ in ins_eff:
+                u_ls, d_ls = _jvm_insn_local_use_def(code_bytes, pc_i, op_i)
+                for ul in u_ls:
+                    if ul not in k_s:
+                        g_s.add(ul)
+                k_s.update(d_ls)
+            blk_gen[b_i] = g_s
+            blk_kill[b_i] = k_s
+
+        live_in = [set() for _ in range(n_blks)]
+        chg_l = True
+        while chg_l:
+            chg_l = False
+            for b_i in range(n_blks - 1, -1, -1):
+                if not block_insns[b_i]:
+                    continue
+                l_out = set()
+                for s_i in cur_succs.get(b_i, ()):
+                    l_out.update(live_in[s_i])
+                for eh_i in exc_succs.get(b_i, ()):
+                    l_out.update(live_in[eh_i])
+                new_in = blk_gen[b_i] | (l_out - blk_kill[b_i])
+                if new_in != live_in[b_i]:
+                    live_in[b_i] = new_in
+                    chg_l = True
+
+        collapsed_round = False
+        kept_cbrs = []
+        for br_item in cbrs:
+            bi_x, _, _, _, _, tb_x, fb_x = br_item
+            te_x, fe_x = _follow_goto(tb_x), _follow_goto(fb_x)
+            join_target = None
+            if te_x == fe_x and _join_has_empty_stack(te_x):
+                join_target = te_x
+            elif _blk_pure_candidate(te_x, fe_x) and blk_kill[te_x].isdisjoint(live_in[fe_x]):
+                join_target = fe_x
+            elif _blk_pure_candidate(fe_x, te_x) and blk_kill[fe_x].isdisjoint(live_in[te_x]):
+                join_target = te_x
+            if join_target is not None:
+                collapsed_bis.add(bi_x)
+                cur_succs[bi_x] = (join_target,)
+                collapsed_round = True
+            else:
+                kept_cbrs.append(br_item)
+        cbrs = kept_cbrs
+        if not collapsed_round or not cbrs:
+            break
+
+    if collapsed_bis:
+        out['cond_branches'] = cbrs
+        out['norm_succs'] = cur_succs
+
+
+def _dex_insn_use_def(buf, ipos: int, op: int, regs_size: int):
+    b1 = buf[ipos + 1]
+    if op == 0x00 or op == 0x0E or (0x28 <= op <= 0x2A):
+        return (), ()
+    if op in (0x01, 0x07, 0x20, 0x21, 0x23):
+        return (b1 >> 4,), (b1 & 0xF,)
+    if op == 0x04:
+        a, b = b1 & 0xF, b1 >> 4
+        return (b, b + 1), (a, a + 1)
+    if op in (0x02, 0x08):
+        return (_H(buf, ipos + 2)[0],), (b1,)
+    if op == 0x05:
+        b = _H(buf, ipos + 2)[0]
+        return (b, b + 1), (b1, b1 + 1)
+    if op in (0x03, 0x09):
+        return (_H(buf, ipos + 4)[0],), (_H(buf, ipos + 2)[0],)
+    if op == 0x06:
+        a, b = _H(buf, ipos + 2)[0], _H(buf, ipos + 4)[0]
+        return (b, b + 1), (a, a + 1)
+    if op in (0x0A, 0x0C, 0x0D, 0x13, 0x14, 0x15, 0x1A, 0x1B, 0x1C, 0x22):
+        return (), (b1,)
+    if op in (0x0B, 0x16, 0x17, 0x18, 0x19):
+        return (), (b1, b1 + 1)
+    if op == 0x12:
+        return (), (b1 & 0xF,)
+    if op in (0x0F, 0x11, 0x1D, 0x1E, 0x1F, 0x26, 0x27, 0x2B, 0x2C) or (0x38 <= op <= 0x3D):
+        return (b1,), ()
+    if op == 0x10:
+        return (b1, b1 + 1), ()
+    if 0x2D <= op <= 0x31:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        return ((b, c) if op in (0x2D, 0x2E) else (b, b + 1, c, c + 1)), (b1,)
+    if 0x32 <= op <= 0x37:
+        return (b1 & 0xF, b1 >> 4), ()
+    if 0x44 <= op <= 0x4A:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        return (b, c), ((b1, b1 + 1) if op == 0x45 else (b1,))
+    if 0x4B <= op <= 0x51:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        return ((b1, b1 + 1, b, c) if op == 0x4C else (b1, b, c)), ()
+    if 0x52 <= op <= 0x58:
+        a, b = b1 & 0xF, b1 >> 4
+        return (b,), ((a, a + 1) if op == 0x53 else (a,))
+    if 0x59 <= op <= 0x5F:
+        a, b = b1 & 0xF, b1 >> 4
+        return ((a, a + 1, b) if op == 0x5A else (a, b)), ()
+    if 0x60 <= op <= 0x66:
+        return (), ((b1, b1 + 1) if op == 0x61 else (b1,))
+    if 0x67 <= op <= 0x6D:
+        return ((b1, b1 + 1) if op == 0x68 else (b1,)), ()
+    if op in (0x24, 0x6E, 0x6F, 0x70, 0x71, 0x72):
+        argc, g, w = (b1 >> 4) & 0xF, b1 & 0xF, _H(buf, ipos + 4)[0]
+        return tuple([w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, (w >> 12) & 0xF, g][:argc]), ()
+    if op in (0x25, 0x74, 0x75, 0x76, 0x77, 0x78):
+        c0 = _H(buf, ipos + 4)[0]
+        return tuple(range(c0, c0 + b1)), ()
+    if 0x7B <= op <= 0x8F:
+        a, b = b1 & 0xF, b1 >> 4
+        u_r = (b, b + 1) if op in (0x7D, 0x7E, 0x80, 0x84, 0x85, 0x86, 0x8A, 0x8B, 0x8C) else (b,)
+        d_r = (a, a + 1) if op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B) else (a,)
+        return u_r, d_r
+    if 0x90 <= op <= 0xAF:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        is_w = (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF)
+        u_r = (b, b + 1, c) if op in (0xA3, 0xA4, 0xA5) else ((b, b + 1, c, c + 1) if is_w else (b, c))
+        return u_r, ((b1, b1 + 1) if is_w else (b1,))
+    if 0xB0 <= op <= 0xCF:
+        a, c = b1 & 0xF, b1 >> 4
+        is_w = (0xBB <= op <= 0xC5) or (0xCB <= op <= 0xCF)
+        u_r = (a, a + 1, c) if op in (0xC3, 0xC4, 0xC5) else ((a, a + 1, c, c + 1) if is_w else (a, c))
+        return u_r, ((a, a + 1) if is_w else (a,))
+    if 0xD0 <= op <= 0xD7:
+        return (b1 >> 4,), (b1 & 0xF,)
+    if 0xD8 <= op <= 0xE2:
+        return (buf[ipos + 2],), (b1,)
+    return tuple(range(regs_size)), ()
+
+
+def _is_pure_nonthrowing_dex_op(op: int) -> bool:
+    if op in (0x00, 0x1A, 0x1B) or (0x01 <= op <= 0x09) or (0x12 <= op <= 0x19) or (0x28 <= op <= 0x3D) or (0x7B <= op <= 0x8F):
+        return True
+    if 0x90 <= op <= 0xAF:
+        return op not in (0x93, 0x94, 0x9E, 0x9F)
+    if 0xB0 <= op <= 0xCF:
+        return op not in (0xB3, 0xB4, 0xBE, 0xBF)
+    if 0xD0 <= op <= 0xE2:
+        return op not in (0xD3, 0xD4, 0xDB, 0xDC)
+    return False
+
+
+def _prune_dead_noop_dex_conds(out: dict, block_insns: list, buf, regs_size: int, tries_list: list, find_block):
+    cbrs = out.get('cond_branches')
+    if not cbrs:
+        return
+    cur_succs = dict(out['norm_succs'])
+    collapsed_bis = set()
+
+    def _follow_goto(b_id):
+        cur = b_id
+        for _ in range(4):
+            bins_g = block_insns[cur]
+            if len(bins_g) == 1 and bins_g[0][3] in (0x28, 0x29, 0x2A) and len(cur_succs.get(cur, ())) == 1:
+                nxt = cur_succs[cur][0]
+                if nxt == cur:
+                    break
+                cur = nxt
+            elif cur in collapsed_bis and not bins_g[:-1] and len(cur_succs.get(cur, ())) == 1:
+                nxt = cur_succs[cur][0]
+                if nxt == cur:
+                    break
+                cur = nxt
+            else:
+                break
+        return cur
+
+    def _blk_pure_candidate(b_id, join_b) -> bool:
+        if b_id == join_b or b_id in out['blk_events'] or b_id in out['blk_ret']:
+            return False
+        ss = cur_succs.get(b_id, ())
+        if len(ss) != 1 or _follow_goto(ss[0]) != join_b:
+            return False
+        ins_slice = block_insns[b_id][:-1] if b_id in collapsed_bis else block_insns[b_id]
+        return all(_is_pure_nonthrowing_dex_op(ins_t[3]) for ins_t in ins_slice)
+
+    # Fast bail-out if no branch in the method even structurally resembles a converging diamond
+    has_cand = False
+    for bi_x, _, _, _, _, tb_x, fb_x in cbrs:
+        te_x, fe_x = _follow_goto(tb_x), _follow_goto(fb_x)
+        if te_x == fe_x or _blk_pure_candidate(te_x, fe_x) or _blk_pure_candidate(fe_x, te_x):
+            has_cand = True
+            break
+    if not has_cand:
+        return
+
+    exc_succs = collections.defaultdict(set)
+    if tries_list:
+        for b_i, bins_i in enumerate(block_insns):
+            if not bins_i:
+                continue
+            b_u0, b_u1 = bins_i[0][0], bins_i[-1][1]
+            for ts, te, h_pairs in tries_list:
+                if b_u0 < te and ts < b_u1:
+                    for _, ha in h_pairs:
+                        hb = find_block(ha)
+                        if hb is not None:
+                            exc_succs[b_i].add(hb)
+
+    n_blks = len(block_insns)
+    for _ in range(3):
+        blk_gen = [set() for _ in range(n_blks)]
+        blk_kill = [set() for _ in range(n_blks)]
+        for b_i, bins_i in enumerate(block_insns):
+            ins_eff = bins_i[:-1] if b_i in collapsed_bis else bins_i
+            g_s, k_s = set(), set()
+            for _, _, ip_i, op_i, _, _ in ins_eff:
+                u_rs, d_rs = _dex_insn_use_def(buf, ip_i, op_i, regs_size)
+                for ur in u_rs:
+                    if ur not in k_s:
+                        g_s.add(ur)
+                k_s.update(d_rs)
+            blk_gen[b_i] = g_s
+            blk_kill[b_i] = k_s
+
+        live_in = [set() for _ in range(n_blks)]
+        chg_l = True
+        while chg_l:
+            chg_l = False
+            for b_i in range(n_blks - 1, -1, -1):
+                if not block_insns[b_i]:
+                    continue
+                l_out = set()
+                for s_i in cur_succs.get(b_i, ()):
+                    l_out.update(live_in[s_i])
+                for eh_i in exc_succs.get(b_i, ()):
+                    l_out.update(live_in[eh_i])
+                new_in = blk_gen[b_i] | (l_out - blk_kill[b_i])
+                if new_in != live_in[b_i]:
+                    live_in[b_i] = new_in
+                    chg_l = True
+
+        collapsed_round = False
+        kept_cbrs = []
+        for br_item in cbrs:
+            bi_x, _, _, _, _, tb_x, fb_x = br_item
+            te_x, fe_x = _follow_goto(tb_x), _follow_goto(fb_x)
+            join_target = None
+            if te_x == fe_x:
+                join_target = te_x
+            elif _blk_pure_candidate(te_x, fe_x) and blk_kill[te_x].isdisjoint(live_in[fe_x]):
+                join_target = fe_x
+            elif _blk_pure_candidate(fe_x, te_x) and blk_kill[fe_x].isdisjoint(live_in[te_x]):
+                join_target = te_x
+            if join_target is not None:
+                collapsed_bis.add(bi_x)
+                cur_succs[bi_x] = (join_target,)
+                collapsed_round = True
+            else:
+                kept_cbrs.append(br_item)
+        cbrs = kept_cbrs
+        if not collapsed_round or not cbrs:
+            break
+
+    if collapsed_bis:
+        out['cond_branches'] = cbrs
+        out['norm_succs'] = cur_succs
 
 
 def _empty_method_scan():
@@ -2626,6 +3030,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
         sim_dex_block(bi, record_out=out)
     out['try_events'] = dict(out['try_events'])
     out['blk_events'] = dict(out['blk_events'])
+    _prune_dead_noop_dex_conds(out, block_insns, buf, regs_size, tries_list, find_block)
     return out
 
 

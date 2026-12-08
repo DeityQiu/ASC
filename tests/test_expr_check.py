@@ -1482,6 +1482,134 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'matchResId', 'liveIfTrue', 'dynClinitFlag', 'f2dConst'})
 
+    def test_gate16_dead_noop_dex_diamond_and_live_register_counterexamples(self):
+        # 1) Empty `if (check()) {}` and compound `if (s != 4 && s == 3) {}` and dead-reg write -> 0 shifts
+        # 2) Counterexample A: `v0` is LIVE at join (`sink(v0)`) -> eliminating branch MUST fire!
+        # 3) Counterexample B: `div-int` (may throw ArithmeticException) even with dead dest reg -> MUST fire!
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_empty_call_if(c):
+            m_chk = c['m'][(b'Lp/ExprProbe;', b'check', b'Z', ())]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_chk, 0)
+                + b'\x0a\x00'          # move-result v0
+                + b'\x38\x00\x02\x00'  # if-eqz v0 -> +2 (return-void; fallthrough is also return-void!)
+                + b'\x0e\x00'
+            )
+
+        def fn_empty_compound_if(c):
+            m_dn = c['m'][(b'Lp/ExprProbe;', b'onDone', b'V', ())]
+            return (
+                b'\x12\x40'            # u=0: const/4 v0, 4
+                + b'\x32\x01\x06\x00'  # u=1..2: if-eq v1(p0), v0 -> u=7 (onDone)
+                + b'\x12\x30'          # u=3: const/4 v0, 3
+                + b'\x33\x01\x03\x00'  # u=4..5: if-ne v1(p0), v0 -> u=7 (onDone)
+                + b'\x28\x01'          # u=6: goto +1 -> u=7 (onDone)
+                + struct.pack('<BBHH', 0x71, 0x00, m_dn, 0)  # u=7..9: onDone()
+                + b'\x0e\x00'          # u=10: return-void
+            )
+
+        def fn_dead_reg_if(_c):
+            return (
+                b'\x13\x00\x0a\x00'    # u=0..1: const/16 v0, 10
+                + b'\x38\x01\x04\x00'  # u=2..3: if-eqz v1(p0) -> u=6 (return-void)
+                + b'\x13\x00\x14\x00'  # u=4..5: const/16 v0, 20 (DEAD!)
+                + b'\x0e\x00'          # u=6: return-void
+            )
+
+        def fn_live_reg_if(c):
+            m_sk = c['m'][(b'Lp/ExprProbe;', b'sink', b'V', (b'I',))]
+            return (
+                b'\x13\x00\x0a\x00'    # u=0..1: const/16 v0, 10
+                + b'\x38\x01\x04\x00'  # u=2..3: if-eqz v1(p0) -> u=6 (sink(v0))
+                + b'\x13\x00\x14\x00'  # u=4..5: const/16 v0, 20 (LIVE into sink(v0)!)
+                + struct.pack('<BBHH', 0x71, 0x10, m_sk, 0x0000)  # u=6..8: sink(v0)
+                + b'\x0e\x00'          # u=9: return-void
+            )
+
+        def fn_div_throw_if(_c):
+            return (
+                b'\x38\x01\x04\x00'    # u=0..1: if-eqz v1(p0) -> u=4 (return-void)
+                + b'\x93\x00\x01\x02'  # u=2..3: div-int v0, v1(p0), v2(p1) (DEAD v0, MAY THROW!)
+                + b'\x0e\x00'          # u=4: return-void
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'check', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'onDone', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'sink', b'V', (b'I',), 0x0009, (1, 1, 0, fn_nop)),
+                        (b'emptyCallIf', b'V', (), 0x0009, (1, 0, 0, fn_empty_call_if)),
+                        (b'emptyCompoundIf', b'V', (b'I',), 0x0009, (2, 1, 0, fn_empty_compound_if)),
+                        (b'deadRegIf', b'V', (b'I',), 0x0009, (2, 1, 0, fn_dead_reg_if)),
+                        (b'liveRegIf', b'V', (b'I',), 0x0009, (2, 1, 0, fn_live_reg_if)),
+                        (b'divThrowIf', b'V', (b'I', b'I'), 0x0009, (3, 2, 0, fn_div_throw_if)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'dead_nop.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean check() { return true; }\n'
+                    '    public static void onDone() {}\n'
+                    '    public static void sink(int v) {}\n'
+                    '    public static void emptyCallIf() { if (check()) {} }\n'
+                    '    public static void emptyCompoundIf(int s) { if (s != 4 && s == 3) {} onDone(); }\n'
+                    '    public static void deadRegIf(int x) { if (x != 0) {} }\n'
+                    '    public static void liveRegIf(int x) { sink(x != 0 ? 20 : 10); }\n'
+                    '    public static void divThrowIf(int x, int y) { if (x != 0) { int unused = x / y; } }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean check() { return true; }\n'
+                    '    public static void onDone() {}\n'
+                    '    public static void sink(int v) {}\n'
+                    '    public static void emptyCallIf() { if (check()) {} }\n'
+                    '    public static void emptyCompoundIf(int s) { if (s != 4 && s == 3) {} onDone(); }\n'
+                    '    public static void deadRegIf(int x) { if (x != 0) {} }\n'
+                    '    public static void liveRegIf(int x) { sink(10); }\n'
+                    '    public static void divThrowIf(int x, int y) {}\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'liveRegIf', 'divThrowIf'})
+
 
 if __name__ == '__main__':
     unittest.main()
