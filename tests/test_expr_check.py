@@ -2462,8 +2462,184 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'flagNeqPhiBoolFlip', 'nonBool02NeqBool'})
 
+    def test_gate16_load_store_slot_copy_and_monitorexit_pure_return_closure(self):
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        # Okio Buffer.completeSegmentByteCount (`G3/g_.a` / `m8/d_.k`) pattern:
+        #   long v0 = this.size; long v2 = 0L;
+        #   if (v0 != 0L) { if (tail < 8192) v0 -= tail; v2 = v0; }
+        #   return v2;
+        def fn_slot_copy_ret(_c):
+            # regs=6, ins=4 -> v2..v3=p0(J), v4=p1(I), v5=p2(I)
+            return (
+                b'\x16\x00\x00\x00'                               # u=0..1: const-wide/16 v0, 0
+                + b'\x31\x00\x02\x00'                             # u=2..3: cmp-long v0, v2(p0), v0(0L)
+                + b'\x38\x00\x0a\x00'                             # u=4..5: if-eqz v0, +10 -> u=14 (return 0L)
+                + struct.pack('<BBh', 0x13, 0x00, 8192)           # u=6..7: const/16 v0, 8192
+                + b'\x35\x04\x05\x00'                             # u=8..9: if-ge v4(p1), v0, +5 -> u=13
+                + b'\x81\x50'                                     # u=10: int-to-long v0..v1, v5(p2)
+                + b'\xbc\x02'                                     # u=11: sub-long/2addr v2, v0
+                + b'\x10\x02'                                     # u=12: return-wide v2
+                + b'\x10\x02'                                     # u=13: return-wide v2
+                + b'\x16\x00\x00\x00'                             # u=14..15: const-wide/16 v0, 0
+                + b'\x10\x00'                                     # u=16: return-wide v0
+            )
+
+        # Synchronized boolean method lowered in DEX to `monitor-enter this; ...; monitor-exit this; return v0`:
+        def fn_sync_bool_ret(c):
+            m_a = c['m'][(b'Lp/ExprProbe;', b'checkA', b'Z', ())]
+            m_b = c['m'][(b'Lp/ExprProbe;', b'checkB', b'Z', ())]
+            # virtual method (0x0001 -> synchronized in Java 0x0021, explicit monitor-enter/exit in DEX):
+            # regs=2, ins=1 -> v1=this
+            insns = (
+                b'\x1d\x01'                                       # u=0: monitor-enter v1(this)
+                + struct.pack('<BBHH', 0x71, 0x00, m_a, 0)        # u=1..3: checkA()
+                + b'\x0a\x00'                                     # u=4: move-result v0
+                + b'\x39\x00\x0a\x00'                             # u=5..6: if-nez v0, +10 -> u=15 (return true)
+                + struct.pack('<BBHH', 0x71, 0x00, m_b, 0)        # u=7..9: checkB()
+                + b'\x0a\x00'                                     # u=10: move-result v0
+                + b'\x38\x00\x04\x00'                             # u=11..12: if-eqz v0, +4 -> u=15 (return true)
+                + b'\x12\x00'                                     # u=13: const/4 v0, 0
+                + b'\x28\x02'                                     # u=14: goto +2 -> u=16
+                + b'\x12\x10'                                     # u=15: const/4 v0, 1
+                + b'\x1e\x01'                                     # u=16: monitor-exit v1
+                + b'\x0f\x00'                                     # u=17: return v0
+                + b'\x0d\x00\x1e\x01\x27\x00'                     # u=18..20: catchall
+            )
+            return insns, [(1, 16, [], 18)]
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'checkA', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'checkB', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'slotCopyRet', b'J', (b'J', b'I', b'I'), 0x0009, (6, 4, 0, fn_slot_copy_ret)),
+                        (b'slotCopyRetFlip', b'J', (b'J', b'I', b'I'), 0x0009, (6, 4, 0, fn_slot_copy_ret)),
+                    ],
+                    'virtuals': [
+                        (b'syncBoolRet', b'Z', (), 0x0001, (2, 1, 1, fn_sync_bool_ret)),
+                        (b'syncBoolRetFlip', b'Z', (), 0x0001, (2, 1, 1, fn_sync_bool_ret)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_slot_copy_ret_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            eq_cls = _compile_java(
+                work / 'eq',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean checkA() { return true; }\n'
+                    '    public static boolean checkB() { return true; }\n'
+                    '    public static long slotCopyRet(long size, int limit, int diff) {\n'
+                    '        long v0 = size;\n'
+                    '        long v2 = 0L;\n'
+                    '        if (v0 != 0L) {\n'
+                    '            if (limit < 8192) { v0 -= (long) diff; }\n'
+                    '            v2 = v0;\n'
+                    '        }\n'
+                    '        return v2;\n'
+                    '    }\n'
+                    '    public static long slotCopyRetFlip(long size, int limit, int diff) {\n'
+                    '        long v0 = size;\n'
+                    '        long v2 = 0L;\n'
+                    '        if (v0 != 0L) {\n'
+                    '            if (limit < 8192) { v0 -= (long) diff; }\n'
+                    '            v2 = v0;\n'
+                    '        }\n'
+                    '        return v2;\n'
+                    '    }\n'
+                    '    public final synchronized boolean syncBoolRet() {\n'
+                    '        boolean r;\n'
+                    '        if (!checkA()) {\n'
+                    '            if (checkB()) { r = false; return r; }\n'
+                    '        }\n'
+                    '        r = true;\n'
+                    '        return r;\n'
+                    '    }\n'
+                    '    public final synchronized boolean syncBoolRetFlip() {\n'
+                    '        boolean r;\n'
+                    '        if (!checkA()) {\n'
+                    '            if (checkB()) { r = false; return r; }\n'
+                    '        }\n'
+                    '        r = true;\n'
+                    '        return r;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                eq_res = compare_expr_and_scopes(model, eq_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(eq_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean checkA() { return true; }\n'
+                    '    public static boolean checkB() { return true; }\n'
+                    '    public static long slotCopyRet(long size, int limit, int diff) {\n'
+                    '        long v0 = size;\n'
+                    '        long v2 = 0L;\n'
+                    '        if (v0 != 0L) {\n'
+                    '            if (limit < 8192) { v0 -= (long) diff; }\n'
+                    '            v2 = v0;\n'
+                    '        }\n'
+                    '        return v2;\n'
+                    '    }\n'
+                    '    public static long slotCopyRetFlip(long size, int limit, int diff) {\n'
+                    '        long v0 = size;\n'
+                    '        long v2 = 0L;\n'
+                    '        if (v0 != 0L) {\n'
+                    '            if (limit >= 8192) { v0 -= (long) diff; }\n'
+                    '            v2 = v0;\n'
+                    '        }\n'
+                    '        return v2;\n'
+                    '    }\n'
+                    '    public final synchronized boolean syncBoolRet() {\n'
+                    '        boolean r;\n'
+                    '        if (!checkA()) {\n'
+                    '            if (checkB()) { r = false; return r; }\n'
+                    '        }\n'
+                    '        r = true;\n'
+                    '        return r;\n'
+                    '    }\n'
+                    '    public final synchronized boolean syncBoolRetFlip() {\n'
+                    '        boolean r;\n'
+                    '        if (!checkA()) {\n'
+                    '            if (!checkB()) { r = false; return r; }\n'
+                    '        }\n'
+                    '        r = true;\n'
+                    '        return r;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'slotCopyRetFlip', 'syncBoolRetFlip'})
+
 
 if __name__ == '__main__':
     unittest.main()
+
 
 
