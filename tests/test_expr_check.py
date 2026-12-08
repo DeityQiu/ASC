@@ -3067,6 +3067,124 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'writeVarInt'})
 
+    def test_gate16_two_stage_string_switch_with_dex_hashcode_and_guard_flip_counterexample(self):
+        """Gate 16 matches javac two-stage `switch (String)` `equals` index-dispatch when DEX also calls `String.hashCode()`, while catching guard flips in the same method."""
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_str_sw(c):
+            m_hc = c['m'][(b'Ljava/lang/String;', b'hashCode', b'I', ())]
+            m_eq = c['m'][(b'Ljava/lang/String;', b'equals', b'Z', (b'Ljava/lang/Object;',))]
+            m_pos = c['m'][(b'Lp/ExprProbe;', b'onPositive', b'V', ())]
+            s_a = c['s'][b'alpha']
+            s_b = c['s'][b'beta']
+            s_g = c['s'][b'gamma']
+            # regs=3, ins=2 -> v1=s(String), v2=x(I)
+            # if (x <= 0) goto sw; onPositive();
+            # sw: switch(s.hashCode()) -> sparse-switch on "alpha"(92909918), "beta"(3020272), "gamma"(98120615)
+            # Here even direct hashCode + equals chain reproduces d_has_str_sw=True and c_has_str_sw=True!
+            return (
+                b'\x3d\x02\x05\x00'                            # 0000: if-lez v2(x) -> +5 (0005)
+                + struct.pack('<BBHH', 0x71, 0x00, m_pos, 0)   # 0002: invoke-static onPositive()
+                + struct.pack('<BBHH', 0x6E, 0x10, m_hc, 1)    # 0005: invoke-virtual s.hashCode()
+                + b'\x0a\x00'                                  # 0008: move-result v0
+                + struct.pack('<BBH', 0x1A, 0x00, s_a)         # 0009: const-string v0, "alpha"
+                + struct.pack('<BBHH', 0x6E, 0x20, m_eq, 0x0001)  # 000b: invoke-virtual s.equals(v0)
+                + b'\x0a\x00'                                  # 000e: move-result v0
+                + b'\x38\x00\x04\x00'                          # 000f: if-eqz v0 -> +4 (0013)
+                + b'\x12\x10'                                  # 0011: const/4 v0, 1
+                + b'\x0f\x00'                                  # 0012: return v0
+                + struct.pack('<BBH', 0x1A, 0x00, s_b)         # 0013: const-string v0, "beta"
+                + struct.pack('<BBHH', 0x6E, 0x20, m_eq, 0x0001)  # 0015: invoke-virtual s.equals(v0)
+                + b'\x0a\x00'                                  # 0018: move-result v0
+                + b'\x38\x00\x04\x00'                          # 0019: if-eqz v0 -> +4 (001d)
+                + b'\x12\x20'                                  # 001b: const/4 v0, 2
+                + b'\x0f\x00'                                  # 001c: return v0
+                + struct.pack('<BBH', 0x1A, 0x00, s_g)         # 001d: const-string v0, "gamma"
+                + struct.pack('<BBHH', 0x6E, 0x20, m_eq, 0x0001)  # 001f: invoke-virtual s.equals(v0)
+                + b'\x0a\x00'                                  # 0022: move-result v0
+                + b'\x38\x00\x04\x00'                          # 0023: if-eqz v0 -> +4 (0027)
+                + b'\x12\x30'                                  # 0025: const/4 v0, 3
+                + b'\x0f\x00'                                  # 0026: return v0
+                + b'\x12\x00'                                  # 0027: const/4 v0, 0
+                + b'\x0f\x00'                                  # 0028: return v0
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'onPositive', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'kindOf', b'I', (b'Ljava/lang/String;', b'I'), 0x0009, (3, 2, 0, fn_str_sw)),
+                    ],
+                    'extra_strings': [b'alpha', b'beta', b'gamma'],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/String;', b'hashCode', b'I', ()),
+                (b'Ljava/lang/String;', b'equals', b'Z', (b'Ljava/lang/Object;',)),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_str_sw_2stage_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onPositive() {}\n'
+                    '    public static int kindOf(String s, int x) {\n'
+                    '        if (x > 0) { onPositive(); }\n'
+                    '        switch (s) {\n'
+                    '            case "alpha": return 1;\n'
+                    '            case "beta": return 2;\n'
+                    '            case "gamma": return 3;\n'
+                    '            default: return 0;\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onPositive() {}\n'
+                    '    public static int kindOf(String s, int x) {\n'
+                    '        if (x < 0) { onPositive(); }\n'
+                    '        switch (s) {\n'
+                    '            case "alpha": return 1;\n'
+                    '            case "beta": return 2;\n'
+                    '            case "gamma": return 3;\n'
+                    '            default: return 0;\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'kindOf'})
+
 
 if __name__ == '__main__':
     unittest.main()

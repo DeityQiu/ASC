@@ -4929,6 +4929,22 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 )
                                 if not is_phi_bool_flag and not prov_compatible(lp_d, lp_c, is_ref=(ref_d or ref_c)):
                                     return False
+                                if (
+                                    c_has_str_sw
+                                    and pk_d == 'EQ_LIT'
+                                    and bnd_d == 0
+                                    and is_z_d
+                                    and is_z_c
+                                    and 'CALL_RET' in lp_d
+                                    and 'CALL_RET' in lp_c
+                                    and frozenset({('PASS',)}) in outs_c
+                                ):
+                                    _str_eq_ev = ('EV', ('call', False, False, 'equals', 1))
+                                    _sw_disp_allowed = frozenset({('PASS',), _str_eq_ev})
+                                    if outs_c[0] <= _sw_disp_allowed and outs_c[1] <= _sw_disp_allowed:
+                                        sw_sup = (eouts_c[0] | eouts_c[1]) | frozenset({_str_eq_ev})
+                                        if _outs_sub(outs_d[0], sw_sup) and _outs_sub(outs_d[1], sw_sup):
+                                            return True
                                 return _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c)
                             _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _, eouts_d, zpair_d = bd
                             _, pk_c, fam_c, lp_c, rp_c, ref_c, outs_c, _, eouts_c, zpair_c = bc
