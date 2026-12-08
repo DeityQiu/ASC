@@ -2868,6 +2868,125 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'isConnected'})
 
+    def test_gate16_short_circuit_dag_interval_refinement_and_mutations(self):
+        """Gate 16 propagates local/register interval constraints across `((!A && X) || A)` short-circuit DAGs and catches any predicate mutation."""
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_print_dag(c):
+            m_hit = c['m'][(b'Lp/ExprProbe;', b'emitDigit', b'V', ())]
+            m_end = c['m'][(b'Lp/ExprProbe;', b'finish', b'V', ())]
+            # regs=4, ins=3 -> v1=always(Z), v2=zeropad(I), v3=amt(I)
+            # DEX shape: if (!always) goto chk_amt; if (zeropad >= 3) goto hit; chk_amt: if (amt <= 99) goto end; hit: emitDigit(); end: finish(); return;
+            return (
+                b'\x38\x01\x05\x00'                        # 0000: if-eqz v1(always) -> +5 (0005: chk_amt)
+                + b'\x12\x30'                              # 0002: const/4 v0, 3
+                + b'\x35\x02\x06\x00'                      # 0003: if-ge v2(zeropad), v0(3) -> +6 (0009: hit)
+                + b'\x13\x00\x63\x00'                      # 0005: chk_amt: const/16 v0, 99
+                + b'\x37\x03\x05\x00'                      # 0007: if-le v3(amt), v0(99) -> +5 (000c: end)
+                + struct.pack('<BBHH', 0x71, 0x00, m_hit, 0)  # 0009: hit: invoke-static emitDigit()
+                + struct.pack('<BBHH', 0x71, 0x00, m_end, 0)  # 000c: end: invoke-static finish()
+                + b'\x0e\x00'                              # 000f: return-void
+            )
+
+        def fn_range_dag(c):
+            m_fb = c['m'][(b'Lp/ExprProbe;', b'fallback', b'I', (b'I',))]
+            return (
+                b'\x3a\x01\x06\x00'                        # 0000: if-ltz v1 -> +6 (0006)
+                + b'\x12\x20'                              # 0002: const/4 v0, 2
+                + b'\x35\x01\x03\x00'                      # 0003: if-ge v1, v0 -> +3 (0006)
+                + b'\x28\x04'                              # 0005: goto +4 (0009)
+                + b'\x12\xe0'                              # 0006: const/4 v0, -2
+                + b'\x33\x01\x07\x00'                      # 0007: if-ne v1, v0 -> +7 (000e)
+                + b'\x12\x10'                              # 0009: const/4 v0, 1
+                + b'\x33\x02\x04\x00'                      # 000a: if-ne v2, v0 -> +4 (000e)
+                + b'\x12\x70'                              # 000c: const/4 v0, 7
+                + b'\x0f\x00'                              # 000d: return v0
+                + struct.pack('<BBHH', 0x71, 0x10, m_fb, 0x0001)  # 000e: invoke-static fallback(v1)
+                + b'\x0a\x00'                              # 0011: move-result v0
+                + b'\x0f\x00'                              # 0012: return v0
+            )
+
+        def fn_id_int(_c):
+            return b'\x0f\x00'
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'emitDigit', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'finish', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'fallback', b'I', (b'I',), 0x0009, (1, 1, 0, fn_id_int)),
+                        (b'printDag', b'V', (b'Z', b'I', b'I'), 0x0009, (4, 3, 0, fn_print_dag)),
+                        (b'rangeDag', b'I', (b'I', b'I'), 0x0009, (3, 2, 0, fn_range_dag)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_sc_dag_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void emitDigit() {}\n'
+                    '    public static void finish() {}\n'
+                    '    public static int fallback(int p) { return p; }\n'
+                    '    public static void printDag(boolean always, int zeropad, int amt) {\n'
+                    '        if (((!always || zeropad < 3) && amt > 99) || (always && zeropad >= 3)) {\n'
+                    '            emitDigit();\n'
+                    '        }\n'
+                    '        finish();\n'
+                    '    }\n'
+                    '    public static int rangeDag(int p, int mode) {\n'
+                    '        return ((((p < 0 || p >= 2) && p == -2) || (p >= 0 && p < 2)) ? (mode == 1 ? 7 : fallback(p)) : fallback(p));\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void emitDigit() {}\n'
+                    '    public static void finish() {}\n'
+                    '    public static int fallback(int p) { return p; }\n'
+                    '    public static void printDag(boolean always, int zeropad, int amt) {\n'
+                    '        if (((!always || zeropad < 3) && amt >= 99) || (always && zeropad >= 3)) {\n'
+                    '            emitDigit();\n'
+                    '        }\n'
+                    '        finish();\n'
+                    '    }\n'
+                    '    public static int rangeDag(int p, int mode) {\n'
+                    '        return ((((p < 0 || p >= 2) && p != -2) || (p >= 0 && p < 2)) ? (mode == 1 ? 7 : fallback(p)) : fallback(p));\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'printDag', 'rangeDag'})
+
 
 if __name__ == '__main__':
     unittest.main()

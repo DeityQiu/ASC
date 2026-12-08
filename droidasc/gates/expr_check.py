@@ -1432,9 +1432,17 @@ def _scan_jvm_method(
                                 record_out['cond_branches'].append((bi, eff_cmp[0], opk_j, eff_cmp[1], eff_cmp[2], tb_j, fb_j))
                             else:
                                 record_out['cond_branches'].append((bi, 'INT', opk_j, p1, (frozenset({'NULL_ZERO'}), _lit_i(0)), tb_j, fb_j))
+                                if idx_in_b >= 1:
+                                    ld_vc = _jvm_load_slot_of(b_ins[idx_in_b - 1])
+                                    if ld_vc is not None:
+                                        record_out['blk_var_cond'][bi] = (ld_vc, opk_j, 0, tb_j, fb_j)
                         else:
                             opk_j = 'EQ' if op == 0xC6 else 'NE'
                             record_out['cond_branches'].append((bi, 'REF', opk_j, p1, (frozenset({'NULL_ZERO'}), _lit_i(0)), tb_j, fb_j))
+                            if idx_in_b >= 1:
+                                ld_vc = _jvm_load_slot_of(b_ins[idx_in_b - 1])
+                                if ld_vc is not None:
+                                    record_out['blk_var_cond'][bi] = (ld_vc, opk_j, 0, tb_j, fb_j)
                 last_cmp_prov = None
                 last_cmp_pair = None
                 if record_out is None:
@@ -1463,6 +1471,25 @@ def _scan_jvm_method(
                                 record_out['cond_branches'].append((bi, cd_j, flip_j, cl_j, cr_j, tb_j, fb_j))
                             else:
                                 record_out['cond_branches'].append((bi, 'INT', opk_j, l_br, r_br, tb_j, fb_j))
+                                if idx_in_b >= 2:
+                                    i_m2, i_m1 = b_ins[idx_in_b - 2], b_ins[idx_in_b - 1]
+                                    ld_l_vc = _jvm_load_slot_of(i_m2)
+                                    ld_r_vc = _jvm_load_slot_of(i_m1)
+                                    if (
+                                        ld_l_vc is not None
+                                        and (_jvm_const_it_of(i_m1) is not None or i_m1[2] == 0xB2)
+                                        and _is_single_const(r_br[0])
+                                        and _tag_int_val(r_br[1]) is not None
+                                    ):
+                                        record_out['blk_var_cond'][bi] = (ld_l_vc, opk_j, _tag_int_val(r_br[1]), tb_j, fb_j)
+                                    elif (
+                                        ld_r_vc is not None
+                                        and (_jvm_const_it_of(i_m2) is not None or i_m2[2] == 0xB2)
+                                        and _is_single_const(l_br[0])
+                                        and _tag_int_val(l_br[1]) is not None
+                                    ):
+                                        fl_vc = {'LT': 'GT', 'LE': 'GE', 'GT': 'LT', 'GE': 'LE', 'EQ': 'EQ', 'NE': 'NE'}[opk_j]
+                                        record_out['blk_var_cond'][bi] = (ld_r_vc, fl_vc, _tag_int_val(l_br[1]), tb_j, fb_j)
                         else:
                             opk_j = 'EQ' if op == 0xA5 else 'NE'
                             record_out['cond_branches'].append((bi, 'REF', opk_j, l_br, r_br, tb_j, fb_j))
@@ -1493,11 +1520,19 @@ def _scan_jvm_method(
                     record_out['returns'].append((rcat, rv[0], len(locks) - len(init_locks)))
                     r_tag = _lit_i(jvm_bool_ret_lit_of_blk[bi]) if (op == 0xAC and bi in jvm_bool_ret_lit_of_blk) else rv[1]
                     record_out['blk_ret'][bi] = (rcat, rv[0], r_tag)
+                    if idx_in_b >= 1:
+                        ld_rv_j = _jvm_load_slot_of(b_ins[idx_in_b - 1])
+                        if ld_rv_j is not None:
+                            record_out['blk_ret_var'][bi] = ld_rv_j
             elif op in (0xAD, 0xAF):
                 rv = pop2_wide()
                 if record_out is not None:
                     record_out['returns'].append(('W64', rv[0], len(locks) - len(init_locks)))
                     record_out['blk_ret'][bi] = ('W64', rv[0], rv[1])
+                    if idx_in_b >= 1:
+                        ld_rv_w = _jvm_load_slot_of(b_ins[idx_in_b - 1])
+                        if ld_rv_w is not None:
+                            record_out['blk_ret_var'][bi] = ld_rv_w
             elif op == 0xC2:
                 lk = pop1()
                 locks.append(lk[0] or frozenset({'COMPUTED'}))
@@ -1697,8 +1732,12 @@ def _scan_jvm_method(
                             ret_it_jr = (rcat_jr, v_loc_jr[0], v_loc_jr[1])
                         if ret_it_jr is not None:
                             record_out['edge_ret'][(bi, nxt_jr)] = ret_it_jr
+                            if isinstance(l_sl_jr, int):
+                                record_out['edge_ret_var'][(bi, nxt_jr)] = l_sl_jr
                             if len(norm_succs[bi]) == 1 and bi not in record_out['blk_ret']:
                                 record_out['blk_ret'][bi] = ret_it_jr
+                                if isinstance(l_sl_jr, int):
+                                    record_out['blk_ret_var'][bi] = l_sl_jr
 
     while work:
         bi = work.popleft()
@@ -1725,6 +1764,10 @@ def _scan_jvm_method(
         'blk_events': collections.defaultdict(list),
         'blk_ret': {},
         'edge_ret': {},
+        'blk_var_ops': {},
+        'blk_var_cond': {},
+        'blk_ret_var': {},
+        'edge_ret_var': {},
         'norm_succs': {bi_s: tuple(sorted(ss)) for bi_s, ss in norm_succs.items()},
         'pure_bool_expr_cond_bis': pure_bool_expr_cond_bis,
         'exc_handler_bis': frozenset(hb_e for _, _, hp_e, _ in exc_table if (hb_e := find_block(hp_e)) is not None),
@@ -1733,6 +1776,33 @@ def _scan_jvm_method(
         if ct != 0:
             out['explicit_catch_types'].add(cls_desc_from_cp(ct))
     for bi in sorted(in_states):
+        b_ops_j = []
+        bins_vj = block_insns[bi]
+        for idx_vj, ins_vj in enumerate(bins_vj):
+            st_vj = _jvm_store_slot_of(ins_vj)
+            if st_vj is not None:
+                prv_vj = bins_vj[idx_vj - 1] if idx_vj > 0 else None
+                c_vj = _jvm_const_it_of(prv_vj) if prv_vj is not None else None
+                ld_vj = _jvm_load_slot_of(prv_vj) if (prv_vj is not None and c_vj is None) else None
+                if c_vj is not None and _tag_int_val(c_vj[1]) is not None:
+                    b_ops_j.append(('CONST', st_vj, _tag_int_val(c_vj[1])))
+                elif ld_vj is not None:
+                    b_ops_j.append(('COPY', st_vj, ld_vj))
+                else:
+                    b_ops_j.append(('KILL', st_vj))
+                if (
+                    ins_vj[2] in (0x37, 0x39)
+                    or (0x3F <= ins_vj[2] <= 0x42)
+                    or (0x47 <= ins_vj[2] <= 0x4A)
+                    or (ins_vj[2] == 0xC4 and code_bytes[ins_vj[0] + 1] in (0x37, 0x39))
+                ):
+                    b_ops_j.append(('KILL', st_vj + 1))
+            else:
+                _, d_ls_vj = _jvm_insn_local_use_def(code_bytes, ins_vj[0], ins_vj[2])
+                for dl_vj in d_ls_vj:
+                    b_ops_j.append(('KILL', dl_vj))
+        if b_ops_j:
+            out['blk_var_ops'][bi] = tuple(b_ops_j)
         if bi in jvm_bool_ret_lit_of_blk and bi not in out['blk_ret']:
             out['blk_ret'][bi] = ('I32', None, _lit_i(jvm_bool_ret_lit_of_blk[bi]))
         sim_block(bi, record_out=out)
@@ -1936,6 +2006,10 @@ def _prune_dead_noop_jvm_conds(out: dict, block_insns: list, code_bytes, cp, exc
     if collapsed_bis:
         out['cond_branches'] = cbrs
         out['norm_succs'] = cur_succs
+        vcond_p = out.get('blk_var_cond')
+        if vcond_p:
+            for cbi_p in collapsed_bis:
+                vcond_p.pop(cbi_p, None)
 
 
 def _dex_insn_use_def(buf, ipos: int, op: int, regs_size: int):
@@ -2167,6 +2241,10 @@ def _prune_dead_noop_dex_conds(
     if collapsed_bis:
         out['cond_branches'] = cbrs
         out['norm_succs'] = cur_succs
+        vcond_p = out.get('blk_var_cond')
+        if vcond_p:
+            for cbi_p in collapsed_bis:
+                vcond_p.pop(cbi_p, None)
 
 
 def _empty_method_scan():
@@ -2191,6 +2269,10 @@ def _empty_method_scan():
         'blk_events': {},
         'blk_ret': {},
         'edge_ret': {},
+        'blk_var_ops': {},
+        'blk_var_cond': {},
+        'blk_ret_var': {},
+        'edge_ret_var': {},
         'norm_succs': {},
         'pure_bool_expr_cond_bis': set(),
     }
@@ -2801,6 +2883,11 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                                 record_out['cond_branches'].append((bi, cd_d, flip_d, cl_d, cr_d, tb_d, fb_d))
                             else:
                                 record_out['cond_branches'].append((bi, 'INT', opk_d, it1, it2, tb_d, fb_d))
+                                if _is_single_const(it2[0]) and _tag_int_val(it2[1]) is not None:
+                                    record_out['blk_var_cond'][bi] = (r1, opk_d, _tag_int_val(it2[1]), tb_d, fb_d)
+                                elif _is_single_const(it1[0]) and _tag_int_val(it1[1]) is not None:
+                                    fl_d2 = {'LT': 'GT', 'LE': 'GE', 'GT': 'LT', 'GE': 'LE', 'EQ': 'EQ', 'NE': 'NE'}[opk_d]
+                                    record_out['blk_var_cond'][bi] = (r2, fl_d2, _tag_int_val(it1[1]), tb_d, fb_d)
                 else:
                     r1 = buf[ipos + 1]
                     it1 = get_r(r1)
@@ -2816,6 +2903,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                                 record_out['cond_branches'].append((bi, eff_dc[0], opk_d, eff_dc[1], eff_dc[2], tb_d, fb_d))
                             else:
                                 record_out['cond_branches'].append((bi, 'INT', opk_d, it1, (frozenset({'NULL_ZERO'}), _lit_i(0)), tb_d, fb_d))
+                                record_out['blk_var_cond'][bi] = (r1, opk_d, 0, tb_d, fb_d)
                 if record_out is None:
                     old_dcp = d_cond_prov_of_blk.get(bi, frozenset())
                     new_dcp = old_dcp | cp_d
@@ -2836,6 +2924,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     record_out['returns'].append((rcat, rv[0], len(locks) - len(init_locks)))
                     r_tag_d = _lit_i(dex_bool_ret_lit_of_blk[bi]) if (op == 0x0F and bi in dex_bool_ret_lit_of_blk) else rv[1]
                     record_out['blk_ret'][bi] = (rcat, rv[0], r_tag_d)
+                    record_out['blk_ret_var'][bi] = buf[ipos + 1]
             elif op == 0x1D:
                 lk = get_r(buf[ipos + 1])
                 locks.append(lk[0])
@@ -3282,8 +3371,12 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         rtag_dr2 = _lit_i(dex_bool_ret_lit_of_blk[bi]) if (rop_dr2 == 0x0F and bi in dex_bool_ret_lit_of_blk) else rv_dr2[1]
                         ret_it_dr = (rcat_dr2, rv_dr2[0], rtag_dr2)
                         record_out['edge_ret'][(bi, nxt_dr)] = ret_it_dr
+                        if isinstance(rreg_dr2, int):
+                            record_out['edge_ret_var'][(bi, nxt_dr)] = rreg_dr2
                         if len(d_norm_succs[bi]) == 1 and bi not in record_out['blk_ret']:
                             record_out['blk_ret'][bi] = ret_it_dr
+                            if isinstance(rreg_dr2, int):
+                                record_out['blk_ret_var'][bi] = rreg_dr2
 
     while work:
         bi = work.popleft()
@@ -3309,6 +3402,10 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
         'blk_events': collections.defaultdict(list),
         'blk_ret': {},
         'edge_ret': {},
+        'blk_var_ops': {},
+        'blk_var_cond': {},
+        'blk_ret_var': {},
+        'edge_ret_var': {},
         'norm_succs': {bi_s: tuple(sorted(ss)) for bi_s, ss in d_norm_succs.items()},
         'pure_bool_expr_cond_bis': d_pure_bool_expr_cond_bis,
         'exc_handler_bis': frozenset(
@@ -3322,6 +3419,39 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
             elif h_addr in explicit_throwable_catchalls:
                 out['explicit_catch_types'].add('Ljava/lang/Throwable;')
     for bi in sorted(in_states):
+        b_ops_d = []
+        for _, _, ip_vd, op_vd, _, _ in block_insns[bi]:
+            mv_vd = _dex_move_dst_src((0, 0, ip_vd, op_vd))
+            if mv_vd is not None:
+                b_ops_d.append(('COPY', mv_vd[0], mv_vd[1]))
+                if op_vd in (0x04, 0x05, 0x06):
+                    b_ops_d.append(('KILL', mv_vd[0] + 1))
+            elif op_vd == 0x12:
+                b_ops_d.append(('CONST', buf[ip_vd + 1] & 0xF, _b(buf, ip_vd + 1)[0] >> 4))
+            elif op_vd == 0x13:
+                b_ops_d.append(('CONST', buf[ip_vd + 1], _h(buf, ip_vd + 2)[0]))
+            elif op_vd == 0x14:
+                b_ops_d.append(('CONST', buf[ip_vd + 1], _i(buf, ip_vd + 2)[0]))
+            elif op_vd == 0x15:
+                b_ops_d.append(('CONST', buf[ip_vd + 1], _s32(_H(buf, ip_vd + 2)[0] << 16)))
+            elif op_vd == 0x16:
+                rd_w = buf[ip_vd + 1]
+                b_ops_d.extend((('CONST', rd_w, _h(buf, ip_vd + 2)[0]), ('KILL', rd_w + 1)))
+            elif op_vd == 0x17:
+                rd_w = buf[ip_vd + 1]
+                b_ops_d.extend((('CONST', rd_w, _i(buf, ip_vd + 2)[0]), ('KILL', rd_w + 1)))
+            elif op_vd == 0x18:
+                rd_w = buf[ip_vd + 1]
+                b_ops_d.extend((('CONST', rd_w, struct.unpack_from('<q', buf, ip_vd + 2)[0]), ('KILL', rd_w + 1)))
+            elif op_vd == 0x19:
+                rd_w = buf[ip_vd + 1]
+                b_ops_d.extend((('CONST', rd_w, _s64(_H(buf, ip_vd + 2)[0] << 48)), ('KILL', rd_w + 1)))
+            else:
+                _, d_rs_vd = _dex_insn_use_def(buf, ip_vd, op_vd, regs_size)
+                for dr_vd in d_rs_vd:
+                    b_ops_d.append(('KILL', dr_vd))
+        if b_ops_d:
+            out['blk_var_ops'][bi] = tuple(b_ops_d)
         if bi in dex_bool_ret_lit_of_blk and bi not in out['blk_ret']:
             out['blk_ret'][bi] = ('I32', None, _lit_i(dex_bool_ret_lit_of_blk[bi]))
         sim_dex_block(bi, record_out=out)
@@ -4234,12 +4364,17 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             b_evs = scan_dict.get('blk_events', {})
                             b_ret = scan_dict.get('blk_ret', {})
                             e_ret = scan_dict.get('edge_ret', {})
+                            b_vops = scan_dict.get('blk_var_ops', {})
+                            b_vcond = dict(scan_dict.get('blk_var_cond', {}))
+                            b_rvar = scan_dict.get('blk_ret_var', {})
+                            e_rvar = scan_dict.get('edge_ret_var', {})
                             raw_suc = scan_dict.get('norm_succs', {})
                             n_suc = dict(raw_suc)
                             for bi_c, dom_c, opk_c, l_it_c, r_it_c, tb_c, fb_c in scan_dict.get('cond_branches', ()):
                                 taken_c = _eval_const_cmp_pair(dom_c, opk_c, l_it_c, r_it_c)
                                 if taken_c is not None:
                                     n_suc[bi_c] = (tb_c if taken_c else fb_c,)
+                                    b_vcond.pop(bi_c, None)
                             all_bs = set(n_suc) | {s for ss in n_suc.values() for s in ss} | set(b_evs) | set(b_ret)
                             terms = {b for b in all_bs if not n_suc.get(b)}
                             if not terms:
@@ -4257,11 +4392,137 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         if new_pd != pdoms[b]:
                                             pdoms[b] = new_pd
                                             chg_pd = True
+
+                            _MIN_IV = -(1 << 63)
+                            _MAX_IV = (1 << 63) - 1
+                            _NEG_VOP = {'EQ': 'NE', 'NE': 'EQ', 'LT': 'GE', 'GE': 'LT', 'GT': 'LE', 'LE': 'GT'}
+
+                            def _refine_vc(cur_c, op_k: str, k_v: int):
+                                lo_v, hi_v, nq_v = cur_c if cur_c is not None else (_MIN_IV, _MAX_IV, frozenset())
+                                if op_k == 'EQ':
+                                    if k_v < lo_v or k_v > hi_v or k_v in nq_v:
+                                        return None
+                                    return (k_v, k_v, frozenset())
+                                if op_k == 'NE':
+                                    if lo_v == k_v and hi_v == k_v:
+                                        return None
+                                    n_lo = lo_v + 1 if lo_v == k_v else lo_v
+                                    n_hi = hi_v - 1 if hi_v == k_v else hi_v
+                                    while n_lo in nq_v and n_lo <= n_hi:
+                                        n_lo += 1
+                                    while n_hi in nq_v and n_lo <= n_hi:
+                                        n_hi -= 1
+                                    if n_lo > n_hi:
+                                        return None
+                                    n_nq = frozenset(x for x in nq_v if n_lo < x < n_hi)
+                                    if n_lo < k_v < n_hi and len(n_nq) < 4:
+                                        n_nq = n_nq | {k_v}
+                                    return (n_lo, n_hi, n_nq)
+                                n_lo, n_hi = lo_v, hi_v
+                                if op_k == 'LT':
+                                    n_hi = min(hi_v, k_v - 1)
+                                elif op_k == 'LE':
+                                    n_hi = min(hi_v, k_v)
+                                elif op_k == 'GT':
+                                    n_lo = max(lo_v, k_v + 1)
+                                else:  # GE
+                                    n_lo = max(lo_v, k_v)
+                                while n_lo in nq_v and n_lo <= n_hi:
+                                    n_lo += 1
+                                while n_hi in nq_v and n_lo <= n_hi:
+                                    n_hi -= 1
+                                if n_lo > n_hi:
+                                    return None
+                                return (n_lo, n_hi, frozenset(x for x in nq_v if n_lo < x < n_hi))
+
+                            def _apply_vops(env_d: dict, b_id: int):
+                                ops_seq = b_vops.get(b_id)
+                                if not ops_seq:
+                                    return
+                                for op_it in ops_seq:
+                                    ok_t = op_it[0]
+                                    if ok_t == 'KILL':
+                                        env_d.pop(op_it[1], None)
+                                    elif ok_t == 'CONST':
+                                        cv_i = op_it[2]
+                                        env_d[op_it[1]] = (cv_i, cv_i, frozenset())
+                                    else:  # COPY
+                                        dst_v, src_v = op_it[1], op_it[2]
+                                        if dst_v != src_v:
+                                            if src_v in env_d:
+                                                env_d[dst_v] = env_d[src_v]
+                                            else:
+                                                env_d.pop(dst_v, None)
+
+                            dom_in_env = {rb_e: {} for rb_e in ({0} | set(scan_dict.get('exc_handler_bis', ())))}
+                            if b_vcond or b_vops:
+                                q_de = collections.deque(dom_in_env.keys())
+                                in_q_de = set(dom_in_env.keys())
+                                while q_de:
+                                    cb_de = q_de.popleft()
+                                    in_q_de.discard(cb_de)
+                                    base_de = dict(dom_in_env[cb_de])
+                                    _apply_vops(base_de, cb_de)
+                                    ss_de = n_suc.get(cb_de, ())
+                                    vc_de = b_vcond.get(cb_de) if len(ss_de) == 2 else None
+                                    for sb_de in ss_de:
+                                        if vc_de is not None and vc_de[3] != vc_de[4]:
+                                            vk_d, op_d, kv_d, tb_d2, fb_d2 = vc_de
+                                            eop_d = op_d if sb_de == tb_d2 else (_NEG_VOP[op_d] if sb_de == fb_d2 else None)
+                                            if eop_d is not None:
+                                                rc_d = _refine_vc(base_de.get(vk_d), eop_d, kv_d)
+                                                if rc_d is None:
+                                                    continue
+                                                out_de = dict(base_de)
+                                                out_de[vk_d] = rc_d
+                                            else:
+                                                out_de = base_de
+                                        else:
+                                            out_de = base_de
+                                        if sb_de not in dom_in_env:
+                                            dom_in_env[sb_de] = dict(out_de)
+                                            if sb_de not in in_q_de:
+                                                in_q_de.add(sb_de)
+                                                q_de.append(sb_de)
+                                        else:
+                                            old_de = dom_in_env[sb_de]
+                                            if not old_de:
+                                                continue
+                                            j_de = {}
+                                            for vk_j, oc_j in old_de.items():
+                                                cc_j = out_de.get(vk_j)
+                                                if cc_j is None:
+                                                    continue
+                                                j_lo = oc_j[0] if cc_j[0] >= oc_j[0] else _MIN_IV
+                                                j_hi = oc_j[1] if cc_j[1] <= oc_j[1] else _MAX_IV
+                                                gap_nq = ()
+                                                if oc_j[1] < cc_j[0] and (cc_j[0] - oc_j[1] - 1) <= 4:
+                                                    gap_nq = tuple(range(oc_j[1] + 1, cc_j[0]))
+                                                elif cc_j[1] < oc_j[0] and (oc_j[0] - cc_j[1] - 1) <= 4:
+                                                    gap_nq = tuple(range(cc_j[1] + 1, oc_j[0]))
+                                                cand_nq = (
+                                                    (oc_j[2] & cc_j[2])
+                                                    | frozenset(x for x in oc_j[2] if x < cc_j[0] or x > cc_j[1])
+                                                    | frozenset(x for x in cc_j[2] if x < oc_j[0] or x > oc_j[1])
+                                                    | frozenset(gap_nq)
+                                                )
+                                                j_nq = frozenset(x for x in cand_nq if j_lo < x < j_hi)
+                                                if len(j_nq) > 4:
+                                                    j_nq = frozenset(sorted(j_nq)[:4])
+                                                if j_lo > _MIN_IV or j_hi < _MAX_IV or j_nq:
+                                                    j_de[vk_j] = (j_lo, j_hi, j_nq)
+                                            if j_de != old_de:
+                                                dom_in_env[sb_de] = j_de
+                                                if sb_de not in in_q_de:
+                                                    in_q_de.add(sb_de)
+                                                    q_de.append(sb_de)
+
+                            own_ev_cache = {}
                             own_cache = {}
                             cont_cache = {}
                             sig_cache = {}
 
-                            def _ret_atom_from_info(rt_info):
+                            def _ret_atom_from_info(rt_info, r_var=None, env_d=None):
                                 rc_k, rp_k, rtag_k = rt_info
                                 if rc_k == 'V':
                                     return ('RET_V',)
@@ -4274,18 +4535,35 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     return ('RET_NULL',)
                                 if iv_r is not None:
                                     return ('RET_LIT', iv_r)
+                                if r_var is not None and env_d and r_var in env_d:
+                                    lo_rv, hi_rv, _ = env_d[r_var]
+                                    if lo_rv == hi_rv:
+                                        if cm_ret.startswith(('L', '[')) and lo_rv == 0:
+                                            return ('RET_NULL',)
+                                        if cm_ret in ('Z', 'B', 'S', 'C', 'I', 'J'):
+                                            return ('RET_LIT', lo_rv)
                                 p_norm = rp_k if is_cls_side else shift_d_p(rp_k)
                                 return ('RET_P', p_norm or frozenset({'COMPUTED'}), rtag_k == 'Z_VAL')
 
-                            def _own(b_id):
-                                if b_id in own_cache:
-                                    return own_cache[b_id]
+                            def _own_ev(b_id):
+                                if b_id in own_ev_cache:
+                                    return own_ev_cache[b_id]
                                 for raw_e in b_evs.get(b_id, ()):
                                     ne = norm_scope_ev(raw_e, is_cls_side)
                                     if ne is not None:
                                         ans_o = frozenset({('EV', ne)})
-                                        own_cache[b_id] = ans_o
+                                        own_ev_cache[b_id] = ans_o
                                         return ans_o
+                                own_ev_cache[b_id] = None
+                                return None
+
+                            def _own(b_id):
+                                if b_id in own_cache:
+                                    return own_cache[b_id]
+                                ev_o = _own_ev(b_id)
+                                if ev_o is not None:
+                                    own_cache[b_id] = ev_o
+                                    return ev_o
                                 rt_info = b_ret.get(b_id)
                                 if rt_info is not None:
                                     ans_o = frozenset({_ret_atom_from_info(rt_info)})
@@ -4323,9 +4601,19 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 key_s = (br_bi, start_b)
                                 if key_s in sig_cache:
                                     return sig_cache[key_s]
+                                init_e = dict(dom_in_env.get(br_bi, ()))
+                                _apply_vops(init_e, br_bi)
+                                vc0 = b_vcond.get(br_bi) if len(n_suc.get(br_bi, ())) == 2 else None
+                                if vc0 is not None and vc0[3] != vc0[4]:
+                                    v0_k, op0_k, kv0_k, tb0_k, fb0_k = vc0
+                                    eop0 = op0_k if start_b == tb0_k else (_NEG_VOP[op0_k] if start_b == fb0_k else None)
+                                    if eop0 is not None:
+                                        rc0 = _refine_vc(init_e.get(v0_k), eop0, kv0_k)
+                                        if rc0 is not None:
+                                            init_e[v0_k] = rc0
                                 er0 = e_ret.get((br_bi, start_b))
                                 if er0 is not None and not any(norm_scope_ev(e, is_cls_side) is not None for e in b_evs.get(start_b, ())):
-                                    res0 = frozenset({_ret_atom_from_info(er0)})
+                                    res0 = frozenset({_ret_atom_from_info(er0, e_rvar.get((br_bi, start_b)), init_e)})
                                     pair0 = (res0, res0)
                                     sig_cache[key_s] = pair0
                                     return pair0
@@ -4333,30 +4621,64 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 atoms = set()
                                 exp_atoms = set()
                                 vis_b = set()
-                                q_b = collections.deque([start_b])
+                                q_b = collections.deque([(start_b, False, tuple(sorted(init_e.items())))])
                                 while q_b and len(vis_b) < 256:
-                                    cb_x = q_b.popleft()
-                                    if cb_x in vis_b:
+                                    cb_x, exp_only, env_t = q_b.popleft()
+                                    st_k = (cb_x, exp_only, env_t)
+                                    if st_k in vis_b:
                                         continue
-                                    vis_b.add(cb_x)
-                                    if cb_x in stop_bs:
+                                    vis_b.add(st_k)
+                                    if not exp_only and cb_x in stop_bs:
                                         atoms.add(('PASS',))
-                                        exp_atoms.update(_cont_sig(cb_x))
+                                        if not env_t:
+                                            exp_atoms.update(_cont_sig(cb_x))
+                                            continue
+                                        exp_only = True
+                                    ev_oa = _own_ev(cb_x)
+                                    if ev_oa is not None:
+                                        if not exp_only:
+                                            atoms.update(ev_oa)
+                                        exp_atoms.update(ev_oa)
                                         continue
-                                    oa = _own(cb_x)
-                                    if oa is not None:
-                                        atoms.update(oa)
-                                        exp_atoms.update(oa)
-                                    else:
-                                        for sb_x in n_suc.get(cb_x, ()):
-                                            er_s = e_ret.get((cb_x, sb_x))
-                                            if er_s is not None and not any(norm_scope_ev(e, is_cls_side) is not None for e in b_evs.get(sb_x, ())):
-                                                ra_s = _ret_atom_from_info(er_s)
+                                    cur_e = dict(env_t)
+                                    _apply_vops(cur_e, cb_x)
+                                    rt_x = b_ret.get(cb_x)
+                                    if rt_x is not None:
+                                        ra_b = _ret_atom_from_info(rt_x, b_rvar.get(cb_x), cur_e)
+                                        if not exp_only:
+                                            atoms.add(ra_b)
+                                        exp_atoms.add(ra_b)
+                                        continue
+                                    ss_x = n_suc.get(cb_x, ())
+                                    vc_x = b_vcond.get(cb_x) if len(ss_x) == 2 else None
+                                    for sb_x in ss_x:
+                                        if vc_x is not None and vc_x[3] != vc_x[4]:
+                                            vx_k, opx_k, kvx_k, tbx_k, fbx_k = vc_x
+                                            eopx = opx_k if sb_x == tbx_k else (_NEG_VOP[opx_k] if sb_x == fbx_k else None)
+                                            if eopx is not None:
+                                                rcx = _refine_vc(cur_e.get(vx_k), eopx, kvx_k)
+                                                if rcx is None:
+                                                    continue
+                                                nxt_e = dict(cur_e)
+                                                nxt_e[vx_k] = rcx
+                                            else:
+                                                nxt_e = cur_e
+                                        else:
+                                            nxt_e = cur_e
+                                        er_s = e_ret.get((cb_x, sb_x))
+                                        if er_s is not None and not any(norm_scope_ev(e, is_cls_side) is not None for e in b_evs.get(sb_x, ())):
+                                            ra_s = _ret_atom_from_info(er_s, e_rvar.get((cb_x, sb_x)), nxt_e)
+                                            if not exp_only:
                                                 atoms.add(ra_s)
-                                                exp_atoms.add(ra_s)
-                                            elif sb_x not in vis_b:
-                                                q_b.append(sb_x)
-                                pair_s = (frozenset(atoms), frozenset(exp_atoms))
+                                            exp_atoms.add(ra_s)
+                                        else:
+                                            nxt_t = tuple(sorted(nxt_e.items()))
+                                            if (sb_x, exp_only, nxt_t) not in vis_b:
+                                                q_b.append((sb_x, exp_only, nxt_t))
+                                pair_s = (
+                                    frozenset(atoms),
+                                    frozenset(exp_atoms) or (frozenset(atoms) - {('PASS',)}) or frozenset({('PASS',)}),
+                                )
                                 sig_cache[key_s] = pair_s
                                 return pair_s
 
@@ -4387,7 +4709,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 eff_succs = dict(scan_dict.get('norm_succs', {}))
                                 for bi_f, (_, live_t) in const_outcome_of_bi.items():
                                     eff_succs[bi_f] = (live_t,)
-                                eff_scan = {**scan_dict, 'norm_succs': eff_succs}
+                                eff_vc = {
+                                    k_vc: v_vc
+                                    for k_vc, v_vc in scan_dict.get('blk_var_cond', {}).items()
+                                    if k_vc not in const_outcome_of_bi
+                                }
+                                eff_scan = {**scan_dict, 'norm_succs': eff_succs, 'blk_var_cond': eff_vc}
                                 reach_bis = set()
                                 q_r = collections.deque({0} | set(scan_dict.get('exc_handler_bis', ())))
                                 while q_r:
@@ -4529,6 +4856,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 return False
                             if _outs_compat(od0, oc0) and _outs_compat(od1, oc1):
                                 return True
+                            if (_outs_sub(od0, oc0) and _outs_sub(od1, oc1)) or (
+                                _outs_sub(oc0, od0) and _outs_sub(oc1, od1)
+                            ):
+                                return True
                             # Factor out tail-duplicated post-merge continuation events (`_repeat_returns` / `finally`)
                             # common to BOTH arms of a branch while preserving strict arm asymmetry.
                             nod0, nod1 = _strip_common_tail_evs(od0, od1)
@@ -4647,11 +4978,51 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     return False
                                 return bool(allow_extra_bool_c and bc[7])
 
+                            def _is_sc_tail_split_of_sym_d(bc) -> bool:
+                                if unmatched_d_br is not None:
+                                    return False
+                                outs_c_s = bc[5] if bc[0] == 'LIT' else bc[6]
+                                if outs_c_s[0] == outs_c_s[1]:
+                                    return False
+                                for bd_s in d_brs:
+                                    if bd_s[0] != bc[0]:
+                                        continue
+                                    outs_d_s = bd_s[5] if bd_s[0] == 'LIT' else bd_s[6]
+                                    if outs_d_s[0] != outs_d_s[1]:
+                                        continue
+                                    if bd_s[0] == 'LIT':
+                                        if (
+                                            bd_s[1] != bc[1]
+                                            or bd_s[3] != bc[3]
+                                            or not prov_compatible(bd_s[2], bc[2], is_ref=(bd_s[4] or bc[4]))
+                                        ):
+                                            continue
+                                    else:
+                                        if bd_s[1] != bc[1] or bd_s[2] != bc[2]:
+                                            continue
+                                        ur_s = bd_s[5] or bc[5]
+                                        if bd_s[1] == 'EQ':
+                                            if not (
+                                                (prov_compatible(bd_s[3], bc[3], is_ref=ur_s) and prov_compatible(bd_s[4], bc[4], is_ref=ur_s))
+                                                or (prov_compatible(bd_s[3], bc[4], is_ref=ur_s) and prov_compatible(bd_s[4], bc[3], is_ref=ur_s))
+                                            ):
+                                                continue
+                                        elif not (
+                                            prov_compatible(bd_s[3], bc[3], is_ref=False)
+                                            and prov_compatible(bd_s[4], bc[4], is_ref=False)
+                                        ):
+                                            continue
+                                    if _outs_sub(outs_c_s[0], outs_d_s[0]) and _outs_sub(outs_c_s[1], outs_d_s[1]):
+                                        return True
+                                return False
+
                             unmatched_c_br = next(
                                 (
                                     bc
                                     for bc in c_brs
-                                    if not _is_benign_c_bool_widen(bc) and not any(_branch_compat(bd, bc) for bd in d_brs)
+                                    if not _is_benign_c_bool_widen(bc)
+                                    and not _is_sc_tail_split_of_sym_d(bc)
+                                    and not any(_branch_compat(bd, bc) for bd in d_brs)
                                 ),
                                 None,
                             )
