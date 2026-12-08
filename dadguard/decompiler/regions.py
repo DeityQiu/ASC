@@ -841,6 +841,44 @@ def mark_synchronized(graph):
                 lr_todo.extend(graph.sucs(u))
         protected_set = set(base_protected)
         chain_cover = set(chain) | set(beside) | set(live_nodes)
+        def _reaches_protected_or_unlock(start_node):
+            seen_r = set()
+            stack = [start_node]
+            while stack:
+                cur = stack.pop()
+                if cur in seen_r:
+                    continue
+                seen_r.add(cur)
+                if cur in protected_set:
+                    continue
+                if cur in chain or _has_monitor(
+                    cur, MonitorEnterExpression, register
+                ):
+                    return False
+                if _has_unmatched_exit(
+                    cur, register, graph, inner_sync_sites, base_protected
+                ):
+                    if _node_may_throw_before_unlock(
+                        cur, register, graph, inner_sync_sites, base_protected
+                    ):
+                        return False
+                    continue
+                if [
+                    c
+                    for c in graph.catch_edges.get(cur, ())
+                    if not hasattr(c, 'sync_enter')
+                ]:
+                    return False
+                if cur is not start_node and _node_may_throw_before_unlock(
+                    cur, register, graph, inner_sync_sites, base_protected
+                ):
+                    return False
+                cur_sucs = graph.sucs(cur)
+                if not cur_sucs:
+                    return False
+                stack.extend(cur_sucs)
+            return True
+
         changed_prot = True
         while changed_prot:
             changed_prot = False
@@ -858,6 +896,20 @@ def mark_synchronized(graph):
                     )
                     and graph.sucs(cand)
                     and all(s in protected_set for s in graph.sucs(cand))
+                ) or (
+                    _node_may_throw_before_unlock(
+                        cand, register, graph, inner_sync_sites, base_protected
+                    )
+                    and not [
+                        c
+                        for c in graph.catch_edges.get(cand, ())
+                        if not hasattr(c, 'sync_enter')
+                    ]
+                    and not _has_unmatched_exit(
+                        cand, register, graph, inner_sync_sites, base_protected
+                    )
+                    and bool(graph.sucs(cand))
+                    and _reaches_protected_or_unlock(cand)
                 ) or _has_catchall_into(graph, cand, covered_now):
                     protected_set.add(cand)
                     changed_prot = True
