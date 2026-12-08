@@ -12753,6 +12753,114 @@ class RoadmapCoverageTests(unittest.TestCase):
                 )
                 self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
 
+    def test_synchronized_with_multiblock_inner_finally_handler_rebuilds_lock(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # KernelSU `A/h_.c` / MT2 `UMFrUtils.saveEnvelopeFile` regression:
+        # Inner `finally` handler starts at H1 (`move-exception v0; goto H2`), jumps to non-throwing
+        # continuation block H2 (`const/4 v1, 0; goto H3`, whose `in_catch` is still False when
+        # `mark_synchronized` runs), and then enters H3 (`sput-boolean v1, busy; throw v0`), which is
+        # covered by outer `sync_handler`. `mark_synchronized` must close H2 & H1 into `protected_set`
+        # instead of falling back to unsynchronized `// monitor-enter` comments.
+        def fn_work(c):
+            f_lk = c['f'][(b'Lpkg/SyncInnerFinally;', b'LOCK', b'Ljava/lang/Object;')]
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBH', 0x62, 0x00, f_lk)              # sget-object v0, LOCK
+                + struct.pack('<BBHH', 0x71, 0x10, m_hl, 0)        # Thread.holdsLock(v0)
+                + b'\x0a\x00'                                      # move-result v0
+                + b'\x0f\x00'                                      # return v0
+            )
+
+        def fn_run_locked(c):
+            f_lk = c['f'][(b'Lpkg/SyncInnerFinally;', b'LOCK', b'Ljava/lang/Object;')]
+            f_bs = c['f'][(b'Lpkg/SyncInnerFinally;', b'busy', b'Z')]
+            m_wk = c['m'][(b'Lpkg/SyncInnerFinally;', b'work', b'Z', ())]
+            # regs=3, ins=0
+            insns = (
+                struct.pack('<BBH', 0x62, 0x02, f_lk)              # 0000 (2u): sget-object v2, LOCK
+                + b'\x1d\x02'                                      # 0002 (1u): monitor-enter v2
+                + b'\x12\x11'                                      # 0003 (1u): const/4 v1, 1
+                + struct.pack('<BBH', 0x6A, 0x01, f_bs)            # 0004 (2u): sput-boolean v1, busy
+                + struct.pack('<BBHH', 0x71, 0x00, m_wk, 0)        # 0006 (3u): work() [inner try: 0006..0009 -> H1 0010]
+                + b'\x0a\x00'                                      # 0009 (1u): move-result v0
+                + b'\x12\x01'                                      # 000a (1u): const/4 v1, 0
+                + struct.pack('<BBH', 0x6A, 0x01, f_bs)            # 000b (2u): sput-boolean v1, busy
+                + b'\x1e\x02'                                      # 000d (1u): monitor-exit v2
+                + b'\x0f\x00'                                      # 000e (1u): return v0
+                + b'\x00\x00'                                      # 000f (1u): nop (pad)
+                + b'\x0d\x00'                                      # 0010 (1u): H1: move-exception v0 (unprotected!)
+                + b'\x28\x02'                                      # 0011 (1u): goto +2 -> 0013 (H2)
+                + b'\x00\x00'                                      # 0012 (1u): nop
+                + b'\x12\x01'                                      # 0013 (1u): H2: const/4 v1, 0 (in_catch=False, unprotected!)
+                + b'\x28\x02'                                      # 0014 (1u): goto +2 -> 0016 (H3)
+                + b'\x00\x00'                                      # 0015 (1u): nop
+                + struct.pack('<BBH', 0x6A, 0x01, f_bs)            # 0016 (2u): H3: sput-boolean v1, busy [sync try: 0016..0019 -> SYNC 0019]
+                + b'\x27\x00'                                      # 0018 (1u): throw v0
+                + b'\x0d\x00'                                      # 0019 (1u): SYNC: move-exception v0
+                + b'\x1e\x02'                                      # 001a (1u): monitor-exit v2
+                + b'\x27\x00'                                      # 001b (1u): throw v0
+            )
+            tries = [
+                (0x0003, 0x0003, [], 0x0019),                      # 0003..0006 -> SYNC 0019
+                (0x0006, 0x0003, [], 0x0010),                      # 0006..0009 -> inner H1 0010 (omits outer 0019!)
+                (0x0009, 0x0005, [], 0x0019),                      # 0009..000e -> SYNC 0019
+                (0x0016, 0x0003, [], 0x0019),                      # 0016..0019 -> SYNC 0019
+                (0x001a, 0x0001, [], 0x0019),                      # 001a..001b -> SYNC 0019
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SyncInnerFinally;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [
+                        (b'LOCK', b'Ljava/lang/Object;', 0x0009),
+                        (b'busy', b'Z', 0x0009),
+                    ],
+                    'directs': [
+                        (b'work', b'Z', (), 0x0009, (1, 0, 1, fn_work)),
+                        (b'runLocked', b'Z', (), 0x0009, (3, 0, 0, fn_run_locked)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/SyncInnerFinally;')
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('synchronized (', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SyncInnerFinally.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.SyncInnerFinally;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        SyncInnerFinally.LOCK = new Object();\n'
+                    '        boolean held = SyncInnerFinally.runLocked();\n'
+                    '        System.out.print(held + ":" + SyncInnerFinally.busy);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SyncInnerFinally.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true:false')
+
 
 if __name__ == '__main__':
     unittest.main()

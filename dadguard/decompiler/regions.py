@@ -726,6 +726,17 @@ def mark_synchronized(graph):
         for node in graph.nodes
         if graph.reverse_catch_edges.get(node) and node.in_catch
     ]
+    in_catch_nodes = {node for node in graph.nodes if node.in_catch}
+    chg_ic = True
+    while chg_ic:
+        chg_ic = False
+        for node in graph.nodes:
+            if node in in_catch_nodes or node is graph.entry:
+                continue
+            preds = list(graph.all_preds(node))
+            if preds and all(p in in_catch_nodes for p in preds):
+                in_catch_nodes.add(node)
+                chg_ic = True
     handlers = _order_sync_handlers_inner_first(graph, raw_handlers)
     for handler in handlers:
         if handler not in graph.reverse_catch_edges:
@@ -840,7 +851,7 @@ def mark_synchronized(graph):
                 if _has_monitor(cand, MonitorEnterExpression, register):
                     continue
                 if (
-                    cand.in_catch
+                    cand in in_catch_nodes
                     and not _node_may_throw(cand)
                     and not _has_unmatched_exit(
                         cand, register, graph, inner_sync_sites, base_protected
