@@ -1004,6 +1004,121 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'sipush256', 'floatTernary', 'floatSignedZero', 'localBool', 'nullOrParam'})
 
+    def test_gate16_pdom_pass_continuation_expansion_and_asymmetry_counterexamples(self):
+        # 1) Shared post-dominator `return 1` in DEX (`PASS`) vs tail-duplicated `return true;` in javac
+        # 2) Shared post-dominator `cleanup()` in DEX (`PASS`) vs tail-duplicated `cleanup(); return;` in javac
+        # 3) Asymmetry-collapse counterexample: `if (z) work(); work();` vs flipped `if (!z) work(); work();` MUST fire!
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_shared_ret1(c):
+            m_w = c['m'][(b'Lp/ExprProbe;', b'work', b'V', ())]
+            return (
+                b'\x38\x01\x05\x00'  # if-eqz v1(p0:Z) -> +5 (B_ret1)
+                + struct.pack('<BBHH', 0x71, 0x00, m_w, 0)
+                + b'\x12\x10\x0f\x00'  # B_ret1: const/4 v0, 1; return v0
+            )
+
+        def fn_shared_cleanup(c):
+            m_w = c['m'][(b'Lp/ExprProbe;', b'work', b'V', ())]
+            m_cl = c['m'][(b'Lp/ExprProbe;', b'cleanup', b'V', ())]
+            return (
+                b'\x38\x01\x05\x00'  # if-eqz v1(p0:Z) -> +5 (B_clean)
+                + struct.pack('<BBHH', 0x71, 0x00, m_w, 0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_cl, 0)  # B_clean: cleanup()
+                + b'\x0e\x00'
+            )
+
+        def fn_same_call_collapse(c):
+            m_w = c['m'][(b'Lp/ExprProbe;', b'work', b'V', ())]
+            return (
+                b'\x38\x01\x05\x00'  # if-eqz v1(p0:Z) -> +5 (B_dup)
+                + struct.pack('<BBHH', 0x71, 0x00, m_w, 0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_w, 0)  # B_dup: work()
+                + b'\x0e\x00'
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'work', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'cleanup', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'sharedRet1', b'Z', (b'Z',), 0x0009, (2, 1, 0, fn_shared_ret1)),
+                        (b'sharedCleanup', b'V', (b'Z',), 0x0009, (2, 1, 0, fn_shared_cleanup)),
+                        (b'sameCallCollapse', b'V', (b'Z',), 0x0009, (2, 1, 0, fn_same_call_collapse)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'pdom_cont.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void work() {}\n'
+                    '    public static void cleanup() {}\n'
+                    '    public static boolean sharedRet1(boolean z) {\n'
+                    '        if (z) { work(); return true; }\n'
+                    '        return true;\n'
+                    '    }\n'
+                    '    public static void sharedCleanup(boolean z) {\n'
+                    '        if (z) { work(); cleanup(); return; }\n'
+                    '        cleanup();\n'
+                    '    }\n'
+                    '    public static void sameCallCollapse(boolean z) {\n'
+                    '        if (z) { work(); }\n'
+                    '        work();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void work() {}\n'
+                    '    public static void cleanup() {}\n'
+                    '    public static boolean sharedRet1(boolean z) {\n'
+                    '        if (!z) { work(); return true; }\n'
+                    '        return true;\n'
+                    '    }\n'
+                    '    public static void sharedCleanup(boolean z) {\n'
+                    '        if (!z) { work(); cleanup(); return; }\n'
+                    '        cleanup();\n'
+                    '    }\n'
+                    '    public static void sameCallCollapse(boolean z) {\n'
+                    '        if (!z) { work(); }\n'
+                    '        work();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'sharedRet1', 'sharedCleanup', 'sameCallCollapse'})
+
 
 if __name__ == '__main__':
     unittest.main()

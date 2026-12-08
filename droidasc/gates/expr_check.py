@@ -3311,6 +3311,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                             pdoms[b] = new_pd
                                             chg_pd = True
                             own_cache = {}
+                            cont_cache = {}
                             sig_cache = {}
 
                             def _ret_atom_from_info(rt_info):
@@ -3346,6 +3347,31 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 own_cache[b_id] = None
                                 return None
 
+                            def _cont_sig(start_pdom):
+                                if start_pdom in cont_cache:
+                                    return cont_cache[start_pdom]
+                                c_atoms = set()
+                                vis_c = set()
+                                q_c = collections.deque([start_pdom])
+                                while q_c and len(vis_c) < 256:
+                                    cb_c = q_c.popleft()
+                                    if cb_c in vis_c:
+                                        continue
+                                    vis_c.add(cb_c)
+                                    oa_c = _own(cb_c)
+                                    if oa_c is not None:
+                                        c_atoms.update(oa_c)
+                                    else:
+                                        for sb_c in n_suc.get(cb_c, ()):
+                                            er_c = e_ret.get((cb_c, sb_c))
+                                            if er_c is not None and not any(norm_scope_ev(e, is_cls_side) is not None for e in b_evs.get(sb_c, ())):
+                                                c_atoms.add(_ret_atom_from_info(er_c))
+                                            elif sb_c not in vis_c:
+                                                q_c.append(sb_c)
+                                ans_c = frozenset(c_atoms) or frozenset({('PASS',)})
+                                cont_cache[start_pdom] = ans_c
+                                return ans_c
+
                             def _sig(br_bi, start_b):
                                 key_s = (br_bi, start_b)
                                 if key_s in sig_cache:
@@ -3353,33 +3379,39 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 er0 = e_ret.get((br_bi, start_b))
                                 if er0 is not None and not any(norm_scope_ev(e, is_cls_side) is not None for e in b_evs.get(start_b, ())):
                                     res0 = frozenset({_ret_atom_from_info(er0)})
-                                    sig_cache[key_s] = res0
-                                    return res0
+                                    pair0 = (res0, res0)
+                                    sig_cache[key_s] = pair0
+                                    return pair0
                                 stop_bs = pdoms.get(br_bi, frozenset()) - {br_bi}
                                 atoms = set()
+                                exp_atoms = set()
                                 vis_b = set()
                                 q_b = collections.deque([start_b])
-                                while q_b and len(vis_b) < 32:
+                                while q_b and len(vis_b) < 256:
                                     cb_x = q_b.popleft()
                                     if cb_x in vis_b:
                                         continue
                                     vis_b.add(cb_x)
                                     if cb_x in stop_bs:
                                         atoms.add(('PASS',))
+                                        exp_atoms.update(_cont_sig(cb_x))
                                         continue
                                     oa = _own(cb_x)
                                     if oa is not None:
                                         atoms.update(oa)
+                                        exp_atoms.update(oa)
                                     else:
                                         for sb_x in n_suc.get(cb_x, ()):
                                             er_s = e_ret.get((cb_x, sb_x))
                                             if er_s is not None and not any(norm_scope_ev(e, is_cls_side) is not None for e in b_evs.get(sb_x, ())):
-                                                atoms.add(_ret_atom_from_info(er_s))
+                                                ra_s = _ret_atom_from_info(er_s)
+                                                atoms.add(ra_s)
+                                                exp_atoms.add(ra_s)
                                             elif sb_x not in vis_b:
                                                 q_b.append(sb_x)
-                                res_s = frozenset(atoms)
-                                sig_cache[key_s] = res_s
-                                return res_s
+                                pair_s = (frozenset(atoms), frozenset(exp_atoms))
+                                sig_cache[key_s] = pair_s
+                                return pair_s
 
                             return _sig
 
@@ -3403,51 +3435,51 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     lt_b, rt_b = rt_b, lt_b
                                     liv, riv = riv, liv
                                     op_eff = _FLIP_OP[op_eff]
-                                ot_b, of_b = sig_fn(bi_b, tb_b), sig_fn(bi_b, fb_b)
+                                (ot_b, eot_b), (of_b, eof_b) = sig_fn(bi_b, tb_b), sig_fn(bi_b, fb_b)
                                 is_pure_bool_br = bi_b in pure_b
                                 if dom_b in ('INT', 'REF', 'LONG') and riv is not None:
                                     max_lim = 0x7FFFFFFFFFFFFFFF if dom_b == 'LONG' else 0x7FFFFFFF
                                     if op_eff == 'EQ':
-                                        pk, bnd, outs = 'EQ_LIT', riv, (ot_b, of_b)
+                                        pk, bnd, outs, eouts = 'EQ_LIT', riv, (ot_b, of_b), (eot_b, eof_b)
                                     elif op_eff == 'NE':
-                                        pk, bnd, outs = 'EQ_LIT', riv, (of_b, ot_b)
+                                        pk, bnd, outs, eouts = 'EQ_LIT', riv, (of_b, ot_b), (eof_b, eot_b)
                                     elif op_eff == 'LT':
-                                        pk, bnd, outs = 'LT_LIT', riv, (ot_b, of_b)
+                                        pk, bnd, outs, eouts = 'LT_LIT', riv, (ot_b, of_b), (eot_b, eof_b)
                                     elif op_eff == 'GE':
-                                        pk, bnd, outs = 'LT_LIT', riv, (of_b, ot_b)
+                                        pk, bnd, outs, eouts = 'LT_LIT', riv, (of_b, ot_b), (eof_b, eot_b)
                                     elif op_eff == 'LE':
                                         if riv < max_lim:
-                                            pk, bnd, outs = 'LT_LIT', riv + 1, (ot_b, of_b)
+                                            pk, bnd, outs, eouts = 'LT_LIT', riv + 1, (ot_b, of_b), (eot_b, eof_b)
                                         else:
-                                            pk, bnd, outs = 'LE_MAX', riv, (ot_b, of_b)
+                                            pk, bnd, outs, eouts = 'LE_MAX', riv, (ot_b, of_b), (eot_b, eof_b)
                                     else:  # GT
                                         if riv < max_lim:
-                                            pk, bnd, outs = 'LT_LIT', riv + 1, (of_b, ot_b)
+                                            pk, bnd, outs, eouts = 'LT_LIT', riv + 1, (of_b, ot_b), (eof_b, eot_b)
                                         else:
-                                            pk, bnd, outs = 'LE_MAX', riv, (of_b, ot_b)
+                                            pk, bnd, outs, eouts = 'LE_MAX', riv, (of_b, ot_b), (eof_b, eot_b)
                                     is_z_pred = lt_b == 'Z_VAL'
                                     if is_z_pred:
                                         if pk == 'EQ_LIT' and bnd == 1:
-                                            pk, bnd, outs = 'EQ_LIT', 0, (outs[1], outs[0])
+                                            pk, bnd, outs, eouts = 'EQ_LIT', 0, (outs[1], outs[0]), (eouts[1], eouts[0])
                                         elif pk == 'LT_LIT' and bnd == 1:
                                             pk, bnd = 'EQ_LIT', 0
                                     is_ref_c = (dom_b == 'REF') or (bnd == 0 and pk == 'EQ_LIT')
-                                    items_out.append(('LIT', pk, lp_b, bnd, is_ref_c, outs, is_pure_bool_br, is_z_pred))
+                                    items_out.append(('LIT', pk, lp_b, bnd, is_ref_c, outs, is_pure_bool_br, is_z_pred, eouts))
                                 else:
                                     fam = 'FD' if dom_b in ('FLOAT', 'DOUBLE') else 'ORD'
                                     is_ref_c = (dom_b == 'REF') or (op_eff in ('EQ', 'NE') and fam == 'ORD')
                                     if op_eff == 'EQ':
-                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (ot_b, of_b), is_pure_bool_br))
+                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b)))
                                     elif op_eff == 'NE':
-                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (of_b, ot_b), is_pure_bool_br))
+                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b)))
                                     elif op_eff == 'LT':
-                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (ot_b, of_b), is_pure_bool_br))
+                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b)))
                                     elif op_eff == 'GE':
-                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (of_b, ot_b), is_pure_bool_br))
+                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b)))
                                     elif op_eff == 'GT':
-                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (ot_b, of_b), is_pure_bool_br))
+                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b)))
                                     else:  # LE
-                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (of_b, ot_b), is_pure_bool_br))
+                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b)))
                             return items_out
 
                         def _atom_compat(ad, ac) -> bool:
@@ -3503,7 +3535,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 (o1 - common_ev) | frozenset({('PASS',)}),
                             )
 
-                        def _pair_outs_compat(outs_d, outs_c) -> bool:
+                        def _raw_pair_outs_compat(outs_d, outs_c) -> bool:
                             od0, od1 = outs_d
                             oc0, oc1 = outs_c
                             d_asym = od0 != od1
@@ -3516,12 +3548,32 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             # common to BOTH arms of a branch while preserving strict arm asymmetry.
                             nod0, nod1 = _strip_common_tail_evs(od0, od1)
                             noc0, noc1 = _strip_common_tail_evs(oc0, oc1)
+                            if (nod0 != nod1) != (noc0 != noc1):
+                                return False
                             if _outs_compat(nod0, noc0) and _outs_compat(nod1, noc1):
                                 return True
                             # Short-circuit DAG node-splitting `(A && B) || (C && D)` refines one arm
                             # from `T` to `T | F` while preserving strict arm asymmetry (`oc0 != oc1`).
                             return (_outs_sub(nod0, noc0) and _outs_sub(nod1, noc1)) or (
                                 _outs_sub(noc0, nod0) and _outs_sub(noc1, nod1)
+                            )
+
+                        def _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c) -> bool:
+                            if _raw_pair_outs_compat(outs_d, outs_c):
+                                return True
+                            # Shared post-dominator `PASS` on one side vs tail-duplicated continuation (`return lit` /
+                            # post-merge cleanup / `finally`) on the other side: expand `PASS` to `_cont_sig(pdom)`
+                            # ONLY when doing so preserves intra-side arm asymmetry (`(eo0 != eo1) == (o0 != o1)`).
+                            d_cands = [outs_d]
+                            if eouts_d != outs_d and (eouts_d[0] != eouts_d[1]) == (outs_d[0] != outs_d[1]):
+                                d_cands.append(eouts_d)
+                            c_cands = [outs_c]
+                            if eouts_c != outs_c and (eouts_c[0] != eouts_c[1]) == (outs_c[0] != outs_c[1]):
+                                c_cands.append(eouts_c)
+                            return any(
+                                (dc is not outs_d or cc is not outs_c) and _raw_pair_outs_compat(dc, cc)
+                                for dc in d_cands
+                                for cc in c_cands
                             )
 
                         def _branch_compat(bd, bc) -> bool:
@@ -3535,9 +3587,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     and bd[3] in (0, 1)
                                     and bc[1] == 'EQ'
                                     and bc[2] == 'ORD'
-                                    and _pair_outs_compat(bd[5], bc[6])
+                                    and _pair_outs_compat(bd[5], bc[6], bd[8], bc[8])
                                 ):
-                                    lp_d, outs_d = bd[2], bd[5]
+                                    lp_d, _ = bd[2], bd[5]
                                     lp_c, rp_c = bc[3], bc[4]
                                     if (rp_c <= _CONST_ONLY_PROV and prov_compatible(lp_d, lp_c, is_ref=False)) or (
                                         lp_c <= _CONST_ONLY_PROV and prov_compatible(lp_d, rp_c, is_ref=False)
@@ -3545,18 +3597,18 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         return True
                                 return False
                             if bd[0] == 'LIT':
-                                _, pk_d, lp_d, bnd_d, ref_d, outs_d, _, _ = bd
-                                _, pk_c, lp_c, bnd_c, ref_c, outs_c, _, _ = bc
+                                _, pk_d, lp_d, bnd_d, ref_d, outs_d, _, _, eouts_d = bd
+                                _, pk_c, lp_c, bnd_c, ref_c, outs_c, _, _, eouts_c = bc
                                 if pk_d != pk_c or bnd_d != bnd_c:
                                     return False
                                 if not prov_compatible(lp_d, lp_c, is_ref=(ref_d or ref_c)):
                                     return False
-                                return _pair_outs_compat(outs_d, outs_c)
-                            _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _ = bd
-                            _, pk_c, fam_c, lp_c, rp_c, ref_c, outs_c, _ = bc
+                                return _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c)
+                            _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _, eouts_d = bd
+                            _, pk_c, fam_c, lp_c, rp_c, ref_c, outs_c, _, eouts_c = bc
                             if pk_d != pk_c or fam_d != fam_c:
                                 return False
-                            if not _pair_outs_compat(outs_d, outs_c):
+                            if not _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c):
                                 return False
                             use_r = ref_d or ref_c
                             if pk_d == 'EQ':
@@ -3579,7 +3631,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
                             def _is_benign_c_bool_widen(bc):
                                 if bc[0] == 'LIT':
-                                    _, pk_c, _, bnd_c, _, outs_c, is_pb_c, is_z_c = bc
+                                    _, pk_c, _, bnd_c, _, outs_c, is_pb_c, is_z_c, _ = bc
                                     if is_pb_c and (is_z_c or allow_extra_bool_c):
                                         return True
                                     if (
@@ -3591,7 +3643,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     ):
                                         return True
                                     return False
-                                return bool(allow_extra_bool_c and bc[-1])
+                                return bool(allow_extra_bool_c and bc[7])
 
                             unmatched_c_br = next(
                                 (
