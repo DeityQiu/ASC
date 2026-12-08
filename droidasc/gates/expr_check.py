@@ -5075,9 +5075,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             if ad[0] == ac[0]:
                                 if ad[0] in ('EV', 'RET_V', 'RET_LIT', 'RET_FBITS', 'RET_DBITS', 'RET_NULL', 'PASS'):
                                     return ad == ac
-                                if ('CONST_PHI' in ad[1] and bool(ac[1]) and ac[1] <= _CONST_ONLY_PROV) or (
-                                    'CONST_PHI' in ac[1] and bool(ad[1]) and ad[1] <= _CONST_ONLY_PROV
-                                ):
+                                if 'CONST_PHI' in ad[1] and bool(ac[1]) and ac[1] <= _CONST_ONLY_PROV:
                                     return True
                                 return prov_compatible(ad[1], ac[1], is_ref=cm_ret.startswith(('L', '[')), slot_desc=cm_ret)
                             # Shared post-dominator variable/void return vs duplicated arm variable/void return
@@ -5091,16 +5089,14 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             if cm_ret == 'Z' and {ad[0], ac[0]} == {'RET_LIT', 'RET_P'}:
                                 lit_a = ad if ad[0] == 'RET_LIT' else ac
                                 return lit_a[1] in (0, 1)
-                            # Shared post-Phi arithmetic return (`v = cond ? const : dyn; return op(v);`) vs
-                            # tail-duplicated constant-folded return arm (`return op(const);`)
-                            if (
-                                (cm_ret in ('B', 'S', 'C', 'I', 'J') and {ad[0], ac[0]} == {'RET_LIT', 'RET_P'})
-                                or (cm_ret == 'F' and {ad[0], ac[0]} == {'RET_FBITS', 'RET_P'})
-                                or (cm_ret == 'D' and {ad[0], ac[0]} == {'RET_DBITS', 'RET_P'})
+                            # Shared DEX post-Phi arithmetic return (`v = cond ? const : dyn; return op(v);`) vs
+                            # javac tail-duplicated constant-folded return arm (`return op(const);`)
+                            if ad[0] == 'RET_P' and 'CONST_PHI' in ad[1] and (
+                                (cm_ret in ('B', 'S', 'C', 'I', 'J') and ac[0] == 'RET_LIT')
+                                or (cm_ret == 'F' and ac[0] == 'RET_FBITS')
+                                or (cm_ret == 'D' and ac[0] == 'RET_DBITS')
                             ):
-                                rp_a = ad if ad[0] == 'RET_P' else ac
-                                if 'CONST_PHI' in rp_a[1]:
-                                    return True
+                                return True
                             return False
 
                         _RET_01_PAIR = frozenset({('RET_LIT', 0), ('RET_LIT', 1)})
@@ -5124,10 +5120,15 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
                             return all(_d_in_c(a) for a in od) and all(_c_in_d(b) for b in oc)
 
-                        def _outs_sub(sub_o, sup_o) -> bool:
-                            if not sub_o or not sup_o:
+                        def _outs_sub_dc(sub_d, sup_c) -> bool:
+                            if not sub_d or not sup_c:
                                 return True
-                            return all(any(_atom_compat(a, b) for b in sup_o) for a in sub_o)
+                            return all(any(_atom_compat(ad, ac) for ac in sup_c) for ad in sub_d)
+
+                        def _outs_sub_cd(sub_c, sup_d) -> bool:
+                            if not sub_c or not sup_d:
+                                return True
+                            return all(any(_atom_compat(ad, ac) for ad in sup_d) for ac in sub_c)
 
                         def _strip_common_tail_evs(o0, o1):
                             common_ev = frozenset(x for x in (o0 & o1) if x[0] == 'EV')
@@ -5147,8 +5148,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 return False
                             if _outs_compat(od0, oc0) and _outs_compat(od1, oc1):
                                 return True
-                            if (_outs_sub(od0, oc0) and _outs_sub(od1, oc1)) or (
-                                _outs_sub(oc0, od0) and _outs_sub(oc1, od1)
+                            if (_outs_sub_dc(od0, oc0) and _outs_sub_dc(od1, oc1)) or (
+                                _outs_sub_cd(oc0, od0) and _outs_sub_cd(oc1, od1)
                             ):
                                 return True
                             # Factor out tail-duplicated post-merge continuation events (`_repeat_returns` / `finally`)
@@ -5161,8 +5162,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 return True
                             # Short-circuit DAG node-splitting `(A && B) || (C && D)` refines one arm
                             # from `T` to `T | F` while preserving strict arm asymmetry (`oc0 != oc1`).
-                            return (_outs_sub(nod0, noc0) and _outs_sub(nod1, noc1)) or (
-                                _outs_sub(noc0, nod0) and _outs_sub(noc1, nod1)
+                            return (_outs_sub_dc(nod0, noc0) and _outs_sub_dc(nod1, noc1)) or (
+                                _outs_sub_cd(noc0, nod0) and _outs_sub_cd(noc1, nod1)
                             )
 
                         def _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c) -> bool:
@@ -5237,7 +5238,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     _sw_disp_allowed = frozenset({('PASS',), _str_eq_ev})
                                     if outs_c[0] <= _sw_disp_allowed and outs_c[1] <= _sw_disp_allowed:
                                         sw_sup = (eouts_c[0] | eouts_c[1]) | frozenset({_str_eq_ev})
-                                        if _outs_sub(outs_d[0], sw_sup) and _outs_sub(outs_d[1], sw_sup):
+                                        if _outs_sub_dc(outs_d[0], sw_sup) and _outs_sub_dc(outs_d[1], sw_sup):
                                             return True
                                 return _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c)
                             _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _, eouts_d, zpair_d = bd
@@ -5353,9 +5354,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                             and prov_compatible(bd_s[4], bc[4], is_ref=False)
                                         ):
                                             continue
-                                    if d_is_sym and _outs_sub(outs_c_s[0], outs_d_s[0]) and _outs_sub(outs_c_s[1], outs_d_s[1]):
+                                    if d_is_sym and _outs_sub_cd(outs_c_s[0], outs_d_s[0]) and _outs_sub_cd(outs_c_s[1], outs_d_s[1]):
                                         return True
-                                    if c_is_sym and _outs_sub(outs_d_s[0], outs_c_s[0]) and _outs_sub(outs_d_s[1], outs_c_s[1]):
+                                    if c_is_sym and _outs_sub_dc(outs_d_s[0], outs_c_s[0]) and _outs_sub_dc(outs_d_s[1], outs_c_s[1]):
                                         return True
                                 return False
 

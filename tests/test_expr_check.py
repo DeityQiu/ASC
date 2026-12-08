@@ -4258,6 +4258,115 @@ class ExprCheckTests(unittest.TestCase):
                 {'getInstFlip'},
             )
 
+    def test_gate16_deleted_loop_sentinel_assign_not_masked_by_const_phi(self):
+        """Tightening 28f815d: deleting `idx = -1;` before `break; return idx;` must NOT match DEX `return -1` via `CONST_PHI`."""
+        def fn_index_of(c):
+            # public static int indexOf(java.util.Iterator it, Object target) {
+            #   int idx = 0;
+            #   while (true) {
+            #     if (!it.hasNext()) return -1;
+            #     if (it.next() == target) return idx;
+            #     idx++;
+            #   }
+            # }
+            # regs=4, ins=2 -> v2=it(Iterator), v3=target(Object)
+            m_hn = c['m'][(b'Ljava/util/Iterator;', b'hasNext', b'Z', ())]
+            m_nx = c['m'][(b'Ljava/util/Iterator;', b'next', b'Ljava/lang/Object;', ())]
+            return (
+                b'\x12\x00'                                     # 0000 (1u): const/4 v0, 0
+                + struct.pack('<BBHH', 0x72, 0x10, m_hn, 0x0002)# 0001 (3u): invoke-interface {v2}, hasNext
+                + b'\x0a\x01'                                   # 0004 (1u): move-result v1
+                + struct.pack('<BBh', 0x39, 0x01, 4)            # 0005 (2u): if-nez v1, +4 -> 0009
+                + b'\x12\xf1'                                   # 0007 (1u): const/4 v1, -1
+                + b'\x0f\x01'                                   # 0008 (1u): return v1
+                + struct.pack('<BBHH', 0x72, 0x10, m_nx, 0x0002)# 0009 (3u): invoke-interface {v2}, next
+                + b'\x0c\x01'                                   # 000c (1u): move-result-object v1
+                + struct.pack('<BBh', 0x33, 0x31, 3)            # 000d (2u): if-ne v1, v3, +3 -> 0010
+                + b'\x0f\x00'                                   # 000f (1u): return v0
+                + struct.pack('<BBBB', 0xD8, 0x00, 0x00, 1)     # 0010 (2u): add-int/lit8 v0, v0, 1
+                + b'\x28\xef'                                   # 0012 (1u): goto -17 -> 0001
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'indexOf', b'I', (b'Ljava/util/Iterator;', b'Ljava/lang/Object;'), 0x0009, (4, 2, 1, fn_index_of)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/util/Iterator;', b'hasNext', b'Z', ()),
+                (b'Ljava/util/Iterator;', b'next', b'Ljava/lang/Object;', ()),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'import java.util.Iterator;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int indexOf(Iterator it, Object target) {\n'
+                    '        int idx = 0;\n'
+                    '        while (true) {\n'
+                    '            if (!it.hasNext()) {\n'
+                    '                idx = -1;\n'
+                    '                break;\n'
+                    '            }\n'
+                    '            if (it.next() == target) {\n'
+                    '                break;\n'
+                    '            }\n'
+                    '            idx++;\n'
+                    '        }\n'
+                    '        return idx;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'import java.util.Iterator;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int indexOf(Iterator it, Object target) {\n'
+                    '        int idx = 0;\n'
+                    '        while (true) {\n'
+                    '            if (!it.hasNext()) {\n'
+                    '                break;\n'
+                    '            }\n'
+                    '            if (it.next() == target) {\n'
+                    '                break;\n'
+                    '            }\n'
+                    '            idx++;\n'
+                    '        }\n'
+                    '        return idx;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'indexOf'})
+
 
 if __name__ == '__main__':
     unittest.main()
