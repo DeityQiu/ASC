@@ -1683,6 +1683,14 @@ def _enum_switch(root, body, position):
     if found is None:
         return False
     subject, table, _ = found
+    tested_form = setter.rhs if setter is not None else tested
+    is_switch_map = isinstance(tested_form, ArrayLoadExpression)
+    if not is_switch_map and any(
+        value not in table
+        for values, _, _ in statement.groups
+        for value in values
+    ):
+        return False
     groups = []
     for values, is_default, group in statement.groups:
         labels = [EnumLabel(table[value][1]) for value in values if value in table]

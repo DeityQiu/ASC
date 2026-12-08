@@ -234,6 +234,157 @@ class ExprCheckTests(unittest.TestCase):
             self.assertEqual({m for _, m, _, _ in bad2['monitor_shifts']}, {'mSync'})
             self.assertEqual(bad2['monitor_shifts'][0][3][0], 'monitor_lock_prov_shift')
 
+    def test_synchronized_inner_catchall_keeps_normal_path_locked_and_rejects_unprotected_steal(self):
+        # Regression test for KernelSU LM/t;->f()V bug caught by Gate 14 (monitor_shifts)
+        # + negative counterexample ensuring outer monitor-enter is never stolen across unprotected calls.
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_apply_with_catch(c):
+            m_work = c['m'][(b'Lp/SyncCatch;', b'work', b'V', ())]
+            m_clean = c['m'][(b'Lp/SyncCatch;', b'cleanup', b'V', ())]
+            insns = (
+                b'\x1d\x01'                                      # u=0: monitor-enter v1(p0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_work, 0)    # u=1..3: invoke-static work()
+                + b'\x1e\x01'                                    # u=4: monitor-exit v1
+                + b'\x0e\x00'                                    # u=5: return-void
+                + b'\x0d\x00'                                    # u=6: move-exception v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_clean, 0)   # u=7..9: invoke-static cleanup()
+                + b'\x27\x00'                                    # u=10: throw v0
+                + b'\x0d\x00'                                    # u=11: move-exception v0
+                + b'\x1e\x01'                                    # u=12: monitor-exit v1
+                + b'\x27\x00'                                    # u=13: throw v0
+            )
+            tries = [
+                (1, 3, [], 6),   # work() -> catch_all u=6 (single DEX catch_all slot)
+                (7, 4, [], 11),  # cleanup(); throw v0 -> catch_all u=11 (monitor-exit; throw)
+            ]
+            return (insns, tries)
+
+        def fn_unprotected_steal_counterexample(c):
+            m_work = c['m'][(b'Lp/SyncCatch;', b'work', b'V', ())]
+            m_clean = c['m'][(b'Lp/SyncCatch;', b'cleanup', b'V', ())]
+            insns = (
+                b'\x1d\x01'                                      # u=0: monitor-enter v1(p0)
+                + struct.pack('<BBHH', 0x71, 0x00, m_work, 0)    # u=1..3: work() -- UNPROTECTED!
+                + struct.pack('<BBHH', 0x71, 0x00, m_clean, 0)   # u=4..6: cleanup() -- protected by u=9
+                + b'\x1e\x01'                                    # u=7: monitor-exit v1
+                + b'\x0e\x00'                                    # u=8: return-void
+                + b'\x0d\x00'                                    # u=9: move-exception v0
+                + b'\x1e\x01'                                    # u=10: monitor-exit v1
+                + b'\x27\x00'                                    # u=11: throw v0
+            )
+            tries = [(4, 3, [], 9)]
+            return (insns, tries)
+
+        dex_ok = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/SyncCatch;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'work', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'cleanup', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'applyWithCatch', b'V', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 0, fn_apply_with_catch)),
+                    ],
+                }
+            ]
+        )
+        src_ok = AscHandler().getclass(dex_ok, 'Lp/SyncCatch;')
+        self.assertIn('synchronized (p1)', src_ok)
+        self.assertNotIn('// monitor-enter', src_ok)
+        sync_pos = src_ok.index('synchronized (p1)')
+        work_pos = src_ok.index('SyncCatch.work()')
+        self.assertLess(sync_pos, work_pos)
+        with tempfile.TemporaryDirectory() as tmp:
+            dp = Path(tmp) / 'ok.dex'
+            dp.write_bytes(dex_ok)
+            res = run_expr_check(str(dp), jobs=1)
+            self.assertEqual(res['monitor_shifts'], [])
+            self.assertEqual(res['try_shifts'], [])
+
+        dex_bad = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/SyncCatch;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'work', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'cleanup', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (
+                            b'unprotectedSteal',
+                            b'V',
+                            (b'Ljava/lang/Object;',),
+                            0x0009,
+                            (2, 1, 0, fn_unprotected_steal_counterexample),
+                        ),
+                    ],
+                }
+            ]
+        )
+        src_bad = AscHandler().getclass(dex_bad, 'Lp/SyncCatch;')
+        # Must NOT silently drop monitor-enter from before work() and wrap synchronized only around cleanup()!
+        self.assertIn('// monitor-enter', src_bad)
+        self.assertNotIn('synchronized (p1)', src_bad)
+
+    def test_loop_induction_var_not_constant_folded(self):
+        # int v0 = 0, v1 = 1; while (v1 <= 256) { if ((p0 & v1) != 0) v0 += v1; v1 <<= 1; } return v0;
+        def fn_loop_mask(_c):
+            return (
+                b'\x12\x00'              # u=0: const/4 v0, 0 (acc)
+                + b'\x12\x11'            # u=1: const/4 v1, 1 (i)
+                + b'\x13\x02\x00\x01'    # u=2..3: const/16 v2, 256
+                + b'\x37\x21\x09\x00'    # u=4..5: if-gt v1, v2 -> u=13 (return v0)
+                + b'\x95\x02\x03\x01'    # u=6..7: and-int v2, v3(p0), v1
+                + b'\x38\x02\x03\x00'    # u=8..9: if-eqz v2 -> u=11
+                + b'\xb0\x10'            # u=10: add-int/2addr v0, v1
+                + b'\xe0\x01\x01\x01'    # u=11..12: shl-int/lit8 v1, v1, 1
+                + b'\x28\xf5'            # u=13: goto u=2 (-11)
+                + b'\x0f\x00'            # u=14: return v0
+            )
+
+        dex_loop = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'maskLoop', b'I', (b'I',), 0x0009, (4, 1, 0, fn_loop_mask)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'loop.dex'
+            dp.write_bytes(dex_loop)
+            res = run_expr_check(str(dp), jobs=1)
+            self.assertEqual(res['arith_shifts'], [])
+            bad_cls = _compile_java(
+                t / 'bad_loop',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int maskLoop(int mask) {\n'
+                    '        int acc = 0;\n'
+                    '        for (int i = 1; i <= 256; i >>= 1) {\n'
+                    '            if ((mask & i) != 0) acc += i;\n'
+                    '        }\n'
+                    '        return acc;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(len(bad_res['arith_shifts']), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

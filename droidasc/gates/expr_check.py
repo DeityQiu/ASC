@@ -93,26 +93,61 @@ _DEX_LIT8_OPS = {
 }
 
 
+_LIT_CONST_TAGS = frozenset({'ZERO', 'POS_ONE', 'NEG_ONE', 'NEG_CONST', 'POS_CONST'})
+
+
 def _is_single_const(p) -> bool:
     return bool(p) and len(p) == 1 and p <= _CONST_ONLY_PROV
+
+
+def _const_fold_depth(tag):
+    if tag in _LIT_CONST_TAGS:
+        return 0
+    if isinstance(tag, tuple) and len(tag) == 2 and tag[0] == 'FOLD':
+        return tag[1]
+    return None
+
+
+def _is_foldable_const(p, tag) -> bool:
+    return _is_single_const(p) and _const_fold_depth(tag) is not None
+
+
+def _folded_entry(*tags):
+    ds = [_const_fold_depth(t) for t in tags]
+    if any(d is None for d in ds):
+        return (frozenset({'COMPUTED'}), None)
+    return (frozenset({'CONST'}), ('FOLD', min(16, max(ds) + 1)))
+
+
+def _join_prov_tag(a_it, b_it):
+    ap = a_it[0] if a_it else frozenset()
+    bp = b_it[0] if b_it else frozenset()
+    at = a_it[1] if a_it else None
+    bt = b_it[1] if b_it else None
+    mp = _prov_join(ap, bp)
+    if at == bt:
+        return (mp, at)
+    if (isinstance(at, tuple) and at[0] == 'FOLD') or (isinstance(bt, tuple) and bt[0] == 'FOLD'):
+        mp = mp | frozenset({'COMPUTED'})
+    return (mp, None)
 
 
 def _canon_arith(op_name: str, lhs_p, rhs_p=None, lhs_tag=None, rhs_tag=None):
     """Canonicalize an arithmetic/bitwise operation and filter JLS §15.28 constant-foldable literals."""
     lp = lhs_p or frozenset({'COMPUTED'})
     if op_name in _UNARY_OPS:
-        if _is_single_const(lp):
+        if _is_foldable_const(lp, lhs_tag):
             return None
         return (op_name, lp, None)
     rp = rhs_p or frozenset({'COMPUTED'})
-    if _is_single_const(lp) and _is_single_const(rp):
+    if _is_foldable_const(lp, lhs_tag) and _is_foldable_const(rp, rhs_tag):
         return None
     if op_name in ('I_XOR', 'L_XOR'):
         not_op = 'I_NOT' if op_name == 'I_XOR' else 'L_NOT'
         if rhs_tag == 'NEG_ONE':
-            return None if _is_single_const(lp) else (not_op, lp, None)
+            return None if _is_foldable_const(lp, lhs_tag) else (not_op, lp, None)
         if lhs_tag == 'NEG_ONE':
-            return None if _is_single_const(rp) else (not_op, rp, None)
+            return None if _is_foldable_const(rp, rhs_tag) else (not_op, rp, None)
     if op_name == 'I_ADD' and rhs_tag in ('NEG_CONST', 'NEG_ONE'):
         return ('I_SUB', lp, frozenset({'CONST'}))
     if op_name == 'L_ADD' and rhs_tag in ('NEG_CONST', 'NEG_ONE'):
@@ -539,11 +574,7 @@ def _scan_jvm_method(
     cond_prov_of_blk = {}
 
     def _join_entry(a_it, b_it):
-        ap = a_it[0] if a_it else frozenset()
-        bp = b_it[0] if b_it else frozenset()
-        at = a_it[1] if a_it else None
-        bt = b_it[1] if b_it else None
-        return (_prov_join(ap, bp), at if at == bt else None)
+        return _join_prov_tag(a_it, b_it)
 
     def merge_into(target_bi, new_loc, new_stk, new_locks):
         if target_bi is None:
@@ -613,8 +644,8 @@ def _scan_jvm_method(
                 for sp, ep, hp, ct in exc_table:
                     if sp <= pc < ep:
                         hb = find_block(hp)
-                        h_locks = locks[:-1] if (hb in synth_cleanup_handler_bis and locks) else locks
-                        merge_into(hb, cur_loc, ((frozenset({'CAUGHT_EXC'}), None),), h_locks)
+                        if hb != bi:
+                            merge_into(hb, cur_loc, ((frozenset({'CAUGHT_EXC'}), None),), locks)
                         ct_cls = cp[cp[ct][1]][1] if ct and cp[ct] else None
                         if ct == 0 or ct_cls == 'java/lang/Throwable':
                             break
@@ -759,8 +790,8 @@ def _scan_jvm_method(
                     ca = _canon_arith(_JVM_BIN_INT_OPS[op], l_it[0], r_it[0], l_it[1], r_it[1])
                     if ca is not None:
                         record_out['arith_ops'].append(ca)
-                if _is_single_const(l_it[0]) and _is_single_const(r_it[0]):
-                    stk.append((frozenset({'CONST'}), 'POS_CONST'))
+                if _is_foldable_const(l_it[0], l_it[1]) and _is_foldable_const(r_it[0], r_it[1]):
+                    stk.append(_folded_entry(l_it[1], r_it[1]))
                 elif op == 0x82 and r_it[1] == 'POS_ONE' and l_it[0]:
                     stk.append((l_it[0], None))
                 elif op == 0x82 and l_it[1] == 'POS_ONE' and r_it[0]:
@@ -774,7 +805,7 @@ def _scan_jvm_method(
                     ca = _canon_arith(_JVM_BIN_WIDE_OPS[op], l_it[0], r_it[0], l_it[1], r_it[1])
                     if ca is not None:
                         record_out['arith_ops'].append(ca)
-                e = (frozenset({'CONST'}), 'POS_CONST') if (_is_single_const(l_it[0]) and _is_single_const(r_it[0])) else (frozenset({'COMPUTED'}), None)
+                e = _folded_entry(l_it[1], r_it[1]) if (_is_foldable_const(l_it[0], l_it[1]) and _is_foldable_const(r_it[0], r_it[1])) else (frozenset({'COMPUTED'}), None)
                 stk.extend((e, e))
             elif op in _JVM_SHIFT_WIDE_OPS:
                 r_it = pop1()
@@ -783,15 +814,15 @@ def _scan_jvm_method(
                     ca = _canon_arith(_JVM_SHIFT_WIDE_OPS[op], l_it[0], r_it[0], l_it[1], r_it[1])
                     if ca is not None:
                         record_out['arith_ops'].append(ca)
-                e = (frozenset({'CONST'}), 'POS_CONST') if (_is_single_const(l_it[0]) and _is_single_const(r_it[0])) else (frozenset({'COMPUTED'}), None)
+                e = _folded_entry(l_it[1], r_it[1]) if (_is_foldable_const(l_it[0], l_it[1]) and _is_foldable_const(r_it[0], r_it[1])) else (frozenset({'COMPUTED'}), None)
                 stk.extend((e, e))
             elif op in _JVM_UNARY_OPS:
                 s_it = pop2_wide() if op in (0x75, 0x77) else pop1()
                 if record_out is not None:
-                    ca = _canon_arith(_JVM_UNARY_OPS[op], s_it[0])
+                    ca = _canon_arith(_JVM_UNARY_OPS[op], s_it[0], lhs_tag=s_it[1])
                     if ca is not None:
                         record_out['arith_ops'].append(ca)
-                e = (frozenset({'CONST'}), 'POS_CONST') if _is_single_const(s_it[0]) else (frozenset({'COMPUTED'}), None)
+                e = _folded_entry(s_it[1]) if _is_foldable_const(s_it[0], s_it[1]) else (frozenset({'COMPUTED'}), None)
                 if op in (0x75, 0x77):
                     stk.extend((e, e))
                 else:
@@ -801,27 +832,27 @@ def _scan_jvm_method(
                 stk.append((frozenset({'COMPUTED'}), None))
             elif op in (0x86, 0x8B, 0x91, 0x92, 0x93):
                 s_it = pop1()
-                stk.append((s_it[0] or frozenset({'COMPUTED'}), None))
+                stk.append((s_it[0] or frozenset({'COMPUTED'}), s_it[1] if _is_foldable_const(s_it[0], s_it[1]) else None))
             elif op in (0x8A, 0x8F):
                 s_it = pop2_wide()
-                e = (s_it[0] or frozenset({'COMPUTED'}), None)
+                e = (s_it[0] or frozenset({'COMPUTED'}), s_it[1] if _is_foldable_const(s_it[0], s_it[1]) else None)
                 stk.extend((e, e))
             elif op in (0x85, 0x87, 0x8C, 0x8D):
                 s_it = pop1()
-                e = (s_it[0] or frozenset({'COMPUTED'}), None)
+                e = (s_it[0] or frozenset({'COMPUTED'}), s_it[1] if _is_foldable_const(s_it[0], s_it[1]) else None)
                 stk.extend((e, e))
             elif op in (0x88, 0x89, 0x8E, 0x90):
                 s_it = pop2_wide()
-                stk.append((s_it[0] or frozenset({'COMPUTED'}), None))
+                stk.append((s_it[0] or frozenset({'COMPUTED'}), s_it[1] if _is_foldable_const(s_it[0], s_it[1]) else None))
             elif op == 0x84:
                 sl = code_bytes[pc + 1]
                 delta = _b(code_bytes, pc + 2)[0]
-                old_p = cur_loc.get(sl, (frozenset({'COMPUTED'}), None))[0]
+                old_it = cur_loc.get(sl, (frozenset({'COMPUTED'}), None))
                 if record_out is not None and delta != 0:
-                    ca = _canon_arith('I_ADD' if delta > 0 else 'I_SUB', old_p, frozenset({'CONST'}))
+                    ca = _canon_arith('I_ADD' if delta > 0 else 'I_SUB', old_it[0], frozenset({'CONST'}), old_it[1], 'POS_CONST')
                     if ca is not None:
                         record_out['arith_ops'].append(ca)
-                cur_loc[sl] = (frozenset({'COMPUTED'}), None)
+                cur_loc[sl] = _folded_entry(old_it[1], 'POS_CONST') if (delta != 0 and _is_foldable_const(old_it[0], old_it[1])) else (old_it if delta == 0 else (frozenset({'COMPUTED'}), None))
             elif op in (0x95, 0x96):
                 p1, p2 = pop1(), pop1()
                 last_cmp_prov = (p1[0] or frozenset()) | (p2[0] or frozenset())
@@ -905,12 +936,12 @@ def _scan_jvm_method(
                     cur_loc[widx] = pop2_wide()
                 elif sub == 0x84:
                     delta = struct.unpack_from('>h', code_bytes, pc + 4)[0]
-                    old_p = cur_loc.get(widx, (frozenset({'COMPUTED'}), None))[0]
+                    old_it = cur_loc.get(widx, (frozenset({'COMPUTED'}), None))
                     if record_out is not None and delta != 0:
-                        ca = _canon_arith('I_ADD' if delta > 0 else 'I_SUB', old_p, frozenset({'CONST'}))
+                        ca = _canon_arith('I_ADD' if delta > 0 else 'I_SUB', old_it[0], frozenset({'CONST'}), old_it[1], 'POS_CONST')
                         if ca is not None:
                             record_out['arith_ops'].append(ca)
-                    cur_loc[widx] = (frozenset({'COMPUTED'}), None)
+                    cur_loc[widx] = _folded_entry(old_it[1], 'POS_CONST') if (delta != 0 and _is_foldable_const(old_it[0], old_it[1])) else (old_it if delta == 0 else (frozenset({'COMPUTED'}), None))
             elif op == 0xC5:
                 for _ in range(info[1]):
                     pop1()
@@ -1407,11 +1438,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
     d_cond_prov_of_blk = {}
 
     def _join_reg(a_it, b_it):
-        ap = a_it[0] if a_it else frozenset()
-        bp = b_it[0] if b_it else frozenset()
-        at = a_it[1] if a_it else None
-        bt = b_it[1] if b_it else None
-        return (_prov_join(ap, bp), at if at == bt else None)
+        return _join_prov_tag(a_it, b_it)
 
     def merge_into(target_bi, new_regs, new_res, new_locks):
         if target_bi is None:
@@ -1477,7 +1504,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                     if ts <= u < te:
                         for tdesc, h_addr in h_pairs:
                             hb = find_block(h_addr)
-                            merge_into(hb, cur_regs, (None, None), locks)
+                            if hb != bi:
+                                merge_into(hb, cur_regs, (None, None), locks)
                             if tdesc in (None, 'Ljava/lang/Throwable;'):
                                 break
 
@@ -1756,12 +1784,12 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                 if op <= 0x80:
                     uop = {0x7B: 'I_NEG', 0x7C: 'I_NOT', 0x7D: 'L_NEG', 0x7E: 'L_NOT', 0x7F: 'F_NEG', 0x80: 'D_NEG'}[op]
                     if record_out is not None:
-                        ca = _canon_arith(uop, sb_it[0])
+                        ca = _canon_arith(uop, sb_it[0], lhs_tag=sb_it[1])
                         if ca is not None:
                             record_out['arith_ops'].append(ca)
-                    e = (frozenset({'CONST'}), 'POS_CONST') if _is_single_const(sb_it[0]) else (frozenset({'COMPUTED'}), None)
+                    e = _folded_entry(sb_it[1]) if _is_foldable_const(sb_it[0], sb_it[1]) else (frozenset({'COMPUTED'}), None)
                 else:
-                    e = (sb_it[0], sb_it[1] if _is_single_const(sb_it[0]) else None)
+                    e = (sb_it[0], sb_it[1] if _is_foldable_const(sb_it[0], sb_it[1]) else None)
                 cur_regs[a] = e
                 if op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B):
                     cur_regs[a + 1] = e
@@ -1786,8 +1814,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                         if ca is not None:
                             record_out['arith_ops'].append(ca)
                     e = (
-                        (frozenset({'CONST'}), 'POS_CONST')
-                        if (_is_single_const(lb_it[0]) and _is_single_const(rc_it[0]))
+                        _folded_entry(lb_it[1], rc_it[1])
+                        if (_is_foldable_const(lb_it[0], lb_it[1]) and _is_foldable_const(rc_it[0], rc_it[1]))
                         else (frozenset({'COMPUTED'}), None)
                     )
                     cur_regs[a] = e
@@ -1819,14 +1847,18 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                 else:
                     if record_out is not None:
                         if op_nm == 'I_RSUB':
-                            ca = _canon_arith('I_NEG', lb_it[0]) if lit == 0 else _canon_arith('I_SUB', lit_p, lb_it[0], lit_tag, lb_it[1])
+                            ca = _canon_arith('I_NEG', lb_it[0], lhs_tag=lb_it[1]) if lit == 0 else _canon_arith('I_SUB', lit_p, lb_it[0], lit_tag, lb_it[1])
                         elif op_nm == 'I_ADD' and lit == 0:
                             ca = None
                         else:
                             ca = _canon_arith(op_nm, lb_it[0], lit_p, lb_it[1], lit_tag)
                         if ca is not None:
                             record_out['arith_ops'].append(ca)
-                    cur_regs[a] = (lb_it[0] if (op_nm == 'I_ADD' and lit == 0) else frozenset({'COMPUTED'}), None)
+                    cur_regs[a] = (
+                        lb_it
+                        if (op_nm == 'I_ADD' and lit == 0)
+                        else (_folded_entry(lb_it[1], lit_tag) if _is_foldable_const(lb_it[0], lb_it[1]) else (frozenset({'COMPUTED'}), None))
+                    )
             else:
                 last_res = (None, None)
 
@@ -1943,7 +1975,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                 sup_d = f"L{unmap_bin(ainfo['super'])};" if ainfo['super'] else None
                 itf_ds = tuple(f'L{unmap_bin(i)};' for i in ainfo['interfaces'])
                 res = (sup_d, itf_ds)
-        elif d_str in supers_of:
+        elif d_str in supers_of and d_str in cls_records:
             sups = supers_of[d_str]
             _, _, cd, _ = cls_records[d_str]
             has_sup = cd.superclass_idx != 0xFFFFFFFF
@@ -2431,6 +2463,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     if is_string_builder(uo, n) and (has_sb_c if not is_cls_side else has_sb_d):
                         return None
                     if (
+                        is_cls_side
+                        and has_sb_c
+                        and (uo, n, ud) == ('java/lang/String', 'valueOf', '(Ljava/lang/Object;)Ljava/lang/String;')
+                    ):
+                        return None
+                    if (
                         (n == 'ordinal' and ud == '()I' and is_enum_owner(uo))
                         or (n == 'values' and ud == f'()[L{uo};' and is_enum_owner(uo))
                         or (n == 'clone' and ud == '()Ljava/lang/Object;' and uo.startswith('[L') and uo.endswith(';') and is_enum_owner(uo[2:-1]))
@@ -2483,7 +2521,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 )
 
                 # ---------------- GATE 15: EXPLICIT TRY HANDLER TYPES & COVERED EVENTS ----------------
-                if not has_twr:
+                has_asc_rethrow = any(cn == 'asc_rethrow' for _, _, cn, _ in eff_c['calls'])
+                if not has_twr and not has_asc_rethrow:
                     d_ct_types = set(dm_scan['explicit_catch_types'])
                     c_ct_types = {unmap_desc(ct) for ct in eff_c['explicit_catch_types']}
                     use_fin_as_thr = (

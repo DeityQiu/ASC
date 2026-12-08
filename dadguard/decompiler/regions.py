@@ -601,6 +601,99 @@ def _has_monitor(node, kind, register):
     )
 
 
+def _has_unmatched_exit(node, register):
+    return any(
+        isinstance(ins, MonitorExitExpression)
+        and ins.ref == register
+        and not getattr(ins, 'matched', False)
+        for ins in node.get_ins()
+    )
+
+
+def _node_may_throw_before_unlock(node, register):
+    for ins in node.get_ins():
+        if (
+            isinstance(ins, MonitorExitExpression)
+            and ins.ref == register
+            and not getattr(ins, 'matched', False)
+        ):
+            return False
+        try:
+            if may_throw(ins):
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _has_catchall_into(graph, node, covered):
+    catches = [
+        h for h in graph.catch_edges.get(node, ()) if not hasattr(h, 'sync_enter')
+    ]
+    for h in catches:
+        if h not in covered:
+            return False
+        htypes = getattr(h, 'catch_types', None) or [
+            getattr(h, 'catch_type', None)
+        ]
+        if htypes and all(t in (None, 'Ljava/lang/Throwable;') for t in htypes):
+            return True
+    return False
+
+
+def _order_sync_handlers_inner_first(graph, raw_handlers):
+    raw_set = set(raw_handlers)
+    outer_of = {}
+    for h in raw_handlers:
+        ch_nodes, _, ch_others = _handler_chain(graph, h)
+        seeds = list((ch_nodes or [h]) + list(ch_others or ()))
+        seed_set = set(seeds)
+        q = [
+            c
+            for n in seeds
+            for c in graph.catch_edges.get(n, ())
+            if c not in seed_set and not hasattr(c, 'sync_enter')
+        ]
+        seen_o = set()
+        outers = set()
+        while q:
+            cur = q.pop()
+            if cur in seen_o or cur in seed_set:
+                continue
+            seen_o.add(cur)
+            if cur in raw_set:
+                outers.add(cur)
+            q.extend(s for s in graph.sucs(cur) if s not in seen_o)
+            q.extend(
+                c
+                for c in graph.catch_edges.get(cur, ())
+                if c not in seen_o and not hasattr(c, 'sync_enter')
+            )
+        outer_of[h] = outers
+
+    ordered = []
+    placed = set()
+    while len(ordered) < len(raw_handlers):
+        progressed = False
+        for h in raw_handlers:
+            if h in placed:
+                continue
+            if all(
+                o in placed for o in raw_handlers if h in outer_of.get(o, ())
+            ):
+                ordered.append(h)
+                placed.add(h)
+                progressed = True
+                break
+        if not progressed:
+            for h in raw_handlers:
+                if h not in placed:
+                    ordered.append(h)
+                    placed.add(h)
+                    break
+    return ordered
+
+
 def mark_synchronized(graph):
     """
     Replace the unlock-and-rethrow handlers by synchronized markers.
@@ -608,11 +701,12 @@ def mark_synchronized(graph):
     A marker is an empty-bodied handler node holding the monitor-enter
     instruction; it is recognised by its ``sync_enter``.
     """
-    handlers = [
+    raw_handlers = [
         node
         for node in graph.nodes
         if graph.reverse_catch_edges.get(node) and node.in_catch
     ]
+    handlers = _order_sync_handlers_inner_first(graph, raw_handlers)
     for handler in handlers:
         if handler not in graph.reverse_catch_edges:
             continue  # part of a chain that is already gone
@@ -663,7 +757,7 @@ def mark_synchronized(graph):
                     and node not in protected
                 ):
                     protected.append(node)
-        protected_set = set(protected) | set(kept)
+        base_protected = set(protected) | set(kept)
         # every monitor-enter on the register that leads into the region
         sites = []
         for node in graph.nodes:
@@ -672,14 +766,76 @@ def mark_synchronized(graph):
             ):
                 continue
             sites.append(node)
+        locked_reach = set()
+        lr_todo = [s for site in sites for s in graph.sucs(site)]
+        for site in sites:
+            if site in base_protected:
+                lr_todo.append(site)
+        while lr_todo:
+            u = lr_todo.pop()
+            if u in locked_reach or u in chain:
+                continue
+            locked_reach.add(u)
+            now_u_exits = _has_unmatched_exit(u, register)
+            if (
+                u in base_protected
+                or not now_u_exits
+                or _node_may_throw_before_unlock(u, register)
+            ):
+                for c in graph.catch_edges.get(u, ()):
+                    if not hasattr(c, 'sync_enter') and c not in chain:
+                        lr_todo.append(c)
+            if not now_u_exits:
+                lr_todo.extend(graph.sucs(u))
+        protected_set = set(base_protected)
+        chain_cover = set(chain) | set(beside) | set(live_nodes)
+        changed_prot = True
+        while changed_prot:
+            changed_prot = False
+            covered_now = protected_set | chain_cover
+            for cand in locked_reach:
+                if cand in protected_set or cand in chain:
+                    continue
+                if _has_monitor(cand, MonitorEnterExpression, register):
+                    continue
+                if (
+                    not _node_may_throw(cand)
+                    and not _has_unmatched_exit(cand, register)
+                    and graph.sucs(cand)
+                    and all(s in protected_set for s in graph.sucs(cand))
+                ) or _has_catchall_into(graph, cand, covered_now):
+                    protected_set.add(cand)
+                    changed_prot = True
         claimed = set()
         released = set()
         markers = []
         again = []
+        matched_exit_nodes = set(kept) if between == 'locked' else set()
         for site in sites:
             # the nodes locked by this enter: forward until the unlock
             # (through the handlers of the try blocks inside it as well)
+            site_ins = site.get_ins()
+            enter_idxs = [
+                i
+                for i, ins in enumerate(site_ins)
+                if isinstance(ins, MonitorEnterExpression)
+                and ins.ref == register
+            ]
+            if site not in protected_set and enter_idxs:
+                tail_ins = site_ins[enter_idxs[-1] + 1 :]
+                if any(
+                    (
+                        isinstance(ins, MonitorExitExpression)
+                        and ins.ref == register
+                        and not getattr(ins, 'matched', False)
+                    )
+                    or may_throw(ins)
+                    for ins in tail_ins
+                ):
+                    continue
             region, seen = [], {site}
+            site_exits = set()
+            bad_site = False
             todo = [(node, False) for node in graph.sucs(site)]
             if site in protected_set:
                 # enter and the first protected instruction share a block
@@ -691,6 +847,11 @@ def mark_synchronized(graph):
                 if unlocked and node not in protected_set:
                     continue
                 seen.add(node)
+                now_exits = _has_unmatched_exit(node, register)
+                if not unlocked and node not in protected_set and node not in kept:
+                    if _node_may_throw_before_unlock(node, register):
+                        bad_site = True
+                        break
                 if node in kept:
                     # (its `throw` comes after the unlock; leaving the
                     # block by it unlocks just the same)
@@ -702,15 +863,31 @@ def mark_synchronized(graph):
                     released.add(node)
                 elif node in protected_set:
                     region.append(node)
-                catch_unlocked = unlocked or (node in live_nodes)
+                if not unlocked and now_exits:
+                    site_exits.add(node)
+                next_unlocked = unlocked or now_exits
+                catch_unlocked = (
+                    unlocked
+                    or (node in live_nodes)
+                    or (now_exits and node not in protected_set and node not in kept)
+                )
                 todo.extend(
                     (suc, catch_unlocked)
                     for suc in graph.catch_edges.get(node, [])
+                    if not hasattr(suc, 'sync_enter')
                 )
-                unlocked = unlocked or _has_monitor(
-                    node, MonitorExitExpression, register
-                )
-                todo.extend((suc, unlocked) for suc in graph.sucs(node))
+                sucs = graph.sucs(node)
+                if (
+                    not next_unlocked
+                    and not sucs
+                    and node not in protected_set
+                    and node not in kept
+                ):
+                    bad_site = True
+                    break
+                todo.extend((suc, next_unlocked) for suc in sucs)
+            if bad_site:
+                continue
             region = [node for node in region if node not in claimed]
             if not region:
                 if site in claimed:
@@ -718,8 +895,13 @@ def mark_synchronized(graph):
                     again.append(site)
                 continue
             claimed.update(region)
+            matched_exit_nodes.update(site_exits)
             markers.append((site, region))
-        if not markers or (claimed | released) != protected_set:
+        if (
+            not markers
+            or not (base_protected <= (claimed | released))
+            or ((claimed | released) - protected_set)
+        ):
             # not the shape of a synchronized block; leave it as it is
             continue
         for stub, throw_var in live_stubs:
@@ -780,7 +962,7 @@ def mark_synchronized(graph):
                         tried.insert(at, catcher)
                         graph.reverse_catch_edges[catcher].append(node)
                         at += 1
-        for node in graph.nodes:
+        for node in matched_exit_nodes:
             if node in chain:
                 continue
             for ins in node.get_ins():
