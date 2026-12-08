@@ -296,7 +296,7 @@ def _z01_bitwise_join(op_nm: str, l_it, r_it):
     return None
 
 
-def _join_prov_tag(a_it, b_it):
+def _join_prov_tag(a_it, b_it, _depth: int = 0):
     ap = a_it[0] if a_it else frozenset()
     bp = b_it[0] if b_it else frozenset()
     at = a_it[1] if a_it else None
@@ -306,6 +306,19 @@ def _join_prov_tag(a_it, b_it):
         return (mp, at)
     if a_it is not None and b_it is not None and _is_z_compatible_tag(at) and _is_z_compatible_tag(bt):
         return (mp, 'Z_VAL')
+    if (
+        _depth == 0
+        and isinstance(at, tuple)
+        and len(at) == 4
+        and at[0] == 'CMP_PAIR'
+        and isinstance(bt, tuple)
+        and len(bt) == 4
+        and bt[0] == 'CMP_PAIR'
+        and at[1] == bt[1]
+    ):
+        jl = _join_prov_tag(at[2], bt[2], 1)
+        jr = _join_prov_tag(at[3], bt[3], 1)
+        return (mp, ('CMP_PAIR', at[1], jl, jr))
     if (isinstance(at, tuple) and at[0] == 'FOLD') or (isinstance(bt, tuple) and bt[0] == 'FOLD'):
         mp = mp | frozenset({'COMPUTED'})
     return (mp, None)
@@ -4234,8 +4247,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 lt_b, rt_b = l_it_b[1], r_it_b[1]
                                 if _eval_const_cmp_pair(dom_b, opk_b, (lp_b, lt_b), (rp_b, rt_b)) is not None:
                                     continue
-                                liv = _tag_int_val(lt_b) if _is_single_const(lp_b) else None
-                                riv = _tag_int_val(rt_b) if _is_single_const(rp_b) else None
+                                is_int_dom = dom_b in ('INT', 'REF', 'LONG')
+                                liv = _tag_int_val(lt_b) if (is_int_dom and _is_single_const(lp_b)) else None
+                                riv = _tag_int_val(rt_b) if (is_int_dom and _is_single_const(rp_b)) else None
                                 op_eff = opk_b
                                 if liv is not None and riv is None:
                                     lp_b, rp_b = rp_b, lp_b

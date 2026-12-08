@@ -1992,6 +1992,153 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'tryPreinitBoolFlip', 'ternaryStoreBoolFlip', 'narrowByteRetWrong'})
 
+    def test_gate16_cmp_pair_fixpoint_join_and_float_zero_lhs_polarity(self):
+        # ListViewAutoScrollHelper.computeTargetVelocity pattern:
+        # `v` comes from a 2-path merge (`0.0f` vs `helper()`), then `int c = AscCmp.cmpl(v, 0.0f)`
+        # is tested across TWO blocks (`if (c != 0)` then `c <= 0 ? ... : ...`), AND `0.0f < v`
+        # has constant `0.0f` on the LHS in DEX (`const/4 0`, `LIT_I 0`) vs `fconst_0` (`LIT_F 0`) in JVM.
+        def fn_helper(_c):
+            return b'\x12\x00\x0f\x00'
+
+        def fn_scale(_c):
+            return b'\x0f\x00'
+
+        def fn_cmp_join(c):
+            m_h = c['m'][(b'Lp/ExprProbe;', b'helper', b'F', ())]
+            m_s = c['m'][(b'Lp/ExprProbe;', b'scale', b'F', (b'F',))]
+            # regs=4, ins=2 -> v2=p0(I), v3=p1(F)
+            return (
+                b'\x38\x02\x07\x00'    # u=0: if-eqz v2, +7 -> u=7 (v0 = v3(p1))
+                + struct.pack('<BBHH', 0x71, 0x00, m_h, 0)  # u=2..4: helper()
+                + b'\x0a\x00'          # u=5: move-result v0
+                + b'\x28\x02'          # u=6: goto +2 -> u=8
+                + b'\x01\x30'          # u=7: move v0, v3(p1)
+                + b'\x12\x01'          # u=8: const/4 v1, 0 (0.0f)
+                + b'\x2d\x01\x00\x01'  # u=9..10: cmpl-float v1, v0, v1
+                + b'\x39\x01\x04\x00'  # u=11..12: if-nez v1, +4 -> u=15
+                + b'\x12\x00'          # u=13: const/4 v0, 0 (+0.0f)
+                + b'\x0f\x00'          # u=14: return v0 (+0.0f)
+                + b'\x3d\x01\x07\x00'  # u=15..16: if-lez v1, +7 -> u=22
+                + struct.pack('<BBHH', 0x71, 0x10, m_s, 0)  # u=17..19: scale(v0)
+                + b'\x0a\x00'          # u=20: move-result v0
+                + b'\x0f\x00'          # u=21: return v0
+                + b'\x7f\x00'          # u=22: neg-float v0, v0
+                + b'\x0f\x00'          # u=23: return v0
+            )
+
+        def fn_zero_lhs(_c):
+            # regs=2, ins=1 -> v1=p0(F); computes `0.0f < p0`
+            return (
+                b'\x12\x00'            # u=0: const/4 v0, 0 (0.0f)
+                + b'\x2d\x00\x00\x01'  # u=1..2: cmpl-float v0, v0(0.0f), v1(p0)
+                + b'\x3b\x00\x04\x00'  # u=3..4: if-ltz v0, +4 -> u=7 (false)
+                + b'\x12\x10\x0f\x00'  # u=5..6: return true
+                + b'\x12\x00\x0f\x00'  # u=7..8: return false
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'helper', b'F', (), 0x0009, (1, 0, 0, fn_helper)),
+                        (b'scale', b'F', (b'F',), 0x0009, (1, 1, 0, fn_scale)),
+                        (b'cmpJoin', b'F', (b'I', b'F'), 0x0009, (4, 2, 0, fn_cmp_join)),
+                        (b'cmpJoinFlip', b'F', (b'I', b'F'), 0x0009, (4, 2, 0, fn_cmp_join)),
+                        (b'zeroLhsLt', b'Z', (b'F',), 0x0009, (2, 1, 0, fn_zero_lhs)),
+                        (b'zeroLhsFlip', b'Z', (b'F',), 0x0009, (2, 1, 0, fn_zero_lhs)),
+                    ],
+                }
+            ]
+        )
+
+        asc_cmp_helper = (
+            '    public static final class ExprProbe$AscCmp {\n'
+            '        public static int cmpl(float a, float b) { return a > b ? 1 : (a == b ? 0 : -1); }\n'
+            '    }\n'
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_cmppair_join_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            eq_cls = _compile_java(
+                work / 'eq',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    + asc_cmp_helper
+                    + '    public static float helper() { return 0.0f; }\n'
+                    '    public static float scale(float x) { return x; }\n'
+                    '    public static float cmpJoin(int p, float pf) {\n'
+                    '        float v = (p == 0) ? pf : helper();\n'
+                    '        int c = ExprProbe$AscCmp.cmpl(v, 0.0f);\n'
+                    '        if (c != 0) {\n'
+                    '            return (c <= 0) ? (-v) : scale(v);\n'
+                    '        }\n'
+                    '        return 0.0f;\n'
+                    '    }\n'
+                    '    public static float cmpJoinFlip(int p, float pf) {\n'
+                    '        float v = (p == 0) ? pf : helper();\n'
+                    '        int c = ExprProbe$AscCmp.cmpl(v, 0.0f);\n'
+                    '        if (c != 0) {\n'
+                    '            return (c <= 0) ? (-v) : scale(v);\n'
+                    '        }\n'
+                    '        return 0.0f;\n'
+                    '    }\n'
+                    '    public static boolean zeroLhsLt(float x) { return 0.0f < x; }\n'
+                    '    public static boolean zeroLhsFlip(float x) { return 0.0f < x; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                eq_res = compare_expr_and_scopes(model, eq_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(eq_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    + asc_cmp_helper
+                    + '    public static float helper() { return 0.0f; }\n'
+                    '    public static float scale(float x) { return x; }\n'
+                    '    public static float cmpJoin(int p, float pf) {\n'
+                    '        float v = (p == 0) ? pf : helper();\n'
+                    '        int c = ExprProbe$AscCmp.cmpl(v, 0.0f);\n'
+                    '        if (c != 0) {\n'
+                    '            return (c <= 0) ? (-v) : scale(v);\n'
+                    '        }\n'
+                    '        return 0.0f;\n'
+                    '    }\n'
+                    '    public static float cmpJoinFlip(int p, float pf) {\n'
+                    '        float v = (p == 0) ? pf : helper();\n'
+                    '        int c = ExprProbe$AscCmp.cmpl(v, 0.0f);\n'
+                    '        if (c != 0) {\n'
+                    '            return (c >= 0) ? (-v) : scale(v);\n'
+                    '        }\n'
+                    '        return 0.0f;\n'
+                    '    }\n'
+                    '    public static boolean zeroLhsLt(float x) { return 0.0f < x; }\n'
+                    '    public static boolean zeroLhsFlip(float x) { return 0.0f > x; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'cmpJoinFlip', 'zeroLhsFlip'})
+
 
 if __name__ == '__main__':
     unittest.main()
+
