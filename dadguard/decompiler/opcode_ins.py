@@ -843,6 +843,7 @@ def invokesuper(ins, vmap, ret):
     param_type = util.get_params_type(param_type)
     largs = [ins.D, ins.E, ins.F, ins.G]
     args = get_args(vmap, param_type, largs)
+    recv = get_variables(vmap, ins.C)
     superclass = BaseClass('super')
     returned = None if ret_type == 'V' else ret.new()
     exp = InvokeInstruction(
@@ -854,6 +855,9 @@ def invokesuper(ins, vmap, ret):
         args,
         method.get_triple(),
     )
+    if recv is not None:
+        exp.super_recv_reg = recv.v
+        exp.var_map[recv.v] = recv
     return AssignExpression(returned, exp)
 
 
@@ -967,6 +971,9 @@ def invokesuperrange(ins, vmap, ret):
         [superclass] + args,
         method.get_triple(),
     )
+    if base is not None:
+        exp.super_recv_reg = base.v
+        exp.var_map[base.v] = base
     return AssignExpression(returned, exp)
 
 

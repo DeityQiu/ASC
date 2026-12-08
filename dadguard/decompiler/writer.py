@@ -281,7 +281,7 @@ class Writer:
         generic = getattr(self.method, 'generic', None)
         if generic and len(generic[1]) == len(params) == len(params_type):
             for p_reg, g_type in zip(params, generic[1]):
-                if g_type in self._tvar_bounds:
+                if g_type and g_type.replace('[]', '') in self._tvar_bounds:
                     self._param_tvar_map[p_reg] = g_type
         if raw_sigs and len(raw_sigs) == len(params):
             for p_reg, r_sig in zip(params, raw_sigs):
@@ -292,7 +292,12 @@ class Writer:
         if not tvar or expr is None or isinstance(expr, Constant):
             return False
         self._init_tvar_context()
-        if tvar not in self._tvar_bounds:
+        arr_dims = 0
+        base_tv = tvar
+        while base_tv.endswith('[]'):
+            arr_dims += 1
+            base_tv = base_tv[:-2]
+        if base_tv not in self._tvar_bounds:
             return False
         if (
             isinstance(expr, Param)
@@ -300,11 +305,16 @@ class Writer:
             and self._param_tvar_map.get(expr.v) == tvar
         ):
             return False
-        dims, base_desc = self._tvar_bounds[tvar]
-        if dims != 0 or not base_desc:
+        dims, base_desc = self._tvar_bounds[base_tv]
+        if not base_desc:
             return False
         etype = expr.get_type()
         if not isinstance(etype, str) or etype[:1] not in ('L', '['):
+            return False
+        if arr_dims > 0:
+            erased_arr = '[' * (arr_dims + dims) + base_desc
+            return etype == erased_arr
+        if dims != 0:
             return False
         if etype == base_desc or base_desc == 'Ljava/lang/Object;':
             return True
@@ -1225,6 +1235,18 @@ class Writer:
                 assigned = True
             late_new.visit(self)  # `new T`, see _join_late_constructors
         elif not own_static:
+            if (
+                name != '<init>'
+                and isinstance(base, BaseClass)
+                and base.cls == 'super'
+                and invokeInstr is not None
+            ):
+                s_reg = getattr(invokeInstr, 'super_recv_reg', None)
+                s_obj = invokeInstr.var_map.get(s_reg) if s_reg is not None else None
+                if 'static' in (getattr(self.method, 'access', None) or ()):
+                    self.write('/* ASC: invoke-super in static method */ ', data="COMMENT_NOTE")
+                elif s_obj is not None and not isinstance(s_obj, ThisParam):
+                    self.write('/* ASC: invoke-super receiver is not this */ ', data="COMMENT_NOTE")
             itf_qual = None
             if (
                 name != '<init>'
@@ -1850,6 +1872,18 @@ class Writer:
 
     def _visit_base(self, base, access):
         owner = self._hidden_field(base, access)
+        if (
+            owner is None
+            and getattr(access, '_raw_generic_array_recv', False)
+            and not isinstance(base, ThisParam)
+            and util.constructions is not None
+            and hasattr(util.constructions, 'generic_array_field_owner')
+        ):
+            owner = util.constructions.generic_array_field_owner(
+                getattr(access, 'clsdesc', None),
+                getattr(access, 'name', None),
+                getattr(access, 'ftype', None),
+            )
         if owner is None:
             return base.visit(self)
         self.write('((%s) ' % get_type(owner), data="CAST")

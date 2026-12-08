@@ -794,6 +794,32 @@ class Siblings:
             cache[descriptor] = found
         return cache[descriptor]
 
+    def field_signatures(self, descriptor):
+        """Return ``{(f_name, f_desc): field_sig}`` for a known sibling-DEX class ``descriptor``."""
+        if self.cls(descriptor) is None:
+            return {}
+        cache = self.__dict__.setdefault('_dex_field_sigs', {})
+        if descriptor not in cache:
+            found = {}
+            try:
+                from droidasc.asc_client import asc_handler
+                from droidasc.asc_client.constructions import dex_field_signatures
+
+                asc_handler._lazy_import()
+                place = self._where[descriptor]
+                dex = self._parsed.get(place)
+                if dex is None:
+                    buffer = self.buffer(place)
+                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
+                    while len(self._parsed) >= self.kept:
+                        del self._parsed[next(iter(self._parsed))]
+                    self._parsed[place] = dex
+                found = dex_field_signatures(dex, descriptor)
+            except Exception:
+                found = {}
+            cache[descriptor] = found
+        return cache[descriptor]
+
     def poly_methods(self, descriptor):
         """frozenset of `(name, param_tuple, ret_desc)` unconstrained `<T> T`
         polymorphic-return methods declared on a known sibling-DEX class."""

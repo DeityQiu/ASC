@@ -22,6 +22,7 @@ from struct import pack, unpack
 
 from dadguard.decompiler import util
 from dadguard.decompiler.instruction import (
+    ArrayLengthExpression,
     ArrayLoadExpression,
     ArrayStoreInstruction,
     AssignExpression,
@@ -52,6 +53,16 @@ from dadguard.decompiler.instruction import (
 
 _INTS = ('I', 'B', 'S', 'C', 'J')
 _OBJECT = 'Ljava/lang/Object;'
+
+
+def _mark_raw_generic_array_recv(expr):
+    if (
+        isinstance(expr, InstanceExpression)
+        and isinstance(getattr(expr, 'ftype', None), str)
+        and expr.ftype.startswith('[')
+        and expr.ftype.lstrip('[') == _OBJECT
+    ):
+        expr._raw_generic_array_recv = True
 _ARRAY_SUPERS = (
     _OBJECT,
     'Ljava/lang/Cloneable;',
@@ -347,6 +358,8 @@ class _Typer:
             else:
                 if isinstance(node.rhs, ArrayLoadExpression) and expected in ('F', 'D'):
                     node.rhs._expected_elem = expected
+                if isinstance(expected, str) and expected.startswith('[') and expected.lstrip('[') == _OBJECT:
+                    _mark_raw_generic_array_recv(node.rhs)
                 self.visit(node.rhs)
                 # (what is assigned, as the variable has it)
                 try:
@@ -372,6 +385,8 @@ class _Typer:
         elif isinstance(node, MoveExpression):
             lhs = node.var_map.get(node.lhs)
             expected = lhs.type if isinstance(lhs, Variable) else None
+            if isinstance(expected, str) and expected.startswith('[') and expected.lstrip('[') == _OBJECT:
+                _mark_raw_generic_array_recv(node.var_map.get(node.rhs))
             if node.rhs != node.lhs:
                 self._child(
                     node, node.rhs, expected,
@@ -429,6 +444,7 @@ class _Typer:
             self._child(node, node.rhs, element)
             self._narrow(node, node.rhs, element)
             self._child(node, node.index, 'I')
+            _mark_raw_generic_array_recv(node.var_map.get(node.array))
             self._child(node, node.array, None)
             if array_type == _OBJECT:
                 # (an array held as an Object: Java indexes arrays only)
@@ -492,6 +508,8 @@ class _Typer:
             self._child(node, node.arg1, operand1)
             self._child(node, node.arg2, operand2)
         elif isinstance(node, CheckCastExpression):
+            if isinstance(node.clsdesc, str) and node.clsdesc.startswith('['):
+                _mark_raw_generic_array_recv(node.var_map.get(node.arg))
             self._child(node, node.arg, _OBJECT)
             if _apart(self._type_of(node, node.arg), node.clsdesc):
                 node.var_map[node.arg] = Coerced(node.var_map[node.arg], _OBJECT)
@@ -501,6 +519,7 @@ class _Typer:
             self._child(node, node.ref, 'Ljava/lang/Throwable;')
         elif isinstance(node, ArrayLoadExpression):
             array_type = self._type_of(node, node.array)
+            _mark_raw_generic_array_recv(node.var_map.get(node.array))
             self._child(node, node.array, None)
             self._child(node, node.idx, 'I')
             if array_type == _OBJECT:
@@ -514,6 +533,9 @@ class _Typer:
                 else:
                     of = _OBJECT
                 node.var_map[node.array] = Coerced(node.var_map[node.array], '[' + of)
+        elif isinstance(node, ArrayLengthExpression):
+            _mark_raw_generic_array_recv(node.var_map.get(node.array))
+            self._generic(node)
         elif isinstance(node, NewArrayExpression):
             self._child(node, node.size, 'I')
         elif isinstance(node, CastExpression):

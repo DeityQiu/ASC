@@ -167,6 +167,54 @@ def dex_signatures(dex, index_or_desc):
     return cls_sig, m_sigs
 
 
+def dex_field_signatures(dex, index_or_desc):
+    """Return ``{(f_name, f_desc): field_sig}`` for ``index_or_desc`` in ``dex``."""
+    from droidasc.asc_client.apk.dex_reader import _find_type_idx
+
+    f_sigs = {}
+    try:
+        buf = dex.buf.obj if isinstance(dex.buf, memoryview) else dex.buf
+        if isinstance(index_or_desc, str):
+            index = _find_type_idx(buf, index_or_desc.encode('utf-8'))
+            if index < 0 and any(ord(ch) > 0xFFFF for ch in index_or_desc):
+                t_off, t_sz = dex.header.types
+                for tid in range(t_sz):
+                    s_id = struct.unpack_from('<I', buf, t_off + 4 * tid)[0]
+                    if dex.get_string(s_id) == index_or_desc:
+                        index = tid
+                        break
+            if index < 0:
+                return f_sigs
+        else:
+            index = index_or_desc
+
+        cdefs_off, cdefs_sz = dex.header.classes
+        cdefs_end = cdefs_off + (cdefs_sz << 5)
+        needle = struct.pack('<I', index)
+        ann_dir_off = 0
+        pos_cd = buf.find(needle, cdefs_off, cdefs_end)
+        while pos_cd != -1:
+            if ((pos_cd - cdefs_off) & 0x1F) == 0:
+                ann_dir_off = struct.unpack_from('<I', buf, pos_cd + 20)[0]
+                break
+            pos_cd = buf.find(needle, pos_cd + 1, cdefs_end)
+
+        if ann_dir_off:
+            _, f_sz, _, _ = struct.unpack_from('<IIII', buf, ann_dir_off)
+            if f_sz:
+                f_table = ann_dir_off + 16
+                fields_off, _ = dex.header.fields
+                for fi in range(f_sz):
+                    f_idx, f_ann_off = struct.unpack_from('<II', buf, f_table + 8 * fi)
+                    fsig = _read_signature_from_ann_set(dex, buf, f_ann_off)
+                    if fsig:
+                        _, t_idx, name_idx = struct.unpack_from('<HHI', buf, fields_off + 8 * f_idx)
+                        f_sigs[(dex.get_string(name_idx), dex.get_type(t_idx).descriptor)] = fsig
+    except Exception:
+        pass
+    return f_sigs
+
+
 def dex_poly_methods(dex, index_or_desc):
     """Return ``frozenset((name, param_tuple, ret_desc), ...)`` of methods on
     ``index_or_desc`` (type_idx int or descriptor str) in ``dex`` whose
@@ -1222,6 +1270,45 @@ class Constructions:
                 found = self.app.signatures(descriptor)
         cache[descriptor] = found
         return found
+
+    def field_signatures(self, descriptor):
+        """Return ``{(f_name, f_desc): field_sig}`` for APK class ``descriptor``."""
+        if not descriptor or not descriptor.startswith('L'):
+            return {}
+        cache = self.__dict__.setdefault('_field_sigs', {})
+        if descriptor in cache:
+            return cache[descriptor]
+        found = {}
+        index = self._type_index(descriptor)
+        if index is not None:
+            found = dex_field_signatures(self.dex, index)
+        elif (
+            self.platform.cls(descriptor) is None
+            and self.app is not None
+            and hasattr(self.app, 'field_signatures')
+            and self.app.cls(descriptor) is not None
+        ):
+            found = self.app.field_signatures(descriptor)
+        cache[descriptor] = found
+        return found
+
+    def generic_array_field_owner(self, owner, name, ftype):
+        """Return declaring class descriptor when `(owner, name, ftype)` is an erased
+        `Object[]` (`[...Ljava/lang/Object;`) field whose `@Signature` is a type-variable
+        array (`[...TT;`), else ``None``."""
+        if (
+            not owner
+            or not name
+            or not isinstance(ftype, str)
+            or not ftype.startswith('[')
+            or ftype.lstrip('[') != OBJECT
+        ):
+            return None
+        meant = self.field_owner(owner, name, ftype) or owner
+        fsig = self.field_signatures(meant).get((name, ftype))
+        if isinstance(fsig, str) and fsig.startswith('[') and fsig.lstrip('[').startswith('T'):
+            return meant
+        return None
 
     def nonprivate_apk_methods(self, descriptor):
         """Return ``[(name, param_tuple, ret_desc, is_bridge, is_final)]`` of non-static,

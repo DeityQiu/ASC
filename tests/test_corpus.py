@@ -12196,6 +12196,181 @@ class RoadmapCoverageTests(unittest.TestCase):
                 # splitReg(4): v1_pre=9 -> v0=18 -> slot=23 -> v0=46 -> slot_2=9 -> v0=64 -> "64"
                 self.assertEqual(run.stdout, '12:118:64')
 
+    def test_generic_array_field_raw_access_avoids_cce_and_non_this_invoke_super_is_marked(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+        from droidasc.mcp_server import _confidence_of
+
+        # Part 1: non-`this` `invoke-super {v0}` emits explicit `/* ASC: invoke-super receiver is not this */`
+        # while ordinary `this` `invoke-super {p0}` remains clean without synthetic markers.
+        def base_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0x0000) + b'\x0e\x00'
+
+        def base_tag(_c):
+            return b'\x12\x70\x0f\x00'
+
+        def sub_normal(c):
+            m_sup = c['m'][(b'Lpkg/SupBase;', b'tag', b'I', ())]
+            return (
+                struct.pack('<BBHH', 0x6F, 0x10, m_sup, 0x0000)  # invoke-super {p0(v0)}, SupBase.tag()I
+                + b'\x0a\x00\x0f\x00'
+            )
+
+        def sub_foreign(c):
+            f_alt = c['f'][(b'Lpkg/SupSub;', b'alt', b'Lpkg/SupSub;')]
+            m_sup = c['m'][(b'Lpkg/SupBase;', b'tag', b'I', ())]
+            return (
+                struct.pack('<BBH', 0x54, 0x10, f_alt)           # iget-object v0, p0(v1), alt:Lpkg/SupSub;
+                + struct.pack('<BBHH', 0x6F, 0x10, m_sup, 0x0000)# invoke-super {v0}, SupBase.tag()I
+                + b'\x0a\x00\x0f\x00'
+            )
+
+        dex_sup = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SupBase;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, base_init))],
+                    'virtuals': [(b'tag', b'I', (), 0x0001, (1, 1, 0, base_tag))],
+                },
+                {
+                    'desc': b'Lpkg/SupSub;',
+                    'access': 0x0001,
+                    'super': b'Lpkg/SupBase;',
+                    'ifields': [(b'alt', b'Lpkg/SupSub;', 0x0001)],
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, base_init))],
+                    'virtuals': [
+                        (b'normalSuper', b'I', (), 0x0001, (1, 1, 1, sub_normal)),
+                        (b'foreignSuper', b'I', (), 0x0001, (2, 1, 1, sub_foreign)),
+                    ],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        src_sub = AscHandler().getclass(dex_sup, 'Lpkg/SupSub;')
+        m_norm = src_sub[src_sub.index('normalSuper') : src_sub.index('foreignSuper')]
+        m_for = src_sub[src_sub.index('foreignSuper') :]
+        self.assertNotIn('ASC:', m_norm)
+        self.assertFalse(_confidence_of(m_norm)['has_asc_synthetic'])
+        self.assertIn('/* ASC: invoke-super receiver is not this */ super.tag()', m_for)
+        self.assertTrue(_confidence_of(m_for)['has_asc_synthetic'])
+
+        # Part 2: generic `T[]` field backed at runtime by `new Object[]` (Kotlin `MutableVector<T>.content`)
+        # must raw-qualify external receiver access `((Vec) this.vec).content[0]` so recompiled Java
+        # does not crash at runtime with `ClassCastException: [Ljava.lang.Object; cannot be cast to [Lpkg.Node;`.
+        r8_cands = sorted(Path(os.path.expanduser('~/.cache/asc-tools')).glob('r8*.jar'))
+        r8_jar = str(r8_cands[-1]) if r8_cands else ''
+        if not (shutil.which('javac') and shutil.which('java') and r8_jar and os.path.isfile(r8_jar)):
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            real_src = p / 'real_src' / 'pkg'
+            real_src.mkdir(parents=True)
+            (real_src / 'Node.java').write_text(
+                'package pkg;\n'
+                'public final class Node {\n'
+                '    public final String id;\n'
+                '    public Node(String id) { this.id = id; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (real_src / 'Vec.java').write_text(
+                'package pkg;\n'
+                'public final class Vec<T> {\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    public T[] content = (T[]) new Object[] { new Node("ok") };\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            real_cls = p / 'real_cls'
+            real_cls.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(real_cls), str(real_src / 'Node.java'), str(real_src / 'Vec.java')],
+                check=True, capture_output=True, text=True,
+            )
+
+            donor_src = p / 'donor_src' / 'pkg'
+            donor_src.mkdir(parents=True)
+            shutil.copyfile(real_src / 'Node.java', donor_src / 'Node.java')
+            (donor_src / 'Vec.java').write_text(
+                'package pkg;\n'
+                'public final class Vec<T> {\n'
+                '    public Object[] content;\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (donor_src / 'Holder.java').write_text(
+                'package pkg;\n'
+                'public final class Holder {\n'
+                '    public final Vec<Node> vec = new Vec<>();\n'
+                '    public String firstId() {\n'
+                '        return ((Node) this.vec.content[0]).id;\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            donor_cls = p / 'donor_cls'
+            donor_cls.mkdir()
+            subprocess.run(
+                [
+                    'javac', '--release', '17', '-d', str(donor_cls),
+                    str(donor_src / 'Node.java'), str(donor_src / 'Vec.java'), str(donor_src / 'Holder.java'),
+                ],
+                check=True, capture_output=True, text=True,
+            )
+
+            dex_dir = p / 'dex'
+            dex_dir.mkdir()
+            subprocess.run(
+                [
+                    'java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir),
+                    str(real_cls / 'pkg' / 'Node.class'),
+                    str(real_cls / 'pkg' / 'Vec.class'),
+                    str(donor_cls / 'pkg' / 'Holder.class'),
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            h = AscHandler()
+            out_src = p / 'out_src' / 'pkg'
+            out_src.mkdir(parents=True)
+            for cname in ('Node', 'Vec', 'Holder'):
+                (out_src / f'{cname}.java').write_text(h.getclass(dex_bytes, f'Lpkg/{cname};'), encoding='utf-8')
+            holder_java = (out_src / 'Holder.java').read_text(encoding='utf-8')
+            self.assertIn('((Vec) this.vec).content[0]', holder_java)
+
+            (p / 'Run.java').write_text(
+                'import pkg.Holder;\n'
+                'public class Run {\n'
+                '    public static void main(String[] args) {\n'
+                '        System.out.print(new Holder().firstId());\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            out_cls = p / 'out_cls'
+            out_cls.mkdir()
+            rc = subprocess.run(
+                [
+                    'javac', '--release', '17', '-d', str(out_cls),
+                    str(out_src / 'Node.java'),
+                    str(out_src / 'Vec.java'),
+                    str(out_src / 'Holder.java'),
+                    str(p / 'Run.java'),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{holder_java}')
+            run = subprocess.run(['java', '-cp', str(out_cls), 'Run'], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, f'{run.stderr}\n{holder_java}')
+            self.assertEqual(run.stdout, 'ok')
+
 
 if __name__ == '__main__':
     unittest.main()

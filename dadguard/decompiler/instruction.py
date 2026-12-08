@@ -580,6 +580,8 @@ class InvokeInstruction(IRForm):
     def replace_var(self, old, new):
         if self.base == old:
             self.base = new.v
+        if getattr(self, 'super_recv_reg', None) == old:
+            self.super_recv_reg = new.v
         new_args = []
         for arg in self.args:
             if arg != old:
@@ -587,7 +589,7 @@ class InvokeInstruction(IRForm):
             else:
                 new_args.append(new.v)
         self.args = new_args
-        self.var_map.pop(old)
+        self.var_map.pop(old, None)
         self.var_map[new.v] = new
 
     def replace(self, old, new):
@@ -602,6 +604,8 @@ class InvokeInstruction(IRForm):
                     v_m[new.value()] = new
                     if self.base == old:
                         self.base = new.value()
+                    if getattr(self, 'super_recv_reg', None) == old:
+                        self.super_recv_reg = new.value()
                     new_args = []
                     for arg in self.args:
                         if arg != old:
@@ -615,6 +619,11 @@ class InvokeInstruction(IRForm):
             base = v_m[self.base]
             if not (base.is_ident() or base.is_const()):
                 base.replace(old, new)
+            s_reg = getattr(self, 'super_recv_reg', None)
+            if s_reg is not None and s_reg in v_m:
+                s_cnt = v_m[s_reg]
+                if not (s_cnt.is_ident() or s_cnt.is_const()):
+                    s_cnt.replace(old, new)
             for arg in self.args:
                 cnt = v_m[arg]
                 if not (cnt.is_ident() or cnt.is_const()):
@@ -626,6 +635,9 @@ class InvokeInstruction(IRForm):
         for arg in self.args:
             lused_vars.extend(v_m[arg].get_used_vars())
         lused_vars.extend(v_m[self.base].get_used_vars())
+        s_reg = getattr(self, 'super_recv_reg', None)
+        if s_reg is not None and s_reg in v_m:
+            lused_vars.extend(v_m[s_reg].get_used_vars())
         return list(dict.fromkeys(lused_vars))
 
     def visit(self, visitor):
