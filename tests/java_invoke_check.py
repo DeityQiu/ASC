@@ -1703,12 +1703,26 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                     call_sites_at_u[u] = ('call', ikind, owner_int, dm_c.name, call_desc, recv_p, tuple(arg_ps))
             elif (0x7B <= op <= 0x8F) or (0xB0 <= op <= 0xCF):
                 a = buf[ipos + 1] & 0xF
+                b = (buf[ipos + 1] >> 4) & 0xF
+                _cexpr_atoms = frozenset({'CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR'})
                 if 0x81 <= op <= 0x8F:
-                    b = (buf[ipos + 1] >> 4) & 0xF
                     src_p = cur_regs.get(b)
-                    p = src_p if (src_p and src_p <= frozenset({'CONST', 'NULL_ZERO'})) else frozenset({'COMPUTED'})
+                    if src_p and src_p <= frozenset({'CONST', 'NULL_ZERO'}):
+                        p = src_p
+                    elif src_p and src_p <= _cexpr_atoms:
+                        p = frozenset({'CONST_EXPR'})
+                    else:
+                        p = frozenset({'COMPUTED'})
+                elif 0x7B <= op <= 0x80:
+                    src_p = cur_regs.get(b)
+                    p = frozenset({'CONST_EXPR'}) if (src_p and src_p <= _cexpr_atoms) else frozenset({'COMPUTED'})
                 else:
-                    p = frozenset({'COMPUTED'})
+                    pa, pb = cur_regs.get(a), cur_regs.get(b)
+                    p = (
+                        frozenset({'CONST_EXPR'})
+                        if (pa and pb and pa <= _cexpr_atoms and pb <= _cexpr_atoms)
+                        else frozenset({'COMPUTED'})
+                    )
                 cur_regs[a] = p
                 if (
                     op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B)
@@ -1718,12 +1732,26 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                     cur_regs[a + 1] = p
             elif (0x90 <= op <= 0xAF) or (0xD8 <= op <= 0xE2) or (0x2D <= op <= 0x31):
                 a = buf[ipos + 1]
-                p = frozenset({'COMPUTED'})
+                _cexpr_atoms = frozenset({'CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR'})
+                if 0xD8 <= op <= 0xE2:
+                    pb = cur_regs.get(buf[ipos + 2])
+                    p = frozenset({'CONST_EXPR'}) if (pb and pb <= _cexpr_atoms) else frozenset({'COMPUTED'})
+                else:
+                    pb, pc_r = cur_regs.get(buf[ipos + 2]), cur_regs.get(buf[ipos + 3])
+                    p = (
+                        frozenset({'CONST_EXPR'})
+                        if (pb and pc_r and pb <= _cexpr_atoms and pc_r <= _cexpr_atoms)
+                        else frozenset({'COMPUTED'})
+                    )
                 cur_regs[a] = p
                 if (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF):
                     cur_regs[a + 1] = p
             elif 0xD0 <= op <= 0xD7:
-                cur_regs[buf[ipos + 1] & 0xF] = frozenset({'COMPUTED'})
+                _cexpr_atoms = frozenset({'CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR'})
+                pb = cur_regs.get((buf[ipos + 1] >> 4) & 0xF)
+                cur_regs[buf[ipos + 1] & 0xF] = (
+                    frozenset({'CONST_EXPR'}) if (pb and pb <= _cexpr_atoms) else frozenset({'COMPUTED'})
+                )
             else:
                 last_res = None
 
@@ -4156,6 +4184,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             if side == 'dex' and 'SFIELD' in e:
                                 # JLS 4.12.4: javac inlines static final primitive constants (e.g. R.id.*)
                                 e.update(('CONST', 'NULL_ZERO'))
+                            if side == 'dex' and 'CONST_EXPR' in e:
+                                # JLS 15.28: javac folds arithmetic on literals/constant fields to CONST
+                                e.update(('COMPUTED', 'CONST', 'NULL_ZERO'))
                         else:
                             if (
                                 side == 'dex'
