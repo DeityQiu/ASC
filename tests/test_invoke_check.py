@@ -291,6 +291,7 @@ class InvokeCheckTests(unittest.TestCase):
         self.assertGreater(res['stats']['compared_methods'], 50)
         self.assertEqual(res['overload_shifts'], [])
         self.assertEqual(res['order_shifts'], [])
+        self.assertEqual(res['provenance_shifts'], [])
         self.assertIn('sugar_rule_methods', res)
         self.assertIn('noise_methods', res)
 
@@ -1570,6 +1571,299 @@ class InvokeCheckTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_call_provenance_gate_catches_receiver_arg_and_null_shifts(self):
+        import hashlib
+        import struct
+        import zlib
+        from dex_fixture import uleb
+
+        raw_strings = [
+            b'<init>',
+            b'Lp/ProvProbe;',
+            b'Ljava/lang/Object;',
+            b'Ljava/lang/String;',
+            b'V',
+            b'VL',
+            b'VLL',
+            b'VZ',
+            b'Z',
+            b'mArgSwap',
+            b'mCollapsedNull',
+            b'mRecvNull',
+            b'mRecvParam',
+            b'mSpuriousNull',
+            b'pair',
+            b'ping',
+            b'use',
+        ]
+        strings = sorted(set(raw_strings))
+        sidx = {s: i for i, s in enumerate(strings)}
+        type_descs = sorted(
+            [b'Lp/ProvProbe;', b'Ljava/lang/Object;', b'Ljava/lang/String;', b'V', b'Z'],
+            key=lambda d: sidx[d],
+        )
+        tidx = {d: i for i, d in enumerate(type_descs)}
+        proto_specs = sorted(
+            [
+                (b'V', b'V', ()),
+                (b'VL', b'V', (b'Lp/ProvProbe;',)),
+                (b'VL', b'V', (b'Ljava/lang/Object;',)),
+                (b'VLL', b'V', (b'Ljava/lang/String;', b'Ljava/lang/String;')),
+                (b'VZ', b'V', (b'Z',)),
+            ],
+            key=lambda p: (tidx[p[1]], tuple(tidx[x] for x in p[2])),
+        )
+        pidx = {(p[1], p[2]): i for i, p in enumerate(proto_specs)}
+
+        p_void = (b'V', ())
+        p_probe = (b'V', (b'Lp/ProvProbe;',))
+        p_obj = (b'V', (b'Ljava/lang/Object;',))
+        p_2str = (b'V', (b'Ljava/lang/String;', b'Ljava/lang/String;'))
+        p_bool = (b'V', (b'Z',))
+
+        method_specs = sorted(
+            [
+                (b'Ljava/lang/Object;', b'<init>', p_void),
+                (b'Lp/ProvProbe;', b'mArgSwap', p_2str),
+                (b'Lp/ProvProbe;', b'mCollapsedNull', p_bool),
+                (b'Lp/ProvProbe;', b'mRecvNull', p_void),
+                (b'Lp/ProvProbe;', b'mRecvParam', p_probe),
+                (b'Lp/ProvProbe;', b'mSpuriousNull', p_bool),
+                (b'Lp/ProvProbe;', b'pair', p_2str),
+                (b'Lp/ProvProbe;', b'ping', p_void),
+                (b'Lp/ProvProbe;', b'use', p_obj),
+            ],
+            key=lambda m: (tidx[m[0]], sidx[m[1]], pidx[m[2]]),
+        )
+        midx = {(m[0], m[1], m[2]): i for i, m in enumerate(method_specs)}
+
+        buf = bytearray(112)
+        sections = [(0, 1, 0)]
+
+        def section(kind, size, data, align=4):
+            buf.extend(b'\0' * (-len(buf) % align))
+            off = len(buf)
+            sections.append((kind, size, off))
+            buf.extend(data)
+            return off
+
+        string_ids = section(1, len(strings), bytes(4 * len(strings)))
+        type_ids = section(2, len(type_descs), b''.join(struct.pack('<I', sidx[d]) for d in type_descs))
+        proto_ids = section(3, len(proto_specs), bytes(12 * len(proto_specs)))
+        method_ids = section(
+            5,
+            len(method_specs),
+            b''.join(struct.pack('<HHI', tidx[c], pidx[pr], sidx[n]) for c, n, pr in method_specs),
+        )
+        class_defs = section(6, 1, bytes(32))
+        data_off = len(buf)
+
+        type_lists_bytes = bytearray()
+        param_offs = []
+        buf.extend(b'\0' * (-len(buf) % 4))
+        tl_count = sum(1 for _, _, ps in proto_specs if ps)
+        tl_base = len(buf)
+        for _, _, ps in proto_specs:
+            if not ps:
+                param_offs.append(0)
+            else:
+                type_lists_bytes.extend(b'\0' * (-(tl_base + len(type_lists_bytes)) % 4))
+                param_offs.append(tl_base + len(type_lists_bytes))
+                type_lists_bytes.extend(struct.pack('<I', len(ps)))
+                for pd in ps:
+                    type_lists_bytes.extend(struct.pack('<H', tidx[pd]))
+        sections.append((0x1001, tl_count, param_offs[[i for i, o in enumerate(param_offs) if o][0]]))
+        buf.extend(type_lists_bytes)
+        for i, (sh, rt, _) in enumerate(proto_specs):
+            struct.pack_into('<III', buf, proto_ids + 12 * i, sidx[sh], tidx[rt], param_offs[i])
+
+        sdata = b''.join(uleb(len(s)) + s + b'\0' for s in strings)
+        soff = section(0x2002, len(strings), sdata, align=1)
+        for i, s in enumerate(strings):
+            struct.pack_into('<I', buf, string_ids + 4 * i, soff)
+            soff += len(uleb(len(s))) + len(s) + 1
+
+        def ins_call(op, regs, m_key):
+            argc = len(regs)
+            padded = list(regs) + [0] * (5 - argc)
+            c, d, e, f, g = padded
+            w = c | (d << 4) | (e << 8) | (f << 12)
+            return struct.pack('<BBHH', op, (argc << 4) | g, midx[m_key], w)
+
+        # mCollapsedNull(boolean p1):regs=3(v0,p0=v1,p1=v2)
+        # 0: if-eqz v2, +6 (-> 6)
+        # 2: new-instance v0, Object (2 words: 0x22, v0, tidx[Object])
+        # 4: invoke-direct {v0}, Object.<init> (3 words -> 7! so branch +7 -> 7, goto +2 -> 9)
+        m_collapsed_insns = (
+            struct.pack('<BBh', 0x38, 2, 7)  # u=0: if-eqz v2, +7 -> u=7
+            + struct.pack('<BBH', 0x22, 0, tidx[b'Ljava/lang/Object;'])  # u=2: new-instance v0, Object
+            + ins_call(0x70, [0], (b'Ljava/lang/Object;', b'<init>', p_void))  # u=4..6
+            + struct.pack('<Bb', 0x28, 2)  # u=7? wait: u=2+2=4, 4+3=7! so goto is at u=7 -> +2 -> u=9, and if-eqz jumps +8 -> u=8!
+        )
+        # Re-align mCollapsedNull cleanly:
+        # u=0 (len 2): if-eqz v2, +8 -> u=8
+        # u=2 (len 2): new-instance v0, Object
+        # u=4 (len 3): invoke-direct {v0}, Object.<init>
+        # u=7 (len 1): goto +2 -> u=9
+        # u=8 (len 1): const/4 v0, 0
+        # u=9 (len 3): invoke-virtual {v1, v0}, ProvProbe.use(Object)
+        # u=12 (len 1): return-void
+        m_collapsed_insns = (
+            struct.pack('<BBh', 0x38, 2, 8)
+            + struct.pack('<BBH', 0x22, 0, tidx[b'Ljava/lang/Object;'])
+            + ins_call(0x70, [0], (b'Ljava/lang/Object;', b'<init>', p_void))
+            + struct.pack('<Bb', 0x28, 2)
+            + b'\x12\x00'
+            + ins_call(0x6E, [1, 0], (b'Lp/ProvProbe;', b'use', p_obj))
+            + b'\x0e\x00'
+        )
+        bodies = {
+            b'ping': (1, 1, 0, b'\x0e\x00'),
+            b'use': (2, 2, 0, b'\x0e\x00'),
+            b'pair': (3, 3, 0, b'\x0e\x00'),
+            b'mRecvNull': (
+                1, 1, 1,
+                ins_call(0x6E, [0], (b'Lp/ProvProbe;', b'ping', p_void)) + b'\x0e\x00',
+            ),
+            b'mRecvParam': (
+                2, 2, 1,
+                ins_call(0x6E, [0], (b'Lp/ProvProbe;', b'ping', p_void)) + b'\x0e\x00',
+            ),
+            b'mArgSwap': (
+                3, 3, 3,
+                ins_call(0x6E, [0, 1, 2], (b'Lp/ProvProbe;', b'pair', p_2str)) + b'\x0e\x00',
+            ),
+            b'mCollapsedNull': (3, 2, 2, m_collapsed_insns),
+            b'mSpuriousNull': (
+                2, 2, 1,
+                ins_call(0x6E, [0], (b'Lp/ProvProbe;', b'ping', p_void)) + b'\x0e\x00',
+            ),
+        }
+        v_methods = sorted([(midx[(c, n, pr)], n) for c, n, pr in method_specs if c == b'Lp/ProvProbe;'])
+        buf.extend(b'\0' * (-len(buf) % 4))
+        first_code = len(buf)
+        code_offs = {}
+        for _, n in v_methods:
+            buf.extend(b'\0' * (-len(buf) % 4))
+            code_offs[n] = len(buf)
+            regs, ins_sz, outs_sz, insns_b = bodies[n]
+            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, 0, 0, len(insns_b) // 2) + insns_b)
+        sections.append((0x2001, len(v_methods), first_code))
+
+        cdata = bytearray()
+        cdata.extend(uleb(0) + uleb(0) + uleb(0) + uleb(len(v_methods)))
+        prev_m = 0
+        for m_id, n in v_methods:
+            cdata.extend(uleb(m_id - prev_m) + uleb(0x0001) + uleb(code_offs[n]))
+            prev_m = m_id
+        cd_off = section(0x2000, 1, bytes(cdata), align=1)
+
+        struct.pack_into(
+            '<8I',
+            buf,
+            class_defs,
+            tidx[b'Lp/ProvProbe;'],
+            0x0001,
+            tidx[b'Ljava/lang/Object;'],
+            0,
+            0xFFFFFFFF,
+            0,
+            cd_off,
+            0,
+        )
+        buf.extend(b'\0' * (-len(buf) % 4))
+        map_off = len(buf)
+        sections.append((0x1000, 1, map_off))
+        buf.extend(struct.pack('<I', len(sections)))
+        for k, sz, off in sections:
+            buf.extend(struct.pack('<HHII', k, 0, sz, off))
+        buf[0:8] = b'dex\n035\0'
+        struct.pack_into('<I', buf, 32, len(buf))
+        struct.pack_into('<I', buf, 36, 112)
+        struct.pack_into('<I', buf, 40, 0x12345678)
+        struct.pack_into('<I', buf, 52, map_off)
+        struct.pack_into('<II', buf, 56, len(strings), string_ids)
+        struct.pack_into('<II', buf, 64, len(type_descs), type_ids)
+        struct.pack_into('<II', buf, 72, len(proto_specs), proto_ids)
+        struct.pack_into('<II', buf, 80, 0, 0)
+        struct.pack_into('<II', buf, 88, len(method_specs), method_ids)
+        struct.pack_into('<II', buf, 96, 1, class_defs)
+        struct.pack_into('<II', buf, 104, len(buf) - data_off, data_off)
+        buf[12:32] = hashlib.sha1(buf[32:]).digest()
+        struct.pack_into('<I', buf, 8, zlib.adler32(buf[12:]) & 0xFFFFFFFF)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_path = t / 'classes.dex'
+            dex_path.write_bytes(bytes(buf))
+
+            # 1) Faithful Java source -> 0 provenance_shifts
+            src_good = t / 'good_src'
+            out_good = t / 'good_out'
+            src_good.mkdir()
+            out_good.mkdir()
+            (src_good / 'ProvProbe.java').write_text(
+                'package p;\n'
+                'public class ProvProbe {\n'
+                '    public void ping() {}\n'
+                '    public void use(Object o) {}\n'
+                '    public void pair(String a, String b) {}\n'
+                '    public void mRecvNull() { this.ping(); }\n'
+                '    public void mRecvParam(ProvProbe other) { this.ping(); }\n'
+                '    public void mArgSwap(String a, String b) { this.pair(a, b); }\n'
+                '    public void mCollapsedNull(boolean c) { Object x = c ? new Object() : null; this.use(x); }\n'
+                '    public void mSpuriousNull(boolean c) { this.ping(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_good), str(src_good / 'ProvProbe.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                good_res = compare_invokes(model, out_good)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(good_res['overload_shifts'], [])
+            self.assertEqual(good_res['order_shifts'], [])
+            self.assertEqual(good_res['provenance_shifts'], [])
+
+            # 2) Mutated Java source with all 5 provenance bugs (zero overload/order diffs!)
+            src_bad = t / 'bad_src'
+            out_bad = t / 'bad_out'
+            src_bad.mkdir()
+            out_bad.mkdir()
+            (src_bad / 'ProvProbe.java').write_text(
+                'package p;\n'
+                'public class ProvProbe {\n'
+                '    public void ping() {}\n'
+                '    public void use(Object o) {}\n'
+                '    public void pair(String a, String b) {}\n'
+                '    public void mRecvNull() { ((ProvProbe) null).ping(); }\n'
+                '    public void mRecvParam(ProvProbe other) { other.ping(); }\n'
+                '    public void mArgSwap(String a, String b) { this.pair(b, a); }\n'
+                '    public void mCollapsedNull(boolean c) { Object x = c ? new Object() : null; this.use(null); }\n'
+                '    public void mSpuriousNull(boolean c) { ProvProbe r = c ? this : null; r.ping(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_bad), str(src_bad / 'ProvProbe.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                bad_res = compare_invokes(model, out_bad)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(bad_res['overload_shifts'], [])
+            self.assertEqual(bad_res['order_shifts'], [])
+            by_method = {m_n: detail for _, m_n, _, _, detail in bad_res['provenance_shifts']}
+            self.assertEqual(
+                set(by_method),
+                {'mRecvNull', 'mRecvParam', 'mArgSwap', 'mCollapsedNull', 'mSpuriousNull'},
+            )
+            self.assertEqual(by_method['mRecvNull'][:2], ('disjoint', 'receiver'))
+            self.assertEqual(by_method['mRecvParam'][:2], ('disjoint', 'receiver'))
+            self.assertEqual(by_method['mArgSwap'][:2], ('disjoint', 'arg#0'))
+            self.assertEqual(by_method['mCollapsedNull'][0], 'collapsed_to_null')
+            self.assertEqual(by_method['mSpuriousNull'][0], 'spurious_null')
 
 
 if __name__ == '__main__':

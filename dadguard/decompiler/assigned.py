@@ -326,7 +326,16 @@ def cfg_proven_initialized(graph, candidates):
                 if catches and not never_throws(ins):
                     vm_err_only = _only_throws_vm_error(ins)
                     for handler in catches:
-                        if vm_err_only and getattr(handler, 'catch_type', None) not in _VM_ERROR_CATCH_TYPES:
+                        is_sync_marker = hasattr(handler, 'sync_enter')
+                        htypes = (
+                            getattr(handler, 'catch_types', None)
+                            or [getattr(handler, 'catch_type', None)]
+                        )
+                        if (
+                            not is_sync_marker
+                            and vm_err_only
+                            and not any(t in _VM_ERROR_CATCH_TYPES for t in htypes)
+                        ):
                             continue
                         prev = must_in.get(handler)
                         merged = state if prev is None else (prev & state)
@@ -335,6 +344,17 @@ def cfg_proven_initialized(graph, candidates):
                             if handler not in in_queue:
                                 in_queue.add(handler)
                                 queue.append(handler)
+                        if (
+                            not is_sync_marker
+                            and htypes
+                            and all(
+                                t in (None, 'Ljava/lang/Throwable;')
+                                for t in htypes
+                            )
+                        ):
+                            # Every throwable from this instruction is caught by
+                            # this catch-all handler before reaching outer handlers.
+                            break
                 writes = expanded_writes(ins)
                 if writes:
                     state = state | writes

@@ -335,11 +335,13 @@ def parse_class_file(data: bytes):
             pos += 4
             cp[i] = (tag, a, b)
         elif tag in (3, 4):
+            val = struct.unpack_from('>i', data, pos)[0]
             pos += 4
-            cp[i] = (tag,)
+            cp[i] = (tag, val == 0)
         elif tag in (5, 6):
+            val = struct.unpack_from('>q', data, pos)[0]
             pos += 8
-            cp[i] = (tag,)
+            cp[i] = (tag, val == 0)
             i += 1
         elif tag == 15:
             rk, ri = struct.unpack_from('>BH', data, pos)
@@ -424,11 +426,13 @@ def parse_class_file(data: bytes):
 
     methods = {}
     order_methods = {}
+    prov_methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         invokes = []
         if code_bytes is None:
             methods[(mname, mdesc)] = (mflags, invokes)
-            order_methods[(mname, mdesc)] = (mflags, [], {})
+            order_methods[(mname, mdesc)] = (mflags, [], {}, frozenset())
+            prov_methods[(mname, mdesc)] = ()
             continue
         n = len(code_bytes)
         leaders = {0}
@@ -742,6 +746,9 @@ def parse_class_file(data: bytes):
 
         methods[(mname, mdesc)] = (mflags, invokes)
         order_methods[(mname, mdesc)] = (mflags, blocks_events, succs, frozenset(switch_loop_nodes))
+        prov_methods[(mname, mdesc)] = _compute_jvm_call_provenance(
+            mflags, mname, mdesc, code_bytes, exc_table, insns, b_ranges, find_block, cp
+        )
     return {
         'this': this_cls,
         'super': sup_cls,
@@ -750,7 +757,405 @@ def parse_class_file(data: bytes):
         'fields': tuple(decl_fields),
         'methods': methods,
         'order_methods': order_methods,
+        'prov_methods': prov_methods,
     }
+
+
+def _prov_join(a, b):
+    if a is None or b is None:
+        return None
+    u = a | b
+    return None if len(u) > 8 else u
+
+
+def _prov_union(items):
+    acc = frozenset()
+    for it in items:
+        if it is None:
+            return None
+        acc = acc | it
+        if len(acc) > 8:
+            return None
+    return acc
+
+
+def _compute_jvm_call_provenance(
+    mflags, mname, mdesc, code_bytes, exc_table, insns, b_ranges, find_block, cp
+):
+    """Intramethod reaching-definitions call receiver & argument provenance on JVM bytecode."""
+    if not b_ranges or not insns:
+        return ()
+    n = len(code_bytes)
+    params, _ = split_params(mdesc)
+    loc0 = {}
+    slot = 0
+    if not (mflags & 0x0008):
+        loc0[0] = frozenset({'THIS'})
+        slot = 1
+    for pi, pdesc in enumerate(params):
+        loc0[slot] = frozenset({('PARAM', pi)})
+        slot += 2 if pdesc in ('J', 'D') else 1
+
+    block_insns = [[] for _ in b_ranges]
+    bi_cur = 0
+    for item in insns:
+        pc_i = item[0]
+        while bi_cur + 1 < len(b_ranges) and pc_i >= b_ranges[bi_cur + 1][0]:
+            bi_cur += 1
+        block_insns[bi_cur].append(item)
+
+    in_states = {0: (loc0, ())}
+    work = collections.deque([0])
+    in_work = {0}
+    call_sites_at_pc = {}
+
+    def merge_into(target_bi, new_loc, new_stk):
+        if target_bi is None:
+            return
+        prev = in_states.get(target_bi)
+        if prev is None:
+            in_states[target_bi] = (dict(new_loc), tuple(new_stk))
+            if target_bi not in in_work:
+                in_work.add(target_bi)
+                work.append(target_bi)
+            return
+        old_loc, old_stk = prev
+        changed = False
+        merged_loc = dict(old_loc)
+        for k in set(old_loc) | set(new_loc):
+            oa = old_loc.get(k, frozenset())
+            na = new_loc.get(k, frozenset())
+            mj = _prov_join(oa, na)
+            if k not in old_loc or mj != old_loc[k]:
+                merged_loc[k] = mj
+                changed = True
+        if len(old_stk) == len(new_stk):
+            merged_stk = tuple(_prov_join(a, b) for a, b in zip(old_stk, new_stk))
+            if merged_stk != old_stk:
+                changed = True
+        else:
+            max_l = max(len(old_stk), len(new_stk))
+            merged_stk = tuple([None] * max_l)
+            if merged_stk != old_stk:
+                changed = True
+        if changed:
+            in_states[target_bi] = (merged_loc, merged_stk)
+            if target_bi not in in_work:
+                in_work.add(target_bi)
+                work.append(target_bi)
+
+    while work:
+        bi = work.popleft()
+        in_work.discard(bi)
+        in_loc, in_stk = in_states[bi]
+        cur_loc = dict(in_loc)
+        stk = list(in_stk)
+
+        def pop1():
+            return stk.pop() if stk else None
+
+        def pop2_wide():
+            a = pop1()
+            b = pop1()
+            return a if a is not None else b
+
+        b_ins = block_insns[bi]
+        for idx_in_b, (pc, npc, op, info, jtargets, falls) in enumerate(b_ins):
+            no_throw = (
+                op in (0x00, 0xA7, 0xA8, 0xC4, 0xC8, 0xC9, 0xAA, 0xAB, 0xB1)
+                or (0x01 <= op <= 0x11)
+                or (0x15 <= op <= 0x2D)
+                or (0x36 <= op <= 0x4E)
+                or (0x57 <= op <= 0x5F)
+                or (0x84 <= op <= 0xA6)
+                or op in (0xC6, 0xC7)
+                or (
+                    info is not None
+                    and info[0] == 'call'
+                    and info[1] == 'static'
+                    and info[2].endswith('$AscThrows')
+                    and info[3] == 'declared'
+                    and info[4] == '()V'
+                )
+            )
+            if exc_table and not no_throw:
+                for sp, ep, hp, ct in exc_table:
+                    if sp <= pc < ep:
+                        merge_into(find_block(hp), cur_loc, (frozenset({'CAUGHT_EXC'}),))
+                        ct_cls = cp[cp[ct][1]][1] if ct and cp[ct] else None
+                        if ct == 0 or ct_cls == 'java/lang/Throwable':
+                            break
+
+            if op == 0x00 or op in (0xA7, 0xC8, 0xB1, 0xC0):
+                pass
+            elif op in (0xA8, 0xC9):
+                stk.append(frozenset({'CONST'}))
+            elif op == 0x01 or op in (0x03, 0x0B):
+                stk.append(frozenset({'NULL_ZERO'}))
+            elif op in (0x09, 0x0E):
+                z = frozenset({'NULL_ZERO'})
+                stk.extend((z, z))
+            elif op in (0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0C, 0x0D):
+                stk.append(frozenset({'CONST'}))
+            elif op in (0x0A, 0x0F):
+                c = frozenset({'CONST'})
+                stk.extend((c, c))
+            elif op == 0x10:
+                v = _b(code_bytes, pc + 1)[0]
+                stk.append(frozenset({'NULL_ZERO' if v == 0 else 'CONST'}))
+            elif op == 0x11:
+                v = struct.unpack_from('>h', code_bytes, pc + 1)[0]
+                stk.append(frozenset({'NULL_ZERO' if v == 0 else 'CONST'}))
+            elif op == 0x12:
+                ci = cp[code_bytes[pc + 1]]
+                is_z = bool(ci and ci[0] in (3, 4) and len(ci) > 1 and ci[1])
+                stk.append(frozenset({'NULL_ZERO' if is_z else 'CONST'}))
+            elif op == 0x13:
+                ci = cp[struct.unpack_from('>H', code_bytes, pc + 1)[0]]
+                is_z = bool(ci and ci[0] in (3, 4) and len(ci) > 1 and ci[1])
+                stk.append(frozenset({'NULL_ZERO' if is_z else 'CONST'}))
+            elif op == 0x14:
+                ci = cp[struct.unpack_from('>H', code_bytes, pc + 1)[0]]
+                is_z = bool(ci and ci[0] in (5, 6) and len(ci) > 1 and ci[1])
+                a = frozenset({'NULL_ZERO' if is_z else 'CONST'})
+                stk.extend((a, a))
+            elif op in (0x15, 0x17, 0x19):
+                stk.append(cur_loc.get(code_bytes[pc + 1]))
+            elif op in (0x16, 0x18):
+                p = cur_loc.get(code_bytes[pc + 1])
+                stk.extend((p, p))
+            elif 0x1A <= op <= 0x1D:
+                stk.append(cur_loc.get(op - 0x1A))
+            elif 0x1E <= op <= 0x21:
+                p = cur_loc.get(op - 0x1E)
+                stk.extend((p, p))
+            elif 0x22 <= op <= 0x25:
+                stk.append(cur_loc.get(op - 0x22))
+            elif 0x26 <= op <= 0x29:
+                p = cur_loc.get(op - 0x26)
+                stk.extend((p, p))
+            elif 0x2A <= op <= 0x2D:
+                stk.append(cur_loc.get(op - 0x2A))
+            elif op in (0x2E, 0x30, 0x32, 0x33, 0x34, 0x35):
+                pop1()
+                pop1()
+                stk.append(frozenset({'ARRAY_ELEM'}))
+            elif op in (0x2F, 0x31):
+                pop1()
+                pop1()
+                a = frozenset({'ARRAY_ELEM'})
+                stk.extend((a, a))
+            elif op in (0x36, 0x38, 0x3A):
+                cur_loc[code_bytes[pc + 1]] = pop1()
+            elif op in (0x37, 0x39):
+                cur_loc[code_bytes[pc + 1]] = pop2_wide()
+            elif 0x3B <= op <= 0x3E:
+                cur_loc[op - 0x3B] = pop1()
+            elif 0x3F <= op <= 0x42:
+                cur_loc[op - 0x3F] = pop2_wide()
+            elif 0x43 <= op <= 0x46:
+                cur_loc[op - 0x43] = pop1()
+            elif 0x47 <= op <= 0x4A:
+                cur_loc[op - 0x47] = pop2_wide()
+            elif 0x4B <= op <= 0x4E:
+                cur_loc[op - 0x4B] = pop1()
+            elif 0x4F <= op <= 0x56:
+                if op in (0x50, 0x52):
+                    pop2_wide()
+                else:
+                    pop1()
+                pop1()
+                pop1()
+            elif op == 0x57:
+                pop1()
+            elif op == 0x58:
+                pop1()
+                pop1()
+            elif op == 0x59:
+                stk.append(stk[-1] if stk else None)
+            elif op == 0x5A:
+                t1, t2 = pop1(), pop1()
+                stk.extend((t1, t2, t1))
+            elif op == 0x5B:
+                t1, t2, t3 = pop1(), pop1(), pop1()
+                stk.extend((t1, t3, t2, t1))
+            elif op == 0x5C:
+                t1 = stk[-1] if stk else None
+                t2 = stk[-2] if len(stk) >= 2 else None
+                stk.extend((t2, t1))
+            elif op == 0x5D:
+                t1, t2, t3 = pop1(), pop1(), pop1()
+                stk.extend((t2, t1, t3, t2, t1))
+            elif op == 0x5E:
+                t1, t2, t3, t4 = pop1(), pop1(), pop1(), pop1()
+                stk.extend((t2, t1, t4, t3, t2, t1))
+            elif op == 0x5F:
+                if len(stk) >= 2:
+                    stk[-1], stk[-2] = stk[-2], stk[-1]
+            elif op in (
+                0x60, 0x62, 0x64, 0x66, 0x68, 0x6A, 0x6C, 0x6E, 0x70, 0x72,
+                0x78, 0x7A, 0x7C, 0x7E, 0x80, 0x82, 0x95, 0x96,
+            ):
+                pop1()
+                pop1()
+                stk.append(frozenset({'COMPUTED'}))
+            elif op in (
+                0x61, 0x63, 0x65, 0x67, 0x69, 0x6B, 0x6D, 0x6F, 0x71, 0x73,
+                0x7F, 0x81, 0x83,
+            ):
+                pop2_wide()
+                pop2_wide()
+                a = frozenset({'COMPUTED'})
+                stk.extend((a, a))
+            elif op in (0x74, 0x76, 0xBE, 0xC1):
+                pop1()
+                stk.append(frozenset({'COMPUTED'}))
+            elif op in (0x86, 0x8B, 0x91, 0x92, 0x93):
+                src_p = pop1()
+                stk.append(src_p if (src_p and src_p <= frozenset({'CONST', 'NULL_ZERO'})) else frozenset({'COMPUTED'}))
+            elif op in (0x75, 0x77):
+                pop2_wide()
+                a = frozenset({'COMPUTED'})
+                stk.extend((a, a))
+            elif op in (0x8A, 0x8F):
+                src_p = pop2_wide()
+                a = src_p if (src_p and src_p <= frozenset({'CONST', 'NULL_ZERO'})) else frozenset({'COMPUTED'})
+                stk.extend((a, a))
+            elif op in (0x79, 0x7B, 0x7D):
+                pop1()
+                pop2_wide()
+                a = frozenset({'COMPUTED'})
+                stk.extend((a, a))
+            elif op == 0x84:
+                cur_loc[code_bytes[pc + 1]] = frozenset({'COMPUTED'})
+            elif op in (0x85, 0x87, 0x8C, 0x8D):
+                src_p = pop1()
+                a = src_p if (src_p and src_p <= frozenset({'CONST', 'NULL_ZERO'})) else frozenset({'COMPUTED'})
+                stk.extend((a, a))
+            elif op in (0x88, 0x89, 0x8E, 0x90):
+                src_p = pop2_wide()
+                stk.append(src_p if (src_p and src_p <= frozenset({'CONST', 'NULL_ZERO'})) else frozenset({'COMPUTED'}))
+            elif op in (0x94, 0x97, 0x98):
+                pop2_wide()
+                pop2_wide()
+                stk.append(frozenset({'COMPUTED'}))
+            elif (0x99 <= op <= 0x9E) or op in (0xC6, 0xC7, 0xAA, 0xAB, 0xAC, 0xAE, 0xB0, 0xC2, 0xC3):
+                pop1()
+            elif 0x9F <= op <= 0xA6:
+                pop1()
+                pop1()
+            elif op in (0xAD, 0xAF):
+                pop2_wide()
+            elif op in (0xBF, 0xA9):
+                stk.clear()
+            elif op == 0xBB:
+                stk.append(frozenset({'NEW'}))
+            elif op in (0xBC, 0xBD):
+                pop1()
+                stk.append(frozenset({'NEW'}))
+            elif op == 0xC4:
+                sub = code_bytes[pc + 1]
+                widx = struct.unpack_from('>H', code_bytes, pc + 2)[0]
+                if sub in (0x15, 0x17, 0x19):
+                    stk.append(cur_loc.get(widx))
+                elif sub in (0x16, 0x18):
+                    p = cur_loc.get(widx)
+                    stk.extend((p, p))
+                elif sub in (0x36, 0x38, 0x3A):
+                    cur_loc[widx] = pop1()
+                elif sub in (0x37, 0x39):
+                    cur_loc[widx] = pop2_wide()
+                elif sub == 0x84:
+                    cur_loc[widx] = frozenset({'COMPUTED'})
+            elif op == 0xC5:
+                for _ in range(info[1]):
+                    pop1()
+                stk.append(frozenset({'NEW'}))
+            elif info is not None and info[0] in ('sget', 'sput', 'iget', 'iput'):
+                fk, f_own, f_nm, fdesc = info
+                w = 2 if fdesc in ('J', 'D') else 1
+                if fk == 'sget':
+                    a = frozenset({'SFIELD'})
+                    stk.extend([a] * w)
+                elif fk == 'iget':
+                    f_recv = pop1()
+                    a = frozenset({'IFIELD'})
+                    stk.extend([a] * w)
+                    call_sites_at_pc[pc] = ('ifield', 'iget', f_own, f_nm, fdesc, f_recv)
+                elif fk == 'sput':
+                    for _ in range(w):
+                        pop1()
+                else:
+                    for _ in range(w):
+                        pop1()
+                    f_recv = pop1()
+                    call_sites_at_pc[pc] = ('ifield', 'iput', f_own, f_nm, fdesc, f_recv)
+            elif info is not None and info[0] == 'indy':
+                _, bsm_own, _, dyn_desc, _, _ = info
+                a_s, r_s = _desc_slots(dyn_desc)
+                for _ in range(a_s):
+                    pop1()
+                rp = frozenset({'NEW' if bsm_own == 'java/lang/invoke/LambdaMetafactory' else 'CALL_RET'})
+                stk.extend([rp] * r_s)
+            elif info is not None and info[0] == 'call':
+                _, kind, c_own, c_nm, desc = info
+                c_params, c_ret = split_params(desc)
+                arg_ps = [None] * len(c_params)
+                for ai in range(len(c_params) - 1, -1, -1):
+                    arg_ps[ai] = pop2_wide() if c_params[ai] in ('J', 'D') else pop1()
+                recv_p = pop1() if kind != 'static' else None
+                r_s = 0 if c_ret == 'V' else (2 if c_ret in ('J', 'D') else 1)
+                if r_s:
+                    if is_boxing(c_own, c_nm, desc) or (
+                        c_own == 'java/lang/Number'
+                        and (c_nm, desc)
+                        in (
+                            ('byteValue', '()B'),
+                            ('shortValue', '()S'),
+                            ('intValue', '()I'),
+                            ('longValue', '()J'),
+                            ('floatValue', '()F'),
+                            ('doubleValue', '()D'),
+                        )
+                    ):
+                        rp = recv_p if kind != 'static' else (arg_ps[0] if arg_ps else frozenset({'CALL_RET'}))
+                    elif (c_own, c_nm, desc) == (
+                        'java/util/Objects',
+                        'requireNonNull',
+                        '(Ljava/lang/Object;)Ljava/lang/Object;',
+                    ) and arg_ps:
+                        rp = arg_ps[0]
+                    elif (
+                        c_own.endswith('$AscClass')
+                        and c_nm == 'of'
+                        and desc == '(Ljava/lang/String;)Ljava/lang/Class;'
+                    ):
+                        rp = frozenset({'CONST'})
+                    elif c_own.endswith('$AscCmp') and c_nm in ('cmpl', 'cmpg'):
+                        rp = frozenset({'COMPUTED'})
+                    else:
+                        rp = frozenset({'CALL_RET'})
+                    stk.extend([rp] * r_s)
+                if (
+                    mname == '<init>'
+                    and kind == 'special'
+                    and c_own == 'java/lang/Object'
+                    and c_nm == '<init>'
+                    and desc == '()V'
+                    and recv_p == frozenset({'THIS'})
+                ):
+                    call_sites_at_pc[pc] = ('this_obj_init', recv_p, ())
+                else:
+                    call_sites_at_pc[pc] = ('call', kind, c_own, c_nm, desc, recv_p, tuple(arg_ps))
+
+            if idx_in_b == len(b_ins) - 1:
+                out_stk = tuple(stk)
+                for jt in jtargets:
+                    merge_into(find_block(jt), cur_loc, out_stk)
+                if falls and npc < n:
+                    merge_into(find_block(npc), cur_loc, out_stk)
+
+    return tuple(call_sites_at_pc[pc] for pc in sorted(call_sites_at_pc))
 
 
 def scan_dex_method_order(dex, method):
@@ -902,6 +1307,433 @@ def scan_dex_method_order(dex, method):
         if ev is not None:
             blocks[li].append(ev)
     return blocks
+
+
+def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset()):
+    """Intramethod reaching-definitions call receiver & argument provenance on Dalvik bytecode."""
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    off = method._code_off
+    if off == 0:
+        return None
+    buf = dex.buf
+    regs_size = _H(buf, off)[0]
+    ins_size = _H(buf, off + 2)[0]
+    is_static = bool(method.access_flags & 0x0008)
+    this_reg = (regs_size - ins_size) if (method.name == '<init>' and not is_static) else -1
+    tries_size = _H(buf, off + 6)[0]
+    insns_size = _I(buf, off + 12)[0]
+    if insns_size == 0:
+        return ()
+    start = off + 16
+    end = start + insns_size * 2
+
+    proto_self = dex.get_prototype(method.proto_idx)
+    self_p_descs = tuple(p.descriptor for p in proto_self.parameters_type)
+    reg0 = {}
+    cur_r = regs_size - ins_size
+    if not is_static:
+        reg0[cur_r] = frozenset({'THIS'})
+        cur_r += 1
+    for pi, pd in enumerate(self_p_descs):
+        reg0[cur_r] = frozenset({('PARAM', pi)})
+        if pd in ('J', 'D'):
+            reg0[cur_r + 1] = frozenset({('PARAM', pi)})
+            cur_r += 2
+        else:
+            cur_r += 1
+
+    leaders = {0}
+    tries_list = []
+    if tries_size > 0:
+        tries_pos = end + (2 if insns_size % 2 else 0)
+        handlers_base = tries_pos + 8 * tries_size
+        for k in range(tries_size):
+            t_start = _I(buf, tries_pos + 8 * k)[0]
+            t_cnt = _H(buf, tries_pos + 8 * k + 4)[0]
+            h_off = _H(buf, tries_pos + 8 * k + 6)[0]
+            if 0 <= t_start < insns_size:
+                leaders.add(t_start)
+            if 0 <= t_start + t_cnt < insns_size:
+                leaders.add(t_start + t_cnt)
+            hp = handlers_base + h_off
+            h_sz, hp = _read_sleb(buf, hp)
+            h_pairs = []
+            for _ in range(abs(h_sz)):
+                t_idx, hp = _read_uleb(buf, hp)
+                h_addr, hp = _read_uleb(buf, hp)
+                if 0 <= h_addr < insns_size:
+                    leaders.add(h_addr)
+                tdesc = dex.get_type(t_idx).descriptor
+                h_pairs.append((tdesc, h_addr))
+            if h_sz <= 0:
+                ca_addr, hp = _read_uleb(buf, hp)
+                if 0 <= ca_addr < insns_size:
+                    leaders.add(ca_addr)
+                h_pairs.append((None, ca_addr))
+            tries_list.append((t_start, t_start + t_cnt, tuple(h_pairs)))
+
+    pos = start
+    insns = []
+    while pos < end:
+        u = (pos - start) // 2
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            if kind == 1:
+                units = count * 2 + 4
+            elif kind == 2:
+                units = count * 4 + 2
+            else:
+                units = (_I(buf, pos + 4)[0] * count + 1) // 2 + 4
+            pos += units * 2
+            continue
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        ulen = known.oplen
+        jtargets = ()
+        falls = True
+        if op == 0x28:
+            t = u + _b(buf, pos + 1)[0]
+            jtargets = (t,)
+            falls = False
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op == 0x29:
+            t = u + _h(buf, pos + 2)[0]
+            jtargets = (t,)
+            falls = False
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op == 0x2A:
+            t = u + _i(buf, pos + 2)[0]
+            jtargets = (t,)
+            falls = False
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif 0x32 <= op <= 0x3D:
+            t = u + _h(buf, pos + 2)[0]
+            jtargets = (t,)
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x2B, 0x2C):
+            pay_rel = _i(buf, pos + 2)[0]
+            pay_pos = start + (u + pay_rel) * 2
+            sw_t = []
+            if start <= pay_pos < end and buf[pay_pos] == 0:
+                pkind, pcnt = buf[pay_pos + 1], _H(buf, pay_pos + 2)[0]
+                if pkind == 1:
+                    for k in range(pcnt):
+                        sw_t.append(u + _i(buf, pay_pos + 8 + 4 * k)[0])
+                elif pkind == 2:
+                    for k in range(pcnt):
+                        sw_t.append(u + _i(buf, pay_pos + 4 + 4 * pcnt + 4 * k)[0])
+            jtargets = tuple(set(sw_t))
+            for t in jtargets:
+                leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27):
+            falls = False
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        insns.append((u, u + ulen, pos, op, jtargets, falls))
+        pos += ulen * 2
+
+    s_leaders = sorted(l for l in leaders if 0 <= l < insns_size)
+    if not s_leaders or not insns:
+        return ()
+    b_ranges = [
+        (lpc, s_leaders[bi + 1] if bi + 1 < len(s_leaders) else insns_size)
+        for bi, lpc in enumerate(s_leaders)
+    ]
+    block_of_u = {lpc: bi for bi, (lpc, _) in enumerate(b_ranges)}
+
+    def find_block(tu):
+        if tu in block_of_u:
+            return block_of_u[tu]
+        for bi_k, (su, eu) in enumerate(b_ranges):
+            if su <= tu < eu:
+                return bi_k
+        return None
+
+    block_insns = [[] for _ in b_ranges]
+    bi_cur = 0
+    for item in insns:
+        while bi_cur + 1 < len(b_ranges) and item[0] >= b_ranges[bi_cur + 1][0]:
+            bi_cur += 1
+        block_insns[bi_cur].append(item)
+
+    in_states = {0: (reg0, None)}
+    work = collections.deque([0])
+    in_work = {0}
+    call_sites_at_u = {}
+
+    def merge_into(target_bi, new_regs, new_res):
+        if target_bi is None:
+            return
+        prev = in_states.get(target_bi)
+        if prev is None:
+            in_states[target_bi] = (dict(new_regs), new_res)
+            if target_bi not in in_work:
+                in_work.add(target_bi)
+                work.append(target_bi)
+            return
+        old_regs, old_res = prev
+        changed = False
+        merged_regs = dict(old_regs)
+        for k in set(old_regs) | set(new_regs):
+            oa = old_regs.get(k, frozenset())
+            na = new_regs.get(k, frozenset())
+            mj = _prov_join(oa, na)
+            if k not in old_regs or mj != old_regs[k]:
+                merged_regs[k] = mj
+                changed = True
+        merged_res = _prov_join(old_res, new_res) if (old_res is not None and new_res is not None) else (
+            old_res if new_res is None else None
+        )
+        if old_res != merged_res:
+            changed = True
+        if changed:
+            in_states[target_bi] = (merged_regs, merged_res)
+            if target_bi not in in_work:
+                in_work.add(target_bi)
+                work.append(target_bi)
+
+    while work:
+        bi = work.popleft()
+        in_work.discard(bi)
+        in_regs, in_res = in_states[bi]
+        cur_regs = dict(in_regs)
+        last_res = in_res
+        b_ins = block_insns[bi]
+
+        for idx_in_b, (u, nu, ipos, op, jtargets, falls) in enumerate(b_ins):
+            no_throw = (
+                op == 0x00
+                or (0x01 <= op <= 0x11)
+                or (0x12 <= op <= 0x19)
+                or (0x28 <= op <= 0x3D)
+                or (0x7B <= op <= 0x92)
+                or (0x95 <= op <= 0xB2)
+                or (0xB5 <= op <= 0xDA)
+                or (0xDD <= op <= 0xE2)
+            )
+            if tries_list and not no_throw:
+                for ts, te, h_pairs in tries_list:
+                    if ts <= u < te:
+                        for tdesc, h_addr in h_pairs:
+                            merge_into(find_block(h_addr), cur_regs, None)
+                            if tdesc in (None, 'Ljava/lang/Throwable;'):
+                                break
+
+            if op == 0x00 or op in (0x0E, 0x0F, 0x10, 0x11, 0x1D, 0x1E, 0x1F, 0x26, 0x27) or (0x28 <= op <= 0x3D):
+                pass
+            elif op in (0x01, 0x04, 0x07):
+                a = buf[ipos + 1] & 0xF
+                b = (buf[ipos + 1] >> 4) & 0xF
+                p = cur_regs.get(b)
+                cur_regs[a] = p
+                if op == 0x04:
+                    cur_regs[a + 1] = cur_regs.get(b + 1, p)
+            elif op in (0x02, 0x05, 0x08):
+                a = buf[ipos + 1]
+                b = _H(buf, ipos + 2)[0]
+                p = cur_regs.get(b)
+                cur_regs[a] = p
+                if op == 0x05:
+                    cur_regs[a + 1] = cur_regs.get(b + 1, p)
+            elif op in (0x03, 0x06, 0x09):
+                a = _H(buf, ipos + 2)[0]
+                b = _H(buf, ipos + 4)[0]
+                p = cur_regs.get(b)
+                cur_regs[a] = p
+                if op == 0x06:
+                    cur_regs[a + 1] = cur_regs.get(b + 1, p)
+            elif op in (0x0A, 0x0B, 0x0C):
+                a = buf[ipos + 1]
+                cur_regs[a] = last_res
+                if op == 0x0B:
+                    cur_regs[a + 1] = last_res
+            elif op == 0x0D:
+                cur_regs[buf[ipos + 1]] = frozenset({'CAUGHT_EXC'})
+            elif op == 0x12:
+                a = buf[ipos + 1] & 0xF
+                lit = (buf[ipos + 1] >> 4) & 0xF
+                cur_regs[a] = frozenset({'NULL_ZERO' if lit == 0 else 'CONST'})
+            elif op in (0x13, 0x15):
+                a = buf[ipos + 1]
+                v = _h(buf, ipos + 2)[0]
+                cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+            elif op == 0x14:
+                a = buf[ipos + 1]
+                v = _i(buf, ipos + 2)[0]
+                cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+            elif op in (0x16, 0x19):
+                a = buf[ipos + 1]
+                v = _h(buf, ipos + 2)[0]
+                p = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                cur_regs[a] = cur_regs[a + 1] = p
+            elif op == 0x17:
+                a = buf[ipos + 1]
+                v = _i(buf, ipos + 2)[0]
+                p = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                cur_regs[a] = cur_regs[a + 1] = p
+            elif op == 0x18:
+                a = buf[ipos + 1]
+                v = struct.unpack_from('<q', buf, ipos + 2)[0]
+                p = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                cur_regs[a] = cur_regs[a + 1] = p
+            elif op in (0x1A, 0x1B, 0x1C, 0xFE, 0xFF):
+                cur_regs[buf[ipos + 1]] = frozenset({'CONST'})
+            elif op in (0x20, 0x21):
+                cur_regs[buf[ipos + 1] & 0xF] = frozenset({'COMPUTED'})
+            elif op == 0x22:
+                cur_regs[buf[ipos + 1]] = frozenset({'NEW'})
+            elif op == 0x23:
+                cur_regs[buf[ipos + 1] & 0xF] = frozenset({'NEW'})
+            elif op in (0x24, 0x25):
+                last_res = frozenset({'NEW'})
+            elif 0x44 <= op <= 0x4A:
+                a = buf[ipos + 1]
+                p = frozenset({'ARRAY_ELEM'})
+                cur_regs[a] = p
+                if op == 0x45:
+                    cur_regs[a + 1] = p
+            elif (0x4B <= op <= 0x51) or (0x67 <= op <= 0x6D):
+                pass
+            elif 0x52 <= op <= 0x5F:
+                a = buf[ipos + 1] & 0xF
+                b_obj = (buf[ipos + 1] >> 4) & 0xF
+                fidx = _H(buf, ipos + 2)[0]
+                df_p = dex.get_field(fidx)
+                fo_d = df_p.cls.fullname
+                fo_i = fo_d[1:-1] if fo_d.startswith('L') else fo_d
+                f_recv = cur_regs.get(b_obj)
+                if op <= 0x58:
+                    call_sites_at_u[u] = ('ifield', 'iget', fo_i, df_p.name, df_p.type.descriptor, f_recv)
+                    p = frozenset({'IFIELD'})
+                    cur_regs[a] = p
+                    if op == 0x53:
+                        cur_regs[a + 1] = p
+                else:
+                    call_sites_at_u[u] = ('ifield', 'iput', fo_i, df_p.name, df_p.type.descriptor, f_recv)
+            elif 0x60 <= op <= 0x66:
+                a = buf[ipos + 1]
+                p = frozenset({'SFIELD'})
+                cur_regs[a] = p
+                if op == 0x61:
+                    cur_regs[a + 1] = p
+            elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
+                midx = _H(buf, ipos + 2)[0]
+                dm_c = dex.get_method(midx)
+                owner_desc = dm_c.cls.fullname
+                owner_int = owner_desc[1:-1] if owner_desc.startswith('L') else owner_desc
+                proto = dm_c.prototype
+                p_types = tuple(p.descriptor for p in proto.parameters_type)
+                p_str = ''.join(p_types)
+                r_str = dex.get_type(proto.return_type_idx).descriptor
+                call_desc = f'({p_str}){r_str}'
+                ikind = {
+                    0x6E: 'virtual', 0x74: 'virtual',
+                    0x6F: 'super',   0x75: 'super',
+                    0x70: 'direct',  0x76: 'direct',
+                    0x71: 'static',  0x77: 'static',
+                    0x72: 'interface', 0x78: 'interface',
+                }[op]
+                if op <= 0x72:
+                    argc = (buf[ipos + 1] >> 4) & 0xF
+                    g = buf[ipos + 1] & 0xF
+                    w = _H(buf, ipos + 4)[0]
+                    arg_regs = [w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, (w >> 12) & 0xF, g][:argc]
+                else:
+                    argc = buf[ipos + 1]
+                    c0 = _H(buf, ipos + 4)[0]
+                    arg_regs = list(range(c0, c0 + argc))
+                pos_r = 0
+                if ikind != 'static':
+                    recv_p = cur_regs.get(arg_regs[0]) if arg_regs else None
+                    pos_r = 1
+                else:
+                    recv_p = None
+                arg_ps = []
+                for pd in p_types:
+                    arg_ps.append(cur_regs.get(arg_regs[pos_r]) if pos_r < len(arg_regs) else None)
+                    pos_r += 2 if pd in ('J', 'D') else 1
+                if is_boxing(owner_int, dm_c.name, call_desc) or (
+                    owner_int == 'java/lang/Number'
+                    and (dm_c.name, call_desc)
+                    in (
+                        ('byteValue', '()B'),
+                        ('shortValue', '()S'),
+                        ('intValue', '()I'),
+                        ('longValue', '()J'),
+                        ('floatValue', '()F'),
+                        ('doubleValue', '()D'),
+                    )
+                ):
+                    last_res = recv_p if ikind != 'static' else (arg_ps[0] if arg_ps else frozenset({'CALL_RET'}))
+                elif (owner_int, dm_c.name, call_desc) == (
+                    'java/util/Objects',
+                    'requireNonNull',
+                    '(Ljava/lang/Object;)Ljava/lang/Object;',
+                ) and arg_ps:
+                    last_res = arg_ps[0]
+                elif dm_c.name.startswith('access$') or (owner_int, dm_c.name, call_desc) in synth_methods:
+                    last_res = frozenset({'CALL_RET', 'IFIELD', 'SFIELD'})
+                else:
+                    last_res = frozenset({'CALL_RET'})
+                if (
+                    this_reg >= 0
+                    and op in (0x70, 0x76)
+                    and owner_int == 'java/lang/Object'
+                    and dm_c.name == '<init>'
+                    and p_str == ''
+                    and r_str == 'V'
+                    and arg_regs
+                    and arg_regs[0] == this_reg
+                ):
+                    call_sites_at_u[u] = ('this_obj_init', recv_p, ())
+                else:
+                    call_sites_at_u[u] = ('call', ikind, owner_int, dm_c.name, call_desc, recv_p, tuple(arg_ps))
+            elif (0x7B <= op <= 0x8F) or (0xB0 <= op <= 0xCF):
+                a = buf[ipos + 1] & 0xF
+                if 0x81 <= op <= 0x8F:
+                    b = (buf[ipos + 1] >> 4) & 0xF
+                    src_p = cur_regs.get(b)
+                    p = src_p if (src_p and src_p <= frozenset({'CONST', 'NULL_ZERO'})) else frozenset({'COMPUTED'})
+                else:
+                    p = frozenset({'COMPUTED'})
+                cur_regs[a] = p
+                if (
+                    op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B)
+                    or (0xBB <= op <= 0xC5)
+                    or (0xCB <= op <= 0xCF)
+                ):
+                    cur_regs[a + 1] = p
+            elif (0x90 <= op <= 0xAF) or (0xD8 <= op <= 0xE2) or (0x2D <= op <= 0x31):
+                a = buf[ipos + 1]
+                p = frozenset({'COMPUTED'})
+                cur_regs[a] = p
+                if (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF):
+                    cur_regs[a + 1] = p
+            elif 0xD0 <= op <= 0xD7:
+                cur_regs[buf[ipos + 1] & 0xF] = frozenset({'COMPUTED'})
+            else:
+                last_res = None
+
+            if idx_in_b == len(b_ins) - 1:
+                for jt in jtargets:
+                    merge_into(find_block(jt), cur_regs, last_res)
+                if falls and nu < insns_size:
+                    merge_into(find_block(nu), cur_regs, last_res)
+
+    return tuple(call_sites_at_u[u] for u in sorted(call_sites_at_u))
 
 
 def scan_dex_method_invokes(dex, method):
@@ -2184,14 +3016,21 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     }
     dex_init_descs = {}
     dex_fields_map = {}
+    dex_synth_methods = set()
     for d, (dx, _, cd, _) in cls_records.items():
+        d_int = d[1:-1] if d.startswith('L') and d.endswith(';') else d
         inits = set()
         for m in cd.methods:
+            pr = dx.get_prototype(m.proto_idx)
+            p_s = ''.join(p.descriptor for p in pr.parameters_type)
+            r_s = dx.get_type(pr.return_type_idx).descriptor
             if m.name == '<init>':
-                pr = dx.get_prototype(m.proto_idx)
-                inits.add(f"({''.join(p.descriptor for p in pr.parameters_type)})V")
+                inits.add(f'({p_s})V')
+            if m.access_flags & 0x1040:
+                dex_synth_methods.add((d_int, m.name, f'({p_s}){r_s}'))
         dex_init_descs[d] = inits
         dex_fields_map[d] = tuple((f.name, f.type.descriptor, f.access_flags) for f in cd.fields)
+    dex_synth_methods = frozenset(dex_synth_methods)
 
     ancestors_cache = {}
     decl_cache = {}
@@ -2550,6 +3389,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     overload_shifts = []
     missing_or_extra = []
     order_shifts = []
+    provenance_shifts = []
 
     def resolve_field(owner_int: str, fname: str, fdesc: str, is_cls_side: bool):
         key = (owner_int, fname, fdesc, is_cls_side)
@@ -3136,17 +3976,6 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                     stats['pre_super_empty_init_methods'] += 1
                                     m_noise['pre_super_empty_init'] += 1
 
-                    if len(d_blocks) == 1 and len(c_blocks) == 1:
-                        ds, cs = d_blocks[0], c_blocks[0]
-                        if len(ds) != len(cs):
-                            return
-                        stats['order_straight_methods'] += 1
-                        if not all(_ev_match(a, b) for a, b in zip(ds, cs)):
-                            order_shifts.append((bin_name, cmname, cmdesc, ('straight', ds, cs)))
-                        return
-
-                    stats['order_branch_methods'] += 1
-
                     def _sig(e):
                         if e[0] == 'aput':
                             return ('aput', e[1])
@@ -3154,69 +3983,290 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             return ('fput', e[1], e[2], e[3])
                         return ('call', e[1], e[2], e[4], len(split_params(e[5])[0]))
 
-                    d_flat = [(bi, ei, e, _sig(e)) for bi, b in enumerate(d_blocks) for ei, e in enumerate(b)]
-                    c_flat = [(bi, ei, e, _sig(e)) for bi, b in enumerate(c_blocks) for ei, e in enumerate(b)]
-                    d_scnt = collections.Counter(s for _, _, _, s in d_flat)
-                    c_scnt = collections.Counter(s for _, _, _, s in c_flat)
-                    c_pos_of = {
-                        s: (bi, ei, e) for bi, ei, e, s in c_flat if c_scnt[s] == 1 and d_scnt[s] == 1
-                    }
+                    if len(d_blocks) == 1 and len(c_blocks) == 1:
+                        ds, cs = d_blocks[0], c_blocks[0]
+                        if len(ds) == len(cs):
+                            stats['order_straight_methods'] += 1
+                            if not all(_ev_match(a, b) for a, b in zip(ds, cs)):
+                                order_shifts.append((bin_name, cmname, cmdesc, ('straight', ds, cs)))
+                    else:
+                        stats['order_branch_methods'] += 1
 
-                    dom_cache = {}
+                        d_flat = [(bi, ei, e, _sig(e)) for bi, b in enumerate(d_blocks) for ei, e in enumerate(b)]
+                        c_flat = [(bi, ei, e, _sig(e)) for bi, b in enumerate(c_blocks) for ei, e in enumerate(b)]
+                        d_scnt = collections.Counter(s for _, _, _, s in d_flat)
+                        c_scnt = collections.Counter(s for _, _, _, s in c_flat)
+                        c_pos_of = {
+                            s: (bi, ei, e) for bi, ei, e, s in c_flat if c_scnt[s] == 1 and d_scnt[s] == 1
+                        }
 
-                    def _entry_reaches_without(target_bi, avoid_bi):
-                        if avoid_bi == 0:
-                            return False
-                        seen_b = dom_cache.get(avoid_bi)
-                        if seen_b is None:
-                            seen_b = {0}
-                            stack_b = [0]
-                            while stack_b:
-                                cur_b = stack_b.pop()
-                                for nb in c_cfg.get(cur_b, ()):
-                                    if nb != avoid_bi and nb not in seen_b:
-                                        seen_b.add(nb)
-                                        stack_b.append(nb)
-                            dom_cache[avoid_bi] = seen_b
-                        return target_bi in seen_b
+                        dom_cache = {}
 
-                    found_shift = None
-                    for b in d_blocks:
-                        uniq = [(e, _sig(e)) for e in b if _sig(e) in c_pos_of]
-                        for k in range(len(uniq) - 1):
-                            (de1, s1), (de2, s2) = uniq[k], uniq[k + 1]
-                            cb1, ci1, ce1 = c_pos_of[s1]
-                            cb2, ci2, ce2 = c_pos_of[s2]
-                            if not (_ev_match(de1, ce1) and _ev_match(de2, ce2)):
-                                continue
-                            if cb1 == cb2:
-                                if ci1 > ci2:
-                                    found_shift = ('same_block_swap', s1, s2)
+                        def _entry_reaches_without(target_bi, avoid_bi):
+                            if avoid_bi == 0:
+                                return False
+                            seen_b = dom_cache.get(avoid_bi)
+                            if seen_b is None:
+                                seen_b = {0}
+                                stack_b = [0]
+                                while stack_b:
+                                    cur_b = stack_b.pop()
+                                    for nb in c_cfg.get(cur_b, ()):
+                                        if nb != avoid_bi and nb not in seen_b:
+                                            seen_b.add(nb)
+                                            stack_b.append(nb)
+                                dom_cache[avoid_bi] = seen_b
+                            return target_bi in seen_b
+
+                        found_shift = None
+                        for b in d_blocks:
+                            uniq = [(e, _sig(e)) for e in b if _sig(e) in c_pos_of]
+                            for k in range(len(uniq) - 1):
+                                (de1, s1), (de2, s2) = uniq[k], uniq[k + 1]
+                                cb1, ci1, ce1 = c_pos_of[s1]
+                                cb2, ci2, ce2 = c_pos_of[s2]
+                                if not (_ev_match(de1, ce1) and _ev_match(de2, ce2)):
+                                    continue
+                                if cb1 == cb2:
+                                    if ci1 > ci2:
+                                        found_shift = ('same_block_swap', s1, s2)
+                                        break
+                                elif not (cb1 in c_sw_loop_nodes and cb2 in c_sw_loop_nodes) and _entry_reaches_without(cb2, cb1):
+                                    found_shift = ('dominance_broken', s1, s2)
                                     break
-                            elif not (cb1 in c_sw_loop_nodes and cb2 in c_sw_loop_nodes) and _entry_reaches_without(cb2, cb1):
-                                found_shift = ('dominance_broken', s1, s2)
+                            if found_shift:
                                 break
-                        if found_shift:
-                            break
 
-                    if (
-                        not found_shift
-                        and d_blocks
-                        and c_blocks
-                        and len(d_blocks[0]) >= 2
-                        and len(d_blocks[0]) == len(c_blocks[0])
-                        and collections.Counter(_sig(e) for e in d_blocks[0])
-                        == collections.Counter(_sig(e) for e in c_blocks[0])
-                        and not all(_ev_match(a, b) for a, b in zip(d_blocks[0], c_blocks[0]))
-                    ):
-                        found_shift = (
-                            'entry_block_perm',
-                            [_sig(x) for x in d_blocks[0]],
-                            [_sig(x) for x in c_blocks[0]],
+                        if (
+                            not found_shift
+                            and d_blocks
+                            and c_blocks
+                            and len(d_blocks[0]) >= 2
+                            and len(d_blocks[0]) == len(c_blocks[0])
+                            and collections.Counter(_sig(e) for e in d_blocks[0])
+                            == collections.Counter(_sig(e) for e in c_blocks[0])
+                            and not all(_ev_match(a, b) for a, b in zip(d_blocks[0], c_blocks[0]))
+                        ):
+                            found_shift = (
+                                'entry_block_perm',
+                                [_sig(x) for x in d_blocks[0]],
+                                [_sig(x) for x in c_blocks[0]],
+                            )
+
+                        if found_shift:
+                            order_shifts.append((bin_name, cmname, cmdesc, found_shift))
+
+                    # Gate 10: Intramethod reaching-definitions call receiver & argument provenance
+                    c_prov_raw = cinfo.get('prov_methods', {}).get((cmname, cmdesc))
+                    if cmname == '<clinit>' and asc_static_bin in anon_compiled:
+                        as_pr = anon_compiled[asc_static_bin].get('prov_methods', {}).get(('<clinit>', '()V'))
+                        if as_pr:
+                            c_prov_raw = as_pr
+                    if c_prov_raw is None:
+                        return
+                    d_prov_raw = scan_dex_method_provenance(dex, dm, synth_methods=dex_synth_methods)
+                    if not d_prov_raw:
+                        return
+                    dm_proto = dex.get_prototype(dm.proto_idx)
+                    dm_ps = tuple(p.descriptor for p in dm_proto.parameters_type)
+                    cm_ps, _ = split_params(unmapped_cmdesc)
+                    dm_raw_desc = (
+                        f"({''.join(dm_ps)})"
+                        f"{dex.get_type(dm_proto.return_type_idx).descriptor}"
+                    )
+                    enum_param_map = None
+                    if is_enum and cmname == '<init>' and unmapped_cmdesc != dm_raw_desc:
+                        if len(cm_ps) == len(dm_ps) + 2:
+                            enum_param_map = {i: i + 2 for i in range(len(dm_ps))}
+                        elif (
+                            len(cm_ps) == len(dm_ps)
+                            and len(dm_ps) >= 2
+                            and dm_ps[:2] == ('I', 'Ljava/lang/String;')
+                            and cm_ps[:2] == ('Ljava/lang/String;', 'I')
+                        ):
+                            enum_param_map = {0: 1, 1: 0}
+                    is_inner_ctor = cmname == '<init>' and (
+                        model['owners'].get(desc) is not None or '$' in desc
+                    )
+
+                    def _shift_d_prov(pset):
+                        if pset is None or not enum_param_map:
+                            return pset
+                        return frozenset(
+                            ('PARAM', enum_param_map.get(a[1], a[1]))
+                            if (isinstance(a, tuple) and a[0] == 'PARAM')
+                            else a
+                            for a in pset
                         )
 
-                    if found_shift:
-                        order_shifts.append((bin_name, cmname, cmdesc, found_shift))
+                    d_p_by_sig = collections.defaultdict(list)
+                    d_ifield_by_sig = collections.defaultdict(list)
+                    for item in d_prov_raw:
+                        if item[0] == 'ifield':
+                            _, fk_p, fo_i, fn_p, fd_p, fr_p = item
+                            if (
+                                fo_i.startswith(top_dex_prefix)
+                                and f'L{fo_i};' in cls_records
+                                and bin_name_of.get(f'L{fo_i};') not in compiled_classes
+                            ):
+                                continue
+                            decl_d, shown_fn, _, rfl = resolve_field(fo_i, fn_p, fd_p, False)
+                            if not (rfl & 0x1000):
+                                d_ifield_by_sig[('ifield', fk_p, decl_d, shown_fn)].append(_shift_d_prov(fr_p))
+                            continue
+                        if item[0] == 'this_obj_init':
+                            nev = _norm_d_ev(('this_obj_init',))
+                            rp, aps = item[1], item[2]
+                        else:
+                            nev = _norm_d_ev(item[:5])
+                            rp, aps = item[5], item[6]
+                        if nev is not None and nev[0] == 'call':
+                            d_p_by_sig[_sig(nev)].append(
+                                (nev, _shift_d_prov(rp), tuple(_shift_d_prov(x) for x in aps))
+                            )
+
+                    c_p_by_sig = collections.defaultdict(list)
+                    c_ifield_by_sig = collections.defaultdict(list)
+                    for item in c_prov_raw:
+                        if item[0] == 'ifield':
+                            _, fk_p, co_p, fn_p, fd_p, fr_p = item
+                            uo_p = unmap_bin(co_p)
+                            if uo_p.startswith('@anon:'):
+                                continue
+                            decl_d, shown_fn, _, rfl = resolve_field(uo_p, fn_p, unmap_desc(fd_p), True)
+                            if not (rfl & 0x1000):
+                                c_ifield_by_sig[('ifield', fk_p, decl_d, shown_fn)].append(fr_p)
+                            continue
+                        if item[0] == 'this_obj_init':
+                            nev = _norm_c_ev(('this_obj_init',))
+                            rp, aps = item[1], item[2]
+                        else:
+                            nev = _norm_c_ev(item[:5])
+                            rp, aps = item[5], item[6]
+                        if nev is not None and nev[0] == 'call':
+                            c_p_by_sig[_sig(nev)].append((nev, rp, aps))
+
+                    def _expand_prov(pset, is_ref_slot: bool, p_d: str, side: str):
+                        e = set(pset)
+                        if not is_ref_slot:
+                            if 'NULL_ZERO' in e and 'CONST' in e:
+                                e.add('COMPUTED')
+                            if p_d in ('F', 'D') and ('CONST' in e or 'COMPUTED' in e):
+                                e.update(('CONST', 'COMPUTED'))
+                            if side == 'dex' and 'SFIELD' in e:
+                                # JLS 4.12.4: javac inlines static final primitive constants (e.g. R.id.*)
+                                e.update(('CONST', 'NULL_ZERO'))
+                        else:
+                            if (
+                                side == 'dex'
+                                and 'SFIELD' in e
+                                and p_d in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;', 'Ljava/lang/Object;')
+                            ):
+                                # JLS 4.12.4: javac inlines static final String constant variables
+                                e.add('CONST')
+                            if (
+                                side == 'dex'
+                                and o_has_sb_d
+                                and 'CALL_RET' in e
+                                and p_d in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;', 'Ljava/lang/Object;')
+                            ):
+                                e.add('CONST')
+                            if is_inner_ctor and (('PARAM', 0) in e or 'IFIELD' in e):
+                                e.update((('PARAM', 0), 'IFIELD'))
+                        return e
+
+                    def _fmt_prov(pset):
+                        return sorted(
+                            f'PARAM#{a[1]}' if isinstance(a, tuple) else str(a)
+                            for a in pset
+                        )
+
+                    def _slot_prov_shift(slot_lbl: str, is_ref_slot: bool, p_d: str, pd_set, pc_set):
+                        if not pd_set or not pc_set:
+                            return None
+                        if (
+                            not is_ref_slot
+                            and 'NULL_ZERO' in pc_set
+                            and 'CONST' in pc_set
+                            and any(
+                                a in ('IFIELD', 'SFIELD', 'CALL_RET', 'ARRAY_ELEM', 'COMPUTED')
+                                or (isinstance(a, tuple) and a[0] == 'PARAM')
+                                for a in pd_set
+                            )
+                        ):
+                            # Dalvik passes 0/1 boolean directly to primitive numeric param;
+                            # Java requires `(boolExpr ? 1 : 0)`, compiling to iconst_1/iconst_0.
+                            return None
+                        ed = _expand_prov(pd_set, is_ref_slot, p_d, 'dex')
+                        ec = _expand_prov(pc_set, is_ref_slot, p_d, 'javac')
+                        if not (ed & ec):
+                            return ('disjoint', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
+                        if is_ref_slot:
+                            if pc_set == frozenset({'NULL_ZERO'}) and pd_set != frozenset({'NULL_ZERO'}):
+                                return ('collapsed_to_null', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
+                            only_hard_nonnull = all(
+                                a in ('THIS', 'NEW') or (isinstance(a, tuple) and a[0] == 'PARAM')
+                                for a in pd_set
+                            )
+                            if only_hard_nonnull and 'NULL_ZERO' in pc_set and not c_sw_loop_nodes:
+                                return ('spurious_null', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
+                        return None
+
+                    stats['prov_compared_methods'] += 1
+                    for sig_k, d_items in d_p_by_sig.items():
+                        c_items = c_p_by_sig.get(sig_k)
+                        if not c_items:
+                            continue
+                        if len(d_items) == 1 and len(c_items) == 1:
+                            (de, d_rp, d_aps), (ce, c_rp, c_aps) = d_items[0], c_items[0]
+                            if not _ev_match(de, ce):
+                                continue
+                        else:
+                            de = d_items[0][0]
+                            if not all(_ev_match(de, ce) for ce, _, _ in c_items):
+                                continue
+                            d_rp = _prov_union([x[1] for x in d_items])
+                            c_rp = _prov_union([x[1] for x in c_items])
+                            arity = len(d_items[0][2])
+                            if any(len(x[2]) != arity for x in d_items) or any(len(x[2]) != arity for x in c_items):
+                                continue
+                            d_aps = tuple(_prov_union([x[2][j] for x in d_items]) for j in range(arity))
+                            c_aps = tuple(_prov_union([x[2][j] for x in c_items]) for j in range(arity))
+                        call_p_descs, _ = split_params(de[5])
+                        if len(d_aps) != len(call_p_descs) or len(c_aps) != len(call_p_descs):
+                            continue
+                        stats['prov_compared_calls'] += 1
+                        if not de[2]:
+                            sh = _slot_prov_shift('receiver', True, f'L{de[3]};', d_rp, c_rp)
+                            if sh is not None:
+                                provenance_shifts.append((bin_name, cmname, cmdesc, sig_k, sh))
+                                break
+                        arg_shift = None
+                        for aj, ap_d in enumerate(call_p_descs):
+                            sh = _slot_prov_shift(
+                                f'arg#{aj}',
+                                ap_d.startswith(('L', '[')),
+                                ap_d,
+                                d_aps[aj],
+                                c_aps[aj],
+                            )
+                            if sh is not None:
+                                arg_shift = sh
+                                break
+                        if arg_shift is not None:
+                            provenance_shifts.append((bin_name, cmname, cmdesc, sig_k, arg_shift))
+                            break
+                    else:
+                        for fsig_k, d_fr_list in d_ifield_by_sig.items():
+                            c_fr_list = c_ifield_by_sig.get(fsig_k)
+                            if not c_fr_list:
+                                continue
+                            d_fr_u = _prov_union(d_fr_list)
+                            c_fr_u = _prov_union(c_fr_list)
+                            sh = _slot_prov_shift('field_receiver', True, fsig_k[2], d_fr_u, c_fr_u)
+                            if sh is not None:
+                                provenance_shifts.append((bin_name, cmname, cmdesc, fsig_k, sh))
+                                break
 
                 if d_counter == c_counter:
                     _check_method_order()
@@ -3579,6 +4629,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
         'overload_shifts': overload_shifts,
         'missing_or_extra': missing_or_extra,
         'order_shifts': order_shifts,
+        'provenance_shifts': provenance_shifts,
     }
 
 
@@ -3729,7 +4780,7 @@ def main():
     )
     print(
         'raw_diff_methods=%d exact_after_norm=%d sugar_equivalent=%d '
-        'overload_shifts=%d missing_or_extra_methods=%d order_shifts=%d'
+        'overload_shifts=%d missing_or_extra_methods=%d order_shifts=%d provenance_shifts=%d'
         % (
             st['raw_diff_methods'],
             st['exact_match_methods'],
@@ -3737,6 +4788,7 @@ def main():
             len(res['overload_shifts']),
             len(res['missing_or_extra']),
             len(res['order_shifts']),
+            len(res['provenance_shifts']),
         )
     )
     if res['noise']:
@@ -3767,6 +4819,10 @@ def main():
         print('order_shifts (%d):' % len(res['order_shifts']))
         for cls_n, m_n, m_d, detail in res['order_shifts'][: args.top]:
             print('  %s.%s%s: %s' % (cls_n, m_n, m_d, detail))
+    if res['provenance_shifts']:
+        print('provenance_shifts (%d):' % len(res['provenance_shifts']))
+        for cls_n, m_n, m_d, call_sig, detail in res['provenance_shifts'][: args.top]:
+            print('  %s.%s%s @ %s: %s' % (cls_n, m_n, m_d, call_sig, detail))
     return 0
 
 

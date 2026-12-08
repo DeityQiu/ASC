@@ -437,6 +437,7 @@ def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Pa
     buckets = {
         "overload": inv["overload_shifts"],
         "order": inv["order_shifts"],
+        "provenance": inv.get("provenance_shifts", []),
         "const": cst["const_shifts"],
         "field_const": cst["field_const_shifts"],
         "field": ftc["field_shifts"],

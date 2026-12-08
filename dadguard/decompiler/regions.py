@@ -256,6 +256,43 @@ def _handler_chain(graph, handler):
         node = sucs[0]
 
 
+def _stub_moves(stub):
+    """(held register -> Variable, non-exception MoveExpressions) of a _stub."""
+    ins_list = stub.get_ins()
+    caught = ins_list[0]
+    held = {caught.ref: caught.var_map.get(caught.ref)}
+    moved = []
+    for ins in ins_list[1:]:
+        if isinstance(ins, MoveExpression):
+            if ins.rhs in held:
+                held[ins.lhs] = ins.var_map.get(ins.lhs)
+            else:
+                held.pop(ins.lhs, None)
+                moved.append(ins)
+    return held, moved
+
+
+def _outer_read_vars(graph, nodes, others):
+    inside = set(nodes) | set(others)
+    outer = _reached_from(
+        graph,
+        [
+            catcher
+            for node in nodes + others
+            for catcher in graph.catch_edges.get(node, ())
+            if catcher not in inside
+        ],
+    )
+    read = set()
+    for node in outer:
+        for ins in node.get_ins():
+            try:
+                read.update(ins.get_used_vars())
+            except Exception:
+                return None
+    return read
+
+
 def _monitor_handler(graph, handler):
     """
     (lock register, chain nodes, what else it does) if handler unlocks and
@@ -312,25 +349,15 @@ def _monitor_handler(graph, handler):
     if others:
         # Registers moved about on the way to a throw are nothing, unless
         # a handler further out, which the throw goes to, reads them.
-        inside = set(nodes) | set(others)
-        outer = _reached_from(
-            graph,
-            [
-                catcher
-                for node in nodes + others
-                for catcher in graph.catch_edges.get(node, ())
-                if catcher not in inside
-            ],
-        )
-        read = set()
-        for node in outer:
-            for ins in node.get_ins():
-                try:
-                    read.update(ins.get_used_vars())
-                except Exception:
-                    return None, None, None, ()
+        read = _outer_read_vars(graph, nodes, others)
+        if read is None:
+            return None, None, None, ()
         if any(ins.lhs in read for ins in moved):
             return None, None, None, ()
+        for other in others:
+            _, other_moved = _stub_moves(other)
+            if any(ins.lhs in read for ins in other_moved):
+                return None, None, None, ()
         before = [ins for ins in before if ins not in moved]
         after = [ins for ins in after if ins not in moved]
         if before or after:
@@ -355,6 +382,217 @@ def _monitor_handler(graph, handler):
     return unlock.ref, nodes + again, extra, beside
 
 
+def _monitor_handler_with_live_stubs(graph, handler):
+    """
+    Resolve a multi-entry synchronized unlock chain where the shared unlock
+    tail has no live side effects, while one or more non-retry entry stubs
+    perform register moves read by an outer handler. Those live stubs stay
+    inside the synchronized block as catch-and-rethrow handlers.
+    """
+    nodes, instructions, others = _handler_chain(graph, handler)
+    if not (nodes and others and len(nodes) >= 2 and len(instructions) >= 3):
+        return None, None, None, (), ()
+    unlock_hits = [
+        (idx, ins)
+        for idx, node in enumerate(nodes)
+        for ins in node.get_ins()
+        if isinstance(ins, (MonitorEnterExpression, MonitorExitExpression))
+    ]
+    if len(unlock_hits) != 1:
+        return None, None, None, (), ()
+    unlock_node_idx, unlock = unlock_hits[0]
+    rethrow = instructions[-1]
+    if not (
+        unlock_node_idx >= 1
+        and isinstance(instructions[0], MoveExceptionExpression)
+        and isinstance(unlock, MonitorExitExpression)
+        and isinstance(rethrow, ThrowExpression)
+        and _stub(graph, nodes[0], nodes[1])
+        and not graph.reverse_edges.get(nodes[0])
+    ):
+        return None, None, None, (), ()
+    tail_nodes = nodes[1:]
+    tail_ins = [ins for n in tail_nodes for ins in n.get_ins()]
+    if any(
+        ins is not unlock and not isinstance(ins, MoveExpression)
+        for ins in tail_ins[:-1]
+    ):
+        return None, None, None, (), ()
+    read = _outer_read_vars(graph, nodes, others)
+    if read is None:
+        return None, None, None, (), ()
+    inside = set(nodes) | set(others)
+    again, dead_beside, live_stubs = [], [], []
+    for stub in (nodes[0], *others):
+        if graph.reverse_edges.get(stub):
+            return None, None, None, (), ()
+        sucs = graph.sucs(stub)
+        if len(sucs) != 1 or sucs[0] not in nodes:
+            return None, None, None, (), ()
+        target_idx = nodes.index(sucs[0])
+        if not (1 <= target_idx <= unlock_node_idx):
+            return None, None, None, (), ()
+        s_held, s_moved = _stub_moves(stub)
+        caught_ref = stub.get_ins()[0].ref
+        if not s_held or unlock.ref == caught_ref or unlock.ref in s_held:
+            return None, None, None, (), ()
+        throw_var = s_held.get(rethrow.ref) or next(iter(s_held.values()))
+        if throw_var is None:
+            return None, None, None, (), ()
+        tail_held = set(s_held)
+        for ins in (i for n in nodes[target_idx:] for i in n.get_ins()):
+            if ins is rethrow:
+                break
+            if isinstance(ins, MoveExpression):
+                if ins.rhs in tail_held:
+                    tail_held.add(ins.lhs)
+                else:
+                    tail_held.discard(ins.lhs)
+                    if ins.lhs in read:
+                        return None, None, None, (), ()
+        if rethrow.ref not in tail_held or unlock.ref in tail_held:
+            return None, None, None, (), ()
+        has_live = any(ins.lhs in read for ins in s_moved)
+        if set(graph.reverse_catch_edges.get(stub, ())) <= inside:
+            if has_live:
+                return None, None, None, (), ()
+            again.append(stub)
+        elif has_live:
+            live_stubs.append((stub, throw_var))
+        else:
+            dead_beside.append(stub)
+    if not live_stubs:
+        return None, None, None, (), ()
+    return unlock.ref, tail_nodes + again, None, dead_beside, tuple(live_stubs)
+
+
+_NPE_CATCH_TYPES = (
+    None,
+    'Ljava/lang/Throwable;',
+    'Ljava/lang/Exception;',
+    'Ljava/lang/RuntimeException;',
+    'Ljava/lang/NullPointerException;',
+)
+
+
+def _must_equal_on_catches_to(graph, target_handler, lhs_reg, rhs_reg):
+    """
+    Whether ``rhs_reg`` is never modified in ``graph`` and every existing
+    exception path into ``target_handler`` already satisfies ``lhs_reg == rhs_reg``.
+    """
+    if getattr(graph, 'entry', None) is None or lhs_reg == rhs_reg:
+        return False
+    for node in graph.nodes:
+        for ins in node.get_ins() or ():
+            try:
+                if ins.get_lhs() == rhs_reg:
+                    return False
+            except Exception:
+                pass
+    must_in = {graph.entry: False}
+    work = [graph.entry]
+    in_work = {graph.entry}
+    while work:
+        node = work.pop(0)
+        in_work.discard(node)
+        holds = must_in[node]
+        catches = graph.catch_edges.get(node) or ()
+        abrupt = False
+        for ins in node.get_ins() or ():
+            if catches and not never_throws(ins):
+                for h in catches:
+                    if hasattr(h, 'sync_enter'):
+                        continue
+                    prev = must_in.get(h)
+                    merged = holds if prev is None else (prev and holds)
+                    if prev is None or merged != prev:
+                        must_in[h] = merged
+                        if h not in in_work:
+                            in_work.add(h)
+                            work.append(h)
+                    htypes = getattr(h, 'catch_types', None) or [
+                        getattr(h, 'catch_type', None)
+                    ]
+                    if htypes and all(
+                        t in (None, 'Ljava/lang/Throwable;') for t in htypes
+                    ):
+                        break
+            if isinstance(ins, MoveExpression) and ins.lhs == lhs_reg:
+                holds = ins.rhs == rhs_reg
+            else:
+                try:
+                    w = ins.get_lhs()
+                except Exception:
+                    w = None
+                if w == lhs_reg:
+                    holds = False
+            if isinstance(ins, ThrowExpression):
+                abrupt = True
+                break
+        if not abrupt:
+            for suc in graph.sucs(node):
+                prev = must_in.get(suc)
+                merged = holds if prev is None else (prev and holds)
+                if prev is None or merged != prev:
+                    must_in[suc] = merged
+                    if suc not in in_work:
+                        in_work.add(suc)
+                        work.append(suc)
+    return must_in.get(target_handler) is True
+
+
+def _repair_site_npe_into_further(graph, site, region, further):
+    """
+    When ``site`` lies outside ``region``, removing ``monitor-enter`` from
+    ``site`` redirects a null-lock ``NullPointerException`` from ``site``'s
+    handler ``sh`` to ``further``. If ``sh`` is a move-stub into ``f`` (in
+    ``further``) and every existing path into ``f`` already established
+    ``lhs == rhs`` for an immutable ``rhs`` (e.g. ``v15 = this``), place that
+    move at the head of ``f`` so the null-lock path establishes it too.
+    """
+    if site in region or not further:
+        return
+    sh = None
+    for cand in graph.catch_edges.get(site, ()):
+        if hasattr(cand, 'sync_enter'):
+            continue
+        htypes = getattr(cand, 'catch_types', None) or [
+            getattr(cand, 'catch_type', None)
+        ]
+        if any(t in _NPE_CATCH_TYPES for t in htypes):
+            sh = cand
+            break
+    if sh is None or sh in further:
+        return
+    sh_sucs = graph.sucs(sh)
+    if len(sh_sucs) != 1 or not _stub(graph, sh, sh_sucs[0]):
+        return
+    target = sh_sucs[0]
+    matched_f = None
+    for f in further:
+        f_ins = f.get_ins()
+        if not (f_ins and isinstance(f_ins[0], MoveExceptionExpression)):
+            continue
+        if f is target or (len(f_ins) == 1 and graph.sucs(f) == [target]):
+            matched_f = f
+            break
+    if matched_f is None:
+        return
+    _, sh_moved = _stub_moves(sh)
+    if not sh_moved:
+        return
+    to_insert = []
+    for m in sh_moved:
+        lhs_var = m.var_map.get(m.lhs)
+        rhs_var = m.var_map.get(m.rhs)
+        if lhs_var is None or rhs_var is None:
+            return
+        if not _must_equal_on_catches_to(graph, matched_f, m.lhs, m.rhs):
+            return
+        to_insert.append(MoveExpression(lhs_var, rhs_var))
+    matched_f.get_ins()[1:1] = to_insert
+
+
 def _has_monitor(node, kind, register):
     return any(
         isinstance(ins, kind) and ins.ref == register for ins in node.get_ins()
@@ -377,8 +615,14 @@ def mark_synchronized(graph):
         if handler not in graph.reverse_catch_edges:
             continue  # part of a chain that is already gone
         register, chain, between, beside = _monitor_handler(graph, handler)
+        live_stubs = ()
+        if register is None:
+            register, chain, between, beside, live_stubs = (
+                _monitor_handler_with_live_stubs(graph, handler)
+            )
         if register is None:
             continue
+        live_nodes = [stub for stub, _ in live_stubs]
         # (the handlers of other try ranges of the same block: they end in
         # the same unlock, and go with it)
         chain = chain + list(beside)
@@ -386,11 +630,15 @@ def mark_synchronized(graph):
         # the chain gone that is said by the locked nodes themselves: an
         # exception in the block leaves it and goes to that handler.
         further = []
-        for node in chain:
+        for node in chain + live_nodes:
             for catcher in graph.catch_edges.get(node, ()):
-                if catcher not in chain and catcher not in further:
+                if (
+                    catcher not in chain
+                    and catcher not in live_nodes
+                    and catcher not in further
+                ):
                     further.append(catcher)
-        kept, outside = [], False
+        kept, outside = list(live_nodes), False
         if between:
             # the handler stays, as a catch block
             further = []
@@ -404,14 +652,14 @@ def mark_synchronized(graph):
                 kept, chain = chain, []
             else:
                 outside, chain = True, []
-        protected = [
-            node
-            for node in graph.reverse_catch_edges[handler]
-            if node not in chain
-        ]
-        for other in beside:
-            for node in graph.reverse_catch_edges.get(other, ()):
-                if node not in chain and node not in protected:
+        protected = []
+        for entry_h in (handler, *beside, *live_nodes):
+            for node in graph.reverse_catch_edges.get(entry_h, ()):
+                if (
+                    node not in chain
+                    and node not in kept
+                    and node not in protected
+                ):
                     protected.append(node)
         protected_set = set(protected) | set(kept)
         # every monitor-enter on the register that leads into the region
@@ -452,8 +700,10 @@ def mark_synchronized(graph):
                     released.add(node)
                 elif node in protected_set:
                     region.append(node)
+                catch_unlocked = unlocked or (node in live_nodes)
                 todo.extend(
-                    (suc, unlocked) for suc in graph.catch_edges.get(node, [])
+                    (suc, catch_unlocked)
+                    for suc in graph.catch_edges.get(node, [])
                 )
                 unlocked = unlocked or _has_monitor(
                     node, MonitorExitExpression, register
@@ -470,6 +720,19 @@ def mark_synchronized(graph):
         if not markers or (claimed | released) != protected_set:
             # not the shape of a synchronized block; leave it as it is
             continue
+        for stub, throw_var in live_stubs:
+            for other_live in live_nodes:
+                while other_live in graph.catch_edges.get(stub, ()):
+                    graph.catch_edges[stub].remove(other_live)
+                    if stub in graph.reverse_catch_edges.get(other_live, ()):
+                        graph.reverse_catch_edges[other_live].remove(stub)
+            for suc in list(graph.sucs(stub)):
+                graph.edges[stub].remove(suc)
+                if stub in graph.reverse_edges.get(suc, ()):
+                    graph.reverse_edges[suc].remove(stub)
+            stub.get_ins().append(ThrowExpression(throw_var))
+            stub.type.is_stmt = False
+            stub.type.is_throw = True
         for site in again:
             site.get_ins()[:] = [
                 ins
@@ -486,6 +749,7 @@ def mark_synchronized(graph):
                 if isinstance(ins, MonitorEnterExpression)
                 and ins.ref == register
             ][-1]
+            _repair_site_npe_into_further(graph, site, region, further)
             site.get_ins().remove(enter)
             marker = StatementBlock('%s-sync' % site.name, [enter])
             marker.in_catch = True
@@ -499,7 +763,11 @@ def mark_synchronized(graph):
             graph.add_node(marker)
             for node in sorted(region, key=graph.nodes.index):
                 tried = graph.catch_edges[node]
-                positions = [tried.index(one) for one in chain if one in tried]
+                positions = [
+                    tried.index(one)
+                    for one in (*chain, *further)
+                    if one in tried
+                ]
                 at = min(positions) if positions else len(tried)
                 if marker not in tried:
                     tried.insert(at, marker)

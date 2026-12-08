@@ -5134,12 +5134,125 @@ class SynchronizedShapeTests(unittest.TestCase):
         outer.in_catch = True
         graph.add_node(outer)
         graph.add_catch_edge(nodes[3], outer)
-        # (the move of v9 into v5 is for that handler: the chain stays)
+        # (the move of v9 into v5 is for that handler: the chain stays, even
+        # when inspected from the retry stub)
         self.assertIsNone(regions._monitor_handler(graph, nodes[1])[0])
+        self.assertIsNone(regions._monitor_handler(graph, nodes[4])[0])
         graph, regions, nodes = self._dx(extra=[(7, 9)])
         graph.add_node(outer)
         graph.add_catch_edge(nodes[3], outer)
         self.assertEqual(regions._monitor_handler(graph, nodes[1])[0], 2)
+
+    def test_multi_entry_synchronized_keeps_live_stub_moves_and_proves_cfg_init(self):
+        from dadguard.decompiler import assigned, regions
+        from dadguard.decompiler.basic_blocks import ReturnBlock, StatementBlock, ThrowBlock
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            AssignExpression,
+            Constant,
+            InvokeInstruction,
+            MonitorEnterExpression,
+            MonitorExitExpression,
+            MoveExceptionExpression,
+            MoveExpression,
+            ReturnInstruction,
+            ThrowExpression,
+            Variable,
+        )
+
+        def reg(n):
+            return Variable(n)
+
+        graph = Graph()
+        entry = StatementBlock(
+            'E',
+            [
+                AssignExpression(reg(12), Constant(1, 'I')),
+                MonitorEnterExpression(reg(3)),
+            ],
+        )
+        b1 = StatementBlock(
+            'B1',
+            [
+                InvokeInstruction('pkg/C', 'step1', reg(12), 'V', [], [], ('pkg/C', 'step1', '()V')),
+                AssignExpression(reg(5), Constant(42, 'I')),
+            ],
+        )
+        b2 = StatementBlock(
+            'B2',
+            [
+                InvokeInstruction('pkg/C', 'step2', reg(12), 'V', [], [], ('pkg/C', 'step2', '()V')),
+                MonitorExitExpression(reg(3)),
+                MoveExpression(reg(15), reg(12)),
+                MoveExpression(reg(2), reg(5)),
+            ],
+        )
+        done = ReturnBlock('RET', [ReturnInstruction(reg(15))])
+        stub1 = StatementBlock(
+            'H1',
+            [
+                MoveExceptionExpression(reg(0), 'Ljava/lang/Throwable;'),
+                MoveExpression(reg(15), reg(12)),
+            ],
+        )
+        stub2 = StatementBlock(
+            'H2',
+            [
+                MoveExceptionExpression(reg(0), 'Ljava/lang/Throwable;'),
+                MoveExpression(reg(15), reg(12)),
+                MoveExpression(reg(2), reg(5)),
+            ],
+        )
+        unlock = StatementBlock('U', [MonitorExitExpression(reg(3))])
+        rethrow = ThrowBlock('T', [ThrowExpression(reg(0))])
+        again = StatementBlock(
+            'R', [MoveExceptionExpression(reg(0), 'Ljava/lang/Throwable;')]
+        )
+        outer = ReturnBlock(
+            'OUT',
+            [
+                MoveExceptionExpression(reg(1), 'Ljava/lang/Throwable;'),
+                InvokeInstruction('pkg/C', 'cleanup', reg(12), 'V', ['I'], [reg(2)], ('pkg/C', 'cleanup', '(I)V')),
+                ReturnInstruction(reg(15)),
+            ],
+        )
+        for h in (stub1, stub2, again, outer):
+            h.in_catch = True
+            h.set_catch_type('Ljava/lang/Throwable;')
+            h.catch_types.append('Ljava/lang/Throwable;')
+        for n in (entry, b1, b2, done, stub1, stub2, unlock, rethrow, again, outer):
+            graph.add_node(n)
+        graph.entry = entry
+        graph.add_edge(entry, b1)
+        graph.add_edge(b1, b2)
+        graph.add_edge(b2, done)
+        graph.add_edge(stub1, unlock)
+        graph.add_edge(stub2, unlock)
+        graph.add_edge(again, unlock)
+        graph.add_edge(unlock, rethrow)
+        graph.add_catch_edge(b1, stub1)
+        graph.add_catch_edge(b2, stub2)
+        graph.add_catch_edge(unlock, again)
+        graph.add_catch_edge(again, again)
+        graph.add_catch_edge(rethrow, outer)
+
+        regions.mark_synchronized(graph)
+
+        self.assertTrue(any(hasattr(n, 'sync_enter') for n in graph.nodes))
+        self.assertNotIn(unlock, graph.nodes)
+        self.assertNotIn(rethrow, graph.nodes)
+        self.assertNotIn(again, graph.nodes)
+        self.assertIn(stub1, graph.nodes)
+        self.assertIn(stub2, graph.nodes)
+        self.assertTrue(stub1.type.is_throw)
+        self.assertTrue(stub2.type.is_throw)
+        self.assertIsInstance(stub1.get_ins()[-1], ThrowExpression)
+        self.assertIsInstance(stub2.get_ins()[-1], ThrowExpression)
+        self.assertEqual(
+            [(ins.lhs, ins.rhs) for ins in stub2.get_ins() if isinstance(ins, MoveExpression)],
+            [(15, 12), (2, 5)],
+        )
+        self.assertEqual(assigned.cfg_proven_initialized(graph, {15}), {15})
 
 
 class RegionSplitTests(unittest.TestCase):
