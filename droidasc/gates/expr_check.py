@@ -1871,6 +1871,8 @@ def _scan_jvm_method(
                 prv_vj = bins_vj[idx_vj - 1] if idx_vj > 0 else None
                 c_vj = _jvm_const_it_of(prv_vj) if prv_vj is not None else None
                 ld_vj = _jvm_load_slot_of(prv_vj) if (prv_vj is not None and c_vj is None) else None
+                if ld_vj is None and prv_vj is not None and prv_vj[2] == 0xC0 and idx_vj >= 2:
+                    ld_vj = _jvm_load_slot_of(bins_vj[idx_vj - 2])
                 if c_vj is not None and _tag_int_val(c_vj[1]) is not None:
                     b_ops_j.append(('CONST', st_vj, _tag_int_val(c_vj[1])))
                 elif ld_vj is not None:
@@ -2927,6 +2929,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
     work = collections.deque([0])
     in_work = {0}
     d_cond_prov_of_blk = {}
+    d_latest_const_taken = {}
+    d_pruned_const_taken = None
 
     def _join_reg(a_it, b_it):
         return _join_prov_tag(a_it, b_it)
@@ -3002,6 +3006,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                                 break
 
             ev_for_scope = None
+            d_const_taken_bi = None
             if op == 0x00 or op in (0x1F, 0x26) or (0x28 <= op <= 0x2C):
                 pass
             elif 0x32 <= op <= 0x3D:
@@ -3010,41 +3015,64 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     r2 = (buf[ipos + 1] >> 4) & 0xF
                     it1, it2 = get_r(r1), get_r(r2)
                     cp_d = it1[0] | it2[0]
-                    if record_out is not None and jtargets:
+                    opk_d = {0x32: 'EQ', 0x33: 'NE', 0x34: 'LT', 0x35: 'GE', 0x36: 'GT', 0x37: 'LE'}[op]
+                    if jtargets:
                         tb_d = find_block(jtargets[0])
                         fb_d = find_block(nu) if (falls and nu < insns_size) else None
                         if tb_d is not None and fb_d is not None and tb_d != fb_d:
-                            opk_d = {0x32: 'EQ', 0x33: 'NE', 0x34: 'LT', 0x35: 'GE', 0x36: 'GT', 0x37: 'LE'}[op]
                             if isinstance(it1[1], tuple) and len(it1[1]) == 4 and it1[1][0] == 'CMP_PAIR' and _is_single_const(it2[0]) and _tag_is_int_zero(it2[1]):
                                 _, cd_d, cl_d, cr_d = it1[1]
-                                record_out['cond_branches'].append((bi, cd_d, opk_d, cl_d, cr_d, tb_d, fb_d))
+                                if record_out is not None:
+                                    record_out['cond_branches'].append((bi, cd_d, opk_d, cl_d, cr_d, tb_d, fb_d))
+                                else:
+                                    tk_dc = _eval_const_cmp_pair(cd_d, opk_d, cl_d, cr_d)
+                                    if tk_dc is not None:
+                                        d_const_taken_bi = tb_d if tk_dc else fb_d
                             elif isinstance(it2[1], tuple) and len(it2[1]) == 4 and it2[1][0] == 'CMP_PAIR' and _is_single_const(it1[0]) and _tag_is_int_zero(it1[1]):
                                 _, cd_d, cl_d, cr_d = it2[1]
                                 flip_d = {'LT': 'GT', 'LE': 'GE', 'GT': 'LT', 'GE': 'LE', 'EQ': 'EQ', 'NE': 'NE'}[opk_d]
-                                record_out['cond_branches'].append((bi, cd_d, flip_d, cl_d, cr_d, tb_d, fb_d))
-                            else:
+                                if record_out is not None:
+                                    record_out['cond_branches'].append((bi, cd_d, flip_d, cl_d, cr_d, tb_d, fb_d))
+                                else:
+                                    tk_dc = _eval_const_cmp_pair(cd_d, flip_d, cl_d, cr_d)
+                                    if tk_dc is not None:
+                                        d_const_taken_bi = tb_d if tk_dc else fb_d
+                            elif record_out is not None:
                                 record_out['cond_branches'].append((bi, 'INT', opk_d, it1, it2, tb_d, fb_d))
                                 if _is_single_const(it2[0]) and _tag_int_val(it2[1]) is not None:
                                     record_out['blk_var_cond'][bi] = (r1, opk_d, _tag_int_val(it2[1]), tb_d, fb_d)
                                 elif _is_single_const(it1[0]) and _tag_int_val(it1[1]) is not None:
                                     fl_d2 = {'LT': 'GT', 'LE': 'GE', 'GT': 'LT', 'GE': 'LE', 'EQ': 'EQ', 'NE': 'NE'}[opk_d]
                                     record_out['blk_var_cond'][bi] = (r2, fl_d2, _tag_int_val(it1[1]), tb_d, fb_d)
+                            else:
+                                tk_dc = _eval_const_cmp_pair('INT', opk_d, it1, it2)
+                                if tk_dc is not None:
+                                    d_const_taken_bi = tb_d if tk_dc else fb_d
                 else:
                     r1 = buf[ipos + 1]
                     it1 = get_r(r1)
                     it1_cmp = it1[1] if (isinstance(it1[1], tuple) and len(it1[1]) == 4 and it1[1][0] == 'CMP_PAIR') else None
                     eff_dc = (it1_cmp[1], it1_cmp[2], it1_cmp[3]) if it1_cmp is not None else d_cmp_pairs.get(r1)
                     cp_d = ((eff_dc[1][0] or frozenset()) | (eff_dc[2][0] or frozenset())) if eff_dc is not None else (d_cmp_regs.get(r1) or it1[0])
-                    if record_out is not None and jtargets:
+                    opk_d = {0x38: 'EQ', 0x39: 'NE', 0x3A: 'LT', 0x3B: 'GE', 0x3C: 'GT', 0x3D: 'LE'}[op]
+                    if jtargets:
                         tb_d = find_block(jtargets[0])
                         fb_d = find_block(nu) if (falls and nu < insns_size) else None
                         if tb_d is not None and fb_d is not None and tb_d != fb_d:
-                            opk_d = {0x38: 'EQ', 0x39: 'NE', 0x3A: 'LT', 0x3B: 'GE', 0x3C: 'GT', 0x3D: 'LE'}[op]
-                            if eff_dc is not None:
-                                record_out['cond_branches'].append((bi, eff_dc[0], opk_d, eff_dc[1], eff_dc[2], tb_d, fb_d))
+                            if record_out is not None:
+                                if eff_dc is not None:
+                                    record_out['cond_branches'].append((bi, eff_dc[0], opk_d, eff_dc[1], eff_dc[2], tb_d, fb_d))
+                                else:
+                                    record_out['cond_branches'].append((bi, 'INT', opk_d, it1, (frozenset({'NULL_ZERO'}), _lit_i(0)), tb_d, fb_d))
+                                    record_out['blk_var_cond'][bi] = (r1, opk_d, 0, tb_d, fb_d)
                             else:
-                                record_out['cond_branches'].append((bi, 'INT', opk_d, it1, (frozenset({'NULL_ZERO'}), _lit_i(0)), tb_d, fb_d))
-                                record_out['blk_var_cond'][bi] = (r1, opk_d, 0, tb_d, fb_d)
+                                tk_dc = (
+                                    _eval_const_cmp_pair(eff_dc[0], opk_d, eff_dc[1], eff_dc[2])
+                                    if eff_dc is not None
+                                    else _eval_const_cmp_pair('INT', opk_d, it1, (frozenset({'NULL_ZERO'}), _lit_i(0)))
+                                )
+                                if tk_dc is not None:
+                                    d_const_taken_bi = tb_d if tk_dc else fb_d
                 if record_out is None:
                     old_dcp = d_cond_prov_of_blk.get(bi, frozenset())
                     new_dcp = old_dcp | cp_d
@@ -3085,7 +3113,11 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 if op == 0x01 and b in blk0_bool_regs and (bi, a) in d_bool_arm_conds:
                     u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
-                    cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if blk0_bool_regs[b] == 0 else {'CONST'})), 'Z_VAL')
+                    if non_lit:
+                        cur_regs[a] = (frozenset(non_lit), 'Z_VAL')
+                    else:
+                        bv0 = blk0_bool_regs[b]
+                        cur_regs[a] = (frozenset({'NULL_ZERO' if bv0 == 0 else 'CONST'}), _lit_i(bv0))
                 else:
                     cur_regs[a] = get_r(b)
                 if op == 0x04:
@@ -3096,7 +3128,11 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 if op == 0x02 and b in blk0_bool_regs and (bi, a) in d_bool_arm_conds:
                     u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
-                    cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if blk0_bool_regs[b] == 0 else {'CONST'})), 'Z_VAL')
+                    if non_lit:
+                        cur_regs[a] = (frozenset(non_lit), 'Z_VAL')
+                    else:
+                        bv0 = blk0_bool_regs[b]
+                        cur_regs[a] = (frozenset({'NULL_ZERO' if bv0 == 0 else 'CONST'}), _lit_i(bv0))
                 else:
                     cur_regs[a] = get_r(b)
                 if op == 0x05:
@@ -3122,7 +3158,10 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 if u_lit in (0, 1) and (bi, a) in d_bool_arm_conds:
                     u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
-                    cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if u_lit == 0 else {'CONST'})), 'Z_VAL')
+                    if non_lit:
+                        cur_regs[a] = (frozenset(non_lit), 'Z_VAL')
+                    else:
+                        cur_regs[a] = (frozenset({'NULL_ZERO' if u_lit == 0 else 'CONST'}), _lit_i(u_lit))
                 else:
                     cur_regs[a] = (frozenset({'NULL_ZERO' if s_lit == 0 else 'CONST'}), _lit_i(s_lit))
             elif op == 0x13:
@@ -3131,7 +3170,10 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                 if v in (0, 1) and (bi, a) in d_bool_arm_conds:
                     u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
                     non_lit = u_cp - _CONST_ONLY_PROV
-                    cur_regs[a] = (frozenset(non_lit or u_cp or ({'NULL_ZERO'} if v == 0 else {'CONST'})), 'Z_VAL')
+                    if non_lit:
+                        cur_regs[a] = (frozenset(non_lit), 'Z_VAL')
+                    else:
+                        cur_regs[a] = (frozenset({'NULL_ZERO' if v == 0 else 'CONST'}), _lit_i(v))
                 else:
                     cur_regs[a] = (frozenset({'NULL_ZERO' if v == 0 else 'CONST'}), _lit_i(v))
             elif op == 0x15:
@@ -3492,10 +3534,17 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                                         record_out['try_events'][otd].append(ev_for_scope)
 
             if record_out is None and idx_in_b == len(b_ins) - 1:
-                for jt in jtargets:
-                    merge_into(find_block(jt), cur_regs, last_res, locks)
-                if falls and nu < insns_size:
-                    merge_into(find_block(nu), cur_regs, last_res, locks)
+                if d_const_taken_bi is not None:
+                    d_latest_const_taken[bi] = d_const_taken_bi
+                else:
+                    d_latest_const_taken.pop(bi, None)
+                if d_pruned_const_taken is not None and bi in d_pruned_const_taken:
+                    merge_into(d_pruned_const_taken[bi], cur_regs, last_res, locks)
+                else:
+                    for jt in jtargets:
+                        merge_into(find_block(jt), cur_regs, last_res, locks)
+                    if falls and nu < insns_size:
+                        merge_into(find_block(nu), cur_regs, last_res, locks)
             elif (
                 record_out is not None
                 and idx_in_b == len(b_ins) - 1
@@ -3523,6 +3572,17 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
         bi = work.popleft()
         in_work.discard(bi)
         sim_dex_block(bi, record_out=None)
+
+    if d_latest_const_taken:
+        d_pruned_const_taken = dict(d_latest_const_taken)
+        in_states = {0: (reg0, (None, None), init_locks)}
+        d_cond_prov_of_blk.clear()
+        work = collections.deque([0])
+        in_work = {0}
+        while work:
+            bi = work.popleft()
+            in_work.discard(bi)
+            sim_dex_block(bi, record_out=None)
 
     out = {
         'mflags': mflags,
@@ -4748,6 +4808,21 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 own_cache[b_id] = None
                                 return None
 
+                            def _canon_out_set(aset):
+                                if len(aset) <= 1:
+                                    return frozenset(aset)
+                                ret_ps = [a for a in aset if a[0] == 'RET_P']
+                                if len(ret_ps) <= 1:
+                                    return frozenset(aset)
+                                return frozenset(
+                                    a
+                                    for a in aset
+                                    if not (
+                                        a[0] == 'RET_P'
+                                        and any(b[2] == a[2] and a[1] < b[1] for b in ret_ps)
+                                    )
+                                )
+
                             def _cont_sig(start_pdom):
                                 if start_pdom in cont_cache:
                                     return cont_cache[start_pdom]
@@ -4769,7 +4844,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                                 c_atoms.add(_ret_atom_from_info(er_c))
                                             elif sb_c not in vis_c:
                                                 q_c.append(sb_c)
-                                ans_c = frozenset(c_atoms) or frozenset({('PASS',)})
+                                ans_c = _canon_out_set(c_atoms) or frozenset({('PASS',)})
                                 cont_cache[start_pdom] = ans_c
                                 return ans_c
 
@@ -4851,9 +4926,11 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                             nxt_t = tuple(sorted(nxt_e.items()))
                                             if (sb_x, exp_only, nxt_t) not in vis_b:
                                                 q_b.append((sb_x, exp_only, nxt_t))
+                                c_at_s = _canon_out_set(atoms)
+                                c_exp_s = _canon_out_set(exp_atoms)
                                 pair_s = (
-                                    frozenset(atoms),
-                                    frozenset(exp_atoms) or (frozenset(atoms) - {('PASS',)}) or frozenset({('PASS',)}),
+                                    c_at_s,
+                                    c_exp_s or (c_at_s - {('PASS',)}) or frozenset({('PASS',)}),
                                 )
                                 sig_cache[key_s] = pair_s
                                 return pair_s

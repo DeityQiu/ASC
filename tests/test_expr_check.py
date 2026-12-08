@@ -3748,6 +3748,263 @@ class ExprCheckTests(unittest.TestCase):
                 {'sharedPhiLongCollapsed'},
             )
 
+    def test_gate16_checkcast_copy_constraint_dex_const_branch_and_subsumed_ret_p(self):
+        # 1) `JobKt.getOrCreateCancellableContinuation` pattern: `s = (String) r` (`aload; checkcast; astore`)
+        #    preserves `r != null` interval constraint into `s` so downstream `if (s != null)` prunes dead `s == null`.
+        # 2) `JsonLiteralSerializer.serialize` pattern: symmetric DEX post-fixpoint constant-branch pruning +
+        #    constant `0/1` ternary folding folds `lim = 90L + (long) ((5L < 10L) ? 1 : 0)` identically on DEX & JVM.
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_fetch_obj(_c):
+            return b'\x12\x00\x11\x00'
+
+        def fn_cas(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_checkcast_copy(c):
+            m_fo = c['m'][(b'Lp/ExprProbe;', b'fetchObj', b'Ljava/lang/Object;', (b'I',))]
+            m_cs = c['m'][(b'Lp/ExprProbe;', b'casObj', b'Z', (b'Ljava/lang/Object;',))]
+            m_nl = c['m'][(b'Lp/ExprProbe;', b'onNull', b'V', ())]
+            m_ht = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_ms = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            t_st = c['t'][b'Ljava/lang/String;']
+            # regs=3, ins=1 -> v2=p0(I)
+            return (
+                struct.pack('<BBHH', 0x71, 0x10, m_fo, 2)      # u=0..2: fetchObj(p0)
+                + b'\x0c\x00'                                  # u=3: move-result-object v0
+                + b'\x39\x00\x06\x00'                          # u=4..5: if-nez v0, +6 -> u=10
+                + struct.pack('<BBHH', 0x71, 0x00, m_nl, 0)    # u=6..8: onNull()
+                + b'\x12\x00'                                  # u=9: const/4 v0, 0
+                + b'\x28\x0a'                                  # u=10? wait: u=9 is 1u, u=10 is goto +10 -> u=20! Wait: if-nez +6 from u=4 goes to u=10!
+            )[:0] + (
+                struct.pack('<BBHH', 0x71, 0x10, m_fo, 2)      # u=0..2: fetchObj(p0)
+                + b'\x0c\x00'                                  # u=3: move-result-object v0
+                + b'\x39\x00\x07\x00'                          # u=4..5: if-nez v0, +7 -> u=11
+                + struct.pack('<BBHH', 0x71, 0x00, m_nl, 0)    # u=6..8: onNull()
+                + b'\x12\x00'                                  # u=9: const/4 v0, 0
+                + b'\x28\x09'                                  # u=10: goto +9 -> u=19 (if-eqz v0)
+                + struct.pack('<BBHH', 0x71, 0x10, m_cs, 0)    # u=11..13: casObj(v0)
+                + b'\x0a\x01'                                  # u=14: move-result v1
+                + b'\x39\x01\x0a\x00'                          # u=15..16: if-nez v1, +10 -> u=25 (fail)
+                + struct.pack('<BBH', 0x1F, 0x00, t_st)        # u=17..18: check-cast v0, String
+                + b'\x38\x00\x06\x00'                          # u=19..20: if-eqz v0, +6 -> u=25 (fail)
+                + struct.pack('<BBHH', 0x71, 0x00, m_ht, 0)    # u=21..23: onHit()
+                + b'\x11\x00'                                  # u=24: return-object v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_ms, 0)    # u=25..27: onMiss()
+                + b'\x12\x00\x11\x00'                          # u=28..29: return null
+            )
+
+        def fn_dex_const_fold(c):
+            m_ht = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_ms = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            # regs=7, ins=2 -> v5..v6=p0(J)
+            return (
+                b'\x16\x00\x00\x00'                            # u=0..1: const-wide/16 v0, 0 (z = 0L)
+                + b'\x16\x02\x0a\x00'                          # u=2..3: const-wide/16 v2, 10
+                + b'\x31\x04\x02\x00'                          # u=4..5: cmp-long v4, v2(10), v0(0) -> +1
+                + b'\x3a\x04\x0e\x00'                          # u=6..7: if-ltz v4, +14 -> u=20 (else: lim = 1L)
+                + b'\x16\x00\x05\x00'                          # u=8..9: const-wide/16 v0, 5
+                + b'\x31\x04\x00\x02'                          # u=10..11: cmp-long v4, v0(5), v2(10) -> -1
+                + b'\x3b\x04\x04\x00'                          # u=12..13: if-gez v4, +4 -> u=16
+                + b'\x12\x14'                                  # u=14: const/4 v4, 1
+                + b'\x28\x02'                                  # u=15: goto +2 -> u=17
+                + b'\x12\x04'                                  # u=16: const/4 v4, 0
+                + b'\x81\x40'                                  # u=17: int-to-long v0, v4 (1L)
+                + b'\x16\x02\x5a\x00'                          # u=18..19: const-wide/16 v2, 90 -> WAIT add-long needed!
+            )[:0] + (
+                b'\x16\x00\x00\x00'                            # u=0..1: const-wide/16 v0, 0 (z = 0L)
+                + b'\x16\x02\x0a\x00'                          # u=2..3: const-wide/16 v2, 10
+                + b'\x31\x04\x02\x00'                          # u=4..5: cmp-long v4, v2(10), v0(0) -> +1
+                + b'\x3a\x04\x10\x00'                          # u=6..7: if-ltz v4, +16 -> u=22 (else: lim = 1L)
+                + b'\x16\x00\x05\x00'                          # u=8..9: const-wide/16 v0, 5
+                + b'\x31\x04\x00\x02'                          # u=10..11: cmp-long v4, v0(5), v2(10) -> -1
+                + b'\x3b\x04\x04\x00'                          # u=12..13: if-gez v4, +4 -> u=16
+                + b'\x12\x14'                                  # u=14: const/4 v4, 1
+                + b'\x28\x02'                                  # u=15: goto +2 -> u=17
+                + b'\x12\x04'                                  # u=16: const/4 v4, 0
+                + b'\x81\x40'                                  # u=17: int-to-long v0, v4 (1L)
+                + b'\x16\x02\x5a\x00'                          # u=18..19: const-wide/16 v2, 90
+                + b'\xbb\x20'                                  # u=20: add-long/2addr v0, v2 (91L)
+                + b'\x28\x03'                                  # u=21: goto +3 -> u=24
+                + b'\x16\x00\x01\x00'                          # u=22..23: const-wide/16 v0, 1
+                + b'\x31\x04\x05\x00'                          # u=24..25: cmp-long v4, v5(p0), v0(91L)
+                + b'\x3d\x04\x06\x00'                          # u=26..27: if-lez v4, +6 -> u=32 (onMiss)
+                + struct.pack('<BBHH', 0x71, 0x00, m_ht, 0)    # u=28..30: onHit()
+                + b'\x0e\x00'                                  # u=31: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_ms, 0)    # u=32..34: onMiss()
+                + b'\x0e\x00'                                  # u=35: return-void
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'onNull', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onHit', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onMiss', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'fetchObj', b'Ljava/lang/Object;', (b'I',), 0x0009, (1, 1, 0, fn_fetch_obj)),
+                        (b'casObj', b'Z', (b'Ljava/lang/Object;',), 0x0009, (1, 1, 0, fn_cas)),
+                        (b'checkcastCopy', b'Ljava/lang/String;', (b'I',), 0x0009, (3, 1, 0, fn_checkcast_copy)),
+                        (b'checkcastCopyFlip', b'Ljava/lang/String;', (b'I',), 0x0009, (3, 1, 0, fn_checkcast_copy)),
+                        (b'dexConstFold', b'V', (b'J',), 0x0009, (7, 2, 0, fn_dex_const_fold)),
+                        (b'dexConstFlip', b'V', (b'J',), 0x0009, (7, 2, 0, fn_dex_const_fold)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_cc_copy_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onNull() {}\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static Object fetchObj(int x) { return null; }\n'
+                    '    public static boolean casObj(Object o) { return true; }\n'
+                    '    public static String checkcastCopy(int x) {\n'
+                    '        Object r = fetchObj(x);\n'
+                    '        String s;\n'
+                    '        if (r != null) {\n'
+                    '            if (casObj(r)) { onMiss(); return null; }\n'
+                    '            s = (String) r;\n'
+                    '        } else {\n'
+                    '            onNull();\n'
+                    '            s = null;\n'
+                    '        }\n'
+                    '        if (s != null) { onHit(); return s; }\n'
+                    '        onMiss();\n'
+                    '        return null;\n'
+                    '    }\n'
+                    '    public static String checkcastCopyFlip(int x) {\n'
+                    '        Object r = fetchObj(x);\n'
+                    '        String s;\n'
+                    '        if (r != null) {\n'
+                    '            if (casObj(r)) { onMiss(); return null; }\n'
+                    '            s = (String) r;\n'
+                    '        } else {\n'
+                    '            onNull();\n'
+                    '            s = null;\n'
+                    '        }\n'
+                    '        if (s != null) { onHit(); return s; }\n'
+                    '        onMiss();\n'
+                    '        return null;\n'
+                    '    }\n'
+                    '    public static void dexConstFold(long x) {\n'
+                    '        long z = 0L;\n'
+                    '        long lim;\n'
+                    '        if (10L >= z) {\n'
+                    '            int b = (5L < 10L) ? 1 : 0;\n'
+                    '            lim = 90L + (long) b;\n'
+                    '        } else {\n'
+                    '            lim = 1L;\n'
+                    '        }\n'
+                    '        if (x > lim) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void dexConstFlip(long x) {\n'
+                    '        long z = 0L;\n'
+                    '        long lim;\n'
+                    '        if (10L >= z) {\n'
+                    '            int b = (5L < 10L) ? 1 : 0;\n'
+                    '            lim = 90L + (long) b;\n'
+                    '        } else {\n'
+                    '            lim = 1L;\n'
+                    '        }\n'
+                    '        if (x > lim) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onNull() {}\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static Object fetchObj(int x) { return null; }\n'
+                    '    public static boolean casObj(Object o) { return true; }\n'
+                    '    public static String checkcastCopy(int x) {\n'
+                    '        Object r = fetchObj(x);\n'
+                    '        String s;\n'
+                    '        if (r != null) {\n'
+                    '            if (casObj(r)) { onMiss(); return null; }\n'
+                    '            s = (String) r;\n'
+                    '        } else {\n'
+                    '            onNull();\n'
+                    '            s = null;\n'
+                    '        }\n'
+                    '        if (s != null) { onHit(); return s; }\n'
+                    '        onMiss();\n'
+                    '        return null;\n'
+                    '    }\n'
+                    '    public static String checkcastCopyFlip(int x) {\n'
+                    '        Object r = fetchObj(x);\n'
+                    '        String s;\n'
+                    '        if (r != null) {\n'
+                    '            if (!casObj(r)) { onMiss(); return null; }\n'
+                    '            s = (String) r;\n'
+                    '        } else {\n'
+                    '            onNull();\n'
+                    '            s = null;\n'
+                    '        }\n'
+                    '        if (s != null) { onHit(); return s; }\n'
+                    '        onMiss();\n'
+                    '        return null;\n'
+                    '    }\n'
+                    '    public static void dexConstFold(long x) {\n'
+                    '        long z = 0L;\n'
+                    '        long lim;\n'
+                    '        if (10L >= z) {\n'
+                    '            int b = (5L < 10L) ? 1 : 0;\n'
+                    '            lim = 90L + (long) b;\n'
+                    '        } else {\n'
+                    '            lim = 1L;\n'
+                    '        }\n'
+                    '        if (x > lim) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void dexConstFlip(long x) {\n'
+                    '        long z = 0L;\n'
+                    '        long lim;\n'
+                    '        if (10L >= z) {\n'
+                    '            int b = (5L < 10L) ? 1 : 0;\n'
+                    '            lim = 90L + (long) b;\n'
+                    '        } else {\n'
+                    '            lim = 1L;\n'
+                    '        }\n'
+                    '        if (x <= lim) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(
+                {m for _, m, _, _ in bad_res['polarity_shifts']},
+                {'checkcastCopyFlip', 'dexConstFlip'},
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
