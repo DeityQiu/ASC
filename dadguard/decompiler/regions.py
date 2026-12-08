@@ -19,6 +19,8 @@ vertex of the graph it builds the statement tree from:
   without nesting are told apart or split.
 """
 
+import collections
+
 from dadguard.decompiler import util
 from dadguard.decompiler.basic_blocks import StatementBlock
 from dadguard.decompiler.instruction import (
@@ -364,24 +366,49 @@ def _monitor_handler(graph, handler):
         after = [ins for ins in after if ins not in moved]
         if before or after:
             return None, None, None, ()
+    held_at_unlock = {caught.ref}
+    for ins in instructions[1 : unlocks[0]]:
+        if isinstance(ins, MoveExpression):
+            if ins.rhs in held_at_unlock:
+                held_at_unlock.add(ins.lhs)
+            else:
+                held_at_unlock.discard(ins.lhs)
     if not (
         rethrow.ref in held
-        and unlock.ref not in held
-        and unlock.ref != caught.ref
+        and unlock.ref not in held_at_unlock
         and not (before and after)
     ):
         return None, None, None, ()
     again, beside = [], []
     inside = set(nodes) | set(others)
     for other in others:
-        if other.get_ins()[0].ref != rethrow.ref:
+        o_sucs = graph.sucs(other)
+        if len(o_sucs) != 1 or o_sucs[0] not in nodes:
+            return None, None, None, ()
+        t_idx = nodes.index(o_sucs[0])
+        o_held_map, _ = _stub_moves(other)
+        o_held = set(o_held_map)
+        o_bad = False
+        for t_ins in (i for n in nodes[t_idx:] for i in n.get_ins()):
+            if t_ins is unlock:
+                if unlock.ref in o_held:
+                    o_bad = True
+                    break
+            if t_ins is rethrow:
+                break
+            if isinstance(t_ins, MoveExpression):
+                if t_ins.rhs in o_held:
+                    o_held.add(t_ins.lhs)
+                else:
+                    o_held.discard(t_ins.lhs)
+        if o_bad or rethrow.ref not in o_held:
             return None, None, None, ()
         if set(graph.reverse_catch_edges.get(other, ())) <= inside:
             again.append(other)   # only tries the unlock again
         else:
             beside.append(other)  # from another try range of the block
     extra = 'locked' if before else 'unlocked' if after else None
-    return unlock.ref, nodes + again, extra, beside
+    return _lock_id(unlock), nodes + again, extra, beside
 
 
 def _monitor_handler_with_live_stubs(graph, handler):
@@ -465,7 +492,7 @@ def _monitor_handler_with_live_stubs(graph, handler):
             dead_beside.append(stub)
     if not live_stubs:
         return None, None, None, (), ()
-    return unlock.ref, tail_nodes + again, None, dead_beside, tuple(live_stubs)
+    return _lock_id(unlock), tail_nodes + again, None, dead_beside, tuple(live_stubs)
 
 
 _NPE_CATCH_TYPES = (
@@ -595,23 +622,128 @@ def _repair_site_npe_into_further(graph, site, region, further):
     matched_f.get_ins()[1:1] = to_insert
 
 
+def _lock_id(ins):
+    return getattr(ins, 'lock_id', ins.ref)
+
+
+def _assign_lock_ids(graph):
+    """Tag every MonitorEnterExpression and MonitorExitExpression with a
+    must-equal value token across MoveExpression register copies (both normal
+    and exception edges) so locks moved across registers by R8 match their
+    originating monitor-enter site."""
+    if getattr(graph, 'entry', None) is None:
+        return
+    all_regs = set()
+    for node in graph.nodes:
+        for ins in node.get_ins() or ():
+            if isinstance(ins, (MonitorEnterExpression, MonitorExitExpression)):
+                all_regs.add(ins.ref)
+            elif isinstance(ins, MoveExpression):
+                all_regs.add(ins.lhs)
+                all_regs.add(ins.rhs)
+            else:
+                try:
+                    w = ins.get_lhs()
+                    if w is not None:
+                        all_regs.add(w)
+                except Exception:
+                    pass
+    if not all_regs:
+        return
+    entry_env = {r: ('ENTRY', r) for r in all_regs}
+    in_env = {graph.entry: entry_env}
+    work = collections.deque([graph.entry])
+    in_work = {graph.entry}
+
+    def merge_into(target, cand_env):
+        prev = in_env.get(target)
+        if prev is None:
+            in_env[target] = dict(cand_env)
+            if target not in in_work:
+                in_work.add(target)
+                work.append(target)
+            return
+        nxt = {k: v for k, v in prev.items() if cand_env.get(k) == v}
+        if len(nxt) != len(prev):
+            in_env[target] = nxt
+            if target not in in_work:
+                in_work.add(target)
+                work.append(target)
+
+    while work:
+        node = work.popleft()
+        in_work.discard(node)
+        env = dict(in_env[node])
+        catches = [
+            h
+            for h in (graph.catch_edges.get(node) or ())
+            if not hasattr(h, 'sync_enter')
+        ]
+        abrupt = False
+        for idx, ins in enumerate(node.get_ins() or ()):
+            if catches and not never_throws(ins):
+                for h in catches:
+                    merge_into(h, env)
+            if isinstance(ins, MoveExpression):
+                if ins.rhs in env:
+                    env[ins.lhs] = env[ins.rhs]
+                else:
+                    env[ins.lhs] = ('DEF', node.name, idx, ins.lhs)
+            elif isinstance(ins, MoveExceptionExpression):
+                env[ins.ref] = ('EXC', node.name, idx, ins.ref)
+            else:
+                try:
+                    w = ins.get_lhs()
+                except Exception:
+                    w = None
+                if w is not None:
+                    env[w] = ('DEF', node.name, idx, w)
+            if isinstance(ins, ThrowExpression):
+                abrupt = True
+                break
+        if not abrupt:
+            for suc in graph.sucs(node):
+                merge_into(suc, env)
+
+    for node in graph.nodes:
+        env = dict(in_env.get(node) or {})
+        for idx, ins in enumerate(node.get_ins() or ()):
+            if isinstance(ins, (MonitorEnterExpression, MonitorExitExpression)):
+                ins.lock_id = env.get(ins.ref, ('REG', ins.ref))
+            elif isinstance(ins, MoveExpression):
+                if ins.rhs in env:
+                    env[ins.lhs] = env[ins.rhs]
+                else:
+                    env[ins.lhs] = ('DEF', node.name, idx, ins.lhs)
+            elif isinstance(ins, MoveExceptionExpression):
+                env[ins.ref] = ('EXC', node.name, idx, ins.ref)
+            else:
+                try:
+                    w = ins.get_lhs()
+                except Exception:
+                    w = None
+                if w is not None:
+                    env[w] = ('DEF', node.name, idx, w)
+
+
 def _has_monitor(node, kind, register):
     return any(
-        isinstance(ins, kind) and ins.ref == register for ins in node.get_ins()
+        isinstance(ins, kind) and _lock_id(ins) == register
+        for ins in node.get_ins()
     )
 
 
 def _is_usable_exit_ins(
     ins, register, node, graph=None, blocked_sites=(), base_protected=()
 ):
-    if not (isinstance(ins, MonitorExitExpression) and ins.ref == register):
+    if not (isinstance(ins, MonitorExitExpression) and _lock_id(ins) == register):
         return False
     if not getattr(ins, 'matched', False):
         return True
     if graph is None or node in base_protected:
         return False
     if any(
-        hasattr(h, 'sync_enter') and h.sync_enter.ref == register
+        hasattr(h, 'sync_enter') and _lock_id(h.sync_enter) == register
         for h in graph.catch_edges.get(node, ())
     ):
         return False
@@ -721,6 +853,7 @@ def mark_synchronized(graph):
     A marker is an empty-bodied handler node holding the monitor-enter
     instruction; it is recognised by its ``sync_enter``.
     """
+    _assign_lock_ids(graph)
     raw_handlers = [
         node
         for node in graph.nodes
@@ -800,7 +933,7 @@ def mark_synchronized(graph):
         target_chain_set = set(chain) | {handler}
         inner_sync_sites = set()
         for m in graph.reverse_catch_edges:
-            if not (hasattr(m, 'sync_enter') and m.sync_enter.ref == register):
+            if not (hasattr(m, 'sync_enter') and _lock_id(m.sync_enter) == register):
                 continue
             prev_s = getattr(m, 'sync_site', None)
             if prev_s is None:
@@ -929,7 +1062,7 @@ def mark_synchronized(graph):
                 i
                 for i, ins in enumerate(site_ins)
                 if isinstance(ins, MonitorEnterExpression)
-                and ins.ref == register
+                and _lock_id(ins) == register
             ]
             if site not in protected_set and enter_idxs:
                 tail_ins = site_ins[enter_idxs[-1] + 1 :]
@@ -1035,7 +1168,7 @@ def mark_synchronized(graph):
                 for ins in site.get_ins()
                 if not (
                     isinstance(ins, MonitorEnterExpression)
-                    and ins.ref == register
+                    and _lock_id(ins) == register
                 )
             ]
         for site, region in markers:
@@ -1043,7 +1176,7 @@ def mark_synchronized(graph):
                 ins
                 for ins in site.get_ins()
                 if isinstance(ins, MonitorEnterExpression)
-                and ins.ref == register
+                and _lock_id(ins) == register
             ][-1]
             _repair_site_npe_into_further(graph, site, region, further)
             site.get_ins().remove(enter)
@@ -1081,7 +1214,7 @@ def mark_synchronized(graph):
                 for ins in node.get_ins():
                     if (
                         isinstance(ins, MonitorExitExpression)
-                        and ins.ref == register
+                        and _lock_id(ins) == register
                     ):
                         ins.matched = True
                         if m_site is not None:
@@ -1428,7 +1561,7 @@ def _node_touches_shared_state(node) -> bool:
 def _close_region(graph, idoms, group, blocked=frozenset()):
     """blocked: nodes the region may not grow into (see _separate)."""
     handlers = set(group.handlers)
-    sync_refs = {h.sync_enter.ref for h in handlers if hasattr(h, 'sync_enter')}
+    sync_refs = {_lock_id(h.sync_enter) for h in handlers if hasattr(h, 'sync_enter')}
     entry = None
     for node in group.protected:
         entry = common_dom(idoms, entry, node)
@@ -1470,7 +1603,7 @@ def _close_region(graph, idoms, group, blocked=frozenset()):
                     and (
                         node not in group.core
                         or any(
-                            isinstance(ins, MonitorExitExpression) and ins.ref in sync_refs
+                            isinstance(ins, MonitorExitExpression) and _lock_id(ins) in sync_refs
                             for ins in (node.get_ins() or ())
                         )
                     )

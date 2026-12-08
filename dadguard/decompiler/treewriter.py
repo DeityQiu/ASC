@@ -1101,7 +1101,9 @@ class TreeWriter(Writer):
             if isinstance(ins, MonitorEnterExpression):
                 return None
             if isinstance(ins, MonitorExitExpression):
-                if ins.matched or ins.ref != enter.ref:
+                if ins.matched or getattr(ins, 'lock_id', ins.ref) != getattr(
+                    enter, 'lock_id', enter.ref
+                ):
                     return None
                 return ins
         return None

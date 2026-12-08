@@ -12829,7 +12829,10 @@ class RoadmapCoverageTests(unittest.TestCase):
                     ],
                 }
             ],
-            extra_methods=[(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+            ],
         )
         src = AscHandler().getclass(dex, 'Lpkg/SyncInnerFinally;')
         self.assertNotIn('// monitor-', src)
@@ -12925,7 +12928,10 @@ class RoadmapCoverageTests(unittest.TestCase):
                     ],
                 }
             ],
-            extra_methods=[(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+            ],
         )
         src = AscHandler().getclass(dex, 'Lpkg/SyncR8ShortTry;')
         self.assertNotIn('// monitor-', src)
@@ -12956,6 +12962,103 @@ class RoadmapCoverageTests(unittest.TestCase):
                 self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true:4')
+
+    def test_synchronized_resolves_lock_and_exception_register_move_aliases(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for CronetUrlRequestContext.createRequest / meituan thermal/m.g /
+        # app-release gk2.C & dt4.emit: R8 moves the lock object from `p0` (`v2`) into
+        # `v1` and the caught exception from `v0` into `v2` (`p0`) across multi-entry
+        # unlock stubs (`monitor-enter v2` vs `monitor-exit v1; throw v2`).
+        def fn_work(c):
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBHH', 0x71, 0x10, m_hl, 1)          # Thread.holdsLock(p0=v1)
+                + b'\x0a\x00'                                      # move-result v0
+                + b'\x0f\x00'                                      # return v0
+            )
+
+        def fn_locked_alias(c):
+            m_wk = c['m'][(b'Lpkg/SyncRegAlias;', b'work', b'Z', (b'Ljava/lang/Object;',))]
+            # instance method: regs=3, ins=1 -> v2 = this (p0)
+            insns = (
+                b'\x1d\x02'                                        # 0000 (1u): monitor-enter v2
+                + struct.pack('<BBHH', 0x71, 0x10, m_wk, 2)        # 0001 (3u): work(v2)
+                + b'\x0a\x00'                                      # 0004 (1u): move-result v0
+                + b'\x07\x21'                                      # 0005 (1u): move-object v1, v2
+                + struct.pack('<BBHH', 0x71, 0x10, m_wk, 1)        # 0006 (3u): work(v1)
+                + b'\x1e\x01'                                      # 0009 (1u): monitor-exit v1
+                + b'\x0f\x00'                                      # 000a (1u): return v0
+                + b'\x0d\x00'                                      # 000b (1u): H1: move-exception v0
+                + b'\x07\x21'                                      # 000c (1u): move-object v1, v2
+                + b'\x07\x02'                                      # 000d (1u): move-object v2, v0
+                + b'\x28\x03'                                      # 000e (1u): goto +3 -> 0011 (U)
+                + b'\x0d\x00'                                      # 000f (1u): H2: move-exception v0
+                + b'\x07\x02'                                      # 0010 (1u): move-object v2, v0 (fallthrough -> 0011 U)
+                + b'\x1e\x01'                                      # 0011 (1u): U: monitor-exit v1
+                + b'\x27\x02'                                      # 0012 (1u): throw v2
+            )
+            tries = [
+                (0x0001, 0x0004, [], 0x000B),                      # 0001..0005 -> H1 (000b)
+                (0x0006, 0x0004, [], 0x000F),                      # 0006..000a -> H2 (000f)
+                (0x0011, 0x0001, [], 0x000F),                      # 0011..0012 -> H2 retry
+            ]
+            return insns, tries
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SyncRegAlias;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'work', b'Z', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 1, fn_work)),
+                    ],
+                    'virtuals': [
+                        (b'lockedAlias', b'Z', (), 0x0001, (3, 1, 1, fn_locked_alias)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/SyncRegAlias;')
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('synchronized (this)', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SyncRegAlias.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.SyncRegAlias;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(new SyncRegAlias().lockedAlias());\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SyncRegAlias.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true')
 
 
 if __name__ == '__main__':
