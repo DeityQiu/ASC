@@ -4795,14 +4795,18 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     return ('RET_NULL',)
                                 if iv_r is not None:
                                     return ('RET_LIT', iv_r)
+                                p_norm = rp_k if is_cls_side else shift_d_p(rp_k)
+                                is_pure_param_or_this = bool(p_norm) and all(
+                                    x == 'THIS' or (isinstance(x, tuple) and x[0] == 'PARAM')
+                                    for x in p_norm
+                                )
                                 if r_var is not None and env_d and r_var in env_d:
                                     lo_rv, hi_rv, _ = env_d[r_var]
                                     if lo_rv == hi_rv:
                                         if cm_ret.startswith(('L', '[')) and lo_rv == 0:
                                             return ('RET_NULL',)
-                                        if cm_ret in ('Z', 'B', 'S', 'C', 'I', 'J'):
+                                        if not is_pure_param_or_this and cm_ret in ('Z', 'B', 'S', 'C', 'I', 'J'):
                                             return ('RET_LIT', lo_rv)
-                                p_norm = rp_k if is_cls_side else shift_d_p(rp_k)
                                 return ('RET_P', p_norm or frozenset({'COMPUTED'}), rtag_k == 'Z_VAL')
 
                             def _own_ev(b_id):
@@ -5366,6 +5370,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     if c_is_sym == d_is_sym:
                                         continue
                                     if bd_s[0] == 'LIT':
+                                        if bd_s[7] != bc[7]:
+                                            continue
                                         is_pbf_s = (
                                             bd_s[7]
                                             and bc[7]
@@ -5428,6 +5434,36 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 ),
                                 None,
                             )
+                            if unmatched_d_br is None and unmatched_c_br is None and len(d_brs) == len(c_brs) and len(d_brs) > 1:
+                                c_core_ok = all(not _is_benign_c_bool_widen(bc) and not _is_sc_dup_guard_c(bc) for bc in c_brs)
+                                if c_core_ok:
+                                    full_adj = [
+                                        [ci for ci, bc in enumerate(c_brs) if _branch_compat(bd, bc)]
+                                        for bd in d_brs
+                                    ]
+                                    m_c2d = {}
+                                    for di_f in range(len(d_brs)):
+                                        vis_f = set()
+
+                                        def _aug_f(u_f: int) -> bool:
+                                            for v_f in full_adj[u_f]:
+                                                if v_f in vis_f:
+                                                    continue
+                                                vis_f.add(v_f)
+                                                if v_f not in m_c2d or _aug_f(m_c2d[v_f]):
+                                                    m_c2d[v_f] = u_f
+                                                    return True
+                                            return False
+
+                                        if not _aug_f(di_f):
+                                            unmatched_d_br = d_brs[di_f]
+                                            break
+                                    if unmatched_d_br is not None:
+                                        matched_cs = set(m_c2d.keys())
+                                        unmatched_c_br = next(
+                                            (bc for ci_f, bc in enumerate(c_brs) if ci_f not in matched_cs),
+                                            None,
+                                        )
                             if unmatched_d_br is not None or unmatched_c_br is not None:
                                 polarity_shifts.append(
                                     (

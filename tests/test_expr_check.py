@@ -4456,6 +4456,94 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'setVis'})
 
+    def test_gate16_primitive_param_return_swap_and_bipartite_sibling_flip_caught(self):
+        """Tightening b61f785: mutating `return callFlag;` to `return p0;` under `if (p0)` or flipping a sibling guard under equal-length branches must be caught."""
+        def fn_vis_ret(c):
+            # public boolean setVisRet(boolean p0) {
+            #   boolean r = this.check();
+            #   if (p0) { this.work(); }
+            #   return r;
+            # }
+            # regs=3, ins=2 -> v1=this, v2=p0(Z)
+            m_ck = c['m'][(b'Lp/ExprProbe;', b'check', b'Z', ())]
+            m_wk = c['m'][(b'Lp/ExprProbe;', b'work', b'V', ())]
+            return (
+                struct.pack('<BBHH', 0x6E, 0x10, m_ck, 0x0001)  # 0000 (3u): invoke-virtual {v1}, check
+                + b'\x0a\x00'                                   # 0003 (1u): move-result v0
+                + struct.pack('<BBh', 0x38, 0x02, 5)            # 0004 (2u): if-eqz v2, +5 -> 0009
+                + struct.pack('<BBHH', 0x6E, 0x10, m_wk, 0x0001)# 0006 (3u): invoke-virtual {v1}, work
+                + b'\x0f\x00'                                   # 0009 (1u): return v0
+            )
+
+        def fn_check(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_work(_c):
+            return b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'virtuals': [
+                        (b'check', b'Z', (), 0x0001, (1, 1, 0, fn_check)),
+                        (b'work', b'V', (), 0x0001, (1, 1, 0, fn_work)),
+                        (b'setVisRet', b'Z', (b'Z',), 0x0001, (3, 2, 1, fn_vis_ret)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public boolean check() { return true; }\n'
+                    '    public void work() {}\n'
+                    '    public boolean setVisRet(boolean p0) {\n'
+                    '        boolean r = this.check();\n'
+                    '        if (p0) { this.work(); }\n'
+                    '        return r;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public boolean check() { return true; }\n'
+                    '    public void work() {}\n'
+                    '    public boolean setVisRet(boolean p0) {\n'
+                    '        boolean r = this.check();\n'
+                    '        if (p0) { this.work(); }\n'
+                    '        return p0;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'setVisRet'})
+
 
 if __name__ == '__main__':
     unittest.main()
