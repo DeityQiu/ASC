@@ -653,6 +653,202 @@ class McpAndJsonTests(unittest.TestCase):
         self.assertEqual(res_slash["class_id"], "LL2/k;")
         self.assertIn("return 7;", res_dot["source"])
 
+    def test_phase3c_dalvik_patch_offsets_tries_resource_native_and_mapping_mcp(self):
+        """Phase 3C: DEX patch offsets/hex, full tries handlers, resource & native xrefs, import_mapping, arg guards."""
+        import struct
+        from droidasc.mcp_server import AgentSession, StdioMcpServer
+        from test_corpus import _build_custom_dex
+        from test_resources import _pool, _table, _type
+
+        # 1. Build a custom DEX with:
+        #    - a method using const/high16 0x7f010000 (R.string.app_name) + const 0x7f010002 (R.string.greeting)
+        #    - a native method check_sig(String, byte[])Z
+        def use_res_fn(_c):
+            return (
+                struct.pack("<BBH", 0x15, 0x00, 0x7F01)  # const/high16 v0, 0x7f010000
+                + struct.pack("<BBI", 0x14, 0x01, 0x7F010002)  # const v1, 0x7f010002
+                + b"\x90\x00\x00\x01"  # add-int v0, v0, v1
+                + b"\x0f\x00"  # return v0
+            )
+
+        p3c_dex = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lp3c/a;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [
+                        (b"loadRes", b"I", (), 0x0009, (2, 0, 0, use_res_fn)),
+                        (b"check_sig", b"Z", (b"Ljava/lang/String;", b"[B"), 0x0109, None),  # public static native
+                    ],
+                }
+            ]
+        )
+
+        # 2. Build a minimal resources.arsc + binary AXML layout referencing @string/greeting (0x7f010002)
+        strings_chunk = _type(1, {0: (0, 0x03, 1), 2: (1, 0x03, 0)})
+        arsc_bytes = _table(
+            ["Hello", "My App"],
+            ["string"],
+            ["app_name", "greeting"],
+            [strings_chunk],
+            utf8=True,
+        )
+
+        axml_pool = _pool(["TextView", "text"], utf8=False)
+        res_map = struct.pack("<HHI", 0x0180, 8, 16) + struct.pack("<II", 0, 0x0101014F)
+        # RES_XML_START_ELEMENT_TYPE (0x0102): header=16, line=7, ext(20) + 1 attr(20) => size=56
+        attr = struct.pack("<iiiHBBI", -1, 1, -1, 8, 0, 0x01, 0x7F010002)
+        start_elem = (
+            struct.pack("<HHIII", 0x0102, 16, 56, 7, 0xFFFFFFFF)
+            + struct.pack("<iiHHHHHH", -1, 0, 20, 20, 1, 0, 0, 0)
+            + attr
+        )
+        axml_body = axml_pool + res_map + start_elem
+        axml_bytes = struct.pack("<HHI", 0x0003, 8, 8 + len(axml_body)) + axml_body
+
+        p3c_apk = self.tmp / "p3c.apk"
+        with zipfile.ZipFile(p3c_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("classes.dex", p3c_dex)
+            zf.writestr("resources.arsc", arsc_bytes)
+            zf.writestr("res/layout/main.xml", axml_bytes)
+            zf.writestr("lib/arm64-v8a/libdemo.so", b"\x7fELF")
+            zf.writestr("assets/lines.txt", "line1\nline2\nline3\nline4\n")
+
+        sess = AgentSession(str(p3c_apk), threads=1)
+        srv = StdioMcpServer(sess)
+
+        # Summary includes native_libraries
+        summary = srv.dispatch_tool("get_apk_summary", {})
+        self.assertEqual(summary.get("native_libraries"), {"arm64-v8a": ["libdemo.so"]})
+
+        # Dalvik bytecode patch offsets & raw hex code units match original classes.dex slice
+        bc = srv.dispatch_tool(
+            "get_dalvik_bytecode",
+            {"class_name": "Lp3c/a;", "method": "loadRes", "include_hex": True},
+        )
+        m_bc = bc["methods"][0]
+        self.assertIsNotNone(m_bc["code_item_offset"])
+        self.assertEqual(m_bc["insns_offset"], m_bc["code_item_offset"] + 16)
+        ins0_off = m_bc["insns_offset"]
+        expected_w0 = struct.unpack_from("<H", p3c_dex, ins0_off)[0]
+        self.assertTrue(
+            m_bc["instructions"][0].startswith(f"[0x{ins0_off:08x}] {expected_w0:04x}"),
+            m_bc["instructions"][0],
+        )
+
+        # Full tries handler metadata on corpus.dex try/catch methods
+        corpus_sess = AgentSession(str(self.apk), threads=1)
+        flow_bc = corpus_sess.get_dalvik_bytecode(class_name="corpus.Control")
+        all_tries = [tr for m in flow_bc["methods"] for tr in m["tries"]]
+        self.assertGreater(len(all_tries), 0)
+        self.assertTrue(
+            any(tr.get("handlers") or ("catch_all_unit" in tr) for tr in all_tries),
+            f"Expected typed handlers or catch_all_unit in {all_tries[:3]}",
+        )
+        for tr in all_tries:
+            self.assertEqual(tr["end_unit"], tr["start_unit"] + tr["unit_count"])
+            self.assertIn("handlers", tr)
+
+        # Resource xrefs: const/high16 (0x7f010000) and const + binary XML (R.string.greeting = 0x7f010002)
+        rx_hi = srv.dispatch_tool(
+            "find_xrefs",
+            {"find_type": "resource", "value": "R.string.app_name", "include_source_lines": True},
+        )
+        self.assertEqual(rx_hi["total"], 1)
+        self.assertEqual(rx_hi["results"][0]["owner"], "Lp3c/a;->loadRes()I")
+        self.assertIn("app_name", rx_hi["results"][0].get("line_text", ""))
+
+        rx_both = srv.dispatch_tool(
+            "find_xrefs",
+            {"find_type": "resource", "value": "0x7f010002"},
+        )
+        self.assertEqual(rx_both["total"], 2)
+        kinds = {r["kind"] for r in rx_both["results"]}
+        self.assertEqual(kinds, {"dex_method", "xml"})
+
+        # Native JNI method enumeration & standard JNI mangled export symbols
+        nx = srv.dispatch_tool("find_xrefs", {"find_type": "native"})
+        self.assertEqual(nx["total"], 1)
+        nhit = nx["results"][0]
+        self.assertEqual(nhit["method_id"], "Lp3c/a;->check_sig(Ljava/lang/String;[B)Z")
+        self.assertEqual(nhit["jni_short_symbol"], "Java_p3c_a_check_1sig")
+        self.assertEqual(
+            nhit["jni_long_symbol"],
+            "Java_p3c_a_check_1sig__Ljava_lang_String_2_3B",
+        )
+
+        # Paginated get_resources(file_path=..., start_line=2, max_lines=2)
+        res_slice = srv.dispatch_tool(
+            "get_resources",
+            {"file_path": "assets/lines.txt", "start_line": 2, "max_lines": 2},
+        )
+        self.assertEqual(res_slice["total_lines"], 4)
+        self.assertEqual(res_slice["start_line"], 2)
+        self.assertEqual(res_slice["end_line"], 3)
+        self.assertTrue(res_slice["has_more"])
+        self.assertEqual(res_slice["content"], "line2\nline3\n")
+
+        # Dynamic ProGuard/R8 mapping.txt import over MCP rename_symbol(import_mapping=...)
+        map_file = self.tmp / "p3c.mapping"
+        map_file.write_text(
+            "com.demo.NativeAuth -> p3c.a:\n"
+            "    int loadResources() -> loadRes\n",
+            encoding="utf-8",
+        )
+        imp_res = srv.dispatch_tool("rename_symbol", {"import_mapping": str(map_file)})
+        self.assertEqual(imp_res["classes"], 1)
+        self.assertEqual(imp_res["methods"], 1)
+        src_after = srv.dispatch_tool("get_class_source", {"class_name": "Lp3c/a;"})
+        self.assertIn("class NativeAuth", src_after["source"])
+        self.assertIn("loadResources()", src_after["source"])
+
+        # Argument guards: unknown parameter names & empty string value rejected cleanly
+        with self.assertRaises(ValueError):
+            srv.dispatch_tool("find_xrefs", {"find_type": "string", "target": "oops"})
+        with self.assertRaises(ValueError):
+            srv.dispatch_tool("find_xrefs", {"find_type": "string", "value": ""})
+
+        # CLI subprocess checks for --dalvik --hex and findrefs resource/native --json
+        cli_hex = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "droidasc.cli",
+                "getclass",
+                str(p3c_apk),
+                "Lp3c/a;",
+                "--method",
+                "loadRes",
+                "--dalvik",
+                "--hex",
+                "--json",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cli_hex_obj = json.loads(cli_hex.stdout)
+        self.assertEqual(cli_hex_obj["methods"][0]["insns_offset"], ins0_off)
+
+        cli_nat = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "droidasc.cli",
+                "findrefs",
+                str(p3c_apk),
+                "native",
+                "--json",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(cli_nat.stdout)["total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

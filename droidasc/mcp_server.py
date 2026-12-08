@@ -392,7 +392,7 @@ def _suggest_methods(selector: str, candidates: list, max_items: int = 5) -> lis
 
 
 def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Path, full_cp: str) -> dict:
-    """Run all 9 bytecode + static CFG equivalence gates against `out_dir` for `class_desc`."""
+    """Run all 10 bytecode + provenance + static CFG equivalence gates against `out_dir` for `class_desc`."""
     try:
         import tests.java_cfg_check as cfg_mod
         import tests.java_const_check as cc
@@ -403,7 +403,7 @@ def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Pa
             "gate_status": "unavailable",
             "has_gate_shifts": None,
             "gate_unavailable_reason": (
-                "9-gate bytecode equivalence checkers (tests/java_*_check.py) are part of the "
+                "10-gate bytecode equivalence checkers (tests/java_*_check.py) are part of the "
                 "Droid ASC source repository test harness and are not bundled in the pip wheel."
             ),
         }
@@ -1007,13 +1007,19 @@ class AgentSession:
                 manifest_info["exported_component_count"] = len(exported)
         except Exception:
             pass
-        return {
+        from droidasc.asc_client import xref_extras
+
+        res = {
             "apk_path": self.input_path,
             "dex_count": dex_count,
             "total_classes": len(classes),
             "manifest": manifest_info,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        native_libs = xref_extras.list_apk_native_libraries(self.apk_path)
+        if native_libs:
+            res["native_libraries"] = native_libs
+        return res
 
     def get_package_tree(
         self, prefix: str = None, offset: int = 0, limit: int = 200
@@ -1363,9 +1369,15 @@ class AgentSession:
         }
 
     def get_dalvik_bytecode(
-        self, target: str = None, class_name: str = None, method: str = None
+        self,
+        target: str = None,
+        class_name: str = None,
+        method: str = None,
+        include_hex: bool = False,
     ) -> dict:
+        import struct
         from dadguard.decompiler import util
+        from droidasc.asc_client import xref_extras
 
         t0 = time.perf_counter()
         if target and "->" in target:
@@ -1379,6 +1391,9 @@ class AgentSession:
             )
 
         desc, dex_name, cdef = self._parse_single_class_def(cls_in)
+        _, _, orig_dex_buf = self._locate_class_dex(desc)
+        orig_locs = xref_extras.locate_original_dex_methods(orig_dex_buf, desc)
+        orig_mv = memoryview(orig_dex_buf)
         selector_clean = selector.replace(" ", "") if selector else None
         out_methods = []
         all_cands = []
@@ -1395,35 +1410,83 @@ class AgentSession:
                 selector_clean, d_name, j_name, d_desc
             ):
                 continue
+            orig_meta = orig_locs.get((d_name, d_desc), {})
+            code_item_off = orig_meta.get("code_item_offset")
+            insns_off = orig_meta.get("insns_offset")
             code = enc.get_code()
             insns = []
             tries = []
             regs = 0
             ins_sz = 0
+            outs_sz = orig_meta.get("outs_size", 0)
+            byte_off = 0
             if code is not None:
                 regs = code.registers_size
                 ins_sz = code.ins_size
-                byte_off = 0
+                outs_sz = getattr(code, "outs_size", outs_sz)
                 for ins in enc.get_instructions():
+                    ins_len = ins.get_length()
                     try:
                         ops = ins.get_output(byte_off)
                     except Exception:
                         ops = "<operands unavailable>"
-                    insns.append(f"{byte_off // 2:04x}: {ins.get_name()} {ops}".rstrip())
-                    byte_off += ins.get_length()
+                    asm_line = f"{byte_off // 2:04x}: {ins.get_name()} {ops}".rstrip()
+                    if include_hex:
+                        if insns_off is not None and insns_off + byte_off + ins_len <= len(orig_mv):
+                            raw_ins = orig_mv[insns_off + byte_off : insns_off + byte_off + ins_len]
+                            file_off = insns_off + byte_off
+                        else:
+                            raw_ins = memoryview(ins.get_raw())
+                            file_off = byte_off
+                        even_len = len(raw_ins) - (len(raw_ins) % 2)
+                        hex_units = " ".join(
+                            f"{struct.unpack_from('<H', raw_ins, j)[0]:04x}"
+                            for j in range(0, even_len, 2)
+                        )
+                        insns.append(f"[0x{file_off:08x}] {hex_units} | {asm_line}")
+                    else:
+                        insns.append(asm_line)
+                    byte_off += ins_len
+                handler_by_rel = {}
+                if getattr(code, "handlers", None) is not None:
+                    hbase = code.handlers.get_off()
+                    for eh in code.handlers.get_list() or ():
+                        handler_by_rel[eh.get_off() - hbase] = eh
                 for tr in getattr(code, "tries", ()) or ():
-                    tries.append(
-                        {
-                            "start_unit": tr.get_start_addr(),
-                            "unit_count": tr.get_insn_count(),
-                        }
-                    )
+                    s_unit = tr.get_start_addr()
+                    u_cnt = tr.get_insn_count()
+                    eh = handler_by_rel.get(tr.get_handler_off())
+                    typed_handlers = []
+                    catch_all_unit = None
+                    if eh is not None:
+                        for pair in eh.get_handlers() or ():
+                            typed_handlers.append(
+                                {
+                                    "type": code.CM.get_type(pair.get_type_idx()),
+                                    "handler_unit": pair.get_addr(),
+                                }
+                            )
+                        if eh.get_size() <= 0:
+                            catch_all_unit = eh.get_catch_all_addr()
+                    tr_obj = {
+                        "start_unit": s_unit,
+                        "end_unit": s_unit + u_cnt,
+                        "unit_count": u_cnt,
+                        "handlers": typed_handlers,
+                    }
+                    if catch_all_unit is not None:
+                        tr_obj["catch_all_unit"] = catch_all_unit
+                    tries.append(tr_obj)
             out_methods.append(
                 {
                     "method_id": f"{desc}->{d_name}{d_desc}",
                     "access": enc.get_access_flags_string(),
+                    "code_item_offset": code_item_off,
+                    "insns_offset": insns_off,
+                    "insns_byte_size": orig_meta.get("insns_byte_size", byte_off),
                     "registers": regs,
                     "ins_size": ins_sz,
+                    "outs_size": outs_sz,
                     "instruction_count": len(insns),
                     "tries": tries,
                     "instructions": insns,
@@ -1681,6 +1744,43 @@ class AgentSession:
         offset = max(0, int(offset))
         limit = max(1, min(1000, int(limit)))
 
+        if find_type in ("string", "type", "extends", "impl", "resource"):
+            if value is None or not str(value).strip():
+                raise ValueError(
+                    f"find_xrefs(find_type='{find_type}') requires a non-empty 'value' argument."
+                )
+        elif find_type in ("method", "field"):
+            has_val = value is not None and str(value).strip() != ""
+            has_cls = class_name is not None and str(class_name).strip() != ""
+            if not has_val and not has_cls:
+                raise ValueError(
+                    f"find_xrefs(find_type='{find_type}') requires a non-empty 'value' or 'class_name' argument."
+                )
+
+        if find_type == "native":
+            return self._find_native_xrefs(
+                value=value,
+                class_name=class_name,
+                fuzzy_class=fuzzy_class,
+                exact=exact,
+                regex=regex,
+                offset=offset,
+                limit=limit,
+                include_source_lines=include_source_lines,
+                t0=t0,
+            )
+        if find_type == "resource":
+            return self._find_resource_xrefs(
+                value=value,
+                exact=exact,
+                regex=regex,
+                offset=offset,
+                limit=limit,
+                include_source_lines=include_source_lines,
+                verbose=verbose,
+                t0=t0,
+            )
+
         expected_desc = None
         if find_type in ("method", "field") and value and "->" in value and not class_name:
             c_part, m_part = value.split("->", 1)
@@ -1927,6 +2027,202 @@ class AgentSession:
             if 1 <= enc_m["start_line"] <= len(info["lines"]):
                 item["line_text"] = info["lines"][enc_m["start_line"] - 1].strip()
 
+    def _iter_all_logical_dex(self):
+        from droidasc.asc_client.apk.loader import _inflate_dex, _parse_cd_dex_entries, is_dex
+        from droidasc.asc_client.dex_container import iter_logical_dex_buffers
+
+        fp, mm = self.apk_handler._open_apk()
+        try:
+            entries = _parse_cd_dex_entries(mm, nested=True)
+            entries.sort(key=lambda x: x[2])
+            for entry in entries:
+                data = _inflate_dex(mm, entry)
+                for dex_name, dex_buf in iter_logical_dex_buffers(entry[0], data):
+                    if is_dex(dex_buf):
+                        yield dex_name, dex_buf
+        finally:
+            mm.close()
+            fp.close()
+
+    def _find_native_xrefs(
+        self,
+        value: str,
+        class_name: str,
+        fuzzy_class: bool,
+        exact: bool,
+        regex: bool,
+        offset: int,
+        limit: int,
+        include_source_lines: bool,
+        t0: float,
+    ) -> dict:
+        from droidasc.asc_client import xref_extras
+
+        v_str = value
+        c_str = class_name
+        expected_desc = None
+        if v_str and "->" in v_str and not c_str:
+            c_str, m_part = v_str.split("->", 1)
+            exact = True
+            if "(" in m_part:
+                v_str = m_part[: m_part.index("(")]
+                expected_desc = m_part[m_part.index("(") :].replace(" ", "")
+            else:
+                v_str = m_part
+
+        raw_hits = []
+        for dex_name, dex_buf in self._iter_all_logical_dex():
+            for hit in xref_extras.scan_dex_native_methods(
+                dex_name,
+                dex_buf,
+                class_name=c_str,
+                fuzzy_class=fuzzy_class,
+                value=v_str,
+                exact=exact,
+                regex=regex,
+            ):
+                if expected_desc and not hit["method_id"].endswith(expected_desc):
+                    continue
+                raw_hits.append(hit)
+
+        total = len(raw_hits)
+        page = [dict(it) for it in raw_hits[offset : offset + limit]]
+        if include_source_lines:
+            for item in page:
+                try:
+                    info = self._resolve_and_load_class(item["class_id"])
+                except Exception:
+                    continue
+                for m in info["methods"]:
+                    if m["method_id"] == item["method_id"] and m["start_line"] is not None:
+                        item["line"] = m["start_line"]
+                        if 1 <= m["start_line"] <= len(info["lines"]):
+                            item["line_text"] = info["lines"][m["start_line"] - 1].strip()
+                        break
+
+        next_off = offset + len(page)
+        res = {
+            "find_type": "native",
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": next_off < total,
+            "results": page,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+        if next_off < total:
+            res["next_offset"] = next_off
+        return res
+
+    def _attach_resource_source_location(self, item: dict) -> None:
+        owner_cls = item.get("owner_class_id")
+        if not owner_cls:
+            return
+        try:
+            info = self._resolve_and_load_class(owner_cls)
+        except Exception:
+            if "$" in owner_cls:
+                try:
+                    info = self._resolve_and_load_class(owner_cls.split("$", 1)[0] + ";")
+                except Exception:
+                    return
+            else:
+                return
+
+        enc_m = None
+        if item.get("owner_kind") == "method":
+            for m in info["methods"]:
+                if m["method_id"] == item["owner"]:
+                    enc_m = m
+                    break
+
+        s_line = enc_m["start_line"] if (enc_m and enc_m["start_line"]) else 1
+        e_line = enc_m["end_line"] if (enc_m and enc_m["end_line"]) else len(info["lines"])
+        rid_hex = item.get("resource_id", "")
+        needles = []
+        if rid_hex:
+            try:
+                num = int(rid_hex, 16)
+                signed_num = num - (1 << 32) if (num & 0x80000000) else num
+                needles.extend([str(signed_num), str(num), rid_hex.lower(), rid_hex.upper()])
+            except ValueError:
+                pass
+        matched = item.get("matched", "")
+        if "(R." in matched and matched.endswith(")"):
+            needles.append("R." + matched.split("(R.", 1)[1][:-1])
+
+        hit_lines = []
+        for lno in range(max(1, s_line), min(len(info["lines"]), e_line) + 1):
+            txt = info["lines"][lno - 1]
+            if any(n in txt for n in needles):
+                hit_lines.append(lno)
+        occ = item.get("occurrence", 0)
+        if hit_lines:
+            chosen = hit_lines[occ] if occ < len(hit_lines) else hit_lines[0]
+            item["line"] = chosen
+            item["line_text"] = info["lines"][chosen - 1].strip()
+        elif enc_m is not None and enc_m["start_line"]:
+            item["line"] = enc_m["start_line"]
+            item["line_text"] = info["lines"][enc_m["start_line"] - 1].strip()
+
+    def _find_resource_xrefs(
+        self,
+        value: str,
+        exact: bool,
+        regex: bool,
+        offset: int,
+        limit: int,
+        include_source_lines: bool,
+        verbose: bool,
+        t0: float,
+    ) -> dict:
+        from droidasc.asc_client import resources, xref_extras
+
+        target_map, res_metas = xref_extras.resolve_resource_query(
+            self.apk_path, value, exact=exact, regex=regex
+        )
+        raw_hits = []
+        if target_map:
+            for dex_name, dex_buf in self._iter_all_logical_dex():
+                raw_hits.extend(
+                    xref_extras.scan_dex_resource_refs(dex_name, dex_buf, target_map)
+                )
+            raw_hits.extend(
+                xref_extras.scan_apk_xml_resource_refs(self.apk_path, target_map)
+            )
+
+        total = len(raw_hits)
+        page = [dict(it) for it in raw_hits[offset : offset + limit]]
+        if include_source_lines and page:
+            xml_cache = {}
+            table = resources.load(self.apk_path)
+            for item in page:
+                if item.get("owner_kind") == "xml":
+                    xref_extras.attach_xml_source_line(
+                        self.apk_path, item, table, xml_cache
+                    )
+                else:
+                    self._attach_resource_source_location(item)
+        if not verbose:
+            for item in page:
+                item.pop("owner_class_id", None)
+                item.pop("owner_kind", None)
+
+        next_off = offset + len(page)
+        res = {
+            "find_type": "resource",
+            "resolved_resources": res_metas,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": next_off < total,
+            "results": page,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+        if next_off < total:
+            res["next_offset"] = next_off
+        return res
+
     def get_manifest(
         self,
         max_lines: int = None,
@@ -2003,6 +2299,8 @@ class AgentSession:
         file_path: str = None,
         offset: int = 0,
         limit: int = 100,
+        start_line: int = None,
+        max_lines: int = None,
     ) -> dict:
         from droidasc.asc_client import manifest_handler, resources
 
@@ -2023,12 +2321,30 @@ class AgentSession:
                     text = raw.decode("utf-8", errors="replace")
             else:
                 text = raw.decode("utf-8", errors="replace")
-            return {
+            all_lines = text.splitlines()
+            total_lines = len(all_lines)
+            out = {
                 "file_path": file_path,
                 "byte_length": len(raw),
-                "content": text,
-                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "total_lines": total_lines,
             }
+            if start_line is not None or max_lines is not None:
+                s_ln = max(1, int(start_line or 1))
+                m_ln = max(1, min(5000, int(max_lines))) if max_lines else total_lines
+                e_ln = min(total_lines, s_ln + m_ln - 1)
+                sliced = "\n".join(all_lines[s_ln - 1 : e_ln])
+                if sliced and text.endswith("\n"):
+                    sliced += "\n"
+                out["start_line"] = s_ln
+                out["end_line"] = e_ln
+                out["has_more"] = e_ln < total_lines
+                if e_ln < total_lines:
+                    out["next_start_line"] = e_ln + 1
+                out["content"] = sliced
+            else:
+                out["content"] = text
+            out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            return out
 
         if list_files:
             if not zipfile.is_zipfile(self.apk_path):
@@ -2169,6 +2485,8 @@ class AgentSession:
                 "fields": len(known.fields),
                 "methods": len(known.methods),
             }
+        if target is None or not str(target).strip():
+            raise ValueError("Provide either 'target' or 'import_mapping'.")
         parsed = self._canonicalize_parsed_target(known, names.parse_target(target))
         known.rename(parsed, new_name or "")
         known.save(self.project_file)
@@ -2610,7 +2928,7 @@ class AgentSession:
 MCP_TOOLS = [
     {
         "name": "get_apk_summary",
-        "description": "Call first. Returns package, SDK levels, main_activity, exported_components, permissions, dex_count, total_classes.",
+        "description": "Call first. Package, SDKs, main_activity, exported_components, permissions, dex_count, total_classes, native_libraries.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -2627,7 +2945,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_classes",
-        "description": "List DEX class IDs ('Lcom/a/B;'). Filter by `prefix` ('com.a'/'Lcom/a/') or `query` (+`regex`). Returns `classes` (+`renamed`; `verbose=true` adds java_name).",
+        "description": "List DEX class IDs ('Lcom/a/B;'). Filter by `prefix` or `query` (+`regex`). Returns `classes` (+`renamed`; `verbose=true` adds java_name).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2642,7 +2960,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_methods",
-        "description": "List methods of `class_name` ('com.a.B'/'Lcom/a/B;') grouped by `class_id` (outer then inner/lambda). Lines: `'m(desc)ret Lstart-end [flags]'` (`method_id`=`<group.class_id>-><m(desc)ret>`), incl. bridges (`forwards_to`). `verbose=true` expands.",
+        "description": "List methods of `class_name` grouped by `class_id` (outer then inner/lambda): `'m(desc)ret Lstart-end [flags]'`, incl. bridges (`forwards_to`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2669,7 +2987,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": "Read Java of one method: `target` ('Lcls;->m(desc)ret'/'pkg.Cls->m') or `class_name`+`method`. Returns DEX `method_id`, `start_line`/`end_line`, `source`, `callees`/`fields`/`strings`, `confidence` (`verify_compile=true` runs javac+9 gates).",
+        "description": "Java of one method: `target` ('Lcls;->m(desc)ret') or `class_name`+`method`. Returns `method_id`, `start_line`/`end_line`, `source`, `callees`/`fields`/`strings`, `confidence` (`verify_compile=true` runs javac+10 gates).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2683,7 +3001,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": "Read paginated class Java (`class_name`: 'com.a.B'/'Lcom/a/B;', `start_line`, `max_lines`). Prefer `list_methods`+`get_method_source` for single methods. Returns `source`, `total_lines`, `has_more`, `confidence`.",
+        "description": "Paginated class Java (`class_name`, `start_line`, `max_lines`). Prefer `list_methods`+`get_method_source` for single methods. Returns `source`, `total_lines`, `has_more`, `confidence`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2699,23 +3017,27 @@ MCP_TOOLS = [
     },
     {
         "name": "get_dalvik_bytecode",
-        "description": "Raw Dalvik disassembly when `confidence` flags synthetics or registers/tries matter. Args: `target` ('Lcls;->m(desc)ret') or `class_name` (+`method`). Returns `instructions`, `tries`.",
+        "description": "Raw Dalvik + DEX patch offsets (`code_item_offset`, `insns_offset`) & `tries` handlers (`include_hex=true` adds hex units). Args: `target` or `class_name` (+`method`).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string"},
                 "class_name": {"type": "string"},
                 "method": {"type": "string"},
+                "include_hex": {"type": "boolean"},
             },
         },
     },
     {
         "name": "find_xrefs",
-        "description": "FAST DEX xrefs (<200ms). Prefer over `search_source` for strings, calls, fields, types, `extends`, `impl`. Args: `find_type`, `value` (name/string/'Lcls;->member'), `class_name`, `include_source_lines` (`line`+`line_text`).",
+        "description": "FAST DEX/XML xrefs (<200ms). Prefer over `search_source`! `find_type`: `method`|`field`|`string`|`type`|`extends`|`impl`|`resource` ('0x7f...'/'R.type.name')|`native` (JNI). Target in `value`; `include_source_lines` adds line+snippet.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "find_type": {"type": "string", "enum": ["method", "field", "string", "type", "extends", "impl"]},
+                "find_type": {
+                    "type": "string",
+                    "enum": ["method", "field", "string", "type", "extends", "impl", "resource", "native"],
+                },
                 "value": {"type": "string"},
                 "class_name": {"type": "string"},
                 "fuzzy_class": {"type": "boolean"},
@@ -2743,7 +3065,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_resources",
-        "description": "Query resources: `ids` (['0x7f110024']), `res_type`/`name` in resources.arsc, `list_files=true` (res/, assets/), or `file_path` (decode XML/text).",
+        "description": "Query resources.arsc (`ids` ['0x7f110024'], `res_type`/`name`), `list_files=true` (res/, assets/), or decode binary XML/text at `file_path` (`start_line`/`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2752,6 +3074,8 @@ MCP_TOOLS = [
                 "name": {"type": "string"},
                 "list_files": {"type": "boolean"},
                 "file_path": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "max_lines": {"type": "integer"},
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer"},
             },
@@ -2759,19 +3083,19 @@ MCP_TOOLS = [
     },
     {
         "name": "rename_symbol",
-        "description": "Save rename of class ('com.a.B'/'Lcom/a/B;'), field ('Lcls;->f:Type'), or method ('Lcls;->m(args)ret') in `<apk>.asc.json` (empty resets). `class_id`/`method_id` stay raw DEX; Java & `export` use `new_name`.",
+        "description": "Persist rename (`target` + `new_name`, empty resets) or import ProGuard/R8 `import_mapping` path into `<apk>.asc.json`. DEX IDs stay immutable.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string"},
                 "new_name": {"type": "string"},
+                "import_mapping": {"type": "string"},
             },
-            "required": ["target"],
         },
     },
     {
         "name": "set_comment",
-        "description": "Save `//` note on class ('Lcom/a/B;'), field ('Lcls;->f:Type'), or method ('Lcls;->m(args)ret') in `<apk>.asc.json` across sessions & `export` (empty deletes).",
+        "description": "Save `//` note on `target` ('Lcom/a/B;'/'Lcls;->f:Type'/'Lcls;->m(args)ret') in `<apk>.asc.json` across sessions & `export` (empty deletes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2783,7 +3107,7 @@ MCP_TOOLS = [
     },
     {
         "name": "search_source",
-        "description": "PREFER `find_xrefs`! `scope='class'|'method'|'field'` scans DEX names fast; `scope='code'` decompiles Java (pass `prefix` 'com.a.' on large APKs; stops at `limit`/`max_seconds`, cached).",
+        "description": "PREFER `find_xrefs`! `pattern` search: `scope='class'|'method'|'field'` scans DEX names fast; `scope='code'` decompiles Java (pass `prefix` on large APKs; stops at `limit`/`max_seconds`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2803,6 +3127,11 @@ MCP_TOOLS = [
     },
 ]
 
+_MCP_ALLOWED_ARGS = {
+    t["name"]: frozenset(t["inputSchema"].get("properties", {}).keys()) | {"verbose"}
+    for t in MCP_TOOLS
+}
+
 
 class StdioMcpServer:
     """JSON-RPC 2.0 MCP server supporting both newline-delimited and Content-Length stdio framing."""
@@ -2812,6 +3141,14 @@ class StdioMcpServer:
 
     def dispatch_tool(self, name: str, arguments: dict) -> dict:
         args = arguments or {}
+        allowed = _MCP_ALLOWED_ARGS.get(name)
+        if allowed is not None:
+            unknown = set(args.keys()) - allowed
+            if unknown:
+                raise ValueError(
+                    f"Unknown argument(s) for '{name}': {sorted(unknown)}. "
+                    f"Allowed arguments: {sorted(allowed)}."
+                )
         if name == "get_apk_summary":
             return self.session.get_apk_summary()
         if name == "get_package_tree":
@@ -2864,6 +3201,7 @@ class StdioMcpServer:
                 target=args.get("target"),
                 class_name=args.get("class_name"),
                 method=args.get("method"),
+                include_hex=args.get("include_hex", False),
             )
         if name == "find_xrefs":
             return self.session.find_xrefs(
@@ -2893,10 +3231,14 @@ class StdioMcpServer:
                 file_path=args.get("file_path"),
                 offset=args.get("offset", 0),
                 limit=args.get("limit", 100),
+                start_line=args.get("start_line"),
+                max_lines=args.get("max_lines"),
             )
         if name == "rename_symbol":
             return self.session.rename_symbol(
-                args["target"], args.get("new_name", "")
+                target=args.get("target"),
+                new_name=args.get("new_name", ""),
+                import_mapping=args.get("import_mapping"),
             )
         if name == "set_comment":
             return self.session.set_comment(args["target"], args.get("text", ""))

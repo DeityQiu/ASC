@@ -103,13 +103,18 @@ def _handle_getclass(args):
         session = _make_agent_session(args)
         if want_dalvik:
             payload = session.get_dalvik_bytecode(
-                class_name=args.dalvik_class, method=method_sel
+                class_name=args.dalvik_class,
+                method=method_sel,
+                include_hex=getattr(args, "hex", False),
             )
             if want_json:
                 return _emit_json(payload, getattr(args, "output", None))
             blocks = []
             for m in payload["methods"]:
-                hdr = f"// {m['access']} {m['method_id']} (regs={m['registers']}, ins={m['ins_size']})"
+                off_note = ""
+                if m.get("code_item_offset") is not None:
+                    off_note = f", code_off=0x{m['code_item_offset']:x}, insns_off=0x{m['insns_offset']:x}"
+                hdr = f"// {m['access']} {m['method_id']} (regs={m['registers']}, ins={m['ins_size']}{off_note})"
                 blocks.append("\n".join([hdr] + ["  " + ins for ins in m["instructions"]]))
             text = "\n\n".join(blocks) + "\n"
             if args.output:
@@ -406,6 +411,8 @@ def _handle_getres(args):
     file_path = getattr(args, "file", None)
     offset = getattr(args, "offset", None)
     limit = getattr(args, "limit", None)
+    start_line = getattr(args, "start_line", None)
+    max_lines = getattr(args, "max_lines", None)
     if want_json or list_files or file_path or offset is not None or limit is not None:
         session = _make_agent_session(args)
         payload = session.get_resources(
@@ -416,6 +423,8 @@ def _handle_getres(args):
             file_path=file_path,
             offset=offset or 0,
             limit=limit or (100 if want_json else 2000),
+            start_line=start_line,
+            max_lines=max_lines,
         )
         if want_json:
             return _emit_json(payload, getattr(args, "output", None))
@@ -619,11 +628,18 @@ def _handle_findrefs(args):
     source_lines = getattr(args, "source_lines", False)
     offset = getattr(args, "offset", None)
     limit = getattr(args, "limit", None)
-    if want_json or source_lines or offset is not None or limit is not None:
+    if (
+        want_json
+        or source_lines
+        or offset is not None
+        or limit is not None
+        or args.find_type in ("resource", "native")
+    ):
         session = _make_agent_session(args)
         val = getattr(args, "value", None)
-        if args.find_type in ("method", "field"):
+        if args.find_type in ("method", "field", "native"):
             val = getattr(args, "name", None)
+        default_limit = 50 if (want_json or limit is not None) else 1000
         payload = session.find_xrefs(
             find_type=args.find_type,
             value=val,
@@ -632,7 +648,7 @@ def _handle_findrefs(args):
             exact=getattr(args, "exact", False),
             regex=getattr(args, "regex", False),
             offset=offset or 0,
-            limit=limit or 50,
+            limit=limit or default_limit,
             include_source_lines=source_lines,
         )
         if want_json:
@@ -641,6 +657,15 @@ def _handle_findrefs(args):
         for item in payload["results"]:
             if args.find_type in ("extends", "impl"):
                 lines.append(f"{item['dex_entry']} | {item['class_id']}")
+            elif args.find_type == "native":
+                loc = (
+                    f" | line={item['line']} | {item.get('line_text', '')}"
+                    if item.get("line")
+                    else ""
+                )
+                lines.append(
+                    f"{item['dex_entry']} | {item['method_id']} | {item['jni_short_symbol']}{loc}"
+                )
             else:
                 loc = (
                     f" | line={item['line']} | {item.get('line_text', '')}"
@@ -882,6 +907,7 @@ def _build_main_parser():
     getclass_parser.add_argument("--start-line", type=int, default=None, help="1-based start line slice.")
     getclass_parser.add_argument("--max-lines", type=int, default=None, help="Maximum lines to return from --start-line.")
     getclass_parser.add_argument("--dalvik", action="store_true", help="Disassemble raw Dalvik bytecode instead of Java source.")
+    getclass_parser.add_argument("--hex", action="store_true", help="With --dalvik, include classesN.dex file byte offsets and raw hex code units.")
     getclass_parser.add_argument("--verify-compile", action="store_true", help="Verify output with javac (uses ASC_CLASSPATH/CP if set, else syntax check).")
     getclass_parser.add_argument("--json", action="store_true", help="Emit structured JSON with canonical IDs, line ranges, and confidence metadata.")
     getclass_parser.add_argument("-o", "--output", help="Also write decompiled output to this file.")
@@ -949,6 +975,8 @@ def _build_main_parser():
     getres_parser.add_argument("--name", help="Only names containing this text.")
     getres_parser.add_argument("--list-files", action="store_true", help="List packaged res/ and assets/ files.")
     getres_parser.add_argument("--file", help="Read and decode a specific res/ or assets/ entry.")
+    getres_parser.add_argument("--start-line", type=int, default=None, help="With --file, 1-based start line slice.")
+    getres_parser.add_argument("--max-lines", type=int, default=None, help="With --file, maximum lines to return.")
     getres_parser.add_argument("--offset", type=int, default=None, help="0-based pagination offset.")
     getres_parser.add_argument("--limit", type=int, default=None, help="Maximum entries to return.")
     getres_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
@@ -1189,6 +1217,34 @@ def _build_main_parser():
     field_parser.add_argument("--fuzzy-class", action="store_true", help="Treat --class as fuzzy match.")
     field_parser.add_argument("--exact", action="store_true", help="Match the field name exactly instead of as a substring.")
 
+    resource_parser = find_subparsers.add_parser(
+        "resource",
+        help="Find DEX bytecode, static field, and binary XML references to a resource ID or R.type.name.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc findrefs app.apk resource 0x7f110024 --json
+  droidasc findrefs app.apk resource R.string.app_name --source-lines --json
+""",
+    )
+    resource_parser.add_argument("-o", "--output", help="Also write reference search output to this file.")
+    resource_parser.add_argument("value", help="Resource ID (0x7f... or decimal) or symbolic name (R.type.name, @type/name, name).")
+    resource_parser.add_argument("--exact", action="store_true", help="Match bare resource names exactly.")
+
+    native_parser = find_subparsers.add_parser(
+        "native",
+        help="List ACC_NATIVE JNI methods across all DEX entries with mangled C export symbols.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc findrefs app.apk native --json
+  droidasc findrefs app.apk native nativeInit --class com.example.Bridge --json
+""",
+    )
+    native_parser.add_argument("-o", "--output", help="Also write native method search output to this file.")
+    native_parser.add_argument("name", nargs="?", default=None, help="Optional method name substring (or regex with --regex).")
+    native_parser.add_argument("--class", dest="class_name", default=None, help="Dalvik class or fuzzy class pattern.")
+    native_parser.add_argument("--fuzzy-class", action="store_true", help="Treat --class as fuzzy match.")
+    native_parser.add_argument("--exact", action="store_true", help="Match the method name exactly.")
+
     for with_cache in (
         getclass_parser,
         listclass_parser,
@@ -1224,7 +1280,7 @@ def _build_main_parser():
     cache_parser.add_argument("--dir", dest="dir_only", action="store_true", help="Print only the resolved cache directory path.")
     cache_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
 
-    for sub_p in (string_parser, type_parser, method_parser, field_parser):
+    for sub_p in (string_parser, type_parser, method_parser, field_parser, resource_parser, native_parser):
         sub_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON.")
         sub_p.add_argument("--source-lines", action="store_true", default=argparse.SUPPRESS, help="Include caller 1-based source line numbers and snippets.")
         sub_p.add_argument("--offset", type=int, default=argparse.SUPPRESS, help="0-based pagination offset.")
