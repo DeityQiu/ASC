@@ -122,6 +122,34 @@ class TestAgentEvalSuite(unittest.TestCase):
             self.assertEqual(summary["handshake_bytes"], 6144)
             self.assertEqual(summary["total_context_bytes_including_handshake"], 6644)
 
+    def test_tier2_questions_schema_and_ground_truth_100_percent(self) -> None:
+        tier2_path = evaluate.DEFAULT_QUESTIONS_PATH.with_name("questions_tier2.json")
+        tier2_doc = json.loads(tier2_path.read_text(encoding="utf-8"))
+        tasks = tier2_doc["tasks"]
+        self.assertEqual(len(tasks), 12)
+        self.assertEqual([t["id"] for t in tasks], [f"T{i:02d}" for i in range(1, 13)])
+        apk_counts = {}
+        canonical = {}
+        for task in tasks:
+            apk_counts[task["apk_tag"]] = apk_counts.get(task["apk_tag"], 0) + 1
+            schema_keys = set(task["answer_schema"].keys())
+            gt_keys = set(task["ground_truth"].keys())
+            self.assertEqual(schema_keys, gt_keys, f"Schema mismatch on {task['id']}")
+            for alt in task.get("valid_alternatives", []):
+                self.assertEqual(set(alt.keys()), gt_keys, f"Alt mismatch on {task['id']}")
+            canonical[task["id"]] = {
+                k: spec["value"] for k, spec in task["ground_truth"].items()
+            }
+        self.assertEqual(
+            apk_counts,
+            {"mt": 2, "weixin": 2, "rednote": 2, "kernelsu": 2, "clash": 4},
+        )
+        res = evaluate.grade_answers(tier2_doc, canonical)
+        self.assertEqual(res["passed_tasks"], 12)
+        self.assertEqual(res["total_fields"], 62)
+        self.assertEqual(res["passed_fields"], 62)
+        self.assertEqual(res["task_accuracy"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,286 @@
+{
+  "benchmark": "droidasc-phase3b-agent-re-eval-tier2-v1",
+  "description": "12 hard Android reverse-engineering tasks across heavily obfuscated MT Manager (MT2.26.4.apk), massive multi-DEX super-apps WeChat (weixin8080android3220_0x28005032_arm64.apk, 18 DEX, 273 MB) and RedNote/Xiaohongshu (rednote-9-41-0.apk, 20 DEX, 165 MB), jadx-decompilation-failure targets in KernelSU (KernelSU_v0.9.5_11872-release.apk), and 4 unfavorable-to-Droid-ASC Kotlin coroutine / lambda-dense / whole-class tasks in Clash Meta (Clash.apk).",
+  "apks": {
+    "mt": {
+      "filename": "MT2.26.4.apk",
+      "package": "bin.mt.plus",
+      "dex_count": 4
+    },
+    "weixin": {
+      "filename": "weixin8080android3220_0x28005032_arm64.apk",
+      "package": "com.tencent.mm",
+      "dex_count": 18
+    },
+    "rednote": {
+      "filename": "rednote-9-41-0.apk",
+      "package": "com.xingin.xhs",
+      "dex_count": 20
+    },
+    "kernelsu": {
+      "filename": "KernelSU_v0.9.5_11872-release.apk",
+      "package": "me.weishu.kernelsu",
+      "dex_count": 1
+    },
+    "clash": {
+      "filename": "Clash.apk",
+      "package": "com.github.metacubex.clash.meta",
+      "dex_count": 1
+    }
+  },
+  "tasks": [
+    {
+      "id": "T01",
+      "apk_tag": "mt",
+      "category": "obfuscated_jni_call_chain",
+      "prompt": "In MT2.26.4.apk, trace across all DEX files to find the sole caller of the native method bin.mt.plus.Features2.installSeccomp(int). Inspect both that caller method and its enclosing class constructor, and report: (1) the DEX entry name (e.g. \"classes2.dex\") where the caller class is defined, (2) the exact AIDL interface descriptor string passed to attachInterface(...) in that caller class's constructor, (3) the required subdirectory name string under getCacheDir() whose canonical path must equal the work directory argument, (4) the optional filename inside that work directory whose trimmed contents override the ABI string if non-empty, and (5) the exact integer argument passed to Features2.installSeccomp(...).",
+      "answer_schema": {
+        "caller_dex": "string",
+        "aidl_interface_descriptor": "string",
+        "required_cache_subdir": "string",
+        "abi_override_filename": "string",
+        "seccomp_arg": "integer"
+      },
+      "ground_truth": {
+        "caller_dex": {"type": "exact_str", "value": "classes2.dex"},
+        "aidl_interface_descriptor": {"type": "exact_str", "value": "bin.mt.dstr.ipc.IDecryptorAidlInterface"},
+        "required_cache_subdir": {"type": "exact_str", "value": "decrypt"},
+        "abi_override_filename": {"type": "exact_str", "value": "lib_abi"},
+        "seccomp_arg": {"type": "int", "value": 15}
+      }
+    },
+    {
+      "id": "T02",
+      "apk_tag": "mt",
+      "category": "obfuscated_resource_id",
+      "prompt": "In MT2.26.4.apk (where resource entry names are obfuscated to \"MT_Protector\"), locate the single constructor across all DEX files that stores resource ID 0x7f120000 (decimal 2131886080) into an int instance field. Report: (1) the DEX entry name (e.g. \"classes2.dex\") containing that class, (2) the full Java class name of that constructor's sole parameter, (3) the lowercase 8-hex-digit 0x7f... layout resource ID (e.g. \"0x7f0d0001\") passed to inflate the root dialog View before looking up child views, and (4) the exact count of View.findViewById(int) calls executed inside that constructor.",
+      "answer_schema": {
+        "dex_entry": "string",
+        "ctor_param_class": "string",
+        "inflated_layout_hex_id": "string",
+        "find_view_by_id_count": "integer"
+      },
+      "ground_truth": {
+        "dex_entry": {"type": "exact_str", "value": "classes2.dex"},
+        "ctor_param_class": {"type": "java_class", "value": "bin.mt.plus.Main"},
+        "inflated_layout_hex_id": {"type": "exact_str", "value": "0x7f0d00d2"},
+        "find_view_by_id_count": {"type": "int", "value": 5}
+      }
+    },
+    {
+      "id": "T03",
+      "apk_tag": "weixin",
+      "category": "multi_dex_cross_xref_native",
+      "prompt": "In weixin8080android3220_0x28005032_arm64.apk (18 DEX files), inspect com.tencent.mm.patchligthdiff.hdiff.HPatch and find every caller across all 18 DEX files of its native method patch(String, String, String, long). Report: (1) the native shared library name string loaded in HPatch.<clinit>, (2) the sorted list of full Java class names across all DEX files that invoke HPatch.patch(...), (3) the exact integer value of the 4th (long) argument passed to HPatch.patch(...) in ea1.a.a(String, String, String), (4) the integer return code returned by ea1.a.a(...) when an Exception is caught, and (5) the sorted list of two filename prefix strings prepended to the target file's getName() when creating the two temporary files in sn0.s.a(InputStream, InputStream, File, boolean).",
+      "answer_schema": {
+        "native_library": "string",
+        "caller_classes": ["string"],
+        "cache_size_bytes": "integer",
+        "exception_return_code": "integer",
+        "temp_file_prefixes": ["string"]
+      },
+      "ground_truth": {
+        "native_library": {"type": "exact_str", "value": "hpatchz"},
+        "caller_classes": {
+          "type": "class_list_sorted",
+          "value": ["dy0.a", "ea1.a", "sn0.s"]
+        },
+        "cache_size_bytes": {"type": "int", "value": 262144},
+        "exception_return_code": {"type": "int", "value": 999},
+        "temp_file_prefixes": {
+          "type": "str_list_sorted",
+          "value": ["diff_", "old_"]
+        }
+      }
+    },
+    {
+      "id": "T04",
+      "apk_tag": "weixin",
+      "category": "multi_dex_jni_setup_conditions",
+      "prompt": "In weixin8080android3220_0x28005032_arm64.apk (18 DEX files), start from com.tencent.mm.cso.log.CsoLog in classes.dex and trace across DEX files to the sole caller of its native method startXLogEngine(String). Report: (1) the native shared library name string loaded in CsoLog.<clinit>, (2) the DEX entry name (e.g. \"classes13.dex\") where the caller resides, (3) the caller class and method name (\"pkg.Cls.method\"), (4) the library base name string passed to System.mapLibraryName(...) whose result is passed into CsoLog.startXLogEngine(...), (5) the max-alive duration in seconds passed as the 2nd argument to xlog.setMaxAliveTime(0L, ...) when XLogSetup.toolsLevel is null, and (6) the max-alive duration in seconds passed to xlog.setMaxAliveTime(0L, ...) when XLogSetup.toolsLevel is non-null.",
+      "answer_schema": {
+        "cso_native_library": "string",
+        "caller_dex": "string",
+        "caller_class_method": "string",
+        "mapped_library_arg": "string",
+        "default_max_alive_seconds": "integer",
+        "custom_tools_max_alive_seconds": "integer"
+      },
+      "ground_truth": {
+        "cso_native_library": {"type": "exact_str", "value": "cso.log"},
+        "caller_dex": {"type": "exact_str", "value": "classes13.dex"},
+        "caller_class_method": {"type": "java_class_method", "value": "com.tencent.mm.xlog.app.XLogSetup.keep_setupXLog"},
+        "mapped_library_arg": {"type": "exact_str", "value": "wechatxlog"},
+        "default_max_alive_seconds": {"type": "int", "value": 345600},
+        "custom_tools_max_alive_seconds": {"type": "int", "value": 604800}
+      }
+    },
+    {
+      "id": "T05",
+      "apk_tag": "rednote",
+      "category": "multi_dex_cross_xref_native",
+      "prompt": "In rednote-9-41-0.apk (20 DEX files), inspect com.xingin.xhs.xysponge_core.XySponge and trace its cross-DEX native initialization dependencies in <clinit> plus com.xingin.xhs.socompress.SoLoadProxy.needLoadByNative(). Report: (1) the DEX entry name containing XySponge, (2) the DEX entry name containing com.xingin.xhs.socompress.SoLoadProxy, (3) the DEX entry name containing com.bytedance.shadowhook.ShadowHook, (4) the native library name string passed to SoLoadProxy.loadLibrary(...) in XySponge.<clinit>, (5) the name of the private native method declared on XySponge, (6) the minimum Build.VERSION.SDK_INT integer for which SoLoadProxy.needLoadByNative() returns true (when unpatched), and (7) the maximum Build.VERSION.SDK_INT integer for which SoLoadProxy.needLoadByNative() returns true (when unpatched).",
+      "answer_schema": {
+        "xysponge_dex": "string",
+        "soloadproxy_dex": "string",
+        "shadowhook_dex": "string",
+        "native_library": "string",
+        "native_method_name": "string",
+        "min_native_load_sdk_int": "integer",
+        "max_native_load_sdk_int": "integer"
+      },
+      "ground_truth": {
+        "xysponge_dex": {"type": "exact_str", "value": "classes11.dex"},
+        "soloadproxy_dex": {"type": "exact_str", "value": "classes10.dex"},
+        "shadowhook_dex": {"type": "exact_str", "value": "classes12.dex"},
+        "native_library": {"type": "exact_str", "value": "xysponge_core"},
+        "native_method_name": {"type": "java_member", "value": "memorySponge"},
+        "min_native_load_sdk_int": {"type": "int", "value": 21},
+        "max_native_load_sdk_int": {"type": "int", "value": 22}
+      }
+    },
+    {
+      "id": "T06",
+      "apk_tag": "rednote",
+      "category": "multi_dex_robust_patch_and_native_guard",
+      "prompt": "In rednote-9-41-0.apk (20 DEX files), find the sole method that invokes XySponge's private native method memorySponge(). Report: (1) the caller class and method name (\"pkg.Cls.method\"), (2) the integer Robust hot-patch method ID passed as the final argument to com.xingin.robust.PatchProxy.proxyVoid1Para(...) at method entry, (3) the static boolean field name on XySponge (original DEX field name, without trailing underscore) that must be true before memorySponge() is called, and (4) the exact log message string literal (preserving original bytecode spelling) passed when memorySponge() returns true.",
+      "answer_schema": {
+        "caller_class_method": "string",
+        "robust_method_number": "integer",
+        "guard_static_boolean_field": "string",
+        "success_log_message": "string"
+      },
+      "ground_truth": {
+        "caller_class_method": {"type": "java_class_method", "value": "com.xingin.xhs.xysponge_core.XySponge.a"},
+        "robust_method_number": {"type": "int", "value": 379673},
+        "guard_static_boolean_field": {"type": "java_member", "value": "b"},
+        "success_log_message": {"type": "exact_str", "value": "memorySponge init sucess"}
+      }
+    },
+    {
+      "id": "T07",
+      "apk_tag": "kernelsu",
+      "category": "jadx_failure_structured_recovery",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, locate the method that logs under tag \"TemplateViewModel\" and downloads remote app-profile templates (logging \"fetchRemoteTemplates: \"). Report: (1) the class and method name (\"pkg.Cls.method\"), (2) the exact remote JSON index URL string fetched first, (3) the shorter timeout duration in seconds configured on the HTTP client builder (TimeUnit.SECONDS), (4) the longer timeout duration in seconds configured on that same HTTP client builder, and (5) the JSON property key string explicitly set to boolean false on each valid downloaded template JSONObject before saving.",
+      "answer_schema": {
+        "class_method": "string",
+        "index_url": "string",
+        "short_timeout_seconds": "integer",
+        "long_timeout_seconds": "integer",
+        "injected_boolean_json_key": "string"
+      },
+      "ground_truth": {
+        "class_method": {"type": "java_class_method", "value": "o3.q.t"},
+        "index_url": {"type": "exact_str", "value": "https://kernelsu.org/templates/index.json"},
+        "short_timeout_seconds": {"type": "int", "value": 5},
+        "long_timeout_seconds": {"type": "int", "value": 10},
+        "injected_boolean_json_key": {"type": "exact_str", "value": "local"}
+      }
+    },
+    {
+      "id": "T08",
+      "apk_tag": "kernelsu",
+      "category": "jadx_failure_and_resource_id",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, find the Compose UI method that formats string resource R.string.select_file_tip (decimal 2131296441) with either \"init_boot\" or \"boot\". Report: (1) the class and method name (\"pkg.Cls.method\"), (2) the lowercase 8-hex-digit 0x7f... resource ID of R.string.select_file_tip, (3) the base block-device path string checked when root shell is available (before optional slot suffix concatenation), (4) the non-empty A/B slot suffix string concatenated onto that path when U0.b.H() is true, (5) the exact shell command string executed when root shell is unavailable, and (6) the minimum integer ro.product.first_api_level threshold required to select \"init_boot\" instead of \"boot\".",
+      "answer_schema": {
+        "class_method": "string",
+        "string_res_hex_id": "string",
+        "block_device_base_path": "string",
+        "ab_slot_suffix": "string",
+        "fallback_shell_command": "string",
+        "min_first_api_level_for_init_boot": "integer"
+      },
+      "ground_truth": {
+        "class_method": {"type": "java_class_method", "value": "T2.a.K"},
+        "string_res_hex_id": {"type": "exact_str", "value": "0x7f0900b9"},
+        "block_device_base_path": {"type": "exact_str", "value": "/dev/block/by-name/init_boot"},
+        "ab_slot_suffix": {"type": "exact_str", "value": "_a"},
+        "fallback_shell_command": {"type": "exact_str", "value": "getprop ro.product.first_api_level"},
+        "min_first_api_level_for_init_boot": {"type": "int", "value": 33}
+      }
+    },
+    {
+      "id": "T09",
+      "apk_tag": "clash",
+      "category": "unfavorable_partial_state_machine_coroutine",
+      "prompt": "In Clash.apk, examine com.github.kr328.clash.design.AccessControlDesign and its search workflow (search button click listener, requestSearch coroutine, apps filtering coroutine, and NonCancellable cleanup). Report: (1) the debounce delay in milliseconds passed to delay(...) at the end of each search loop iteration, (2) whether the keyword substring match on AppInfo is case-insensitive (boolean true/false), (3) the sorted list of two AppInfo String field names tested against the search keyword, (4) the AppInfo property name string used by the key-selector PropertyReference1Impl passed to patchDataSet(...), and (5) the method name on AccessControlDesign invoked inside NonCancellable cleanup after the search coroutine exits or throws.",
+      "answer_schema": {
+        "debounce_delay_ms": "integer",
+        "filter_case_insensitive": "boolean",
+        "matched_appinfo_fields": ["string"],
+        "diff_key_property_name": "string",
+        "finally_cleanup_method": "string"
+      },
+      "ground_truth": {
+        "debounce_delay_ms": {"type": "int", "value": 200},
+        "filter_case_insensitive": {"type": "bool", "value": true},
+        "matched_appinfo_fields": {
+          "type": "str_list_sorted",
+          "value": ["label", "packageName"]
+        },
+        "diff_key_property_name": {"type": "exact_str", "value": "packageName"},
+        "finally_cleanup_method": {"type": "java_member", "value": "rebindAll"}
+      }
+    },
+    {
+      "id": "T10",
+      "apk_tag": "clash",
+      "category": "unfavorable_kotlin_coroutine_service",
+      "prompt": "In Clash.apk, read across com.github.kr328.clash.LogcatService (including onCreate, connection, and startObserver). Report: (1) the notification channel ID string literal created in onCreate(), (2) the integer buffer capacity passed when creating the log observer Channel in startObserver, (3) the subdirectory name resolved under getCacheDir() and created with mkdirs() before opening LogcatWriter, (4) the exact String.format pattern string (excluding the trailing newline) used to serialize each LogMessage's timestamp, level name, and message, and (5) whether NonCancellable cleanup checks binder.isBinderAlive() and calls setLogObserver(null) before calling stopSelf() (boolean true/false).",
+      "answer_schema": {
+        "notification_channel_id": "string",
+        "observer_channel_capacity": "integer",
+        "cache_logs_subdir": "string",
+        "log_line_format": "string",
+        "clears_observer_when_binder_alive": "boolean"
+      },
+      "ground_truth": {
+        "notification_channel_id": {"type": "exact_str", "value": "clash_logcat_channel"},
+        "observer_channel_capacity": {"type": "int", "value": 128},
+        "cache_logs_subdir": {"type": "exact_str", "value": "logs"},
+        "log_line_format": {"type": "exact_str", "value": "%d:%s:%s"},
+        "clears_observer_when_binder_alive": {"type": "bool", "value": true}
+      }
+    },
+    {
+      "id": "T11",
+      "apk_tag": "clash",
+      "category": "unfavorable_lambda_dense_ui",
+      "prompt": "In Clash.apk, inspect the entire UI class com.github.kr328.clash.design.FilesDesign, its Request hierarchy, its FileAdapter callbacks (requestOpen and requestMore), and swapFiles. Report: (1) the full Java class name of the FilesDesign.Request subclass sent when a clicked File has isDirectory == false, (2) the full Java class name of the FilesDesign.Request subclass sent when a clicked File has isDirectory == true, (3) the full Java class name of the bottom-sheet dialog instantiated in requestMore, (4) the full Java class name of the sole FilesDesign.Request subclass implemented as a parameterless INSTANCE singleton (not wrapping a File), and (5) the integer BR property ID passed to notifyPropertyChanged(...) after updating mCurrentInBaseDir in swapFiles.",
+      "answer_schema": {
+        "open_file_request_class": "string",
+        "open_dir_request_class": "string",
+        "menu_dialog_class": "string",
+        "singleton_request_subclass": "string",
+        "swap_files_notify_property_id": "integer"
+      },
+      "ground_truth": {
+        "open_file_request_class": {"type": "java_class", "value": "com.github.kr328.clash.design.FilesDesign.Request.OpenFile"},
+        "open_dir_request_class": {"type": "java_class", "value": "com.github.kr328.clash.design.FilesDesign.Request.OpenDirectory"},
+        "menu_dialog_class": {"type": "java_class", "value": "com.github.kr328.clash.design.dialog.AppBottomSheetDialog"},
+        "singleton_request_subclass": {"type": "java_class", "value": "com.github.kr328.clash.design.FilesDesign.Request.PopStack"},
+        "swap_files_notify_property_id": {"type": "int", "value": 9}
+      }
+    },
+    {
+      "id": "T12",
+      "apk_tag": "clash",
+      "category": "unfavorable_whole_class_manager",
+      "prompt": "In Clash.apk, perform a whole-class audit of com.github.kr328.clash.service.ClashManager across override serialization, proxy group queries, and logcat observer management. Report: (1) the fallback char[] buffer length allocated in patchOverride when CharArrayPool is empty, (2) the Intents constant field name broadcast after nativeWriteOverride in patchOverride, (3) the Proxy.Type enum constant name used to construct the fallback ProxyGroup when nativeQueryGroup returns null in queryProxyGroup, (4) the integer Channel capacity allocated in setLogObserver when a non-null ILogObserver is registered, and (5) the Bridge method name invoked right after cancelling the log channel whenever an existing observer is replaced or cleaned up.",
+      "answer_schema": {
+        "char_array_pool_fallback_size": "integer",
+        "override_changed_intent_field": "string",
+        "fallback_proxy_group_type": "string",
+        "log_subscription_channel_capacity": "integer",
+        "observer_cleanup_bridge_method": "string"
+      },
+      "ground_truth": {
+        "char_array_pool_fallback_size": {"type": "int", "value": 128},
+        "override_changed_intent_field": {"type": "java_member", "value": "ACTION_OVERRIDE_CHANGED"},
+        "fallback_proxy_group_type": {"type": "java_member", "value": "Unknown"},
+        "log_subscription_channel_capacity": {"type": "int", "value": 32},
+        "observer_cleanup_bridge_method": {"type": "java_member", "value": "nativeForceGc"}
+      }
+    }
+  ]
+}
