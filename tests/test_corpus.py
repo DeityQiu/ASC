@@ -12371,6 +12371,136 @@ class RoadmapCoverageTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, f'{run.stderr}\n{holder_java}')
             self.assertEqual(run.stdout, 'ok')
 
+    def test_post_monitorexit_static_and_propagated_field_stay_outside_synchronized(self):
+        import struct
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        # ViewDataBinding.requestRebind() pattern:
+        #   monitor-enter v2(this)
+        #   iget-boolean v0, v2, pending:Z
+        #   if-eqz v0, +4 -> :set_pending
+        #   monitor-exit v2
+        #   return-void
+        # :set_pending
+        #   const/4 v0, 1
+        #   iput-boolean v0, v2, pending:Z
+        #   monitor-exit v2
+        #   sget-boolean v0, USE_CHOREOGRAPHER:Z   <-- outside try/monitor!
+        #   if-eqz v0, +5 -> :else_post
+        #   invoke-virtual {v2}, postChoreographer()V
+        #   return-void
+        # :else_post
+        #   invoke-virtual {v2}, postHandler()V
+        #   return-void
+        # :catchall
+        #   move-exception v1
+        #   monitor-exit v2
+        #   throw v1
+        def fn_request_rebind(c):
+            f_pend = c['f'][(b'Lpkg/RebindProbe;', b'pending', b'Z')]
+            f_use = c['f'][(b'Lpkg/RebindProbe;', b'USE_CHOREOGRAPHER', b'Z')]
+            m_ch = c['m'][(b'Lpkg/RebindProbe;', b'postChoreographer', b'V', ())]
+            m_hd = c['m'][(b'Lpkg/RebindProbe;', b'postHandler', b'V', ())]
+            insns = (
+                b'\x1d\x02'                                       # 0000 (1u): monitor-enter v2(this)
+                + struct.pack('<BBH', 0x55, 0x20, f_pend)         # 0001 (2u): iget-boolean v0, v2, pending
+                + struct.pack('<BBh', 0x38, 0x00, 4)              # 0003 (2u): if-eqz v0, +4 -> 0007
+                + b'\x1e\x02'                                     # 0005 (1u): monitor-exit v2
+                + b'\x0e\x00'                                     # 0006 (1u): return-void
+                + b'\x12\x10'                                     # 0007 (1u): const/4 v0, 1
+                + struct.pack('<BBH', 0x5C, 0x20, f_pend)         # 0008 (2u): iput-boolean v0, v2, pending
+                + b'\x1e\x02'                                     # 000a (1u): monitor-exit v2
+                + struct.pack('<BBH', 0x63, 0x00, f_use)          # 000b (2u): sget-boolean v0, USE_CHOREOGRAPHER
+                + struct.pack('<BBh', 0x38, 0x00, 6)              # 000d (2u): if-eqz v0, +6 -> 0013
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ch, 0x0002)  # 000f (3u): invoke-virtual {v2}, postChoreographer
+                + b'\x0e\x00'                                     # 0012 (1u): return-void
+                + struct.pack('<BBHH', 0x6E, 0x10, m_hd, 0x0002)  # 0013 (3u): invoke-virtual {v2}, postHandler
+                + b'\x0e\x00'                                     # 0016 (1u): return-void
+                + b'\x0d\x01'                                     # 0017 (1u): move-exception v1
+                + b'\x1e\x02'                                     # 0018 (1u): monitor-exit v2
+                + b'\x27\x01'                                     # 0019 (1u): throw v1
+            )
+            return insns, [(1, 10, [], 0x17), (0x18, 1, [], 0x17)]
+
+        # Propagated `iget-boolean v0, v2(this), instFlag` after monitor-exit:
+        # vmap of ConditionalZExpression is keyed by v0 while get_used_vars() returns [v2].
+        def fn_request_rebind_inst(c):
+            f_pend = c['f'][(b'Lpkg/RebindProbe;', b'pending', b'Z')]
+            f_inst = c['f'][(b'Lpkg/RebindProbe;', b'instFlag', b'Z')]
+            m_ch = c['m'][(b'Lpkg/RebindProbe;', b'postChoreographer', b'V', ())]
+            m_hd = c['m'][(b'Lpkg/RebindProbe;', b'postHandler', b'V', ())]
+            insns = (
+                b'\x1d\x02'
+                + struct.pack('<BBH', 0x55, 0x20, f_pend)
+                + struct.pack('<BBh', 0x38, 0x00, 4)
+                + b'\x1e\x02'
+                + b'\x0e\x00'
+                + b'\x12\x10'
+                + struct.pack('<BBH', 0x5C, 0x20, f_pend)
+                + b'\x1e\x02'
+                + struct.pack('<BBH', 0x55, 0x20, f_inst)         # 000b (2u): iget-boolean v0, v2, instFlag
+                + struct.pack('<BBh', 0x38, 0x00, 6)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ch, 0x0002)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x6E, 0x10, m_hd, 0x0002)
+                + b'\x0e\x00'
+                + b'\x0d\x01'
+                + b'\x1e\x02'
+                + b'\x27\x01'
+            )
+            return insns, [(1, 10, [], 0x17), (0x18, 1, [], 0x17)]
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/RebindProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'USE_CHOREOGRAPHER', b'Z', 0x0009)],
+                    'ifields': [
+                        (b'pending', b'Z', 0x0001),
+                        (b'instFlag', b'Z', 0x0001),
+                    ],
+                    'virtuals': [
+                        (b'postChoreographer', b'V', (), 0x0001, (1, 1, 0, fn_nop)),
+                        (b'postHandler', b'V', (), 0x0001, (1, 1, 0, fn_nop)),
+                        (b'requestRebindStatic', b'V', (), 0x0001, (3, 1, 1, fn_request_rebind)),
+                        (b'requestRebindInst', b'V', (), 0x0001, (3, 1, 1, fn_request_rebind_inst)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/RebindProbe;')
+        i_inst = src.index('void requestRebindInst()')
+        i_stat = src.index('void requestRebindStatic()')
+        if i_inst < i_stat:
+            m_inst, m_static = src[i_inst:i_stat], src[i_stat:]
+        else:
+            m_static, m_inst = src[i_stat:i_inst], src[i_inst:]
+        for body, field_tok in ((m_static, 'USE_CHOREOGRAPHER'), (m_inst, 'this.instFlag')):
+            sync_open = body.index('synchronized (this) {')
+            # Find matching closing brace of `synchronized (this)`
+            depth = 0
+            sync_close = -1
+            for idx in range(sync_open, len(body)):
+                if body[idx] == '{':
+                    depth += 1
+                elif body[idx] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        sync_close = idx
+                        break
+            self.assertGreater(sync_close, sync_open, body)
+            sync_inside = body[sync_open : sync_close + 1]
+            sync_after = body[sync_close + 1 :]
+            self.assertNotIn(field_tok, sync_inside, body)
+            self.assertNotIn('postChoreographer', sync_inside, body)
+            self.assertIn(field_tok, sync_after, body)
+            self.assertIn('postChoreographer', sync_after, body)
+
 
 if __name__ == '__main__':
     unittest.main()

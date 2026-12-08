@@ -1347,15 +1347,10 @@ def _node_touches_shared_state(node) -> bool:
         if isinstance(form, AssignExpression) and walk(form.rhs, seen_forms):
             return True
         vmap = getattr(form, 'var_map', None) or {}
-        try:
-            used = form.get_used_vars() or ()
-        except Exception:
-            used = ()
         lhs = getattr(form, 'lhs', None)
-        for u in used:
-            if u == lhs:
+        for key, child in vmap.items():
+            if key == lhs:
                 continue
-            child = vmap.get(u)
             if child is not None and child is not form and not isinstance(child, Variable):
                 if walk(child, seen_forms):
                     return True
