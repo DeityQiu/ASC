@@ -106,6 +106,8 @@ def _handle_getclass(args):
                 class_name=args.dalvik_class,
                 method=method_sel,
                 include_hex=getattr(args, "hex", False),
+                offset=max(0, (start_line - 1)) if start_line else 0,
+                limit=max_lines or 0,
             )
             if want_json:
                 return _emit_json(payload, getattr(args, "output", None))

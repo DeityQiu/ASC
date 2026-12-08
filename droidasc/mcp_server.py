@@ -117,6 +117,11 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
         or "asc_end: {" in text
     )
     conf = {
+        "fidelity": (
+            "exact"
+            if (decompiled_cleanly and not has_asc_synthetic)
+            else ("failed" if not decompiled_cleanly else "synthetic")
+        ),
         "decompiled_cleanly": decompiled_cleanly,
         "is_missing_abstract_stub": is_missing_abstract_stub,
         "has_asc_synthetic": has_asc_synthetic,
@@ -160,9 +165,24 @@ _SPECIFIC_SYNTHETIC_FLAGS = (
 )
 
 
-def _compact_confidence(conf: dict, include_markers: bool = True) -> dict:
-    """Strip default/unremarkable fields from `conf` so clean methods carry zero boilerplate."""
+def _compact_confidence(
+    conf: dict,
+    include_markers: bool = True,
+    include_positive: bool = False,
+) -> dict:
+    """Strip default/unremarkable fields from `conf`, emitting `{"fidelity":"exact"}` when clean if `include_positive`."""
     out = {}
+    is_clean_exact = (
+        conf.get("decompiled_cleanly", True)
+        and not conf.get("omitted_in_source")
+        and not conf.get("has_asc_synthetic")
+        and not any(conf.get(f) for f in _SPECIFIC_SYNTHETIC_FLAGS)
+        and not conf.get("asc_markers")
+        and conf.get("compile_status", "not_checked") not in ("compile_error", "syntax_error")
+        and not conf.get("has_gate_shifts")
+    )
+    if include_positive and is_clean_exact:
+        out["fidelity"] = "exact"
     if not conf.get("decompiled_cleanly", True):
         out["decompiled_cleanly"] = False
     has_specific = False
@@ -284,6 +304,8 @@ def _collect_omitted_dex_methods(asc_handler, dex_buf: bytes, top_desc: str, emi
             flags = dm.access_flags
             is_bridge = bool(flags & 0x0040)
             is_synthetic = bool(flags & 0x1000)
+            is_native = bool(flags & 0x0100)
+            is_abstract = bool(flags & 0x0400)
             inv_op, forwards_to = _decode_bridge_forward_target(dex, dm)
             if inlined_owner:
                 reason = "inlined_anonymous_or_lambda"
@@ -311,6 +333,8 @@ def _collect_omitted_dex_methods(asc_handler, dex_buf: bytes, top_desc: str, emi
                     "omitted_reason": reason,
                     "is_bridge": is_bridge,
                     "is_synthetic": is_synthetic,
+                    "is_native": is_native,
+                    "is_abstract": is_abstract,
                     "forwards_to": forwards_to,
                     "start_line": None,
                     "end_line": None,
@@ -745,12 +769,15 @@ def _extract_tree_methods_and_refs(tree, header: str, top_class_desc: str):
             s_val = str(tval)
             if tkind == "NAME_METHOD_PROTOTYPE" and len(tok) >= 3:
                 m_obj = tok[2]
+                m_acc = getattr(m_obj, "access", None) or ()
                 proto_info.append(
                     (
                         dec_mod._dalvik_class_name(m_obj.cls_name),
                         m_obj.name,
                         m_obj.triple[2].replace(" ", ""),
                         s_val,
+                        "native" in m_acc,
+                        "abstract" in m_acc,
                     )
                 )
             cursor += len(s_val)
@@ -770,10 +797,13 @@ def _extract_tree_methods_and_refs(tree, header: str, top_class_desc: str):
         m_text = full_source[adj_s0:s1]
 
         if pinfo:
-            c_desc, d_name, d_desc, j_name = pinfo[0]
+            c_desc, d_name, d_desc, j_name, is_native, is_abstract = pinfo[0]
         else:
             c_desc = fallback_owner
             d_name, d_desc, j_name = "<unknown>", "()V", "<unknown>"
+            sig_hdr = m_text.split("{", 1)[0]
+            is_native = bool(re.search(r"\bnative\b", sig_hdr))
+            is_abstract = bool(re.search(r"\babstract\b", sig_hdr))
             m_failed = re.search(r"->([A-Za-z0-9_$<>]+)\s*(\([^)\n]*\)\S+)", m_text)
             if m_failed:
                 d_name = m_failed.group(1)
@@ -809,6 +839,8 @@ def _extract_tree_methods_and_refs(tree, header: str, top_class_desc: str):
                 "dex_name": d_name,
                 "java_name": j_name,
                 "descriptor": d_desc,
+                "is_native": is_native,
+                "is_abstract": is_abstract,
                 "omitted_in_source": False,
                 "start_line": start_line,
                 "end_line": end_line,
@@ -1225,6 +1257,8 @@ class AgentSession:
                         "dex_name": m["dex_name"],
                         "java_name": m["java_name"],
                         "descriptor": m["descriptor"],
+                        "is_native": bool(m.get("is_native")),
+                        "is_abstract": bool(m.get("is_abstract")),
                         "omitted_in_source": bool(m.get("omitted_in_source")),
                         "start_line": m["start_line"],
                         "end_line": m["end_line"],
@@ -1246,6 +1280,10 @@ class AgentSession:
                     dname = m["dex_name"]
                     if jname and jname != dname and dname not in ("<init>", "<clinit>"):
                         tags.append(f"java_name={jname}")
+                    if m.get("is_native"):
+                        tags.append("native")
+                    if m.get("is_abstract"):
+                        tags.append("abstract")
                     if m.get("omitted_in_source"):
                         reason = m.get("omitted_reason") or "true"
                         tags.append(f"omitted:{reason}")
@@ -1374,6 +1412,8 @@ class AgentSession:
         class_name: str = None,
         method: str = None,
         include_hex: bool = False,
+        offset: int = 0,
+        limit: int = 200,
     ) -> dict:
         import struct
         from dadguard.decompiler import util
@@ -1477,21 +1517,34 @@ class AgentSession:
                     if catch_all_unit is not None:
                         tr_obj["catch_all_unit"] = catch_all_unit
                     tries.append(tr_obj)
-            out_methods.append(
-                {
-                    "method_id": f"{desc}->{d_name}{d_desc}",
-                    "access": enc.get_access_flags_string(),
-                    "code_item_offset": code_item_off,
-                    "insns_offset": insns_off,
-                    "insns_byte_size": orig_meta.get("insns_byte_size", byte_off),
-                    "registers": regs,
-                    "ins_size": ins_sz,
-                    "outs_size": outs_sz,
-                    "instruction_count": len(insns),
-                    "tries": tries,
-                    "instructions": insns,
-                }
-            )
+            total_insns = len(insns)
+            eff_off = max(0, int(offset or 0))
+            raw_lim = 200 if limit is None else int(limit)
+            if raw_lim <= 0:
+                sliced_insns = insns[eff_off:]
+            else:
+                eff_lim = min(5000, max(1, raw_lim))
+                sliced_insns = insns[eff_off : eff_off + eff_lim]
+            next_off = eff_off + len(sliced_insns)
+            m_entry = {
+                "method_id": f"{desc}->{d_name}{d_desc}",
+                "access": enc.get_access_flags_string(),
+                "code_item_offset": code_item_off,
+                "insns_offset": insns_off,
+                "insns_byte_size": orig_meta.get("insns_byte_size", byte_off),
+                "registers": regs,
+                "ins_size": ins_sz,
+                "outs_size": outs_sz,
+                "instruction_count": total_insns,
+                "offset": eff_off,
+                "returned_instructions": len(sliced_insns),
+                "has_more": next_off < total_insns,
+                "tries": tries,
+                "instructions": sliced_insns,
+            }
+            if next_off < total_insns:
+                m_entry["next_offset"] = next_off
+            out_methods.append(m_entry)
         if selector_clean and not out_methods:
             near = _suggest_methods(selector, all_cands, max_items=5)
             hint = f" Closest candidates: {near}." if near else ""
@@ -1557,7 +1610,11 @@ class AgentSession:
             "start_line": s_line,
             "end_line": e_line,
             "has_more": e_line < total_lines,
-            "confidence": conf if verbose else _compact_confidence(conf, include_markers=True),
+            "confidence": (
+                conf
+                if verbose
+                else _compact_confidence(conf, include_markers=True, include_positive=True)
+            ),
             "source": sliced,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -1575,6 +1632,7 @@ class AgentSession:
         target: str = None,
         class_name: str = None,
         method: str = None,
+        include_refs: bool = False,
         verify_compile: bool = False,
         verbose: bool = False,
     ) -> dict:
@@ -1698,17 +1756,20 @@ class AgentSession:
                     "start_line": m["start_line"],
                     "end_line": m["end_line"],
                     "line_count": m["line_count"],
-                    "confidence": _compact_confidence(m_conf, include_markers=True),
+                    "confidence": _compact_confidence(
+                        m_conf, include_markers=True, include_positive=True
+                    ),
                     "source": m["source"],
                 }
                 if m.get("java_name") and m["java_name"] != m["dex_name"] and m["dex_name"] not in ("<init>", "<clinit>"):
                     item_out["java_name"] = m["java_name"]
-                if m["callees"]:
-                    item_out["callees"] = m["callees"]
-                if m["fields"]:
-                    item_out["fields"] = m["fields"]
-                if m["strings"]:
-                    item_out["strings"] = m["strings"]
+                if include_refs:
+                    if m["callees"]:
+                        item_out["callees"] = m["callees"]
+                    if m["fields"]:
+                        item_out["fields"] = m["fields"]
+                    if m["strings"]:
+                        item_out["strings"] = m["strings"]
             if m.get("omitted_in_source"):
                 item_out["omitted_in_source"] = True
                 item_out["omitted_reason"] = m.get("omitted_reason")
@@ -2960,7 +3021,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_methods",
-        "description": "List methods of `class_name` grouped by `class_id` (outer then inner/lambda): `'m(desc)ret Lstart-end [flags]'`, incl. bridges (`forwards_to`).",
+        "description": "List methods of `class_name` grouped by `class_id` (outer then inner/lambda): `'m(desc)ret Lstart-end [flags]'` (native/abstract/bridges `forwards_to`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2987,13 +3048,14 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": "Java of one method: `target` ('Lcls;->m(desc)ret') or `class_name`+`method`. Returns `method_id`, `start_line`/`end_line`, `source`, `callees`/`fields`/`strings`, `confidence` (`verify_compile=true` runs javac+10 gates).",
+        "description": "Java of one method (`target` or `class_name`+`method`). `confidence.fidelity:'exact'` means exact Java (skip Dalvik); `include_refs` adds callees/fields/strings.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string"},
                 "class_name": {"type": "string"},
                 "method": {"type": "string"},
+                "include_refs": {"type": "boolean"},
                 "verify_compile": {"type": "boolean"},
                 "verbose": {"type": "boolean"},
             },
@@ -3017,7 +3079,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_dalvik_bytecode",
-        "description": "Raw Dalvik + DEX patch offsets (`code_item_offset`, `insns_offset`) & `tries` handlers (`include_hex=true` adds hex units). Args: `target` or `class_name` (+`method`).",
+        "description": "Paginated raw Dalvik (`offset`/`limit`, default 200) + DEX patch offsets (`code_item_offset`, `insns_offset`) & `tries` (`include_hex` adds hex).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3025,6 +3087,8 @@ MCP_TOOLS = [
                 "class_name": {"type": "string"},
                 "method": {"type": "string"},
                 "include_hex": {"type": "boolean"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
             },
         },
     },
@@ -3184,6 +3248,7 @@ class StdioMcpServer:
                 target=args.get("target"),
                 class_name=args.get("class_name"),
                 method=args.get("method"),
+                include_refs=args.get("include_refs", False),
                 verify_compile=args.get("verify_compile", False),
                 verbose=args.get("verbose", False),
             )
@@ -3202,6 +3267,8 @@ class StdioMcpServer:
                 class_name=args.get("class_name"),
                 method=args.get("method"),
                 include_hex=args.get("include_hex", False),
+                offset=args.get("offset", 0),
+                limit=args.get("limit", 200),
             )
         if name == "find_xrefs":
             return self.session.find_xrefs(

@@ -175,11 +175,16 @@ class McpAndJsonTests(unittest.TestCase):
         first_sig = g0["methods"][0].split(" ", 1)[0]
         first_mid = f"{g0['class_id']}->{first_sig}"
 
-        # Single-method retrieval, exact 1-based line slice match, and compact confidence
+        # Single-method retrieval, exact 1-based line slice match, and positive exact confidence
         msrc = session.get_method_source(target=first_mid)
         self.assertEqual(msrc["matched_count"], 1)
         m0 = msrc["matches"][0]
-        self.assertEqual(m0["confidence"], {})
+        self.assertEqual(m0["confidence"], {"fidelity": "exact"})
+        self.assertNotIn("callees", m0)
+        self.assertNotIn("fields", m0)
+        self.assertNotIn("strings", m0)
+        msrc_refs = session.get_method_source(class_name="corpus.Basics", method="concat", include_refs=True)
+        self.assertTrue(any(k in msrc_refs["matches"][0] for k in ("callees", "fields", "strings")))
         csrc = session.get_class_source(
             "Lcorpus/Basics;", start_line=m0["start_line"], max_lines=m0["line_count"]
         )
@@ -777,6 +782,31 @@ class McpAndJsonTests(unittest.TestCase):
             nhit["jni_long_symbol"],
             "Java_p3c_a_check_1sig__Ljava_lang_String_2_3B",
         )
+
+        # Compact list_methods tags [native] modifier without reading class source
+        lm_nat = srv.dispatch_tool("list_methods", {"class_name": "Lp3c/a;"})
+        self.assertTrue(
+            any("check_sig(Ljava/lang/String;[B)Z" in s and "[native]" in s for s in lm_nat["groups"][0]["methods"]),
+            lm_nat["groups"][0]["methods"],
+        )
+
+        # Paginated get_dalvik_bytecode (offset/limit)
+        bc_p1 = srv.dispatch_tool(
+            "get_dalvik_bytecode",
+            {"class_name": "Lp3c/a;", "method": "loadRes", "offset": 0, "limit": 2},
+        )
+        m_p1 = bc_p1["methods"][0]
+        self.assertEqual(m_p1["instruction_count"], 4)
+        self.assertEqual(m_p1["returned_instructions"], 2)
+        self.assertTrue(m_p1["has_more"])
+        self.assertEqual(m_p1["next_offset"], 2)
+        bc_p2 = srv.dispatch_tool(
+            "get_dalvik_bytecode",
+            {"class_name": "Lp3c/a;", "method": "loadRes", "offset": 2, "limit": 2},
+        )
+        m_p2 = bc_p2["methods"][0]
+        self.assertEqual(m_p2["returned_instructions"], 2)
+        self.assertFalse(m_p2["has_more"])
 
         # Paginated get_resources(file_path=..., start_line=2, max_lines=2)
         res_slice = srv.dispatch_tool(

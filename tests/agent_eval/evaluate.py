@@ -242,6 +242,8 @@ def summarize_telemetry(log_path: Path) -> Dict[str, Any]:
     per_tool_bytes: Counter[str] = Counter()
     per_apk_calls: Counter[str] = Counter()
     per_apk_bytes: Counter[str] = Counter()
+    per_task_calls: Counter[str] = Counter()
+    per_task_bytes: Counter[str] = Counter()
 
     if log_path.exists():
         with open(log_path, "r", encoding="utf-8") as fh:
@@ -269,6 +271,10 @@ def summarize_telemetry(log_path: Path) -> Dict[str, Any]:
                     per_tool_bytes[tname] += p_bytes
                     per_apk_calls[apk_tag] += 1
                     per_apk_bytes[apk_tag] += p_bytes
+                    tid = rec.get("task_id")
+                    if tid:
+                        per_task_calls[str(tid)] += 1
+                        per_task_bytes[str(tid)] += p_bytes
 
     return {
         "tool_calls": tool_calls,
@@ -280,6 +286,8 @@ def summarize_telemetry(log_path: Path) -> Dict[str, Any]:
         "total_tool_elapsed_ms": round(total_elapsed_ms, 2),
         "per_apk_calls": dict(per_apk_calls),
         "per_apk_payload_bytes": dict(per_apk_bytes),
+        "per_task_calls": dict(per_task_calls),
+        "per_task_payload_bytes": dict(per_task_bytes),
         "per_tool_calls": dict(per_tool_counts.most_common()),
         "per_tool_payload_bytes": dict(per_tool_bytes.most_common()),
     }

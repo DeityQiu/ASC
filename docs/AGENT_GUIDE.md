@@ -26,11 +26,11 @@ droidasc mcp app.apk --mapping mapping.txt --project app.apk.asc.json
 | `get_apk_summary` | Package name, SDK levels, main launcher activity, permissions, exported components, DEX count, total class count, packaged `native_libraries` (`lib/<abi>/*.so`) |
 | `get_package_tree` | All packages sorted by class count (`prefix`, `offset`, `limit`) with `is_likely_library` hints for fast triage |
 | `list_classes` | Paginated DEX class descriptors (`Lcom/a/B;`, plus `renamed` map if aliases exist; `prefix`, `query`, `regex`, `offset`, `limit`, `verbose`) |
-| `list_methods` | Methods of `class_name` **grouped by `class_id`** (outer class first, then `inner`/`lambda` classes) in compact 1-line entries (`'name(desc)ret Lstart-end [flags]'`, `< 6 KB` on 49-method `MainActivity`), **including omitted DEX synthetic/compatibility bridges** (`forwards_to`), with `offset`/`limit`, `include_nested`, and `verbose=true` |
+| `list_methods` | Methods of `class_name` **grouped by `class_id`** (outer class first, then `inner`/`lambda` classes) in compact 1-line entries (`'name(desc)ret Lstart-end [flags]'`, `< 6 KB` on 49-method `MainActivity`), **including `[native]` / `[abstract]` modifiers and omitted DEX synthetic/compatibility bridges** (`forwards_to`), with `offset`/`limit`, `include_nested`, and `verbose=true` |
 | `list_fields` | All fields of `class_name` directly from DEX (`Lpkg/Cls;->name:Type`, access flags, non-null static initializers; `verbose=true` for expanded keys) |
-| `get_method_source` | Decompiled Java source of **one method** (`target="Lpkg/Cls;->name(desc)ret"` or `class_name` + `method`), exact 1-based line numbers, non-empty callees/fields/strings, and non-default confidence flags (optional `verify_compile=true`); missing methods suggest up to 5 closest candidates |
-| `get_class_source` | Line-paginated class source (`class_name`, `start_line`, `max_lines`, `include_methods=false` by default) with non-default confidence metadata |
-| `get_dalvik_bytecode` | Ground-truth Dalvik disassembly (`target` or `class_name` + optional `method`), exact original `classesN.dex` `code_item_offset` / `insns_offset` / `insns_byte_size` / `outs_size`, complete `tries` exception handler tables (`handlers: [{type, handler_unit}]`, `catch_all_unit`), and optional `include_hex=true` (`[0xOFFSET] HEX_UNITS \| PC: opcode operands`) for binary patching |
+| `get_method_source` | Decompiled Java source of **one method** (`target="Lpkg/Cls;->name(desc)ret"` or `class_name` + `method`), exact 1-based line numbers, and compact confidence metadata (`{"fidelity": "exact"}` when clean — no need to cross-check raw Dalvik; optional `include_refs=true` adds `callees`/`fields`/`strings`, `verify_compile=true` runs `javac` + 10 gates); missing methods suggest up to 5 closest candidates |
+| `get_class_source` | Line-paginated class source (`class_name`, `start_line`, `max_lines`, `include_methods=false` by default) with positive/degraded confidence metadata |
+| `get_dalvik_bytecode` | Instruction-paginated ground-truth Dalvik disassembly (`offset=0`, `limit=200` by default, `target` or `class_name` + optional `method`), exact original `classesN.dex` `code_item_offset` / `insns_offset` / `insns_byte_size` / `outs_size`, complete `tries` exception handler tables (`handlers: [{type, handler_unit}]`, `catch_all_unit`), and optional `include_hex=true` (`[0xOFFSET] HEX_UNITS \| PC: opcode operands`) for binary patching |
 | `find_xrefs` | **Fastest global lookup (<200 ms across 18+ DEXes — always prefer over `search_source`)**: pass `find_type` (`"method"`, `"field"`, `"type"`, `"string"`, `"extends"`, `"impl"`, `"resource"`, or `"native"`) and `value` (target string, member/type name, `"0x7f..."` / `"R.type.name"`, or optional JNI method filter), optional `class_name`, `offset`/`limit`, and `include_source_lines=true` (1-based caller Java/XML line + snippet; `"native"` also emits `jni_short_symbol` & `jni_long_symbol` for IDA/Ghidra/Frida) |
 | `get_manifest` | Decoded `AndroidManifest.xml` (full XML with `max_lines`, or filtered by `component_type` + `only_exported`) |
 | `get_resources` | Lookup `resources.arsc` (`ids`, `res_type`, `name`), list `res/` & `assets/` files (`list_files=true`), or decode binary XML / text resource entries (`file_path`, with optional `start_line` / `max_lines` pagination) |
@@ -78,10 +78,11 @@ Every class, field, and method in `--json` and MCP responses carries **both** it
 
 ## 3. Confidence Metadata Schema & `verify_compile` Dependencies
 
-In default compact mode (`verbose=false`), `confidence` **omits all fields that hold their unremarkable default values** (`decompiled_cleanly=true`, synthetic flags `false`, `compile_status="not_checked"`, `gate_status="not_checked"`, `asc_markers=[]`), so a clean structured method emits `"confidence": {}` (and omits `"confidence"` entirely on compact `list_methods` lines). Pass `verbose=true` to receive the full 12-field dictionary:
+In default compact mode (`verbose=false`), `confidence` **omits all fields that hold their unremarkable default values** (`decompiled_cleanly=true`, synthetic flags `false`, `compile_status="not_checked"`, `gate_status="not_checked"`, `asc_markers=[]`). On `get_method_source` and `get_class_source`, clean structured Java with zero synthetic/lossy constructs emits the explicit positive trust signal `"confidence": {"fidelity": "exact"}` so agents know they do **not** need to re-verify raw Dalvik bytecode (compact `list_methods` lines continue omitting `"confidence"` on clean methods). Pass `verbose=true` to receive the full 13-field dictionary:
 
 ```json
 {
+  "fidelity": "exact",
   "decompiled_cleanly": true,
   "is_missing_abstract_stub": false,
   "has_asc_synthetic": false,

@@ -108,7 +108,9 @@ class _McpStdioProcess:
             },
         )
 
-    def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def call_tool(
+        self, tool_name: str, arguments: Dict[str, Any], task_id: str | None = None
+    ) -> Dict[str, Any]:
         self.call_seq += 1
         raw_resp, parsed, elapsed_ms = self._send_rpc(
             "tools/call",
@@ -125,20 +127,20 @@ class _McpStdioProcess:
             text = content[0].get("text", "") if content else json.dumps(result, ensure_ascii=False)
         payload_bytes = len(text.encode("utf-8"))
         rpc_bytes = len(raw_resp)
-        _append_log(
-            self.log_path,
-            {
-                "seq": self.call_seq,
-                "kind": "tool_call",
-                "apk_tag": self.apk_tag,
-                "tool": tool_name,
-                "arguments": arguments,
-                "payload_bytes": payload_bytes,
-                "rpc_response_bytes": rpc_bytes,
-                "elapsed_ms": elapsed_ms,
-                "is_error": is_error,
-            },
-        )
+        rec: Dict[str, Any] = {
+            "seq": self.call_seq,
+            "kind": "tool_call",
+            "apk_tag": self.apk_tag,
+            "tool": tool_name,
+            "arguments": arguments,
+            "payload_bytes": payload_bytes,
+            "rpc_response_bytes": rpc_bytes,
+            "elapsed_ms": elapsed_ms,
+            "is_error": is_error,
+        }
+        if task_id:
+            rec["task_id"] = task_id
+        _append_log(self.log_path, rec)
         return {"ok": not is_error, "text": text, "payload_bytes": payload_bytes}
 
     def close(self) -> None:
@@ -188,7 +190,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                     conn.sendall((json.dumps({"ok": True, "text": mcp.tools_list_text}, ensure_ascii=False) + "\n").encode("utf-8"))
                 elif action == "call":
                     try:
-                        res = mcp.call_tool(req["tool"], req.get("arguments") or {})
+                        res = mcp.call_tool(
+                            req["tool"], req.get("arguments") or {}, task_id=req.get("task_id")
+                        )
                     except Exception as exc:
                         res = {"ok": False, "text": f"HARNESS_ERROR: {exc}", "payload_bytes": 0}
                     conn.sendall((json.dumps(res, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -259,11 +263,14 @@ def _cmd_call(args: argparse.Namespace) -> int:
     parsed_args = json.loads(args.args) if args.args else {}
     if not isinstance(parsed_args, dict):
         raise ValueError("--args must decode to a JSON object")
-    res = _send_socket(os.path.abspath(args.socket), {
+    req_payload: Dict[str, Any] = {
         "action": "call",
         "tool": args.tool,
         "arguments": parsed_args,
-    })
+    }
+    if args.task_id:
+        req_payload["task_id"] = args.task_id
+    res = _send_socket(os.path.abspath(args.socket), req_payload)
     sys.stdout.write(res.get("text", ""))
     if not res.get("text", "").endswith("\n"):
         sys.stdout.write("\n")
@@ -298,6 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_call.add_argument("--socket", required=True)
     sp_call.add_argument("--tool", required=True)
     sp_call.add_argument("--args", default="{}")
+    sp_call.add_argument("--task-id", default="")
 
     sp_lt = sub.add_parser("list_tools")
     sp_lt.add_argument("--socket", required=True)

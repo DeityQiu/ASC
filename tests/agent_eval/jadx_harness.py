@@ -42,12 +42,13 @@ def _emit_and_log(
     payload: Dict[str, Any],
     elapsed_ms: float,
     is_error: bool = False,
+    task_id: str = "",
 ) -> int:
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     payload_bytes = len(text.encode("utf-8"))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     seq = _next_seq(log_path)
-    entry = {
+    entry: Dict[str, Any] = {
         "seq": seq,
         "kind": "tool_call",
         "apk_tag": apk_tag,
@@ -58,6 +59,8 @@ def _emit_and_log(
         "elapsed_ms": round(elapsed_ms, 2),
         "is_error": is_error,
     }
+    if task_id:
+        entry["task_id"] = task_id
     with open(log_path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     sys.stdout.write(text + "\n")
@@ -71,25 +74,47 @@ def _jadx_bin() -> str:
     return found
 
 
+def _jadx_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    if not env.get("JAVA_OPTS"):
+        env["JAVA_OPTS"] = "-Xmx8g"
+    return env
+
+
 def _cmd_decompile(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     out_dir = Path(os.path.abspath(args.out_dir))
     out_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [_jadx_bin(), "-d", str(out_dir)]
+    cmd = [_jadx_bin(), "-d", str(out_dir), "-j", str(max(1, args.threads))]
     if args.no_res:
         cmd.append("--no-res")
+    if args.no_src:
+        cmd.append("--no-src")
     if args.show_bad_code:
         cmd.append("--show-bad-code")
     if args.fallback:
         cmd.append("-f")
     cmd.append(os.path.abspath(args.apk))
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, env=_jadx_env(), timeout=args.timeout
+        )
+        rc = proc.returncode
+        out_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        rc = 124
+        s_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        s_err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        out_txt = s_out + "\n" + s_err
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     java_files = sum(1 for _ in (out_dir / "sources").rglob("*.java")) if (out_dir / "sources").exists() else 0
     res_files = sum(1 for p in (out_dir / "resources").rglob("*") if p.is_file()) if (out_dir / "resources").exists() else 0
-    tail_lines = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-15:]
+    tail_lines = out_txt.strip().splitlines()[-15:]
     payload = {
-        "returncode": proc.returncode,
+        "returncode": rc,
+        "timed_out": timed_out,
         "out_dir": str(out_dir),
         "java_file_count": java_files,
         "resource_file_count": res_files,
@@ -101,21 +126,27 @@ def _cmd_decompile(args: argparse.Namespace) -> int:
         "jadx_decompile",
         {
             "no_res": args.no_res,
+            "no_src": args.no_src,
+            "threads": args.threads,
             "show_bad_code": args.show_bad_code,
             "fallback": args.fallback,
         },
         payload,
         elapsed_ms,
         # jadx returns non-zero when >=1 method fails to decompile even though output is written
-        is_error=(java_files == 0 and res_files == 0 and proc.returncode != 0),
+        is_error=(java_files == 0 and res_files == 0 and rc != 0),
+        task_id=getattr(args, "task_id", ""),
     )
 
 
 def _cmd_single_class(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
+    timed_out = False
     with tempfile.TemporaryDirectory(prefix="jadx_sc_") as tmp_dir:
         cmd = [
             _jadx_bin(),
+            "-j",
+            str(max(1, args.threads)),
             "--single-class",
             args.class_name,
             "--single-class-output",
@@ -126,7 +157,15 @@ def _cmd_single_class(args: argparse.Namespace) -> int:
         if args.fallback:
             cmd.append("-f")
         cmd.append(os.path.abspath(args.apk))
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, env=_jadx_env(), timeout=args.timeout
+            )
+            err_str = proc.stderr.strip()[:400]
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            s_err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            err_str = f"TIMEOUT after {args.timeout}s: " + s_err.strip()[:350]
         java_files = sorted(Path(tmp_dir).rglob("*.java"))
         src_text = java_files[0].read_text(encoding="utf-8", errors="replace") if java_files else ""
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -137,11 +176,12 @@ def _cmd_single_class(args: argparse.Namespace) -> int:
     payload = {
         "class_name": args.class_name,
         "fallback": args.fallback,
+        "timed_out": timed_out,
         "total_lines": len(lines),
         "start_line": start,
         "end_line": end,
         "source": "\n".join(sliced),
-        "stderr": proc.stderr.strip()[:400] if not lines else "",
+        "stderr": err_str if not lines else "",
     }
     return _emit_and_log(
         Path(args.log),
@@ -157,6 +197,7 @@ def _cmd_single_class(args: argparse.Namespace) -> int:
         payload,
         elapsed_ms,
         is_error=(len(lines) == 0),
+        task_id=getattr(args, "task_id", ""),
     )
 
 
@@ -194,6 +235,7 @@ def _cmd_list_files(args: argparse.Namespace) -> int:
         {"subdir": args.subdir, "query": q, "limit": args.limit},
         payload,
         elapsed_ms,
+        task_id=getattr(args, "task_id", ""),
     )
 
 
@@ -247,6 +289,7 @@ def _cmd_grep(args: argparse.Namespace) -> int:
         },
         payload,
         elapsed_ms,
+        task_id=getattr(args, "task_id", ""),
     )
 
 
@@ -263,6 +306,7 @@ def _cmd_read_file(args: argparse.Namespace) -> int:
             {"error": "path escapes out_dir"},
             (time.perf_counter() - t0) * 1000.0,
             is_error=True,
+            task_id=getattr(args, "task_id", ""),
         )
     if not target.is_file():
         return _emit_and_log(
@@ -273,6 +317,7 @@ def _cmd_read_file(args: argparse.Namespace) -> int:
             {"error": f"file not found: {args.rel_path}"},
             (time.perf_counter() - t0) * 1000.0,
             is_error=True,
+            task_id=getattr(args, "task_id", ""),
         )
     lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
     start = max(1, args.start_line)
@@ -297,6 +342,7 @@ def _cmd_read_file(args: argparse.Namespace) -> int:
         },
         payload,
         elapsed_ms,
+        task_id=getattr(args, "task_id", ""),
     )
 
 
@@ -310,6 +356,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dec.add_argument("--out-dir", required=True)
     sp_dec.add_argument("--log", required=True)
     sp_dec.add_argument("--no-res", action="store_true")
+    sp_dec.add_argument("--no-src", action="store_true")
+    sp_dec.add_argument("--threads", type=int, default=8)
+    sp_dec.add_argument("--timeout", type=int, default=300)
     sp_dec.add_argument("--show-bad-code", action="store_true")
     sp_dec.add_argument("--fallback", action="store_true")
 
@@ -318,6 +367,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_sc.add_argument("--apk-tag", required=True)
     sp_sc.add_argument("--class-name", required=True)
     sp_sc.add_argument("--log", required=True)
+    sp_sc.add_argument("--threads", type=int, default=8)
+    sp_sc.add_argument("--timeout", type=int, default=300)
     sp_sc.add_argument("--show-bad-code", action="store_true")
     sp_sc.add_argument("--fallback", action="store_true")
     sp_sc.add_argument("--start-line", type=int, default=1)
@@ -349,6 +400,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rf.add_argument("--log", required=True)
     sp_rf.add_argument("--start-line", type=int, default=1)
     sp_rf.add_argument("--max-lines", type=int, default=200)
+    for sp_sub in (sp_dec, sp_sc, sp_ls, sp_gr, sp_rf):
+        sp_sub.add_argument("--task-id", default="")
     return p
 
 
