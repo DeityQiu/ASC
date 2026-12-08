@@ -76,12 +76,12 @@ Every class, field, and method in `--json` and MCP responses carries **both** it
 
 ---
 
-## 3. Tiered Confidence Metadata Schema, 15-Gate Equivalence Coverage, & `verify_compile`
+## 3. Tiered Confidence Metadata Schema, 16-Gate Equivalence Coverage, & `verify_compile`
 
 In default compact mode (`verbose=false`), `confidence` **omits all fields that hold their unremarkable default values** (`decompiled_cleanly=true`, synthetic flags `false`, `compile_status="not_checked"`, `gate_status="not_checked"`, `asc_markers=[]`). Rather than overclaiming `"exact"` before compilation, `get_method_source` and `get_class_source` report truthful **tiered `fidelity`**:
 
-- **`"fidelity": "verified"`**: Emitted **only** when the method/class structured cleanly (zero `// ASC:` synthetic markers, zero state-machine fallbacks, zero decompile failures) **AND** actually compiled cleanly via `javac` (`compile_status == "compiled_ok"`) **AND** passed all **15** equivalence gates in `droidasc.gates` with `0` shifts (`gate_status == "verified_zero_shifts"`) — either via `verify_compile=true` in the current call or loaded in `< 0.3 ms` from the persistent user-private `disk_cache` (`kind="verify"`, keyed by APK fingerprint + decompiler/gate code hash + `(class_id, sha256(java_source))`).
-- **`"fidelity": "clean_unverified"`**: Default on clean structured Java (zero `// ASC:` markers, zero state-machine fallbacks, zero decompile failures) that has **not yet** been compiled by `javac` and checked by the 15 equivalence gates. Across the 14-APK production benchmark (`953,189` compiled methods across `Clash`, `MT2.26.4`, `Postern`, `luckin`, `KernelSU`, `reqable`, `app-release`, `meituan`, `BNApp64`, `rednote`, `tiktok-30`, `tiktok-44`, `musically`, and 18-DEX `weixin8080`), clean compiled files pass at `97.7%–99.8%` `javac` zero-error rate with only `12` residual un-suppressed gate shifts (`99.9987%` shift-free across compiled methods, `9` of which already carry explicit `has_asc_synthetic: true` markers).
+- **`"fidelity": "verified"`**: Emitted **only** when the method/class structured cleanly (zero `// ASC:` synthetic markers, zero state-machine fallbacks, zero decompile failures) **AND** actually compiled cleanly via `javac` (`compile_status == "compiled_ok"`) **AND** passed all **16** equivalence gates in `droidasc.gates` with `0` shifts (`gate_status == "verified_zero_shifts"`) — either via `verify_compile=true` in the current call or loaded in `< 0.3 ms` from the persistent user-private `disk_cache` (`kind="verify"`, keyed by APK fingerprint + decompiler/gate code hash + `(class_id, sha256(java_source))`).
+- **`"fidelity": "clean_unverified"`**: Default on clean structured Java (zero `// ASC:` markers, zero state-machine fallbacks, zero decompile failures) that has **not yet** been compiled by `javac` and checked by the 16 equivalence gates. Across the 4-APK full-method fidelity benchmark (`235,277` emitted methods across `Clash`, `KernelSU`, `reqable`, and `MT2.26.4`), `86.99%` of all methods already qualify as `"verified"`, while `"clean_unverified"` (`6.97%`) consists almost entirely (`99.66%`) of syntactically clean methods sharing a top-level `.java` compilation unit with a sibling method that hit an R8 erased-type `javac` error.
 - **Degraded outputs (`"synthetic"`, `"degraded"`, `"failed"`)**: In compact mode, `fidelity` is omitted and exact degradation flags (`has_asc_synthetic`, `is_state_machine`, `is_partial_state_machine`, `has_overbroad_try`, `has_unstructured_locks`, `has_pre_super_statements`, `decompiled_cleanly=false`, `compile_status`, `gate_shifts`, `asc_markers`) are emitted explicitly.
 
 Pass `verbose=true` to receive the full 13-field dictionary:
@@ -125,11 +125,32 @@ Pass `verbose=true` to receive the full 13-field dictionary:
 10. **Synchronization & exception scopes (`monitor`, `try`)**: `monitor-enter`/`exit` lock provenance, normal-exit balance, **critical-section protected event set (`locked_events`, JLS §17.4.4 monitor-release boundary)**, explicit `try-catch` exception hierarchies, and `try`-covered event sets.
 11. **Branch polarity, exact integer bounds, & outcome correspondence (`polarity`)**: Canonicalized conditional branch operators (`<` vs `<=` via `x <= k` -> `x < k + 1`, `>` vs `>=`, `==` vs `!=`, exact integer constant thresholds `k`), operand provenance direction, and `(true_outcome, false_outcome)` correspondence across first reachable events and `return` literals/provenances.
 
-**Residual blind spots NOT proven by `"fidelity": "verified"` (cross-check `get_dalvik_bytecode` when auditing these):**
-- **Same-category local swaps & identical-outcome silent flag branches**: Swapping two distinct locals that share the same coarse provenance category (e.g., two `CALL_RET` temporaries or two `IFIELD` reads in `f1 - f2`), or flipping `==` vs `!=` when both arms only mutate an unreturned local scalar before merging into identical successor events/returns.
-- **Pure-expression implicit runtime exception order**: Intra-expression evaluation order among side-effect-free reads whose only observable difference is whether `NullPointerException`, `ArrayIndexOutOfBoundsException`, or divide-by-zero `ArithmeticException` throws first on invalid inputs.
-- **Floating-point `strictfp` / `NaN` payload bits & lock-free JMM `volatile` read-read reorderings** outside `synchronized` blocks and `sput`/`iput` orderings.
-- **Reflection, `MethodHandle`, JNI native code, and uncompiled/degraded methods**: Classes failing `javac` (~0.2%–2.3% of files on R8 APKs due to cross-package visibility / R8 type erasure) or methods carrying `has_asc_synthetic: true` / `is_state_machine: true`.
+**Empirical 16-Gate Mutation Sensitivity & Residual Blind Spots (`droidasc.gates.mutation_audit`, cross-check `get_dalvik_bytecode` when auditing low-sensitivity categories):**
+
+Measured across **`2,620` single-point, zero-error `javac`-compiled semantic mutations** injected at random sites into production decompiled code (`1,331` mutations on `Clash.apk` + `1,289` mutations on `KernelSU_v0.9.5_11872-release.apk`, stratified across 12 mutation operators, with **`0 / 2,620` sensitivity regressions** vs pre-rule baseline `0da8687`):
+- **Overall raw detection rate**: **`64.92%` (`1,701 / 2,620`)** — **`62.21%` (`828 / 1,331`)** on `Clash.apk` and **`67.73%` (`873 / 1,289`)** on `KernelSU`.
+- **Equivalent-mutation-adjusted detection rate**: Manual audit of a 60-item random sample of undetected mutations (`30` `Clash` + `30` `KernelSU`) found **`16.7%` (`10 / 60`)** to be genuinely observationally equivalent (e.g., `x - Integer.MIN_VALUE` <-> `x + Integer.MIN_VALUE`, `x + 0` <-> `x - 0`, `<` vs `<=` in `if (a < b) a = b`, or independent non-escaping `<init>` capture-field store order), corresponding to **`~68.9%` effective detection** (`~66.4%` on `Clash`, `~71.6%` on `KernelSU`) across non-equivalent single-point semantic mutations.
+- **Detection rate by mutation operator (`Clash` / `KernelSU`)**:
+  - Relational bounds `<` <-> `<=`, `>` <-> `>=` (`cmp_bound`): **`82.35%`** (`98/119`) / **`89.83%`** (`106/118`)
+  - Condition negation `!(cond)` (`cond_negate`): **`73.73%`** (`87/118`) / **`82.20%`** (`97/118`)
+  - Equality `==` <-> `!=` (`cmp_eq`): **`75.42%`** (`89/118`) / **`79.66%`** (`94/118`)
+  - Non-commutative operand swap `-`, `/`, `%`, `<<`, `>>`, `>>>` (`swap_operands`): **`70.34%`** (`83/118`) / **`78.81%`** (`93/118`)
+  - Delete standalone assignment (`delete_assign`): **`64.71%`** (`44/68`) / **`80.65%`** (`50/62`)
+  - Move statement into/out of `synchronized` (`move_sync`): **`77.12%`** (`91/118`) / **`66.67%`** (`70/105`)
+  - Replace `return` value with same-type local (`replace_return_val`): **`63.56%`** (`75/118`) / **`74.56%`** (`85/114`)
+  - Arithmetic/bitwise/shift operator swap `+`/`-`, `&`/`|`, `<<`/`>>` (`arith_bit_op`): **`58.47%`** (`69/118`) / **`70.09%`** (`82/117`)
+  - Move statement into/out of `try` (`move_try`): **`59.76%`** (`49/82`) / **`61.63%`** (`53/86`)
+  - Swap adjacent side-effecting statements (`swap_side_effects`): **`52.54%`** (`62/118`) / **`53.04%`** (`61/115`)
+  - Replace call argument with same-type local (`replace_call_arg`): **`38.98%`** (`46/118`) / **`31.48%`** (`34/108`)
+  - Integer literal `±1` (`int_literal_delta`): **`29.66%`** (`35/118`) / **`43.64%`** (`48/110`)
+- **Empirical blind-spot breakdown across all `919` undetected mutations (`503` `Clash` + `416` `KernelSU`)**:
+  1. **Coarse provenance collisions (`30.3%`, `278 / 919`: `146` call-arg swaps, `72` return-var swaps, `60` operand swaps)**: Swapping two distinct locals/expressions that share the same coarse provenance category (e.g., two `CALL_RET`, two `IFIELD`, or two `COMPUTED` values).
+  2. **Small / bit-mask integer constants excused as compiler sugar (`15.7%`, `144 / 919`)**: `±1` deltas on small constants (`-1..5`, coroutine state `label = 1 -> 2`, hash multipliers, or `(int)(x & 0xFFFFFFFFL)`) excused in `const_check` for boolean/comparison/dispatch folding.
+  3. **Local-scalar-only branches & duplicate coroutine dispatcher arms (`15.0%`, `138 / 919`)**: Branch mutations where both arms only assign local scalars before merging into a shared post-dominator, or share identical `(RET_P, PASS)` outcome signatures in `invokeSuspend` state dispatchers.
+  4. **Scope-boundary moves of field/array reads or `try-finally` blocks (`13.9%`, `128 / 919`: `62` `move_sync`, `66` `move_try`)**: `locked_events` and `try` scope checks track invocations and `iput`/`sput`/`aput` writes, but do not track `iget`/`sget`/`aget` reads (e.g. moving `v = this._value` outside `synchronized`) or `try ... finally` blocks with no explicit `catch` clause.
+  5. **Partial side-effect ordering scope (`12.0%`, `110 / 919`)**: `order_shifts` tracks call and field-write sequences, but does not order `<init>` capture-field assignments, local array stores (`aput`), pure local writes, or identical-signature sibling calls (`bindLong(9, a); bindLong(10, b)`).
+  6. **Per-method operator-set deduplication in `arith` (`9.1%`, `84 / 919`)**: `arith_shifts` compares the set (not multiset) of `(op, lhs_prov, rhs_prov)` per method, missing `+` <-> `-` or `&` <-> `|` when that operator already appears elsewhere in the same method with the same provenance.
+  7. **Local scalar / duplicate array-element overwrite deletions (`3.9%`, `36 / 919`)** plus **uncompiled/synthetic/native methods** (`clean_unverified`, `synthetic`, `degraded`, `JNI`).
 
 ### `verify_compile=true` External Dependencies, Latency, & `pip install` Behavior
 

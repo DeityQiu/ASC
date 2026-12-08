@@ -1,0 +1,281 @@
+"""Self-contained semantic mutation sensitivity regression test for Droid ASC's 16 equivalence gates.
+
+Decompiles `tests/corpus/corpus.dex` without any external APK, generates a fixed deterministic
+set of single-point compilable Java mutations across all 12 mutation categories via
+`droidasc.gates.mutation_audit`, compiles all mutated classes in a single in-JVM
+`javax.tools.ToolProvider` batch, runs all 16 equivalence gates on non-colliding class batches,
+and enforces the monotonic sensitivity invariant: adding future equivalence rules must never drop
+any previously-detected mutation.
+"""
+import collections
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from dadguard.decompiler import util
+from droidasc.asc_client.apk.dex_reader import list_dex_classes
+from droidasc.asc_client.asc_handler import AscHandler
+from droidasc.gates import invoke_check as ic
+from droidasc.gates.mutation_audit import (
+    CANONICAL_16_GATE_MAP,
+    MUTATION_KINDS,
+    _find_javac,
+    apply_mutation,
+    generate_mutations_for_source,
+    group_shifts_by_top_bin,
+    run_16_gates_on_dir,
+)
+from droidasc.gates.semantic_stats import DECLARED, rewrite_nested
+
+ROOT = Path(__file__).resolve().parents[1]
+CORPUS_DEX = ROOT / 'tests' / 'corpus' / 'corpus.dex'
+
+LOCKED_DETECTED_MUTATIONS = frozenset({
+    'arith_bit_op:corpus/Basics:math:+=>-',
+    'arith_bit_op:corpus/Control:cached:+=>-',
+    'arith_bit_op:corpus/Flow:boolToWide:-=>+',
+    'cmp_bound:corpus/Basics:ternNest:>==>>',
+    'cmp_bound:corpus/Control:continues:<=><=',
+    'cmp_bound:corpus/Control:eitherKind:<=><=',
+    'cmp_bound:corpus/Control:fetch:>=>>=',
+    'cmp_bound:corpus/Control:lateConstructor:<==><',
+    'cmp_bound:corpus/Flow:finLoop:<=><=',
+    'cmp_eq:corpus/Flow:closeQuietly:===>!=',
+    'cond_negate:corpus/Control:guarded:p3 != null=>!(p3 != null)',
+    'cond_negate:corpus/Control:retry:p1 < 0=>!(p1 < 0)',
+    'cond_negate:corpus/Control:stateful:p3 == null=>!(p3 == null)',
+    'cond_negate:corpus/Flow:closeQuietly:!"bio == null".equals(v4_6.getMessage())=>!(!"bio == null".equals(v4_6.getMessage()))',
+    'delete_assign:corpus/Flow:negShort:v3_1 = (~ v3_1);=>/* deleted */',
+    'int_literal_delta:corpus/Control:stateful:1=>2',
+    'int_literal_delta:corpus/Control:switchInIf:5=>6',
+    'int_literal_delta:corpus/Flow:closeQuietly:3=>4',
+    'int_literal_delta:corpus/Flow:seek:0=>1',
+    'move_sync:corpus/Basics:syncb:sync{ this.flags = (this.flags + 2); ... }=>this.flags = (this.flags + 2);; sync{ ... }',
+    'move_try:corpus/Control:ignored:try{ v3_4 = p3.trim(); ... }=>v3_4 = p3.trim();; try{ ... }',
+    'replace_return_val:corpus/Basics:sparse:1=>p1',
+    'replace_return_val:corpus/Control:lateConstructor:v2_1.append(v0_3.getName()).append(v0_3.getParent(=>p3',
+    'replace_return_val:corpus/Flow:catchCondCall:100=>p3',
+    'replace_return_val:corpus/Flow:charAsIntOverload:v0_1.toString()=>p3',
+    'replace_return_val:corpus/Flow:charOrEof:"" + ((char) v2_5)=>p2',
+    'replace_return_val:corpus/Flow:charOrEof:new StringBuilder("end:").append(v2_5).toString()=>p2',
+    'swap_operands:corpus/Basics:shifts:v2_0 >> 2=>2 >> v2_0',
+    'swap_operands:corpus/Flow:finLoop:10 / (v3_0 - 1)=>(v3_0 - 1) / 10',
+    'swap_operands:corpus/Flow:fl:1.0f / p2=>p2 / 1.0f',
+    'swap_side_effects:corpus/Basics:<clinit>:v0_2[1] = "b"; | SARR = v0_2;=>SARR = v0_2; | v0_2[1] = "b";',
+    'swap_side_effects:corpus/Flow:<init>:this.b = 2; | Flow.Fin.seen(this);=>Flow.Fin.seen(this); | this.b = 2;',
+    'swap_side_effects:corpus/Flow:<init>:this.tag = "h"; | ((Flow.Base) this).tag = p2;=>((Flow.Base) this).tag = p2; | this.tag = "h";',
+})
+
+_BATCH_DRIVER_JAVA = """\
+import java.io.File;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.List;
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+
+public class BatchMutCompiler {
+    public static void main(String[] args) throws Exception {
+        String baseCp = args[0];
+        List<String> jobs = Files.readAllLines(new File(args[1]).toPath());
+        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+        for (String line : jobs) {
+            if (line.isEmpty()) continue;
+            String[] parts = line.split("\\t");
+            String id = parts[0];
+            String outDir = parts[1];
+            String srcFile = parts[2];
+            new File(outDir).mkdirs();
+            List<String> cmd = Arrays.asList(
+                "--release", "17", "-g:none", "-nowarn", "-Xlint:none",
+                "-implicit:none", "-cp", baseCp, "-d", outDir, srcFile
+            );
+            int rc = jc.run(null, null, System.err, cmd.toArray(new String[0]));
+            System.out.println(id + "\\t" + rc);
+        }
+    }
+}
+"""
+
+
+def _find_java(javac_bin: str) -> str:
+    cand = Path(javac_bin).parent / 'java'
+    if cand.is_file():
+        return str(cand)
+    found = shutil.which('java')
+    if not found:
+        raise RuntimeError('java not found')
+    return found
+
+
+def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> dict:
+    raw = CORPUS_DEX.read_bytes()
+    handler = AscHandler()
+    javac_bin = _find_javac()
+    java_bin = _find_java(javac_bin)
+
+    with tempfile.TemporaryDirectory(prefix='asc_mut_reg_') as tmp:
+        tp = Path(tmp)
+        src_dir = tp / 'src'
+        base_cls = tp / 'base_cls'
+        drv_dir = tp / 'drv'
+        src_dir.mkdir()
+        base_cls.mkdir()
+        drv_dir.mkdir()
+
+        jfiles = []
+        src_by_rel = {}
+        for cname in sorted(list_dex_classes(raw)):
+            if handler.member_owner(raw, cname) is not None:
+                continue
+            s = rewrite_nested(handler.getclass(raw, cname))
+            dec = DECLARED.search(s)
+            pkg_rel = (
+                '/'.join(util.java_name(p) for p in cname[1:-1].rsplit('/', 1)[0].split('/'))
+                if '/' in cname[1:-1]
+                else ''
+            )
+            short = dec.group(1) if dec else util.java_name(cname[1:-1].rsplit('/', 1)[-1])
+            fp = src_dir / pkg_rel / f'{short}.java'
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(s, encoding='utf-8')
+            jfiles.append(str(fp))
+            rel_no_ext = fp.relative_to(src_dir).with_suffix('').as_posix()
+            src_by_rel[rel_no_ext] = s
+
+        subprocess.run(
+            [javac_bin, '--release', '17', '-g:none', '-nowarn', '-d', str(base_cls)] + jfiles,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        rng = random.Random(seed)
+        selected = []
+        for kind in MUTATION_KINDS:
+            pool = []
+            for rel_no_ext in sorted(src_by_rel):
+                for c in generate_mutations_for_source(src_by_rel[rel_no_ext]):
+                    if c.kind == kind:
+                        pool.append((rel_no_ext, c))
+            rng.shuffle(pool)
+            for rel_no_ext, c in pool[:per_kind_cap]:
+                mkey = f'{kind}:{rel_no_ext}:{c.method_name}:{c.before_snippet}=>{c.after_snippet}'
+                selected.append((mkey, rel_no_ext, c))
+
+        drv_java = drv_dir / 'BatchMutCompiler.java'
+        drv_java.write_text(_BATCH_DRIVER_JAVA, encoding='utf-8')
+        subprocess.run([javac_bin, '--release', '17', '-d', str(drv_dir), str(drv_java)], check=True, capture_output=True)
+
+        jobs_lines = []
+        mut_meta = {}
+        for idx, (mkey, rel_no_ext, mut) in enumerate(selected):
+            m_src_f = tp / f'm_{idx:03d}_src' / f'{rel_no_ext}.java'
+            m_out_d = tp / f'm_{idx:03d}_cls'
+            m_src_f.parent.mkdir(parents=True, exist_ok=True)
+            m_src_f.write_text(apply_mutation(src_by_rel[rel_no_ext], mut), encoding='utf-8')
+            jobs_lines.append(f'{idx}\t{m_out_d}\t{m_src_f}')
+            mut_meta[idx] = (mkey, rel_no_ext, mut, m_out_d)
+
+        jobs_txt = tp / 'jobs.txt'
+        jobs_txt.write_text('\n'.join(jobs_lines), encoding='utf-8')
+        r_comp = subprocess.run(
+            [java_bin, '-cp', str(drv_dir), 'BatchMutCompiler', str(base_cls), str(jobs_txt)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        compiled_ids = []
+        for ln in r_comp.stdout.splitlines():
+            parts = ln.strip().split('\t')
+            if len(parts) == 2 and parts[1] == '0':
+                idx = int(parts[0])
+                _, rel_no_ext, _, m_out_d = mut_meta[idx]
+                if (m_out_d / f'{rel_no_ext}.class').is_file():
+                    compiled_ids.append(idx)
+
+        # Pack compiled single-class outputs into non-colliding class batches to minimize gate calls
+        eval_batches = []
+        for idx in compiled_ids:
+            _, rel_no_ext, _, m_out_d = mut_meta[idx]
+            placed = False
+            for used_rels, b_items in eval_batches:
+                if rel_no_ext not in used_rels:
+                    used_rels.add(rel_no_ext)
+                    b_items.append(idx)
+                    placed = True
+                    break
+            if not placed:
+                eval_batches.append(({rel_no_ext}, [idx]))
+
+        model = ic._load_dex_model(str(CORPUS_DEX), 'all')
+        dex_desc_of_bin = model['dex_desc_of_bin']
+        bin_name_of = model['bin_name_of']
+        base_raw = run_16_gates_on_dir(model, base_cls, str(base_cls))
+        base_by_top = group_shifts_by_top_bin(base_raw, dex_desc_of_bin, bin_name_of)
+
+        detected_keys = set()
+        compiled_keys = set()
+        detected_count = 0
+        by_kind = collections.Counter()
+        det_by_kind = collections.Counter()
+
+        for b_i, (_used_rels, b_items) in enumerate(eval_batches):
+            merged_cls = tp / f'merged_batch_{b_i:02d}'
+            merged_cls.mkdir()
+            for idx in b_items:
+                _, _rel, _, m_out_d = mut_meta[idx]
+                for cf in m_out_d.rglob('*.class'):
+                    dst = merged_cls / cf.relative_to(m_out_d)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cf, dst)
+            m_raw = run_16_gates_on_dir(model, merged_cls, str(base_cls))
+            m_by_top = group_shifts_by_top_bin(m_raw, dex_desc_of_bin, bin_name_of)
+
+            for idx in b_items:
+                mkey, rel_no_ext, mut, _ = mut_meta[idx]
+                compiled_keys.add(mkey)
+                by_kind[mut.kind] += 1
+                b_map = base_by_top.get(rel_no_ext, {})
+                m_map = m_by_top.get(rel_no_ext, {})
+                hit = False
+                for gk in set(b_map) | set(m_map):
+                    if collections.Counter(m_map.get(gk, [])) - collections.Counter(b_map.get(gk, [])):
+                        _ = CANONICAL_16_GATE_MAP[gk]
+                        hit = True
+                        break
+                if hit:
+                    detected_count += 1
+                    detected_keys.add(mkey)
+                    det_by_kind[mut.kind] += 1
+
+        return {
+            'compiled_count': len(compiled_ids),
+            'detected_count': detected_count,
+            'compiled_by_kind': dict(by_kind),
+            'detected_by_kind': dict(det_by_kind),
+            'compiled_keys': compiled_keys,
+            'detected_keys': detected_keys,
+        }
+
+
+class GateMutationSensitivityTests(unittest.TestCase):
+    def test_corpus_mutation_sensitivity_does_not_regress(self):
+        res = run_corpus_mutation_suite(seed=20261208, per_kind_cap=6)
+        # Every one of the 12 mutation categories must produce compilable single-point mutations
+        for kind in MUTATION_KINDS:
+            self.assertGreaterEqual(res['compiled_by_kind'].get(kind, 0), 1, f'No compiled mutations for {kind}')
+        # Total detected count must never drop below the locked 34/58 baseline
+        self.assertGreaterEqual(res['detected_count'], 34, res)
+        # Every locked mutation still present in the compiled corpus must remain detected
+        active_locked = LOCKED_DETECTED_MUTATIONS & res['compiled_keys']
+        self.assertGreaterEqual(len(active_locked), 30)
+        missing = sorted(active_locked - res['detected_keys'])
+        self.assertEqual(missing, [], f'Gate sensitivity regressed on locked mutations: {missing}')
+
+
+if __name__ == '__main__':
+    unittest.main()
