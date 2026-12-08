@@ -2637,9 +2637,143 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'slotCopyRetFlip', 'syncBoolRetFlip'})
 
+    def test_gate16_dead_this_iget_and_r8_clinit_diamond_pruning_vs_nullable_iget(self):
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        # BottomSheetBehavior.setStateInternal pattern:
+        #   if (p0 != 4 && p0 != 3 && p0 != 6) { v0 = this.hideable; /* dead! */ }
+        #   onDone();
+        def fn_dead_this_iget(c):
+            f_hd = c['f'][(b'Lp/ExprProbe;', b'hideable', b'Z')]
+            m_dn = c['m'][(b'Lp/ExprProbe;', b'onDone', b'V', ())]
+            # virtual: regs=4, ins=2 -> v2=this, v3=p0(I)
+            return (
+                b'\x12\x40'                                       # u=0: const/4 v0, 4
+                + b'\x12\x31'                                     # u=1: const/4 v1, 3
+                + b'\x32\x03\x09\x00'                             # u=2..3: if-eq v3, v0(4), +9 -> u=11
+                + b'\x32\x13\x07\x00'                             # u=4..5: if-eq v3, v1(3), +7 -> u=11
+                + b'\x12\x60'                                     # u=6: const/4 v0, 6
+                + b'\x32\x03\x04\x00'                             # u=7..8: if-eq v3, v0(6), +4 -> u=11
+                + struct.pack('<BBH', 0x55, 0x20, f_hd)           # u=9..10: iget-boolean v0, v2(this), hideable (dead!)
+                + struct.pack('<BBHH', 0x71, 0x00, m_dn, 0)       # u=11..13: onDone()
+                + b'\x0e\x00'                                     # u=14: return-void
+            )
+
+        # AIDL Stub$Proxy pattern: `if (!transact()) { v0 = Stub.$r8$clinit; } onDone();`
+        def fn_dead_r8_clinit(c):
+            m_tr = c['m'][(b'Lp/ExprProbe;', b'transact', b'Z', ())]
+            f_rc = c['f'][(b'Lp/ExprProbe;', b'$r8$clinit', b'I')]
+            m_dn = c['m'][(b'Lp/ExprProbe;', b'onDone', b'V', ())]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_tr, 0)         # u=0..2: transact()
+                + b'\x0a\x00'                                     # u=3: move-result v0
+                + b'\x39\x00\x04\x00'                             # u=4..5: if-nez v0, +4 -> u=8
+                + struct.pack('<BBH', 0x60, 0x00, f_rc)           # u=6..7: sget v0, $r8$clinit (dead!)
+                + struct.pack('<BBHH', 0x71, 0x00, m_dn, 0)       # u=8..10: onDone()
+                + b'\x0e\x00'                                     # u=11: return-void
+            )
+
+        # Negative counterexample: `iget` on a nullable parameter `other` CAN throw NullPointerException,
+        # so dropping the branch in Java MUST fire!
+        def fn_nullable_param_iget(c):
+            f_hd = c['f'][(b'Lp/ExprProbe;', b'hideable', b'Z')]
+            m_dn = c['m'][(b'Lp/ExprProbe;', b'onDone', b'V', ())]
+            # static: regs=3, ins=2 -> v1=p0(I), v2=p1(ExprProbe, nullable!)
+            return (
+                b'\x38\x01\x04\x00'                               # u=0..1: if-eqz v1(p0), +4 -> u=4
+                + struct.pack('<BBH', 0x55, 0x20, f_hd)           # u=2..3: iget-boolean v0, v2(p1), hideable (MAY THROW NPE!)
+                + struct.pack('<BBHH', 0x71, 0x00, m_dn, 0)       # u=4..6: onDone()
+                + b'\x0e\x00'                                     # u=7: return-void
+            )
+
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'$r8$clinit', b'I', 0x1008)],
+                    'ifields': [(b'hideable', b'Z', 0x0001)],
+                    'directs': [
+                        (b'onDone', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'transact', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'deadR8Clinit', b'V', (), 0x0009, (1, 0, 0, fn_dead_r8_clinit)),
+                        (b'nullableParamIget', b'V', (b'I', b'Lp/ExprProbe;'), 0x0009, (3, 2, 0, fn_nullable_param_iget)),
+                    ],
+                    'virtuals': [
+                        (b'deadThisIget', b'V', (b'I',), 0x0001, (4, 2, 0, fn_dead_this_iget)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_dead_this_iget_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public boolean hideable;\n'
+                    '    public static void onDone() {}\n'
+                    '    public static boolean transact() { return true; }\n'
+                    '    public final void deadThisIget(int s) {\n'
+                    '        if (s != 4 && s == 3) {}\n'
+                    '        onDone();\n'
+                    '    }\n'
+                    '    public static void deadR8Clinit() {\n'
+                    '        if (transact()) {}\n'
+                    '        onDone();\n'
+                    '    }\n'
+                    '    public static void nullableParamIget(int s, ExprProbe other) {\n'
+                    '        if (s != 0) { boolean b = other.hideable; if (b) {} }\n'
+                    '        onDone();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public boolean hideable;\n'
+                    '    public static void onDone() {}\n'
+                    '    public static boolean transact() { return true; }\n'
+                    '    public final void deadThisIget(int s) { onDone(); }\n'
+                    '    public static void deadR8Clinit() { if (transact()) {} onDone(); }\n'
+                    '    public static void nullableParamIget(int s, ExprProbe other) {\n'
+                    '        onDone();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'nullableParamIget'})
+
 
 if __name__ == '__main__':
     unittest.main()
+
 
 
 

@@ -1843,7 +1843,7 @@ def _prune_dead_noop_jvm_conds(out: dict, block_insns: list, code_bytes, cp, exc
                         exc_succs[b_i].add(hb)
 
     n_blks = len(block_insns)
-    for _ in range(3):
+    for _ in range(8):
         blk_gen = [set() for _ in range(n_blks)]
         blk_kill = [set() for _ in range(n_blks)]
         for b_i, bins_i in enumerate(block_insns):
@@ -1992,16 +1992,40 @@ def _is_pure_nonthrowing_dex_op(op: int) -> bool:
     return False
 
 
-def _prune_dead_noop_dex_conds(out: dict, block_insns: list, buf, regs_size: int, tries_list: list, find_block):
+def _prune_dead_noop_dex_conds(
+    out: dict, block_insns: list, buf, regs_size: int, tries_list: list, find_block, dex=None, this_reg: int = -1
+):
     cbrs = out.get('cond_branches')
     if not cbrs:
         return
     cur_succs = dict(out['norm_succs'])
     collapsed_bis = set()
+    safe_this_reg = this_reg
+    if safe_this_reg >= 0:
+        for bins_chk in block_insns:
+            for _, _, ip_chk, op_chk, _, _ in bins_chk:
+                _, d_chk = _dex_insn_use_def(buf, ip_chk, op_chk, regs_size)
+                if safe_this_reg in d_chk:
+                    safe_this_reg = -1
+                    break
+            if safe_this_reg < 0:
+                break
+
+    def _is_pure_dex_ins(ins_t) -> bool:
+        ip_p, op_p = ins_t[2], ins_t[3]
+        if _is_pure_nonthrowing_dex_op(op_p):
+            return True
+        if 0x52 <= op_p <= 0x58 and safe_this_reg >= 0 and (buf[ip_p + 1] >> 4) == safe_this_reg:
+            return True
+        if 0x60 <= op_p <= 0x66 and dex is not None:
+            f_p = dex.get_field(_H(buf, ip_p + 2)[0])
+            if f_p is not None and f_p.name == '$r8$clinit':
+                return True
+        return False
 
     def _follow_goto(b_id):
         cur = b_id
-        for _ in range(4):
+        for _ in range(8):
             bins_g = block_insns[cur]
             if len(bins_g) == 1 and bins_g[0][3] in (0x28, 0x29, 0x2A) and len(cur_succs.get(cur, ())) == 1:
                 nxt = cur_succs[cur][0]
@@ -2024,7 +2048,7 @@ def _prune_dead_noop_dex_conds(out: dict, block_insns: list, buf, regs_size: int
         if len(ss) != 1 or _follow_goto(ss[0]) != join_b:
             return False
         ins_slice = block_insns[b_id][:-1] if b_id in collapsed_bis else block_insns[b_id]
-        return all(_is_pure_nonthrowing_dex_op(ins_t[3]) for ins_t in ins_slice)
+        return all(_is_pure_dex_ins(ins_t) for ins_t in ins_slice)
 
     # Fast bail-out if no branch in the method even structurally resembles a converging diamond
     has_cand = False
@@ -2050,7 +2074,7 @@ def _prune_dead_noop_dex_conds(out: dict, block_insns: list, buf, regs_size: int
                             exc_succs[b_i].add(hb)
 
     n_blks = len(block_insns)
-    for _ in range(3):
+    for _ in range(8):
         blk_gen = [set() for _ in range(n_blks)]
         blk_kill = [set() for _ in range(n_blks)]
         for b_i, bins_i in enumerate(block_insns):
@@ -3267,7 +3291,9 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
         sim_dex_block(bi, record_out=out)
     out['try_events'] = dict(out['try_events'])
     out['blk_events'] = dict(out['blk_events'])
-    _prune_dead_noop_dex_conds(out, block_insns, buf, regs_size, tries_list, find_block)
+    _prune_dead_noop_dex_conds(
+        out, block_insns, buf, regs_size, tries_list, find_block, dex=dex, this_reg=this_reg
+    )
     return out
 
 
