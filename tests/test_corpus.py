@@ -11908,6 +11908,294 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '3:ALPHA=10,1=20,GAMMA=30')
 
+    def test_debug_info_all_five_collision_categories_compile_cleanly(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from tests.dex_fixture import uleb
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def helper_ping(c):
+            return (
+                b'\xd8\x00\x01\x05'  # add-int/lit8 v0, p0(v1), 5
+                + b'\x0f\x00'        # return v0
+            )
+
+        def inner_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, m_obj, 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def inner_val(c):
+            return b'\x12\x30\x0f\x00'  # const/4 v0, 3; return v0
+
+        # Category (1): <clinit> initializes static field TAG = v0 + v0 (multi-use v0 with DBG_START_LOCAL "TAG")
+        def demo_clinit(c):
+            f_tag = c['f'][(b'Lpkg/CollisionDemo;', b'TAG', b'I')]
+            m_ping = c['m'][(b'Lext/Helper;', b'ping', b'I', (b'I',))]
+            s_p1 = lambda b: uleb(c['s'][b] + 1)
+            t_p1 = lambda b: uleb(c['t'][b] + 1)
+            insns = (
+                b'\x12\x10'                                      # 0000 (1u): const/4 v0, 1
+                + struct.pack('<BBHH', 0x71, 0x10, m_ping, 0)    # 0001 (3u): invoke-static {v0}, Helper.ping(1) -> 6
+                + b'\x0a\x00'                                    # 0004 (1u): move-result v0 -> end_pc 5 ("TAG")
+                + b'\x90\x01\x00\x00'                            # 0005 (2u): add-int v1, v0, v0 (multi-use keeps v0 declared!)
+                + struct.pack('<BBH', 0x67, 0x01, f_tag)         # 0007 (2u): sput v1, TAG:I -> 12
+                + b'\x0e\x00'                                    # 0009 (1u): return-void
+            )
+            dbg = (
+                uleb(1) + uleb(0)
+                + b'\x01' + uleb(5)
+                + b'\x03' + uleb(0) + s_p1(b'TAG') + t_p1(b'I')
+                + b'\x00'
+            )
+            return insns, [], dbg
+
+        # Category (1): constructor parameter `count` matches instance field `this.count = count;`
+        def demo_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            f_cnt = c['f'][(b'Lpkg/CollisionDemo;', b'count', b'I')]
+            s_p1 = lambda b: uleb(c['s'][b] + 1)
+            insns = (
+                struct.pack('<BBHH', 0x70, 0x10, m_obj, 0x0000)  # invoke-direct {p0(v0)}, Object.<init>
+                + struct.pack('<BBH', 0x59, 0x01, f_cnt)         # iput p1(v1), p0(v0), count:I
+                + b'\x0e\x00'
+            )
+            dbg = uleb(5) + uleb(1) + s_p1(b'count') + b'\x00'
+            return insns, [], dbg
+
+        # Categories (1)-(4) in one method with multi-use locals so every local is materialized as a Java declaration:
+        # check(int return, int var, int yield, int _, int dup, int dup, int TAG)
+        # regs=16, ins=8 (v8=this, v9=return, v10=var, v11=yield, v12=_, v13=dup#1, v14=dup#2, v15=TAG[static field!])
+        # locals (each used twice so SSA materializes a local declaration):
+        #   v0 -> "count"  (cat 1: instance field collision -> rejected)
+        #   v1 -> "Inner"  (cat 2: nested inner class collision -> rejected)
+        #   v2 -> "Helper" (cat 2: imported class collision -> rejected)
+        #   v3 -> "ext"    (cat 2: imported package root collision -> rejected)
+        #   v4 -> "int"    (cat 3: Java keyword -> escaped to `int_`)
+        #   v5 -> "dup"    (cat 4: same-scope param collision -> disambiguated to `dup_2`)
+        #   v6 -> "asc_t"  (cat 4: synthetic reserved prefix -> rejected)
+        def demo_check(c):
+            t_in = c['t'][b'Lpkg/CollisionDemo$Inner;']
+            m_in_init = c['m'][(b'Lpkg/CollisionDemo$Inner;', b'<init>', b'V', ())]
+            m_in_val = c['m'][(b'Lpkg/CollisionDemo$Inner;', b'val', b'I', ())]
+            m_ping = c['m'][(b'Lext/Helper;', b'ping', b'I', (b'I',))]
+            f_cnt = c['f'][(b'Lpkg/CollisionDemo;', b'count', b'I')]
+            f_tag = c['f'][(b'Lpkg/CollisionDemo;', b'TAG', b'I')]
+            s_p1 = lambda b: uleb(c['s'][b] + 1)
+            t_p1 = lambda b: uleb(c['t'][b] + 1)
+            insns = (
+                struct.pack('<BBH', 0x52, 0x80, f_cnt)            # 0000 (2u): iget v0, v8, count -> end_pc 2 ("count")
+                + struct.pack('<BBH', 0x22, 0x01, t_in)           # 0002 (2u): new-instance v1, Inner
+                + struct.pack('<BBHH', 0x70, 0x10, m_in_init, 1)  # 0004 (3u): invoke-direct {v1}, Inner.<init>
+                + struct.pack('<BBHH', 0x6E, 0x10, m_in_val, 1)   # 0007 (3u): invoke-virtual {v1}, Inner.val
+                + b'\x0a\x01'                                     # 000a (1u): move-result v1 -> end_pc 11 ("Inner")
+                + struct.pack('<BBHH', 0x71, 0x10, m_ping, 9)     # 000b (3u): invoke-static {v9}, Helper.ping
+                + b'\x0a\x02'                                     # 000e (1u): move-result v2 -> end_pc 15 ("Helper")
+                + struct.pack('<BBH', 0x60, 0x03, f_tag)          # 000f (2u): sget v3, TAG -> end_pc 17 ("ext")
+                + b'\x90\x04\x0a\x0b'                             # 0011 (2u): add-int v4, v10, v11 -> end_pc 19 ("int")
+                + b'\x90\x05\x0c\x0d'                             # 0013 (2u): add-int v5, v12, v13 -> end_pc 21 ("dup")
+                + b'\x90\x06\x0e\x0f'                             # 0015 (2u): add-int v6, v14, v15 -> end_pc 23 ("asc_t")
+                + b'\x90\x07\x00\x00'                             # 0017 (2u): add-int v7, v0, v0
+                + b'\xb0\x17'                                     # 0019 (1u): add-int/2addr v7, v1
+                + b'\xb0\x17'                                     # 001a (1u): add-int/2addr v7, v1
+                + b'\xb0\x27'                                     # 001b (1u): add-int/2addr v7, v2
+                + b'\xb0\x27'                                     # 001c (1u): add-int/2addr v7, v2
+                + b'\xb0\x37'                                     # 001d (1u): add-int/2addr v7, v3
+                + b'\xb0\x37'                                     # 001e (1u): add-int/2addr v7, v3
+                + b'\xb0\x47'                                     # 001f (1u): add-int/2addr v7, v4
+                + b'\xb0\x47'                                     # 0020 (1u): add-int/2addr v7, v4
+                + b'\xb0\x57'                                     # 0021 (1u): add-int/2addr v7, v5
+                + b'\xb0\x57'                                     # 0022 (1u): add-int/2addr v7, v5
+                + b'\xb0\x67'                                     # 0023 (1u): add-int/2addr v7, v6
+                + b'\xb0\x67'                                     # 0024 (1u): add-int/2addr v7, v6
+                + b'\x0f\x07'                                     # 0025 (1u): return v7
+            )
+            dbg = (
+                uleb(20)
+                + uleb(7)
+                + s_p1(b'return') + s_p1(b'var') + s_p1(b'yield') + s_p1(b'_')
+                + s_p1(b'dup') + s_p1(b'dup') + s_p1(b'TAG')
+                + b'\x01' + uleb(2)  + b'\x03' + uleb(0) + s_p1(b'count')  + t_p1(b'I')
+                + b'\x01' + uleb(9)  + b'\x03' + uleb(1) + s_p1(b'Inner')  + t_p1(b'I')
+                + b'\x01' + uleb(4)  + b'\x03' + uleb(2) + s_p1(b'Helper') + t_p1(b'I')
+                + b'\x01' + uleb(2)  + b'\x03' + uleb(3) + s_p1(b'ext')    + t_p1(b'I')
+                + b'\x01' + uleb(2)  + b'\x03' + uleb(4) + s_p1(b'int')    + t_p1(b'I')
+                + b'\x01' + uleb(2)  + b'\x03' + uleb(5) + s_p1(b'dup')    + t_p1(b'I')
+                + b'\x01' + uleb(2)  + b'\x03' + uleb(6) + s_p1(b'asc_t')  + t_p1(b'I')
+                + b'\x00'
+            )
+            return insns, [], dbg
+
+        # Category (5): split variables from the SAME Dalvik register `v1` across 4 call-backed definitions:
+        #   - pre-interval temp (pc 0..4): v1 = Helper.ping(seed) (stays fallback `v1_...`, never steals `slot`)
+        #   - interval 1 (pc 6..10):       v1 = Helper.ping(v0)   (`slot`)
+        #   - interval 2 (pc 12..16):      v1 = Helper.ping(v2)   (`slot_2`)
+        #   - interval 3 (pc 20..end):     v1 = String.valueOf(v0) (`label`)
+        def demo_split(c):
+            m_ping = c['m'][(b'Lext/Helper;', b'ping', b'I', (b'I',))]
+            m_sv = c['m'][(b'Ljava/lang/String;', b'valueOf', b'Ljava/lang/String;', (b'I',))]
+            m_len = c['m'][(b'Ljava/lang/String;', b'length', b'I', ())]
+            s_p1 = lambda b: uleb(c['s'][b] + 1)
+            t_p1 = lambda b: uleb(c['t'][b] + 1)
+            insns = (
+                struct.pack('<BBHH', 0x71, 0x10, m_ping, 0x0002)  # 0000 (3u): invoke-static {p0(v2)}, Helper.ping(4) -> 9
+                + b'\x0a\x01'                                     # 0003 (1u): move-result v1 -> end_pc 4 (pre-interval)
+                + b'\x90\x00\x01\x01'                             # 0004 (2u): add-int v0, v1, v1 -> 18
+                + struct.pack('<BBHH', 0x71, 0x10, m_ping, 0x0000)# 0006 (3u): invoke-static {v0}, Helper.ping(18) -> 23
+                + b'\x0a\x01'                                     # 0009 (1u): move-result v1 -> end_pc 10 ("slot" #1)
+                + b'\x90\x00\x01\x01'                             # 000a (2u): add-int v0, v1, v1 -> 46
+                + struct.pack('<BBHH', 0x71, 0x10, m_ping, 0x0002)# 000c (3u): invoke-static {p0(v2)}, Helper.ping(4) -> 9
+                + b'\x0a\x01'                                     # 000f (1u): move-result v1 -> end_pc 16 ("slot" #2)
+                + b'\xb0\x10'                                     # 0010 (1u): add-int/2addr v0, v1 -> 55
+                + b'\xb0\x10'                                     # 0011 (1u): add-int/2addr v0, v1 -> 64
+                + struct.pack('<BBHH', 0x71, 0x10, m_sv, 0x0000)  # 0012 (3u): invoke-static {v0}, String.valueOf
+                + b'\x0c\x01'                                     # 0015 (1u): move-result-object v1 -> end_pc 22 ("label")
+                + struct.pack('<BBHH', 0x6E, 0x10, m_len, 0x0001) # 0016 (3u): invoke-virtual {v1}, String.length
+                + b'\x0a\x00'                                     # 0019 (1u): move-result v0
+                + struct.pack('<BBh', 0x38, 0x00, 3)              # 001a (2u): if-eqz v0, +3 -> 001d
+                + b'\x11\x01'                                     # 001c (1u): return-object v1
+                + b'\x11\x01'                                     # 001d (1u): return-object v1
+            )
+            dbg = (
+                uleb(40)
+                + uleb(1) + s_p1(b'seed')
+                + b'\x01' + uleb(10)
+                + b'\x03' + uleb(1) + s_p1(b'slot') + t_p1(b'I')
+                + b'\x01' + uleb(2)
+                + b'\x05' + uleb(1)
+                + b'\x01' + uleb(4)
+                + b'\x03' + uleb(1) + s_p1(b'slot') + t_p1(b'I')
+                + b'\x01' + uleb(2)
+                + b'\x05' + uleb(1)
+                + b'\x01' + uleb(4)
+                + b'\x03' + uleb(1) + s_p1(b'label') + t_p1(b'Ljava/lang/String;')
+                + b'\x00'
+            )
+            return insns, [], dbg
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lext/Helper;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'ping', b'I', (b'I',), 0x0009, (2, 1, 0, helper_ping)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/CollisionDemo$Inner;',
+                    'access': 0x0009,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, inner_init)),
+                    ],
+                    'virtuals': [
+                        (b'val', b'I', (), 0x0001, (1, 1, 0, inner_val)),
+                    ],
+                },
+                {
+                    'desc': b'Lpkg/CollisionDemo;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_strings': [
+                        b'TAG', b'count', b'return', b'var', b'yield', b'_',
+                        b'dup', b'Inner', b'Helper', b'ext', b'int', b'asc_t',
+                        b'seed', b'slot', b'label',
+                    ],
+                    'sfields': [(b'TAG', b'I', 0x0009)],
+                    'ifields': [(b'count', b'I', 0x0001)],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (2, 0, 1, demo_clinit)),
+                        (b'<init>', b'V', (b'I',), 0x10001, (2, 2, 1, demo_init)),
+                        (b'splitReg', b'Ljava/lang/String;', (b'I',), 0x0009, (3, 1, 1, demo_split)),
+                    ],
+                    'virtuals': [
+                        (
+                            b'check',
+                            b'I',
+                            (b'I', b'I', b'I', b'I', b'I', b'I', b'I'),
+                            0x0001,
+                            (16, 8, 1, demo_check),
+                        ),
+                    ],
+                },
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/String;', b'valueOf', b'Ljava/lang/String;', (b'I',)),
+                (b'Ljava/lang/String;', b'length', b'I', ()),
+            ],
+        )
+
+        h = AscHandler()
+        src_helper = h.getclass(dex, 'Lext/Helper;')
+        src_demo = h.getclass(dex, 'Lpkg/CollisionDemo;')
+
+        # (1) Class field collisions: <clinit> & locals never shadow fields; constructor param `count` stays idiomatic
+        self.assertNotRegex(src_demo, r'\bint TAG\s*=')
+        self.assertIn('public CollisionDemo(int count)', src_demo)
+        self.assertIn('this.count = count;', src_demo)
+        self.assertNotRegex(src_demo, r'\bint count\s*=')
+        # (2) Inner class, imported class, and package root collisions rejected
+        self.assertIn('import ext.Helper;', src_demo)
+        self.assertNotRegex(src_demo, r'\bint Inner\b')
+        self.assertNotRegex(src_demo, r'\bint Helper\b')
+        self.assertNotRegex(src_demo, r'\bint ext\b')
+        # (3) Java keywords & restricted contextual keywords escaped / `_` rejected
+        self.assertRegex(src_demo, r'public int check\(int return_, int var_, int yield_, int p\d+, int dup, int p\d+, int p\d+\)')
+        self.assertIn('int int_ =', src_demo)
+        self.assertNotRegex(src_demo, r'\bint _\b')
+        # (4) Same-scope duplicate names & synthetic reserved prefixes handled
+        self.assertIn('int dup_2 =', src_demo)
+        self.assertNotIn('asc_t', src_demo)
+        # (5) Split variables from same register `v1` keep pre-interval temp unnamed and disambiguate intervals
+        self.assertIn('public static String splitReg(int seed)', src_demo)
+        self.assertRegex(src_demo, r'\bint v1_\d+\s*=\s*Helper\.ping\(seed\);')
+        self.assertIn('int slot =', src_demo)
+        self.assertIn('int slot_2 =', src_demo)
+        self.assertIn('String label =', src_demo)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'ext').mkdir()
+                (p / 'pkg').mkdir()
+                (p / 'ext' / 'Helper.java').write_text(src_helper, encoding='utf-8')
+                (p / 'pkg' / 'CollisionDemo.java').write_text(src_demo, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.CollisionDemo;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        CollisionDemo d = new CollisionDemo(10);\n'
+                    '        int r = d.check(1, 2, 3, 4, 5, 6, 8);\n'
+                    '        String s = CollisionDemo.splitReg(4);\n'
+                    '        System.out.print(CollisionDemo.TAG + ":" + r + ":" + s);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    [
+                        'javac', '--release', '17', '-d', str(cls_d),
+                        str(p / 'ext' / 'Helper.java'),
+                        str(p / 'pkg' / 'CollisionDemo.java'),
+                        str(p / 'Run.java'),
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{src_demo}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                # TAG=2*(1+5)=12; check: 2*(10 + 3 + 6 + 12 + 5 + 9 + 14) = 118;
+                # splitReg(4): v1_pre=9 -> v0=18 -> slot=23 -> v0=46 -> slot_2=9 -> v0=64 -> "64"
+                self.assertEqual(run.stdout, '12:118:64')
+
 
 if __name__ == '__main__':
     unittest.main()

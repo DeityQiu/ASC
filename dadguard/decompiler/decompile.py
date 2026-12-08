@@ -187,13 +187,77 @@ def _extract_dex_debug_info(method):
         return None, {}
 
 
+_CONTEXTUAL_ESCAPE_KEYWORDS = frozenset((
+    'var',
+    'yield',
+))
+
+_RESTRICTED_DEBUG_KEYWORDS = frozenset((
+    'var',
+    'yield',
+    '_',
+))
+
+_SYNTHETIC_LOCAL_RESERVED = frozenset((
+    'asc_t',
+    'asc_e',
+    'asc_end',
+))
+
+
+def _forbid_java_type_str(type_str: str, forbidden: set) -> None:
+    if not isinstance(type_str, str) or not type_str:
+        return
+    cleaned = (
+        type_str.replace('<', ' ')
+        .replace('>', ' ')
+        .replace(',', ' ')
+        .replace('&', ' ')
+        .replace('[', ' ')
+        .replace(']', ' ')
+        .replace('...', ' ')
+    )
+    for token in cleaned.split():
+        if token in ('?', 'extends', 'super', 'this') or token in util.JAVA_KEYWORDS:
+            continue
+        parts = [p for p in token.split('.') if p]
+        if not parts:
+            continue
+        forbidden.add(parts[0])
+        forbidden.add(parts[-1])
+        for seg in parts[1:-1]:
+            if seg[:1].isupper() or '$' in seg:
+                forbidden.add(seg)
+
+
+def _forbid_type_desc(desc: str, forbidden: set) -> None:
+    if not isinstance(desc, str) or not desc:
+        return
+    elem = desc.lstrip('[')
+    if not (elem.startswith('L') and elem.endswith(';')):
+        return
+    raw_tail = elem[1:-1].rsplit('/', 1)[-1]
+    for seg in raw_tail.split('$'):
+        if seg:
+            forbidden.add(util.java_name(seg))
+            forbidden.add(util.class_name(seg))
+    _forbid_java_type_str(util.get_type(elem), forbidden)
+
+
 def _clean_debug_ident(raw, forbidden) -> Union[str, None]:
     if not isinstance(raw, str) or not raw:
         return None
-    if '$' in raw or '<' in raw or '>' in raw or '/' in raw or ' ' in raw:
+    if '$' in raw or '<' in raw or '>' in raw or '/' in raw or ' ' in raw or raw == '_':
         return None
-    shown = util.java_name(raw)
-    if not shown or shown == '_' or shown in forbidden or _MADE_UP.match(shown):
+    shown = (raw + '_') if raw in _CONTEXTUAL_ESCAPE_KEYWORDS else util.java_name(raw)
+    if (
+        not shown
+        or '$' in shown
+        or shown in util.JAVA_KEYWORDS
+        or shown in _RESTRICTED_DEBUG_KEYWORDS
+        or shown in forbidden
+        or _MADE_UP.match(shown)
+    ):
         return None
     return shown
 
@@ -206,21 +270,57 @@ def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
         return
 
     forbidden = set(_JAVA_LANG_RESERVED_NAMES)
+    forbidden.update(util.JAVA_LANG_NAMES)
+    forbidden.update(util._roots)
+    forbidden.update(util._packages)
+    forbidden.update(util._local_names)
+    forbidden.add(util.UNNAMED_PKG_QUALIFIER)
+    forbidden.update(_SYNTHETIC_LOCAL_RESERVED)
+    forbidden.update(getattr(dvmethod, '_enclosing_static_field_names', ()))
+    forbidden.update(getattr(dvmethod, '_enclosing_type_names', ()))
+    all_field_names = set(getattr(dvmethod, '_enclosing_field_names', ()))
+
     cls_desc = getattr(dvmethod, 'cls_name', '') or ''
     if cls_desc.startswith('L') and cls_desc.endswith(';'):
-        tail = cls_desc[1:-1].rsplit('/', 1)[-1]
-        for seg in tail.split('$'):
-            if seg:
-                forbidden.add(util.java_name(seg))
-        shown_cls = util.get_type(cls_desc)
-        for seg in shown_cls.split('.'):
-            if seg:
-                forbidden.add(seg)
+        _forbid_type_desc(cls_desc, forbidden)
+        cur_c = cls_desc
+        seen_c = set()
+        while cur_c and cur_c not in seen_c:
+            seen_c.add(cur_c)
+            _forbid_type_desc(cur_c, forbidden)
+            if util._fields_of is not None:
+                try:
+                    for fn in util._fields_of(cur_c) or ():
+                        all_field_names.add(util.field_name(fn))
+                        all_field_names.add(util.java_name(fn))
+                except Exception:
+                    pass
+            par = util.nested_parent(cur_c)
+            cur_c = par[0] if par else None
+    if getattr(dvmethod, 'name', '') == '<clinit>':
+        forbidden.update(all_field_names)
+
+    for p_td in getattr(dvmethod, 'params_type', ()) or ():
+        _forbid_type_desc(p_td, forbidden)
+    _forbid_type_desc(getattr(dvmethod, 'type', ''), forbidden)
+    for th_s in getattr(dvmethod, 'throws', ()) or ():
+        _forbid_java_type_str(th_s, forbidden)
+    for b_tv in (getattr(dvmethod, 'in_scope_bounds', None) or ()):
+        if b_tv:
+            forbidden.add(b_tv)
+
     generic = getattr(dvmethod, 'generic', None)
-    if generic and generic[0]:
-        for tok in generic[0].replace('<', ' ').replace('>', ' ').replace(',', ' ').split():
-            if tok and tok[0].isalpha():
-                forbidden.add(tok)
+    if generic:
+        if generic[0]:
+            for tok in generic[0].replace('<', ' ').replace('>', ' ').replace(',', ' ').split():
+                if tok and tok[0].isalpha() and tok not in ('extends', 'super'):
+                    forbidden.add(tok)
+        for g_arg in generic[1] or ():
+            _forbid_java_type_str(g_arg, forbidden)
+        if generic[2]:
+            _forbid_java_type_str(generic[2], forbidden)
+        for g_th in generic[3] or ():
+            _forbid_java_type_str(g_th, forbidden)
 
     var_order = []
     var_seen = {}
@@ -244,13 +344,30 @@ def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
         if isinstance(form, BaseClass):
             cls_s = getattr(form, 'cls', None)
             if isinstance(cls_s, str) and cls_s not in ('this', 'super') and cls_s:
-                forbidden.add(cls_s.split('.')[0])
+                _forbid_java_type_str(cls_s, forbidden)
         elif isinstance(form, (StaticExpression, StaticInstruction)):
             cls_s = getattr(form, 'cls', None)
             if isinstance(cls_s, str) and cls_s:
-                forbidden.add(cls_s.split('.')[0])
+                _forbid_java_type_str(cls_s, forbidden)
+            _forbid_type_desc(getattr(form, 'clsdesc', None), forbidden)
         elif isinstance(form, Variable):
             _register_var(form)
+            _forbid_type_desc(form.get_type(), forbidden)
+        if isinstance(form, InvokeInstruction):
+            tr = getattr(form, 'triple', None)
+            if tr and tr[0]:
+                _forbid_type_desc(
+                    tr[0] if tr[0].startswith(('[', 'L')) else ('L%s;' % tr[0]),
+                    forbidden,
+                )
+        t_attr = getattr(form, 'type', None)
+        if isinstance(t_attr, str):
+            if t_attr == 'Ljava/lang/Class;':
+                cst_d = getattr(form, 'cst', None)
+                if isinstance(cst_d, str):
+                    _forbid_type_desc(cst_d, forbidden)
+            else:
+                _forbid_type_desc(t_attr, forbidden)
         if isinstance(form, (AssignExpression, MoveExpression)) and form.lhs is not None:
             lhs_v = (getattr(form, 'var_map', None) or {}).get(form.lhs)
             _register_var(lhs_v, end_pc)
@@ -316,6 +433,12 @@ def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
                     _walk_form(res_ins, is_top_stmt=True)
                 _walk_stmts(stmt.body)
                 for catch in stmt.catches:
+                    for c_tp in getattr(catch, 'types', ()) or ():
+                        if isinstance(c_tp, str) and c_tp != 'any':
+                            if c_tp.startswith(('L', '[')):
+                                _forbid_type_desc(c_tp, forbidden)
+                            else:
+                                _forbid_java_type_str(c_tp, forbidden)
                     if catch.exception is not None:
                         _walk_form(catch.exception, is_top_stmt=True)
                     _walk_stmts(catch.body)
@@ -382,8 +505,19 @@ def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
                 dvmethod.parameter_names = cleaned
 
     taken = set(forbidden)
+    taken.update(getattr(dvmethod, '_outer_capture_names', ()))
     for p_reg in dvmethod.lparams:
         taken.add('p%s' % p_reg)
+    fallback_local_names = set()
+    for var_tmp in var_order:
+        v_fb = 'v%s' % var_tmp.name
+        taken.add(v_fb)
+        fallback_local_names.add(v_fb)
+        _forbid_type_desc(var_tmp.get_type(), forbidden)
+    taken.update(forbidden)
+    dvmethod._forbidden_debug_names = frozenset(forbidden)
+    dvmethod._fallback_local_names = frozenset(fallback_local_names)
+
     cur_pnames = getattr(dvmethod, 'parameter_names', None)
     if cur_pnames and len(cur_pnames) == len(params):
         p_shown = []
@@ -391,18 +525,32 @@ def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
         for raw in cur_pnames:
             if raw is None:
                 continue
-            s_nm = util.java_name(raw)
-            if not s_nm or s_nm == '_' or s_nm in p_shown or s_nm in forbidden or _MADE_UP.match(s_nm):
+            s_nm = _clean_debug_ident(raw, forbidden)
+            if s_nm is None or s_nm in p_shown:
                 ok_p = False
                 break
             p_shown.append(s_nm)
         if ok_p:
             taken.update(p_shown)
+        else:
+            dvmethod.parameter_names = [
+                (s if (s := _clean_debug_ident(r, forbidden)) and s not in taken and not taken.add(s) else None)
+                for r in cur_pnames
+            ]
+            if not any(x is not None for x in dvmethod.parameter_names):
+                dvmethod.parameter_names = None
 
     if not intervals_by_reg or not var_order:
         return
 
-    chosen_locals = set()
+    # Classify local SSA variables across 3 priority tiers so split variables from the
+    # same Dalvik register prioritize exact `DBG_START_LOCAL` PC matches over containing
+    # ranges, and default-init (`def_pcs == ()`) siblings never steal a split register's name.
+    tier_exact = []
+    tier_contain = []
+    tier_no_def = []
+    regs_with_def_match = set()
+
     for var in var_order:
         head = str(var.name).split('_', 1)[0]
         if not head.isdigit():
@@ -416,7 +564,6 @@ def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
         if not compat:
             continue
         def_pcs = var_def_pcs.get(var.v, ())
-        matched_names = []
         if def_pcs:
             exact = [
                 iv[2]
@@ -424,27 +571,44 @@ def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
                 if any(pc == iv[0] or pc + 1 == iv[0] for pc in def_pcs)
             ]
             if exact:
-                matched_names = exact
-            else:
-                containing = [
-                    iv[2]
-                    for iv in compat
-                    if any(iv[0] <= pc <= iv[1] for pc in def_pcs)
-                ]
-                if containing:
-                    matched_names = containing
+                uniq_e = list(dict.fromkeys(exact))
+                if len(uniq_e) == 1:
+                    tier_exact.append((var, orig_reg, uniq_e[0]))
+                    regs_with_def_match.add(orig_reg)
+                continue
+            containing = [
+                iv[2]
+                for iv in compat
+                if any(iv[0] <= pc <= iv[1] for pc in def_pcs)
+            ]
+            if containing:
+                uniq_c = list(dict.fromkeys(containing))
+                if len(uniq_c) == 1:
+                    tier_contain.append((var, orig_reg, uniq_c[0]))
+                    regs_with_def_match.add(orig_reg)
         elif len({iv[2] for iv in compat}) == 1:
-            matched_names = [compat[0][2]]
+            tier_no_def.append((var, orig_reg, compat[0][2]))
 
-        uniq_raw = list(dict.fromkeys(matched_names))
-        if len(uniq_raw) != 1:
-            continue
-        base_nm = _clean_debug_ident(uniq_raw[0], forbidden)
+    chosen_locals = set()
+    local_forbidden = forbidden | all_field_names
+    taken.update(all_field_names)
+    ordered_cands = (
+        tier_exact
+        + tier_contain
+        + [it for it in tier_no_def if it[1] not in regs_with_def_match]
+    )
+    for var, _orig_reg, raw_nm in ordered_cands:
+        base_nm = _clean_debug_ident(raw_nm, local_forbidden)
         if base_nm is None:
             continue
         cand = base_nm
         suffix = 2
-        while cand in taken or _MADE_UP.match(cand):
+        while (
+            cand in taken
+            or cand in util.JAVA_KEYWORDS
+            or cand in _RESTRICTED_DEBUG_KEYWORDS
+            or _MADE_UP.match(cand)
+        ):
             cand = '%s_%d' % (base_nm, suffix)
             suffix += 1
         var.debug_name = cand
@@ -1633,10 +1797,84 @@ class DvClass:
         cached = self._cached_tvar_meta = (field_generic, field_raw, own_m_tvars, super_raw)
         return cached
 
+    def _in_scope_debug_collisions(self):
+        cached = getattr(self, '_cached_debug_collisions', None)
+        if cached is not None:
+            return cached
+        from dadguard.decompiler import inline
+
+        static_f_names = set()
+        f_names = set()
+        t_names = set()
+        if getattr(self, 'name', None):
+            t_names.add(self.name)
+        _, _, class_bounds = self._class_signature_info()
+        t_names.update(class_bounds.keys())
+        for f in self.fields:
+            fn = f.get_name()
+            if fn:
+                sfn = util.field_name(fn)
+                jfn = util.java_name(fn)
+                f_names.add(sfn)
+                f_names.add(jfn)
+                if f.get_access_flags() & 0x8:
+                    static_f_names.add(sfn)
+                    static_f_names.add(jfn)
+        inlined_regs = inline.registry or {}
+        for m_desc, (m_cls, _) in (enums.members or {}).items():
+            t_names.add(util.member_name(m_desc))
+            if getattr(m_cls, 'name', None):
+                t_names.add(m_cls.name)
+            if m_desc in inlined_regs:
+                for mm in getattr(m_cls, 'methods', ()):
+                    t_names.update(getattr(mm, '_forbidden_debug_names', ()))
+            cur_p = self.thisclass
+            while cur_p:
+                if cur_p == m_desc:
+                    for mf in getattr(m_cls, 'fields', ()):
+                        mfn = mf.get_name()
+                        if mfn:
+                            smfn = util.field_name(mfn)
+                            jmfn = util.java_name(mfn)
+                            f_names.add(smfn)
+                            f_names.add(jmfn)
+                            if mf.get_access_flags() & 0x8:
+                                static_f_names.add(smfn)
+                                static_f_names.add(jmfn)
+                    break
+                np = util.nested_parent(cur_p)
+                cur_p = np[0] if np else None
+        known = util.constructions
+        if known is not None and util._fields_of is not None:
+            seen_a = {self.thisclass}
+            q_a = list(known.above(self.thisclass) or ())
+            while q_a and len(seen_a) < 64:
+                anc = q_a.pop(0)
+                if not anc or anc == 'Ljava/lang/Object;' or anc in seen_a:
+                    continue
+                seen_a.add(anc)
+                try:
+                    for afn in util._fields_of(anc) or ():
+                        f_names.add(util.field_name(afn))
+                        f_names.add(util.java_name(afn))
+                except Exception:
+                    pass
+                q_a.extend(known.above(anc) or ())
+        cached = self._cached_debug_collisions = (
+            frozenset(static_f_names),
+            frozenset(f_names),
+            frozenset(t_names),
+        )
+        return cached
+
     def process_method(self, num: int) -> None:
         method = self.methods[num]
         if not isinstance(method, DvMethod):
             dvmethod = self.methods[num] = DvMethod(self.vma.get_method(method))
+            enc_sf_names, enc_f_names, enc_t_names = self._in_scope_debug_collisions()
+            dvmethod._enclosing_static_field_names = enc_sf_names
+            dvmethod._enclosing_field_names = enc_f_names
+            dvmethod._enclosing_type_names = enc_t_names
             dvmethod.in_interface = 'interface' in self.access
             method_idx = method.get_method_idx()
             raw_signature = self.method_signatures.get(method_idx)

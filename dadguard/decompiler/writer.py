@@ -767,6 +767,7 @@ class Writer:
         self.param_names = self._parameter_names(params)
         self.capture_names.update(self.param_names.values())
         self.capture_names.update(getattr(self.method, '_debug_local_names', ()))
+        self.capture_names.update(getattr(self.method, '_fallback_local_names', ()))
         if params_type:
             java_types = [get_type(p_type) for p_type in params_type]
             # A signature lists only source-level parameters; when the
