@@ -17,6 +17,7 @@ Closes the six expression, scope, and branch-polarity gaps not covered by invoke
 """
 import argparse
 import collections
+import math
 import os
 from pathlib import Path
 import re
@@ -126,6 +127,50 @@ def _tag_int_val(tag):
     if isinstance(tag, tuple) and len(tag) == 2 and tag[0] in ('LIT_I', 'LIT_L'):
         return tag[1]
     return None
+
+
+def _tag_float_val(tag):
+    if isinstance(tag, tuple) and len(tag) == 2:
+        if tag[0] in ('LIT_F', 'LIT_I'):
+            return struct.unpack('>f', struct.pack('>I', int(tag[1]) & 0xFFFFFFFF))[0]
+    return None
+
+
+def _tag_double_val(tag):
+    if isinstance(tag, tuple) and len(tag) == 2:
+        if tag[0] in ('LIT_D', 'LIT_L'):
+            return struct.unpack('>d', struct.pack('>Q', int(tag[1]) & 0xFFFFFFFFFFFFFFFF))[0]
+    return None
+
+
+def _eval_const_cmp_pair(dom_k: str, op_k: str, l_it_k, r_it_k):
+    if not (_is_single_const(l_it_k[0]) and _is_single_const(r_it_k[0])):
+        return None
+    if dom_k in ('INT', 'REF', 'LONG'):
+        lv_k = _tag_int_val(l_it_k[1])
+        rv_k = _tag_int_val(r_it_k[1])
+        if lv_k is None or rv_k is None:
+            return None
+    elif dom_k == 'FLOAT':
+        lv_k = _tag_float_val(l_it_k[1])
+        rv_k = _tag_float_val(r_it_k[1])
+        if lv_k is None or rv_k is None or math.isnan(lv_k) or math.isnan(rv_k):
+            return None
+    elif dom_k == 'DOUBLE':
+        lv_k = _tag_double_val(l_it_k[1])
+        rv_k = _tag_double_val(r_it_k[1])
+        if lv_k is None or rv_k is None or math.isnan(lv_k) or math.isnan(rv_k):
+            return None
+    else:
+        return None
+    return {
+        'EQ': lv_k == rv_k,
+        'NE': lv_k != rv_k,
+        'LT': lv_k < rv_k,
+        'LE': lv_k <= rv_k,
+        'GT': lv_k > rv_k,
+        'GE': lv_k >= rv_k,
+    }[op_k]
 
 
 def _tag_is_zero(tag) -> bool:
@@ -1109,19 +1154,32 @@ def _scan_jvm_method(
                     if iv_c is not None and op in (0x91, 0x92, 0x93):
                         cv_o = ((iv_c + 128) % 256 - 128) if op == 0x91 else ((iv_c & 0xFFFF) if op == 0x92 else ((iv_c + 32768) % 65536 - 32768))
                         stk.append((frozenset({'NULL_ZERO' if cv_o == 0 else 'CONST'}), _lit_i(cv_o)))
+                    elif iv_c is not None and op == 0x86:
+                        fb_c = struct.unpack('>I', struct.pack('>f', float(iv_c)))[0]
+                        stk.append((frozenset({'NULL_ZERO' if (fb_c & 0x7FFFFFFF) == 0 else 'CONST'}), _lit_f_bits(fb_c)))
                     else:
                         stk.append((s_it[0] or frozenset({'COMPUTED'}), _folded_entry(s_it[1])[1]))
                 else:
                     stk.append((s_it[0] or frozenset({'COMPUTED'}), None))
             elif op in (0x8A, 0x8F):
                 s_it = pop2_wide()
-                e = (s_it[0] or frozenset({'COMPUTED'}), _folded_entry(s_it[1])[1] if _is_foldable_const(s_it[0], s_it[1]) else None)
+                if op == 0x8A and _is_foldable_const(s_it[0], s_it[1]) and _tag_int_val(s_it[1]) is not None:
+                    db_l = struct.unpack('>Q', struct.pack('>d', float(_tag_int_val(s_it[1]))))[0]
+                    e = (frozenset({'NULL_ZERO' if (db_l & 0x7FFFFFFFFFFFFFFF) == 0 else 'CONST'}), _lit_d_bits(db_l))
+                else:
+                    e = (s_it[0] or frozenset({'COMPUTED'}), _folded_entry(s_it[1])[1] if _is_foldable_const(s_it[0], s_it[1]) else None)
                 stk.extend((e, e))
             elif op in (0x85, 0x87, 0x8C, 0x8D):
                 s_it = pop1()
                 if op == 0x85 and _is_foldable_const(s_it[0], s_it[1]) and _tag_int_val(s_it[1]) is not None:
                     iv_l = _tag_int_val(s_it[1])
                     e = (frozenset({'NULL_ZERO' if iv_l == 0 else 'CONST'}), _lit_l(iv_l))
+                elif op == 0x87 and _is_foldable_const(s_it[0], s_it[1]) and _tag_int_val(s_it[1]) is not None:
+                    db_i = struct.unpack('>Q', struct.pack('>d', float(_tag_int_val(s_it[1]))))[0]
+                    e = (frozenset({'NULL_ZERO' if (db_i & 0x7FFFFFFFFFFFFFFF) == 0 else 'CONST'}), _lit_d_bits(db_i))
+                elif op == 0x8D and _is_foldable_const(s_it[0], s_it[1]) and _tag_float_val(s_it[1]) is not None:
+                    db_f = struct.unpack('>Q', struct.pack('>d', _tag_float_val(s_it[1])))[0]
+                    e = (frozenset({'NULL_ZERO' if (db_f & 0x7FFFFFFFFFFFFFFF) == 0 else 'CONST'}), _lit_d_bits(db_f))
                 else:
                     e = (s_it[0] or frozenset({'COMPUTED'}), _folded_entry(s_it[1])[1] if _is_foldable_const(s_it[0], s_it[1]) else None)
                 stk.extend((e, e))
@@ -1130,6 +1188,12 @@ def _scan_jvm_method(
                 if op == 0x88 and _is_foldable_const(s_it[0], s_it[1]) and _tag_int_val(s_it[1]) is not None:
                     iv_i = _s32(_tag_int_val(s_it[1]))
                     stk.append((frozenset({'NULL_ZERO' if iv_i == 0 else 'CONST'}), _lit_i(iv_i)))
+                elif op == 0x89 and _is_foldable_const(s_it[0], s_it[1]) and _tag_int_val(s_it[1]) is not None:
+                    fb_l = struct.unpack('>I', struct.pack('>f', float(_tag_int_val(s_it[1]))))[0]
+                    stk.append((frozenset({'NULL_ZERO' if (fb_l & 0x7FFFFFFF) == 0 else 'CONST'}), _lit_f_bits(fb_l)))
+                elif op == 0x90 and _is_foldable_const(s_it[0], s_it[1]) and _tag_double_val(s_it[1]) is not None:
+                    fb_d = struct.unpack('>I', struct.pack('>f', _tag_double_val(s_it[1])))[0]
+                    stk.append((frozenset({'NULL_ZERO' if (fb_d & 0x7FFFFFFF) == 0 else 'CONST'}), _lit_f_bits(fb_d)))
                 else:
                     stk.append((s_it[0] or frozenset({'COMPUTED'}), _folded_entry(s_it[1])[1] if _is_foldable_const(s_it[0], s_it[1]) else None))
             elif op == 0x84:
@@ -1285,6 +1349,8 @@ def _scan_jvm_method(
                 fk, f_own, f_nm, fdesc = info
                 w = 2 if fdesc in ('J', 'D') else 1
                 if fk == 'sget':
+                    if record_out is not None:
+                        record_out['sgets'].append((f_own, f_nm, fdesc))
                     if (f_own in BOX_TYPES or f_own == 'java/lang/Void') and f_nm == 'TYPE' and fdesc == 'Ljava/lang/Class;':
                         a = (frozenset({'CONST'}), None)
                     else:
@@ -1448,6 +1514,7 @@ def _scan_jvm_method(
         'has_finally_catchall': bool(finally_handler_hps),
         'explicit_catch_types': set(),
         'calls': [],
+        'sgets': [],
         'indys': [],
         'cond_branches': [],
         'blk_events': collections.defaultdict(list),
@@ -1484,6 +1551,7 @@ def _empty_method_scan():
         'has_finally_catchall': False,
         'explicit_catch_types': set(),
         'calls': [],
+        'sgets': [],
         'indys': [],
         'cond_branches': [],
         'blk_events': {},
@@ -1494,7 +1562,7 @@ def _empty_method_scan():
     }
 
 
-def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
+def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), const_sfield_fn=None):
     """Scan a Dalvik DexMethod for gates 11-15 (arith, array, return, monitor, try)."""
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
 
@@ -2243,15 +2311,19 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                 fo_si = fo_sd[1:-1] if fo_sd.startswith('L') else fo_sd
                 fd_s = df_s.type.descriptor
                 if op <= 0x66:
-                    p = frozenset({'SFIELD'})
-                    if (
-                        op == 0x62
-                        and (fo_si in BOX_TYPES or fo_si == 'java/lang/Void')
-                        and df_s.name == 'TYPE'
-                        and fd_s == 'Ljava/lang/Class;'
-                    ):
-                        p = frozenset({'CONST'})
-                    e = (p, 'Z_VAL' if fd_s == 'Z' else None)
+                    cst_sf = const_sfield_fn(fo_si, df_s.name, fd_s) if const_sfield_fn is not None else None
+                    if cst_sf is not None:
+                        e = cst_sf
+                    else:
+                        p = frozenset({'SFIELD'})
+                        if (
+                            op == 0x62
+                            and (fo_si in BOX_TYPES or fo_si == 'java/lang/Void')
+                            and df_s.name == 'TYPE'
+                            and fd_s == 'Ljava/lang/Class;'
+                        ):
+                            p = frozenset({'CONST'})
+                        e = (p, 'Z_VAL' if fd_s == 'Z' else None)
                     cur_regs[a] = e
                     if op == 0x61:
                         cur_regs[a + 1] = e
@@ -2367,9 +2439,27 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset()):
                 elif op == 0x81 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
                     iv_l = _tag_int_val(sb_it[1])
                     e = (frozenset({'NULL_ZERO' if iv_l == 0 else 'CONST'}), _lit_l(iv_l))
+                elif op == 0x82 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
+                    fb_i = struct.unpack('>I', struct.pack('>f', float(_tag_int_val(sb_it[1]))))[0]
+                    e = (frozenset({'NULL_ZERO' if (fb_i & 0x7FFFFFFF) == 0 else 'CONST'}), _lit_f_bits(fb_i))
+                elif op == 0x83 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
+                    db_i = struct.unpack('>Q', struct.pack('>d', float(_tag_int_val(sb_it[1]))))[0]
+                    e = (frozenset({'NULL_ZERO' if (db_i & 0x7FFFFFFFFFFFFFFF) == 0 else 'CONST'}), _lit_d_bits(db_i))
                 elif op == 0x84 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
                     iv_i = _s32(_tag_int_val(sb_it[1]))
                     e = (frozenset({'NULL_ZERO' if iv_i == 0 else 'CONST'}), _lit_i(iv_i))
+                elif op == 0x85 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
+                    fb_l = struct.unpack('>I', struct.pack('>f', float(_tag_int_val(sb_it[1]))))[0]
+                    e = (frozenset({'NULL_ZERO' if (fb_l & 0x7FFFFFFF) == 0 else 'CONST'}), _lit_f_bits(fb_l))
+                elif op == 0x86 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
+                    db_l = struct.unpack('>Q', struct.pack('>d', float(_tag_int_val(sb_it[1]))))[0]
+                    e = (frozenset({'NULL_ZERO' if (db_l & 0x7FFFFFFFFFFFFFFF) == 0 else 'CONST'}), _lit_d_bits(db_l))
+                elif op == 0x89 and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_float_val(sb_it[1]) is not None:
+                    db_f = struct.unpack('>Q', struct.pack('>d', _tag_float_val(sb_it[1])))[0]
+                    e = (frozenset({'NULL_ZERO' if (db_f & 0x7FFFFFFFFFFFFFFF) == 0 else 'CONST'}), _lit_d_bits(db_f))
+                elif op == 0x8C and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_double_val(sb_it[1]) is not None:
+                    fb_d = struct.unpack('>I', struct.pack('>f', _tag_double_val(sb_it[1])))[0]
+                    e = (frozenset({'NULL_ZERO' if (fb_d & 0x7FFFFFFF) == 0 else 'CONST'}), _lit_f_bits(fb_d))
                 elif op in (0x8D, 0x8E, 0x8F) and _is_foldable_const(sb_it[0], sb_it[1]) and _tag_int_val(sb_it[1]) is not None:
                     iv_c = _tag_int_val(sb_it[1])
                     cv_o = ((iv_c + 128) % 256 - 128) if op == 0x8D else ((iv_c & 0xFFFF) if op == 0x8E else ((iv_c + 32768) % 65536 - 32768))
@@ -2758,6 +2848,104 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
             return True
         return False
 
+    from droidasc.asc_core.models.dvm_opcode import opcodes as _dvm_ops_jls
+    from droidasc.gates.const_check import parse_dex_static_values as _parse_dex_sv
+
+    jls_const_owner_cache = {}
+
+    def _owner_jls_consts(owner_int: str) -> dict:
+        cached = jls_const_owner_cache.get(owner_int)
+        if cached is not None:
+            return cached
+        cdesc_k = f'L{owner_int};'
+        rec_k = cls_records.get(cdesc_k)
+        if rec_k is None:
+            jls_const_owner_cache[owner_int] = {}
+            return {}
+        dx_k, _, cdef_k, _ = rec_k
+        cand_fs = [
+            f
+            for f in cdef_k.fields
+            if (f.access_flags & 0x0018) == 0x0018 and f.type.descriptor in ('Z', 'B', 'S', 'C', 'I', 'J', 'F', 'D')
+        ]
+        if not cand_fs:
+            jls_const_owner_cache[owner_int] = {}
+            return {}
+        clinit_written = set()
+        for m_k in cdef_k.methods:
+            if m_k.name == '<clinit>' and m_k._code_off:
+                buf_k = dx_k.buf
+                ins_sz_k = _I(buf_k, m_k._code_off + 12)[0]
+                p_k = m_k._code_off + 16
+                end_k = p_k + ins_sz_k * 2
+                while p_k < end_k:
+                    op_k = buf_k[p_k]
+                    if op_k == 0x00 and buf_k[p_k + 1] in (1, 2, 3):
+                        kd_k, cnt_k = buf_k[p_k + 1], _H(buf_k, p_k + 2)[0]
+                        un_k = (
+                            cnt_k * 2 + 4
+                            if kd_k == 1
+                            else (cnt_k * 4 + 2 if kd_k == 2 else (_I(buf_k, p_k + 4)[0] * cnt_k + 1) // 2 + 4)
+                        )
+                        p_k += un_k * 2
+                        continue
+                    kn_k = _dvm_ops_jls.get(op_k)
+                    if kn_k is None:
+                        break
+                    if 0x67 <= op_k <= 0x6D:
+                        df_w = dx_k.get_field(_H(buf_k, p_k + 2)[0])
+                        if df_w.cls.fullname == cdesc_k:
+                            clinit_written.add((df_w.name, df_w.type.descriptor))
+                    p_k += kn_k.oplen * 2
+        sv_map = {}
+        for f_sv, k_sv, v_sv in _parse_dex_sv(dx_k, cdef_k, {}):
+            sv_map[(f_sv.name, f_sv.type.descriptor)] = (k_sv, v_sv)
+        f_out = {}
+        for f_c in cand_fs:
+            fd_c = f_c.type.descriptor
+            key_c = (f_c.name, fd_c)
+            if key_c in clinit_written:
+                continue
+            _, v_c = sv_map.get(key_c, ('I', 0))
+            if fd_c == 'Z':
+                iv_z = 1 if (int(v_c) & 1) else 0
+                f_out[key_c] = (frozenset({'NULL_ZERO' if iv_z == 0 else 'CONST'}), _lit_i(iv_z))
+            elif fd_c in ('B', 'S', 'C', 'I'):
+                iv_32 = _s32(int(v_c))
+                f_out[key_c] = (frozenset({'NULL_ZERO' if iv_32 == 0 else 'CONST'}), _lit_i(iv_32))
+            elif fd_c == 'J':
+                lv_64 = _s64(int(v_c))
+                f_out[key_c] = (frozenset({'NULL_ZERO' if lv_64 == 0 else 'CONST'}), _lit_l(lv_64))
+            elif fd_c == 'F':
+                fu_32 = int(v_c) & 0xFFFFFFFF
+                f_out[key_c] = (frozenset({'NULL_ZERO' if (fu_32 & 0x7FFFFFFF) == 0 else 'CONST'}), _lit_f_bits(fu_32))
+            elif fd_c == 'D':
+                du_64 = int(v_c) & 0xFFFFFFFFFFFFFFFF
+                f_out[key_c] = (
+                    frozenset({'NULL_ZERO' if (du_64 & 0x7FFFFFFFFFFFFFFF) == 0 else 'CONST'}),
+                    _lit_d_bits(du_64),
+                )
+        jls_const_owner_cache[owner_int] = f_out
+        return f_out
+
+    def _lookup_dex_jls_const_field(owner_int: str, fname: str, fdesc: str):
+        key_f = (fname, fdesc)
+        hit = _owner_jls_consts(owner_int).get(key_f)
+        if hit is not None:
+            return hit
+        seen_a = {f'L{owner_int};'}
+        q_a = list(supers_of.get(f'L{owner_int};', ()))
+        while q_a and len(seen_a) < 16:
+            ad = q_a.pop(0)
+            if not ad or ad in seen_a or not ad.startswith('L'):
+                continue
+            seen_a.add(ad)
+            hit_a = _owner_jls_consts(ad[1:-1]).get(key_f)
+            if hit_a is not None:
+                return hit_a
+            q_a.extend(supers_of.get(ad, ()))
+        return None
+
     stats = collections.Counter()
     sugar = collections.Counter()
     arith_shifts = []
@@ -2819,7 +3007,21 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                 dm = dex_methods_by_key.get((cmname, unmapped_cmdesc))
                 if dm is None:
                     continue
-                dm_scan = scan_dex_method_expr_and_scopes(dex, dm, synth_methods=dex_synth_methods)
+                eff_c = cm_scan
+                if cmname == '<clinit>' and asc_static_bin in anon_compiled:
+                    as_sc = anon_compiled[asc_static_bin]['methods'].get(('<clinit>', '()V'))
+                    if as_sc is not None:
+                        eff_c = as_sc
+                c_live_sget_keys = {(fn_s, unmap_desc(fd_s)) for _, fn_s, fd_s in eff_c.get('sgets', ())}
+
+                def _method_const_sfield(o_i: str, f_n: str, f_d: str):
+                    if (f_n, f_d) in c_live_sget_keys or (util.java_name(f_n), f_d) in c_live_sget_keys:
+                        return None
+                    return _lookup_dex_jls_const_field(o_i, f_n, f_d)
+
+                dm_scan = scan_dex_method_expr_and_scopes(
+                    dex, dm, synth_methods=dex_synth_methods, const_sfield_fn=_method_const_sfield
+                )
                 if dm_scan is None:
                     continue
 
@@ -2874,13 +3076,6 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         if has_sb and 'CALL_RET' in ed and slot_desc in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;', 'Ljava/lang/Object;'):
                             ed.add('CONST')
                     return bool(ed & ec)
-
-                # Handle $AscStatic.<clinit> delegation for interface initializers
-                eff_c = cm_scan
-                if cmname == '<clinit>' and asc_static_bin in anon_compiled:
-                    as_sc = anon_compiled[asc_static_bin]['methods'].get(('<clinit>', '()V'))
-                    if as_sc is not None:
-                        eff_c = as_sc
 
                 # Method-level sugar indicators (String switch, Enum switch, try-with-resources, enhanced-for array)
                 c_has_str_sw = any(cn == 'hashCode' and cd == '()I' and co == 'java/lang/String' for _, co, cn, cd in eff_c['calls']) and any(
@@ -3338,19 +3533,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             raw_suc = scan_dict.get('norm_succs', {})
                             n_suc = dict(raw_suc)
                             for bi_c, dom_c, opk_c, l_it_c, r_it_c, tb_c, fb_c in scan_dict.get('cond_branches', ()):
-                                if dom_c in ('INT', 'REF', 'LONG') and _is_single_const(l_it_c[0]) and _is_single_const(r_it_c[0]):
-                                    lv_c = _tag_int_val(l_it_c[1])
-                                    rv_c = _tag_int_val(r_it_c[1])
-                                    if lv_c is not None and rv_c is not None:
-                                        taken_c = {
-                                            'EQ': lv_c == rv_c,
-                                            'NE': lv_c != rv_c,
-                                            'LT': lv_c < rv_c,
-                                            'LE': lv_c <= rv_c,
-                                            'GT': lv_c > rv_c,
-                                            'GE': lv_c >= rv_c,
-                                        }[opk_c]
-                                        n_suc[bi_c] = (tb_c if taken_c else fb_c,)
+                                taken_c = _eval_const_cmp_pair(dom_c, opk_c, l_it_c, r_it_c)
+                                if taken_c is not None:
+                                    n_suc[bi_c] = (tb_c if taken_c else fb_c,)
                             all_bs = set(n_suc) | {s for ss in n_suc.values() for s in ss} | set(b_evs) | set(b_ret)
                             terms = {b for b in all_bs if not n_suc.get(b)}
                             if not terms:
@@ -3483,10 +3668,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 lp_b = l_it_b[0] if is_cls_side else shift_d_p(l_it_b[0])
                                 rp_b = r_it_b[0] if is_cls_side else shift_d_p(r_it_b[0])
                                 lt_b, rt_b = l_it_b[1], r_it_b[1]
+                                if _eval_const_cmp_pair(dom_b, opk_b, (lp_b, lt_b), (rp_b, rt_b)) is not None:
+                                    continue
                                 liv = _tag_int_val(lt_b) if _is_single_const(lp_b) else None
                                 riv = _tag_int_val(rt_b) if _is_single_const(rp_b) else None
-                                if liv is not None and riv is not None:
-                                    continue
                                 op_eff = opk_b
                                 if liv is not None and riv is None:
                                     lp_b, rp_b = rp_b, lp_b

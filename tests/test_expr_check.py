@@ -1271,6 +1271,217 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'cmpLongMulti', 'cmpLongConst', 'cmpLongLe', 'cmpFloatMulti'})
 
+    def test_gate16_jls_const_sfields_and_float_const_branch_counterexamples(self):
+        import hashlib
+        import zlib
+
+        def _attach_sv(dex_raw: bytes, enc_arr: bytes) -> bytes:
+            b = bytearray(dex_raw)
+            sv_off = len(b)
+            b.extend(enc_arr)
+            cdefs_off = struct.unpack_from('<I', b, 100)[0]
+            data_off = struct.unpack_from('<I', b, 108)[0]
+            struct.pack_into('<I', b, cdefs_off + 28, sv_off)
+            struct.pack_into('<I', b, 32, len(b))
+            struct.pack_into('<I', b, 104, len(b) - data_off)
+            b[12:32] = hashlib.sha1(b[32:]).digest()
+            struct.pack_into('<I', b, 8, zlib.adler32(b[12:]) & 0xFFFFFFFF)
+            return bytes(b)
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_bool_src(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_clinit(c):
+            m_src = c['m'][(b'Lp/ExprProbe;', b'computeDyn', b'Z', ())]
+            f_dyn = c['f'][(b'Lp/ExprProbe;', b'DYN_FLAG', b'Z')]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_src, 0)
+                + b'\x0a\x00'
+                + struct.pack('<BBH', 0x6a, 0x00, f_dyn)  # sput-boolean v0, DYN_FLAG
+                + b'\x0e\x00'
+            )
+
+        def fn_match_res(c):
+            f_id = c['f'][(b'Lp/ExprProbe;', b'R_ID', b'I')]
+            m_y = c['m'][(b'Lp/ExprProbe;', b'onYes', b'V', ())]
+            m_n = c['m'][(b'Lp/ExprProbe;', b'onNo', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x60, 0x00, f_id)  # sget v0, R_ID
+                + b'\x33\x01\x06\x00'                  # if-ne v1(p0), v0 -> +6 (onNo)
+                + struct.pack('<BBHH', 0x71, 0x00, m_y, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_n, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_dead_if_false(c):
+            f_tf = c['f'][(b'Lp/ExprProbe;', b'TESTING_FALSE', b'Z')]
+            m_y = c['m'][(b'Lp/ExprProbe;', b'onYes', b'V', ())]
+            m_n = c['m'][(b'Lp/ExprProbe;', b'onNo', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x63, 0x00, f_tf)  # u=0..1: sget-boolean v0, TESTING_FALSE
+                + b'\x38\x00\x05\x00'                  # u=2..3: if-eqz v0 -> u=7
+                + struct.pack('<BBHH', 0x71, 0x00, m_y, 0)  # u=4..6: dead onYes()
+                + b'\x38\x01\x06\x00'                  # u=7..8: if-eqz v1(p0) -> u=13 (onNo)
+                + struct.pack('<BBHH', 0x71, 0x00, m_y, 0)  # u=9..11: onYes()
+                + b'\x0e\x00'                          # u=12: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_n, 0)  # u=13..15: onNo()
+                + b'\x0e\x00'                          # u=16: return-void
+            )
+
+        def fn_live_if_true(c):
+            f_tt = c['f'][(b'Lp/ExprProbe;', b'TESTING_TRUE', b'Z')]
+            m_y = c['m'][(b'Lp/ExprProbe;', b'onYes', b'V', ())]
+            m_n = c['m'][(b'Lp/ExprProbe;', b'onNo', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x63, 0x00, f_tt)  # u=0..1: sget-boolean v0, TESTING_TRUE
+                + b'\x38\x00\x08\x00'                  # u=2..3: if-eqz v0 -> u=10 (onNo)
+                + b'\x38\x01\x06\x00'                  # u=4..5: if-eqz v1(p0) -> u=10 (onNo)
+                + struct.pack('<BBHH', 0x71, 0x00, m_y, 0)  # u=6..8: onYes()
+                + b'\x0e\x00'                          # u=9: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_n, 0)  # u=10..12: onNo()
+                + b'\x0e\x00'                          # u=13: return-void
+            )
+
+        def fn_dyn_flag(c):
+            f_dyn = c['f'][(b'Lp/ExprProbe;', b'DYN_FLAG', b'Z')]
+            m_y = c['m'][(b'Lp/ExprProbe;', b'onYes', b'V', ())]
+            m_n = c['m'][(b'Lp/ExprProbe;', b'onNo', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x63, 0x00, f_dyn)
+                + b'\x38\x00\x06\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_y, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_n, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_f2d_const(c):
+            m_y = c['m'][(b'Lp/ExprProbe;', b'onYes', b'V', ())]
+            m_n = c['m'][(b'Lp/ExprProbe;', b'onNo', b'V', ())]
+            # regs=5, ins=1 -> v4=p0(I)
+            return (
+                b'\x15\x00\x80\x3f'    # u=0..1: const/high16 v0, 0x3f800000 (1.0f)
+                + b'\x89\x00'          # u=2: float-to-double v0..v1, v0
+                + b'\x16\x02\x00\x00'  # u=3..4: const-wide/16 v2..v3, 0
+                + b'\x2f\x00\x00\x02'  # u=5..6: cmpl-double v0, v0, v2
+                + b'\x3d\x00\x08\x00'  # u=7..8: if-lez v0 -> u=15 (onNo)
+                + b'\x38\x04\x06\x00'  # u=9..10: if-eqz v4(p0) -> u=15 (onNo)
+                + struct.pack('<BBHH', 0x71, 0x00, m_y, 0)  # u=11..13: onYes()
+                + b'\x0e\x00'          # u=14: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_n, 0)  # u=15..17: onNo()
+                + b'\x0e\x00'          # u=18: return-void
+            )
+
+        base_dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [
+                        (b'DYN_FLAG', b'Z', 0x0019),
+                        (b'R_ID', b'I', 0x0019),
+                        (b'TESTING_FALSE', b'Z', 0x0019),
+                        (b'TESTING_TRUE', b'Z', 0x0019),
+                    ],
+                    'directs': [
+                        (b'<clinit>', b'V', (), 0x10008, (1, 0, 0, fn_clinit)),
+                        (b'computeDyn', b'Z', (), 0x0009, (1, 0, 0, fn_bool_src)),
+                        (b'onYes', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onNo', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'matchResId', b'V', (b'I',), 0x0009, (2, 1, 0, fn_match_res)),
+                        (b'deadIfFalse', b'V', (b'I',), 0x0009, (2, 1, 0, fn_dead_if_false)),
+                        (b'liveIfTrue', b'V', (b'I',), 0x0009, (2, 1, 0, fn_live_if_true)),
+                        (b'dynClinitFlag', b'V', (), 0x0009, (1, 0, 0, fn_dyn_flag)),
+                        (b'f2dConst', b'V', (b'I',), 0x0009, (5, 1, 0, fn_f2d_const)),
+                    ],
+                }
+            ]
+        )
+        # static_values for [DYN_FLAG=false, R_ID=2131230874, TESTING_FALSE=false, TESTING_TRUE=true]
+        enc_sv = b'\x04\x1f\x64' + struct.pack('<i', 2131230874) + b'\x1f\x3f'
+        dex_bytes = _attach_sv(base_dex, enc_sv)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'jls_const.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static final boolean DYN_FLAG;\n'
+                    '    public static final int R_ID = 2131230874;\n'
+                    '    public static final boolean TESTING_FALSE = false;\n'
+                    '    public static final boolean TESTING_TRUE = true;\n'
+                    '    static { DYN_FLAG = computeDyn(); }\n'
+                    '    public static boolean computeDyn() { return true; }\n'
+                    '    public static void onYes() {}\n'
+                    '    public static void onNo() {}\n'
+                    '    public static void matchResId(int id) { if (id == R_ID) onYes(); else onNo(); }\n'
+                    '    public static void deadIfFalse(int x) {\n'
+                    '        if (TESTING_FALSE) onYes();\n'
+                    '        if (x != 0) onYes(); else onNo();\n'
+                    '    }\n'
+                    '    public static void liveIfTrue(int x) {\n'
+                    '        if (TESTING_TRUE && x != 0) onYes(); else onNo();\n'
+                    '    }\n'
+                    '    public static void dynClinitFlag() { if (DYN_FLAG) onYes(); else onNo(); }\n'
+                    '    public static void f2dConst(int x) {\n'
+                    '        if (((double) 1.0f) > 0.0 && x != 0) onYes(); else onNo();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static final boolean DYN_FLAG;\n'
+                    '    public static final int R_ID = 2131230874;\n'
+                    '    public static final boolean TESTING_FALSE = false;\n'
+                    '    public static final boolean TESTING_TRUE = true;\n'
+                    '    static { DYN_FLAG = computeDyn(); }\n'
+                    '    public static boolean computeDyn() { return true; }\n'
+                    '    public static void onYes() {}\n'
+                    '    public static void onNo() {}\n'
+                    '    public static void matchResId(int id) { if (id == 2131230875) onYes(); else onNo(); }\n'
+                    '    public static void deadIfFalse(int x) {\n'
+                    '        if (TESTING_FALSE) onYes();\n'
+                    '        if (x != 0) onYes(); else onNo();\n'
+                    '    }\n'
+                    '    public static void liveIfTrue(int x) {\n'
+                    '        if (false && x != 0) onYes(); else onNo();\n'
+                    '    }\n'
+                    '    public static void dynClinitFlag() { if (false) onYes(); else onNo(); }\n'
+                    '    public static void f2dConst(int x) {\n'
+                    '        if (((double) 1.0f) > 0.0 && x == 0) onYes(); else onNo();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'matchResId', 'liveIfTrue', 'dynClinitFlag', 'f2dConst'})
+
 
 if __name__ == '__main__':
     unittest.main()
