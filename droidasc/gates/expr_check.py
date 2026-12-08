@@ -3834,6 +3834,39 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
             q_a.extend(supers_of.get(ad, ()))
         return None
 
+    pure_synth_getter_cache = {}
+
+    def _owner_pure_synth_static_getters(owner_int: str) -> frozenset:
+        cached = pure_synth_getter_cache.get(owner_int)
+        if cached is not None:
+            return cached
+        rec_g = cls_records.get(f'L{owner_int};')
+        if rec_g is None:
+            pure_synth_getter_cache[owner_int] = frozenset()
+            return frozenset()
+        dx_g, _, cdef_g, _ = rec_g
+        buf_g = dx_g.buf
+        out_g = set()
+        for m_g in cdef_g.methods:
+            if (m_g.access_flags & 0x1008) != 0x1008 or not m_g._code_off:
+                continue
+            isz_g = _I(buf_g, m_g._code_off + 12)[0]
+            if isz_g != 3:
+                continue
+            p0_g = m_g._code_off + 16
+            op0_g, op1_g = buf_g[p0_g], buf_g[p0_g + 4]
+            if not (0x60 <= op0_g <= 0x66 and 0x0F <= op1_g <= 0x11):
+                continue
+            pr_g = dx_g.get_prototype(m_g.proto_idx)
+            if pr_g.parameters_type:
+                continue
+            rd_g = f'(){dx_g.get_type(pr_g.return_type_idx).descriptor}'
+            jn_g = resolve_dex_method_name(owner_int, m_g.name, rd_g, True)
+            out_g.add((jn_g, rd_g))
+        res_g = frozenset(out_g)
+        pure_synth_getter_cache[owner_int] = res_g
+        return res_g
+
     stats = collections.Counter()
     sugar = collections.Counter()
     arith_shifts = []
@@ -4244,6 +4277,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     ):
                         return None
                     jn = n if is_cls_side else resolve_dex_method_name(uo, n, ud, ck == 'static')
+                    if ck == 'static' and (jn, ud) in _owner_pure_synth_static_getters(uo):
+                        return None
                     return ('call', jn == '<init>', ck == 'static', jn, len(split_params(ud)[0]))
 
                 # ---------------- GATE 14: MONITOR PAIRING & CRITICAL-SECTION SCOPE ----------------

@@ -3319,6 +3319,129 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'liveMinSget'})
 
+    def test_gate16_pure_synthetic_static_field_getter_vs_side_effect_synth_counterexample(self):
+        """Gate 16 ignores hoisted 2-insn `ACC_SYNTHETIC` static field getters (`sget*; return*`) in loop-head events, while keeping side-effecting synthetic methods."""
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_pure_getter(c):
+            f_u = c['f'][(b'Lp/ExprProbe;', b'updater', b'Ljava/lang/Object;')]
+            return struct.pack('<BBH', 0x62, 0x00, f_u) + b'\x11\x00'  # sget-object v0, updater; return-object v0 (3 units!)
+
+        def fn_se_synth(c):
+            m_t = c['m'][(b'Lp/ExprProbe;', b'touch', b'V', ())]
+            return struct.pack('<BBHH', 0x71, 0x00, m_t, 0) + b'\x12\x10\x0f\x00'
+
+        def fn_cas_loop(c):
+            m_g = c['m'][(b'Lp/ExprProbe;', b'access$getUpdater', b'Ljava/lang/Object;', ())]
+            m_step = c['m'][(b'Lp/ExprProbe;', b'tryStep', b'Z', (b'Ljava/lang/Object;',))]
+            # DEX hoists access$getUpdater() before the do-while loop back-edge (`0004: tryStep`),
+            # whereas Java calls `access$getUpdater()` inside `do { ... } while (!tryStep(access$getUpdater()))`!
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_g, 0)       # 0000: invoke-static access$getUpdater()
+                + b'\x0c\x00'                                  # 0003: move-result-object v0
+                + struct.pack('<BBHH', 0x71, 0x10, m_step, 0)  # 0004: loop: invoke-static tryStep(v0)
+                + b'\x0a\x01'                                  # 0007: move-result v1
+                + b'\x38\x01\xfc\xff'                          # 0008: if-eqz v1 -> -4 (0004: loop)
+                + b'\x12\x11'                                  # 000a: const/4 v1, 1
+                + b'\x0f\x01'                                  # 000b: return v1
+            )
+
+        def fn_se_guard(c):
+            m_se = c['m'][(b'Lp/ExprProbe;', b'access$sideEffect', b'I', ())]
+            return (
+                b'\x3d\x01\x07\x00'                            # 0000: if-lez v1(x) -> +7 (0007)
+                + struct.pack('<BBHH', 0x71, 0x00, m_se, 0)    # 0002: invoke-static access$sideEffect()
+                + b'\x0a\x00'                                  # 0005: move-result v0
+                + b'\x0f\x00'                                  # 0006: return v0
+                + b'\x12\x00'                                  # 0007: const/4 v0, 0
+                + b'\x0f\x00'                                  # 0008: return v0
+            )
+
+        def fn_true_1(_c):
+            return b'\x12\x10\x0f\x00'
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'updater', b'Ljava/lang/Object;', 0x0009)],
+                    'directs': [
+                        (b'touch', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'tryStep', b'Z', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 0, fn_true_1)),
+                        (b'access$getUpdater', b'Ljava/lang/Object;', (), 0x1009, (1, 0, 0, fn_pure_getter)),
+                        (b'access$sideEffect', b'I', (), 0x1009, (1, 0, 0, fn_se_synth)),
+                        (b'casLoop', b'Z', (), 0x0009, (2, 0, 0, fn_cas_loop)),
+                        (b'seGuard', b'I', (b'I',), 0x0009, (2, 1, 0, fn_se_guard)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_synth_get_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static Object updater;\n'
+                    '    public static void touch() {}\n'
+                    '    public static boolean tryStep(Object u) { return true; }\n'
+                    '    /* synthetic */ public static Object access$getUpdater() { return updater; }\n'
+                    '    /* synthetic */ public static int access$sideEffect() { touch(); return 1; }\n'
+                    '    public static boolean casLoop() {\n'
+                    '        do {} while (!tryStep(access$getUpdater()));\n'
+                    '        return true;\n'
+                    '    }\n'
+                    '    public static int seGuard(int x) {\n'
+                    '        if (x > 0) return access$sideEffect();\n'
+                    '        return 0;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static Object updater;\n'
+                    '    public static void touch() {}\n'
+                    '    public static boolean tryStep(Object u) { return true; }\n'
+                    '    /* synthetic */ public static Object access$getUpdater() { return updater; }\n'
+                    '    /* synthetic */ public static int access$sideEffect() { touch(); return 1; }\n'
+                    '    public static boolean casLoop() {\n'
+                    '        do {} while (!tryStep(access$getUpdater()));\n'
+                    '        return true;\n'
+                    '    }\n'
+                    '    public static int seGuard(int x) {\n'
+                    '        if (x < 0) return access$sideEffect();\n'
+                    '        return 0;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'seGuard'})
+
 
 if __name__ == '__main__':
     unittest.main()
