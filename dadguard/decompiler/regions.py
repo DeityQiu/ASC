@@ -799,7 +799,8 @@ def mark_synchronized(graph):
                 if _has_monitor(cand, MonitorEnterExpression, register):
                     continue
                 if (
-                    not _node_may_throw(cand)
+                    cand.in_catch
+                    and not _node_may_throw(cand)
                     and not _has_unmatched_exit(cand, register)
                     and graph.sucs(cand)
                     and all(s in protected_set for s in graph.sucs(cand))
@@ -1230,20 +1231,31 @@ def _node_touches_shared_state(node) -> bool:
         MonitorExitExpression,
     )
 
-    def walk(form):
-        if form is None or isinstance(form, (Variable, Constant, ThisParam)):
+    def walk(form, seen_forms):
+        if form is None or id(form) in seen_forms or isinstance(form, (Variable, Constant, ThisParam)):
             return False
+        seen_forms.add(id(form))
         if isinstance(form, _SHARED):
             return True
-        if isinstance(form, AssignExpression) and walk(form.rhs):
+        if isinstance(form, AssignExpression) and walk(form.rhs, seen_forms):
             return True
-        for child in (getattr(form, 'var_map', None) or {}).values():
-            if child is not form and walk(child):
-                return True
+        vmap = getattr(form, 'var_map', None) or {}
+        try:
+            used = form.get_used_vars() or ()
+        except Exception:
+            used = ()
+        lhs = getattr(form, 'lhs', None)
+        for u in used:
+            if u == lhs:
+                continue
+            child = vmap.get(u)
+            if child is not None and child is not form and not isinstance(child, Variable):
+                if walk(child, seen_forms):
+                    return True
         return False
 
     try:
-        return any(walk(ins) for ins in (node.get_ins() or ()))
+        return any(walk(ins, set()) for ins in (node.get_ins() or ()))
     except Exception:
         return True
 
