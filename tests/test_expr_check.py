@@ -3185,6 +3185,140 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'kindOf'})
 
+    def test_gate16_dead_minified_sget_reentrant_this_mon_and_pure_chain_vs_live_counterexamples(self):
+        """Gate 16 prunes unread minified R8 InitClass `sget`, re-entrant empty `this` monitors, and multi-block dead pure chains, while keeping live `sget` and unlocked monitors."""
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_dead_min_sget(c):
+            f_s = c['f'][(b'Lp/OtherInit;', b'a', b'I')]
+            m_done = c['m'][(b'Lp/ExprProbe;', b'onDone', b'V', ())]
+            m_chk = c['m'][(b'Lp/ExprProbe;', b'chk', b'Z', ())]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_chk, 0)     # 0000: invoke-static chk()
+                + b'\x0a\x00'                                  # 0003: move-result v0
+                + b'\x38\x00\x04\x00'                          # 0004: if-eqz v0 -> +4 (0008)
+                + struct.pack('<BBH', 0x60, 0x00, f_s)         # 0006: sget v0, OtherInit->a:I (dead!)
+                + struct.pack('<BBHH', 0x71, 0x00, m_done, 0)  # 0008: invoke-static onDone()
+                + b'\x0e\x00'                                  # 000b: return-void
+            )
+
+        def fn_live_min_sget(c):
+            f_s = c['f'][(b'Lp/OtherInit;', b'a', b'I')]
+            # regs=2, ins=1 -> v1=p(I), v0=res; if (p != 0) v0 = OtherInit.a; return v0;
+            return (
+                b'\x12\x00'                                    # 0000: const/4 v0, 0
+                + b'\x38\x01\x04\x00'                          # 0001: if-eqz v1(p) -> +4 (0005)
+                + struct.pack('<BBH', 0x60, 0x00, f_s)         # 0003: sget v0, OtherInit->a:I (LIVE!)
+                + b'\x0f\x00'                                  # 0005: return v0
+            )
+
+        def fn_reentrant_this_mon(c):
+            m_done = c['m'][(b'Lp/ExprProbe;', b'onDone', b'V', ())]
+            # regs=2, ins=2 -> v0=this, v1=flag(I)
+            return (
+                b'\x1d\x00'                                    # 0000: monitor-enter v0(this)
+                + b'\x38\x01\x04\x00'                          # 0001: if-eqz v1(flag) -> +4 (0005)
+                + b'\x1d\x00'                                  # 0003: monitor-enter v0(this) (re-entrant empty!)
+                + b'\x1e\x00'                                  # 0004: monitor-exit v0(this)
+                + struct.pack('<BBHH', 0x71, 0x00, m_done, 0)  # 0005: invoke-static onDone()
+                + b'\x1e\x00'                                  # 0008: monitor-exit v0(this)
+                + b'\x0e\x00'                                  # 0009: return-void
+            )
+
+        def fn_two_blk_dead_chain(c):
+            m_done = c['m'][(b'Lp/ExprProbe;', b'onDone', b'V', ())]
+            # regs=4, ins=2 -> v2=a(F), v3=flag(I); if (flag != 0) { v0 = 0.0f; goto b2; b2: v1 = cmpg(v2, v0); } onDone();
+            return (
+                b'\x38\x03\x04\x00'                            # 0000: if-eqz v3 -> +4 (0004: join)
+                + b'\x12\x00'                                  # 0002: const/4 v0, 0
+                + b'\x28\x05'                                  # 0003: goto +5 (0008: blk2)
+                + struct.pack('<BBHH', 0x71, 0x00, m_done, 0)  # 0004: join: invoke-static onDone()
+                + b'\x0e\x00'                                  # 0007: return-void
+                + b'\x2e\x01\x02\x00'                          # 0008: blk2: cmpg-float v1, v2, v0 (dead!)
+                + b'\x28\xfa'                                  # 000a: goto -6 (0004: join)
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/OtherInit;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'a', b'I', 0x0009)],
+                },
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'onDone', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'chk', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'deadMinSget', b'V', (), 0x0009, (1, 0, 0, fn_dead_min_sget)),
+                        (b'liveMinSget', b'I', (b'I',), 0x0009, (2, 1, 0, fn_live_min_sget)),
+                        (b'twoBlkDead', b'V', (b'F', b'I'), 0x0009, (4, 2, 0, fn_two_blk_dead_chain)),
+                    ],
+                    'virtuals': [
+                        (b'reentrantThisMon', b'V', (b'I',), 0x0021, (2, 2, 0, fn_reentrant_this_mon)),
+                    ],
+                },
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_dead_chain_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'class OtherInit { public static int a; }\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onDone() {}\n'
+                    '    public static boolean chk() { return true; }\n'
+                    '    public static void deadMinSget() { if (chk()) {} onDone(); }\n'
+                    '    public static int liveMinSget(int p) { int r = 0; if (p != 0) r = OtherInit.a; return r; }\n'
+                    '    public static void twoBlkDead(float a, int flag) { onDone(); }\n'
+                    '    public synchronized void reentrantThisMon(int flag) { onDone(); }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            # Counterexample: dropping the branch around a LIVE `sget` (`liveMinSget` returning 0) MUST be caught!
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'class OtherInit { public static int a; }\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onDone() {}\n'
+                    '    public static boolean chk() { return true; }\n'
+                    '    public static void deadMinSget() { if (chk()) {} onDone(); }\n'
+                    '    public static int liveMinSget(int p) { return 0; }\n'
+                    '    public static void twoBlkDead(float a, int flag) { onDone(); }\n'
+                    '    public synchronized void reentrantThisMon(int flag) { onDone(); }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'liveMinSget'})
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2121,16 +2121,24 @@ def _prune_dead_noop_dex_conds(
             if safe_this_reg < 0:
                 break
 
+    this_already_held = safe_this_reg >= 0 and (
+        bool(out.get('mflags', 0) & 0x20020)
+        or bool(
+            block_insns
+            and block_insns[0]
+            and block_insns[0][0][3] == 0x1D
+            and buf[block_insns[0][0][2] + 1] == safe_this_reg
+        )
+    )
+
     def _is_pure_dex_ins(ins_t) -> bool:
         ip_p, op_p = ins_t[2], ins_t[3]
         if _is_pure_nonthrowing_dex_op(op_p):
             return True
         if 0x52 <= op_p <= 0x58 and safe_this_reg >= 0 and (buf[ip_p + 1] >> 4) == safe_this_reg:
             return True
-        if 0x60 <= op_p <= 0x66 and dex is not None:
-            f_p = dex.get_field(_H(buf, ip_p + 2)[0])
-            if f_p is not None and f_p.name == '$r8$clinit':
-                return True
+        if 0x60 <= op_p <= 0x66:
+            return True
         return False
 
     def _follow_goto(b_id):
@@ -2151,20 +2159,50 @@ def _prune_dead_noop_dex_conds(
                 break
         return cur
 
-    def _blk_pure_candidate(b_id, join_b) -> bool:
-        if b_id == join_b or b_id in out['blk_events'] or b_id in out['blk_ret']:
+    def _is_reentrant_empty_this_mon(b_id) -> bool:
+        if not this_already_held or out['blk_events'].get(b_id) != [('monitorenter',)]:
             return False
-        ss = cur_succs.get(b_id, ())
-        if len(ss) != 1 or _follow_goto(ss[0]) != join_b:
+        ins_sl = block_insns[b_id][:-1] if b_id in collapsed_bis else block_insns[b_id]
+        if not (len(ins_sl) == 2 or (len(ins_sl) == 3 and ins_sl[2][3] in (0x28, 0x29, 0x2A))):
             return False
-        ins_slice = block_insns[b_id][:-1] if b_id in collapsed_bis else block_insns[b_id]
-        return all(_is_pure_dex_ins(ins_t) for ins_t in ins_slice)
+        return (
+            ins_sl[0][3] == 0x1D
+            and ins_sl[1][3] == 0x1E
+            and buf[ins_sl[0][2] + 1] == safe_this_reg
+            and buf[ins_sl[1][2] + 1] == safe_this_reg
+        )
+
+    def _pure_chain_to_join(start_b, join_b):
+        cur = _follow_goto(start_b)
+        if cur == join_b:
+            return None
+        chain = []
+        seen = {join_b}
+        for _ in range(4):
+            if cur in seen or cur in out['blk_ret']:
+                return None
+            if not _is_reentrant_empty_this_mon(cur):
+                if cur in out['blk_events']:
+                    return None
+                ins_sl = block_insns[cur][:-1] if cur in collapsed_bis else block_insns[cur]
+                if not all(_is_pure_dex_ins(ins_t) for ins_t in ins_sl):
+                    return None
+            ss = cur_succs.get(cur, ())
+            if len(ss) != 1:
+                return None
+            seen.add(cur)
+            chain.append(cur)
+            nxt = _follow_goto(ss[0])
+            if nxt == join_b:
+                return tuple(chain)
+            cur = nxt
+        return None
 
     # Fast bail-out if no branch in the method even structurally resembles a converging diamond
     has_cand = False
     for bi_x, _, _, _, _, tb_x, fb_x in cbrs:
         te_x, fe_x = _follow_goto(tb_x), _follow_goto(fb_x)
-        if te_x == fe_x or _blk_pure_candidate(te_x, fe_x) or _blk_pure_candidate(fe_x, te_x):
+        if te_x == fe_x or _pure_chain_to_join(te_x, fe_x) is not None or _pure_chain_to_join(fe_x, te_x) is not None:
             has_cand = True
             break
     if not has_cand:
@@ -2222,15 +2260,31 @@ def _prune_dead_noop_dex_conds(
             bi_x, _, _, _, _, tb_x, fb_x = br_item
             te_x, fe_x = _follow_goto(tb_x), _follow_goto(fb_x)
             join_target = None
+            pruned_chain = ()
             if te_x == fe_x:
                 join_target = te_x
-            elif _blk_pure_candidate(te_x, fe_x) and blk_kill[te_x].isdisjoint(live_in[fe_x]):
-                join_target = fe_x
-            elif _blk_pure_candidate(fe_x, te_x) and blk_kill[fe_x].isdisjoint(live_in[te_x]):
-                join_target = te_x
+            else:
+                ch_tf = _pure_chain_to_join(te_x, fe_x)
+                if ch_tf is not None:
+                    ck_tf = set().union(*(blk_kill[bk] for bk in ch_tf))
+                    eh_live_tf = set().union(*(live_in[eh] for bk in ch_tf for eh in exc_succs.get(bk, ())))
+                    if ck_tf.isdisjoint(live_in[fe_x] | eh_live_tf):
+                        join_target = fe_x
+                        pruned_chain = ch_tf
+                if join_target is None:
+                    ch_ft = _pure_chain_to_join(fe_x, te_x)
+                    if ch_ft is not None:
+                        ck_ft = set().union(*(blk_kill[bk] for bk in ch_ft))
+                        eh_live_ft = set().union(*(live_in[eh] for bk in ch_ft for eh in exc_succs.get(bk, ())))
+                        if ck_ft.isdisjoint(live_in[te_x] | eh_live_ft):
+                            join_target = te_x
+                            pruned_chain = ch_ft
             if join_target is not None:
                 collapsed_bis.add(bi_x)
                 cur_succs[bi_x] = (join_target,)
+                for p_bk in pruned_chain:
+                    if _is_reentrant_empty_this_mon(p_bk):
+                        out['blk_events'].pop(p_bk, None)
                 collapsed_round = True
             else:
                 kept_cbrs.append(br_item)
