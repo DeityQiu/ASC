@@ -5139,50 +5139,108 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 (o1 - common_ev) | frozenset({('PASS',)}),
                             )
 
-                        def _raw_pair_outs_compat(outs_d, outs_c) -> bool:
+                        def _raw_pair_outs_compat(outs_d, outs_c, allow_strip: bool = True, allow_sub: bool = True) -> bool:
                             od0, od1 = outs_d
                             oc0, oc1 = outs_c
                             d_asym = od0 != od1
                             c_asym = oc0 != oc1
                             if d_asym != c_asym:
                                 return False
+                            d_sem_asym = d_asym and not _outs_compat(od0, od1)
+                            c_sem_asym = c_asym and not _outs_compat(oc0, oc1)
                             if _outs_compat(od0, oc0) and _outs_compat(od1, oc1):
+                                if d_sem_asym and c_sem_asym and _outs_compat(od0, oc1) and _outs_compat(od1, oc0):
+                                    return False
                                 return True
-                            if (_outs_sub_dc(od0, oc0) and _outs_sub_dc(od1, oc1)) or (
-                                _outs_sub_cd(oc0, od0) and _outs_sub_cd(oc1, od1)
-                            ):
-                                return True
+                            if allow_sub:
+                                sub_fwd = (_outs_sub_dc(od0, oc0) and _outs_sub_dc(od1, oc1)) or (
+                                    _outs_sub_cd(oc0, od0) and _outs_sub_cd(oc1, od1)
+                                )
+                                if sub_fwd:
+                                    if d_asym:
+                                        sub_rev = (_outs_sub_dc(od0, oc1) and _outs_sub_dc(od1, oc0)) or (
+                                            _outs_sub_cd(oc1, od0) and _outs_sub_cd(oc0, od1)
+                                        )
+                                        if sub_rev:
+                                            return False
+                                    return True
+                            if not allow_strip:
+                                return False
                             # Factor out tail-duplicated post-merge continuation events (`_repeat_returns` / `finally`)
-                            # common to BOTH arms of a branch while preserving strict arm asymmetry.
+                            # common to BOTH arms of a branch while preserving strict semantic arm asymmetry.
                             nod0, nod1 = _strip_common_tail_evs(od0, od1)
                             noc0, noc1 = _strip_common_tail_evs(oc0, oc1)
                             if (nod0 != nod1) != (noc0 != noc1):
                                 return False
+                            if d_sem_asym and _outs_compat(nod0, nod1):
+                                return False
+                            if c_sem_asym and _outs_compat(noc0, noc1):
+                                return False
                             if _outs_compat(nod0, noc0) and _outs_compat(nod1, noc1):
+                                if d_asym and _outs_compat(nod0, noc1) and _outs_compat(nod1, noc0):
+                                    return False
                                 return True
+                            if not allow_sub:
+                                return False
                             # Short-circuit DAG node-splitting `(A && B) || (C && D)` refines one arm
                             # from `T` to `T | F` while preserving strict arm asymmetry (`oc0 != oc1`).
-                            return (_outs_sub_dc(nod0, noc0) and _outs_sub_dc(nod1, noc1)) or (
+                            sub_s_fwd = (_outs_sub_dc(nod0, noc0) and _outs_sub_dc(nod1, noc1)) or (
                                 _outs_sub_cd(noc0, nod0) and _outs_sub_cd(noc1, nod1)
                             )
+                            if not sub_s_fwd:
+                                return False
+                            if d_asym:
+                                sub_s_rev = (_outs_sub_dc(nod0, noc1) and _outs_sub_dc(nod1, noc0)) or (
+                                    _outs_sub_cd(noc1, nod0) and _outs_sub_cd(noc0, nod1)
+                                )
+                                if sub_s_rev:
+                                    return False
+                            return True
 
-                        def _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c) -> bool:
-                            if _raw_pair_outs_compat(outs_d, outs_c):
+                        def _pass_vs_ret_p_sound(outs_d, outs_c, eouts_d, eouts_c) -> bool:
+                            for idx_a in (0, 1):
+                                od_a, oc_a = outs_d[idx_a], outs_c[idx_a]
+                                if od_a == frozenset({('PASS',)}) and all(x[0] == 'RET_P' for x in oc_a) and oc_a:
+                                    eod_a = eouts_d[idx_a]
+                                    if eod_a and all(x[0] == 'EV' for x in eod_a):
+                                        return False
+                                if oc_a == frozenset({('PASS',)}) and all(x[0] == 'RET_P' for x in od_a) and od_a:
+                                    eoc_a = eouts_c[idx_a]
+                                    if eoc_a and all(x[0] == 'EV' for x in eoc_a):
+                                        return False
+                            return True
+
+                        def _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c, allow_sub: bool = True) -> bool:
+                            if not _pass_vs_ret_p_sound(outs_d, outs_c, eouts_d, eouts_c):
+                                return False
+                            if _raw_pair_outs_compat(outs_d, outs_c, allow_strip=True, allow_sub=allow_sub):
                                 return True
+                            d_asym = outs_d[0] != outs_d[1]
+                            c_asym = outs_c[0] != outs_c[1]
+                            if d_asym and c_asym and _raw_pair_outs_compat(outs_d, (outs_c[1], outs_c[0]), allow_strip=True, allow_sub=allow_sub):
+                                return False
+
+                            def _exp_match_ok(dc, cc) -> bool:
+                                if not _raw_pair_outs_compat(dc, cc, allow_strip=False, allow_sub=False):
+                                    return False
+                                if (dc[0] != dc[1]) and _raw_pair_outs_compat(dc, (cc[1], cc[0]), allow_strip=False, allow_sub=False):
+                                    return False
+                                return True
+
                             # One-sided shared post-dominator `PASS` vs already-unshared (`_repeat_returns`) tail
                             # duplication on the other side: never expand BOTH sides from asymmetric to symmetric.
-                            if eouts_d != outs_d and _raw_pair_outs_compat(eouts_d, outs_c):
+                            if eouts_d != outs_d and _exp_match_ok(eouts_d, outs_c):
                                 return True
-                            if eouts_c != outs_c and _raw_pair_outs_compat(outs_d, eouts_c):
+                            if eouts_c != outs_c and _exp_match_ok(outs_d, eouts_c):
                                 return True
                             d_cands = [outs_d]
-                            if eouts_d != outs_d and (eouts_d[0] != eouts_d[1]) == (outs_d[0] != outs_d[1]):
+                            if eouts_d != outs_d and (eouts_d[0] != eouts_d[1]) == d_asym:
                                 d_cands.append(eouts_d)
                             c_cands = [outs_c]
-                            if eouts_c != outs_c and (eouts_c[0] != eouts_c[1]) == (outs_c[0] != outs_c[1]):
+                            if eouts_c != outs_c and (eouts_c[0] != eouts_c[1]) == c_asym:
                                 c_cands.append(eouts_c)
                             return any(
-                                (dc is not outs_d or cc is not outs_c) and _raw_pair_outs_compat(dc, cc)
+                                (dc is not outs_d or cc is not outs_c) and _exp_match_ok(dc, cc)
                                 for dc in d_cands
                                 for cc in c_cands
                             )

@@ -4367,6 +4367,95 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'indexOf'})
 
+    def test_gate16_sequential_null_guard_flip_not_collapsed_by_pdom_pass_expansion(self):
+        """Tightening bbb436d: flipping one of several sequential field null-guards (`b == null` -> `b != null`) must not collapse under post-dominator PASS expansion."""
+        def fn_two_vis(c):
+            # public void setVis(boolean z) {
+            #   Object a = this.f1; if (a != null) a.toString();
+            #   Object b = this.f2; if (b != null) b.toString();
+            # }
+            # regs=4, ins=2 -> v2=this(Lp/ExprProbe;), v3=z(Z)
+            f1 = c['f'][(b'Lp/ExprProbe;', b'f1', b'Ljava/lang/Object;')]
+            f2 = c['f'][(b'Lp/ExprProbe;', b'f2', b'Ljava/lang/Object;')]
+            m_ts = c['m'][(b'Ljava/lang/Object;', b'toString', b'Ljava/lang/String;', ())]
+            return (
+                struct.pack('<BBH', 0x54, 0x20, f1)             # 0000 (2u): iget-object v0, v2, f1
+                + struct.pack('<BBh', 0x38, 0x00, 5)            # 0002 (2u): if-eqz v0, +5 -> 0007
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)# 0004 (3u): invoke-virtual {v0}, toString
+                + struct.pack('<BBH', 0x54, 0x20, f2)           # 0007 (2u): iget-object v0, v2, f2
+                + struct.pack('<BBh', 0x38, 0x00, 5)            # 0009 (2u): if-eqz v0, +5 -> 000e
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)# 000b (3u): invoke-virtual {v0}, toString
+                + b'\x0e\x00'                                   # 000e (1u): return-void
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [
+                        (b'f1', b'Ljava/lang/Object;', 0x0001),
+                        (b'f2', b'Ljava/lang/Object;', 0x0001),
+                    ],
+                    'virtuals': [
+                        (b'setVis', b'V', (b'Z',), 0x0001, (4, 2, 1, fn_two_vis)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'toString', b'Ljava/lang/String;', ())],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public Object f1;\n'
+                    '    public Object f2;\n'
+                    '    public void setVis(boolean z) {\n'
+                    '        Object a = this.f1;\n'
+                    '        if (a != null) { a.toString(); }\n'
+                    '        Object b = this.f2;\n'
+                    '        if (b != null) { b.toString(); }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public Object f1;\n'
+                    '    public Object f2;\n'
+                    '    public void setVis(boolean z) {\n'
+                    '        Object a = this.f1;\n'
+                    '        if (a == null) { a.toString(); }\n'
+                    '        Object b = this.f2;\n'
+                    '        if (b != null) { b.toString(); }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'setVis'})
+
 
 if __name__ == '__main__':
     unittest.main()
