@@ -68,6 +68,7 @@ from dadguard.decompiler.instruction import (
 from dadguard.decompiler.consttype import type_constants
 from dadguard.decompiler.node import reset_node_ids
 from dadguard.decompiler.signature import (
+    _prescan_formal_type_params,
     parse_class_signature,
     parse_class_signature_checked,
     parse_class_super_type_args,
@@ -97,6 +98,21 @@ _JAVA_LANG_RESERVED_NAMES = frozenset((
     'StringBuilder', 'System', 'Thread', 'ThreadGroup', 'ThreadLocal',
     'Throwable', 'Void', 'AscRethrow', 'AscThrows', 'AscStatic', 'AscCmp',
     'AscClass',
+))
+
+
+_NON_GENERIC_PLATFORM_OBJECT_PARAM_METHODS = frozenset((
+    'equals',
+    'contains',
+    'remove',
+    'indexOf',
+    'lastIndexOf',
+    'containsKey',
+    'containsValue',
+    'get',
+    'getOrDefault',
+    'removeFirstOccurrence',
+    'removeLastOccurrence',
 ))
 
 
@@ -1310,17 +1326,33 @@ class DvClass:
         if not any('<' in s for s in generic_supers.values()):
             return generic_supers
 
-        # 3. Unsuppressed erased ACC_BRIDGE method clashing with a parameterized supertype
+        # 3. Unsuppressed erased ACC_BRIDGE or @Signature-stripped method clashing with a parameterized supertype
         renames = getattr(self, '_method_names', None)
         every = [m.method if isinstance(m, DvMethod) else m for m in self.methods]
         renamed_objs = {id(m) for m, _ in enums.twin_names(every, self.thisclass)} if renames is None else None
         decl_names = self._declared_names()
 
-        unsuppressed_bridges = []
+        erased_cands = []
+        nonbridge_name_arity = defaultdict(int)
+        for encoded in every:
+            fl = encoded.get_access_flags()
+            if fl & 0x4A:
+                continue
+            d_tmp = encoded.get_descriptor()
+            nonbridge_name_arity[
+                (util.method_alias(self.thisclass, encoded.get_name(), d_tmp), len(util.get_params_type(d_tmp)))
+            ] += 1
+
         for encoded in every:
             flags = encoded.get_access_flags()
-            if not (flags & 0x40) or (flags & 0x8):
+            if flags & 0x8:
                 continue
+            is_br_cand = bool(flags & 0x40)
+            if not is_br_cand:
+                if (flags & 0x2) or encoded.get_name() in ('<init>', '<clinit>'):
+                    continue
+                if self.method_signatures.get(encoded.get_method_idx()):
+                    continue
             desc = encoded.get_descriptor()
             if enums.instance_twin_name(self.thisclass, encoded.get_name(), desc) is not None:
                 continue
@@ -1331,31 +1363,43 @@ class DvClass:
             shown_name = util.method_alias(self.thisclass, encoded.get_name(), desc)
             enc_ret = enums.key(desc).rsplit(')', 1)[1]
             count = len(util.get_params_type(desc))
-            has_twin = False
-            for twin in every:
-                if twin is encoded or (twin.get_access_flags() & 0x48):
-                    continue
-                if (twin.get_method_idx() in renames) if renames is not None else (id(twin) in renamed_objs):
-                    continue
-                if decl_names.get(twin.get_method_idx()) is not None:
-                    continue
-                twin_desc = twin.get_descriptor()
-                if util.method_alias(self.thisclass, twin.get_name(), twin_desc) != shown_name:
-                    continue
-                if len(util.get_params_type(twin_desc)) != count:
-                    continue
-                if enums._incompatible_return(known, enums.key(twin_desc).rsplit(')', 1)[1], enc_ret):
-                    continue
-                if (flags & 0x400) or self._calls(encoded, twin):
-                    has_twin = True
-                    break
-            if not has_twin and not self._bridge_to_above(encoded):
-                unsuppressed_bridges.append((encoded.get_name(), tuple(enums._parameter_types(desc))))
+            if is_br_cand:
+                has_twin = False
+                for twin in every:
+                    if twin is encoded or (twin.get_access_flags() & 0x48):
+                        continue
+                    if (twin.get_method_idx() in renames) if renames is not None else (id(twin) in renamed_objs):
+                        continue
+                    if decl_names.get(twin.get_method_idx()) is not None:
+                        continue
+                    twin_desc = twin.get_descriptor()
+                    if util.method_alias(self.thisclass, twin.get_name(), twin_desc) != shown_name:
+                        continue
+                    if len(util.get_params_type(twin_desc)) != count:
+                        continue
+                    if enums._incompatible_return(known, enums.key(twin_desc).rsplit(')', 1)[1], enc_ret):
+                        continue
+                    if (flags & 0x400) or self._calls(encoded, twin):
+                        has_twin = True
+                        break
+                if not has_twin and not self._bridge_to_above(encoded):
+                    erased_cands.append((encoded.get_name(), tuple(enums._parameter_types(desc)), enc_ret, True))
+            else:
+                if nonbridge_name_arity[(shown_name, count)] == 1:
+                    erased_cands.append((encoded.get_name(), tuple(enums._parameter_types(desc)), enc_ret, False))
 
-        if unsuppressed_bridges and hasattr(known, '_declared_instance_methods'):
+        if erased_cands and hasattr(known, '_declared_instance_methods'):
             for sup_desc in list(generic_supers):
                 if '<' not in generic_supers[sup_desc]:
                     continue
+                targs = super_targs.get(sup_desc) or ()
+                if targs and all(
+                    ak == 'concrete' and ainf == (0, 'Ljava/lang/Object;') for ak, ainf in targs
+                ):
+                    continue
+                last_targ_is_obj = bool(
+                    targs and targs[-1][0] == 'concrete' and targs[-1][1] == (0, 'Ljava/lang/Object;')
+                )
                 sup_ancs, _ = ancestors_and_mentions([sup_desc])
                 drop_sup = False
                 for anc in sup_ancs:
@@ -1363,17 +1407,54 @@ class DvClass:
                     if not decl_m:
                         continue
                     apk_sig = known.apk_signatures(anc)
-                    for b_name, b_params in unsuppressed_bridges:
+                    for e_name, e_params, e_ret, is_br_cand in erased_cands:
                         for mn, mp, mr, is_br in decl_m:
-                            if is_br or mn != b_name or mp != b_params:
+                            if is_br or mn != e_name or mp != e_params:
                                 continue
-                            if apk_sig is not None:
-                                if (mn, mp, mr) in apk_sig[1]:
+                            if is_br_cand:
+                                if apk_sig is not None:
+                                    if (mn, mp, mr) in apk_sig[1]:
+                                        drop_sup = True
+                                        break
+                                elif 'Ljava/lang/Object;' in mp or mr.lstrip('[') == 'Ljava/lang/Object;':
                                     drop_sup = True
                                     break
-                            elif 'Ljava/lang/Object;' in mp or mr.lstrip('[') == 'Ljava/lang/Object;':
-                                drop_sup = True
-                                break
+                            else:
+                                if apk_sig is not None:
+                                    msig = apk_sig[1].get((mn, mp, mr))
+                                    if msig:
+                                        anc_tvs, _ = _prescan_formal_type_params(apk_sig[0] or '', 0)
+                                        m_tvs, m_pos = _prescan_formal_type_params(msig, 0)
+                                        cls_tvs = [tv for tv in anc_tvs if tv not in m_tvs]
+                                        close_p = msig.find(')', m_pos)
+                                        if cls_tvs and close_p >= 0:
+                                            p_part = msig[m_pos + 1 : close_p]
+                                            r_part = msig[close_p + 1 :].split('^', 1)[0]
+                                            if any(('T%s;' % tv) in p_part for tv in cls_tvs):
+                                                drop_sup = True
+                                                break
+                                            if (
+                                                e_ret == mr
+                                                and not last_targ_is_obj
+                                                and any(r_part.lstrip('[') == ('T%s;' % tv) for tv in cls_tvs)
+                                            ):
+                                                drop_sup = True
+                                                break
+                                else:
+                                    if (
+                                        'Ljava/lang/Object;' in mp
+                                        and mn not in _NON_GENERIC_PLATFORM_OBJECT_PARAM_METHODS
+                                    ):
+                                        drop_sup = True
+                                        break
+                                    if (
+                                        e_ret == mr
+                                        and mr.lstrip('[') == 'Ljava/lang/Object;'
+                                        and (mn, mp) != ('clone', ())
+                                        and not last_targ_is_obj
+                                    ):
+                                        drop_sup = True
+                                        break
                         if drop_sup:
                             break
                     if drop_sup:
@@ -1395,19 +1476,59 @@ class DvClass:
             info = self._cached_class_sig_info = (parameters, generic_supers, bounds)
         return info
 
-    def _reconcile_method_generic(self, method, generic):
-        """JLS §8.4.8.1: a subclass method with generic parameters or type variables
-        cannot override an APK supertype method whose `@Signature` was stripped (raw)."""
+    def _reconcile_method_generic(self, method, generic, raw_param_sigs=None):
+        """JLS §8.4.8.1 / §4.8: a subclass method with generic parameters or class type
+        variables cannot override a raw supertype method or an APK supertype method whose
+        `@Signature` was stripped."""
         if generic is None:
             return None
         m_tparams, m_args, m_ret, m_thrown = generic
-        if not m_tparams and not any('<' in a for a in m_args):
+        erased_args = [
+            util.get_type(p) for p in util.get_params_type(method.get_descriptor())
+        ]
+        if not m_tparams and (len(m_args) != len(erased_args) or m_args == erased_args):
             return generic
         known = util.constructions
-        if known is None or not hasattr(known, 'nonprivate_apk_methods'):
+        if known is None or not hasattr(known, 'apk_signatures'):
             return generic
+        _, generic_supers, class_bounds = self._class_signature_info()
+        used_cls_tvs = set()
+        if class_bounds:
+            if raw_param_sigs:
+                used_cls_tvs = {
+                    tv
+                    for tv in class_bounds
+                    if any(('T%s;' % tv) in (rs or '') for rs in raw_param_sigs)
+                }
+            else:
+                for arg_t in m_args:
+                    base_t = arg_t.rstrip('[]')
+                    if base_t in class_bounds:
+                        used_cls_tvs.add(base_t)
+
+        def _collect_ancs(roots):
+            vis = set()
+            q = list(roots)
+            while q and len(vis) < 128:
+                c = q.pop(0)
+                if not c or c == 'Ljava/lang/Object;' or c in vis:
+                    continue
+                vis.add(c)
+                q.extend(known.above(c) or ())
+            return vis
+
+        declared_supers = [
+            d for d in ([self.superclass] + list(self.interfaces)) if d and d != 'Ljava/lang/Object;'
+        ]
+        param_supers = [d for d in declared_supers if '<' in generic_supers.get(d, '')]
+        raw_supers = [d for d in declared_supers if '<' not in generic_supers.get(d, '')]
+        param_ancs = _collect_ancs(param_supers) if param_supers else set()
+        raw_only_ancs = (_collect_ancs(raw_supers) - param_ancs) if raw_supers else set()
+
         dex_params = tuple(enums._parameter_types(method.get_descriptor()))
         m_name = method.get_name()
+        has_decl_inst = hasattr(known, '_declared_instance_methods')
+        has_np_apk = hasattr(known, 'nonprivate_apk_methods')
         seen = {self.thisclass}
         todo = list(known.above(self.thisclass) or ())
         while todo and len(seen) < 128:
@@ -1415,20 +1536,36 @@ class DvClass:
             if not anc or anc == 'Ljava/lang/Object;' or anc in seen:
                 continue
             seen.add(anc)
-            np_m = known.nonprivate_apk_methods(anc)
-            if np_m is not None:
+            decl_m = None
+            if has_decl_inst:
+                decl_m = known._declared_instance_methods(anc)
+            elif has_np_apk:
+                np_m = known.nonprivate_apk_methods(anc)
+                if np_m is not None:
+                    decl_m = [(mn, mp, mr, is_br) for mn, mp, mr, is_br, _ in np_m]
+            if decl_m:
                 apk_sig = known.apk_signatures(anc)
-                if apk_sig is not None:
-                    for mn, mp, mr, is_br, _ in np_m:
-                        if not is_br and mn == m_name and mp == dex_params:
-                            if (mn, mp, mr) not in apk_sig[1]:
-                                if m_tparams:
-                                    return None
-                                erased_args = [
-                                    util.get_type(p)
-                                    for p in util.get_params_type(method.get_descriptor())
-                                ]
-                                return ('', erased_args, m_ret, m_thrown)
+                for mn, mp, mr, is_br in decl_m:
+                    if is_br or mn != m_name or mp != dex_params:
+                        continue
+                    must_erase = False
+                    if apk_sig is not None and (mn, mp, mr) not in apk_sig[1]:
+                        must_erase = True
+                    elif anc in raw_only_ancs:
+                        if used_cls_tvs:
+                            must_erase = True
+                        elif apk_sig is not None and apk_sig[0] and apk_sig[0].startswith('<'):
+                            must_erase = True
+                        elif (
+                            apk_sig is None
+                            and 'Ljava/lang/Object;' in mp
+                            and mn not in _NON_GENERIC_PLATFORM_OBJECT_PARAM_METHODS
+                        ):
+                            must_erase = True
+                    if must_erase:
+                        if m_tparams:
+                            return None
+                        return ('', erased_args, m_ret, m_thrown)
             todo.extend(known.above(anc) or ())
         return generic
 
@@ -1464,6 +1601,9 @@ class DvClass:
                 det = parse_method_signature_details(raw_msig, descriptor=m_desc, type_bounds=class_bounds)
                 if det is None or not det[1]:
                     continue
+                if not (enc.get_access_flags() & 0x2) and enc.get_name() != '<init>':
+                    if self._reconcile_method_generic(enc, det[0], raw_param_sigs=det[1]) != det[0]:
+                        continue
                 tv_list = tuple(
                     rs[1:-1] if (rs and rs.startswith('T') and rs.endswith(';') and rs[1:-1] in class_bounds) else None
                     for rs in det[1]
@@ -1512,19 +1652,27 @@ class DvClass:
                 else None
             )
             dvmethod.generic = sig_details[0] if sig_details is not None else None
+            erased_method_params = False
             if (
                 dvmethod.generic is not None
                 and not is_static_method
                 and not (method.get_access_flags() & 0x2)
                 and method.get_name() != '<init>'
             ):
-                reconciled = self._reconcile_method_generic(method, dvmethod.generic)
+                reconciled = self._reconcile_method_generic(
+                    method,
+                    dvmethod.generic,
+                    raw_param_sigs=sig_details[1] if sig_details is not None else None,
+                )
                 if reconciled != dvmethod.generic:
                     dvmethod.generic = reconciled
+                    erased_method_params = True
                     if reconciled is None:
                         sig_details = None
             dvmethod.in_scope_bounds = sig_details[2] if sig_details is not None else dict(method_bounds)
-            dvmethod.raw_param_sigs = sig_details[1] if sig_details is not None else None
+            dvmethod.raw_param_sigs = (
+                sig_details[1] if (sig_details is not None and not erased_method_params) else None
+            )
             if not is_static_method:
                 fg, fr, omt, sr = self._tvar_member_metadata()
                 dvmethod.own_field_generic_types = fg

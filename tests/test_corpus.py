@@ -11616,6 +11616,178 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'bc|hi|xy2|c=65|c=65|true|2|skipped|2:s=2')
 
+    def test_signature_erasure_reconciliation_raw_super_and_stripped_method(self):
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            return
+
+        def _replace_cp_utf8(cls_bytes: bytes, old_u8: bytes, new_u8: bytes) -> bytes:
+            target = b'\x01' + struct.pack('>H', len(old_u8)) + old_u8
+            repl = b'\x01' + struct.pack('>H', len(new_u8)) + new_u8
+            self.assertIn(target, cls_bytes)
+            return cls_bytes.replace(target, repl, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            src_in = p / 'src_in' / 'pkg'
+            src_in.mkdir(parents=True)
+            (src_in / 'Maker.java').write_text(
+                'package pkg;\n'
+                'public interface Maker<T> {\n'
+                '    T create(int x);\n'
+                '    T[] newArray(int n);\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            # 1) KtRawComp: compiled with Comparator<T>, then class Signature patched to raw Comparator
+            #    while method Signature stays (TT;TT;)I (exact kotlinc `compareBy` bytecode).
+            (src_in / 'KtRawComp.java').write_text(
+                'package pkg;\n'
+                'import java.util.Comparator;\n'
+                'public final class KtRawComp<T> implements Comparator<T> {\n'
+                '    @Override public int compare(T a, T b) {\n'
+                '        return String.valueOf(a).compareTo(String.valueOf(b));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            # 2) RobustMaker: compiled against raw Maker (so create/newArray are non-bridge Object/Object[]
+            #    with NO method @Signature), then class Signature patched to Maker<String> (exact Robust hot-patch Creator<T>).
+            (src_in / 'RobustMaker.java').write_text(
+                'package pkg;\n'
+                '@SuppressWarnings("rawtypes")\n'
+                'public final class RobustMaker implements Maker {\n'
+                '    private static final String PAD = "__ROBUST_SIG_SLOT__";\n'
+                '    @Override public Object create(int x) { return "item#" + x; }\n'
+                '    @Override public Object[] newArray(int n) { return new String[n]; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            # 3) StrBoxList: parameterized AbstractList<String> implementing non-generic contains(Object)
+            #    MUST keep AbstractList<String> intact (contains is in _NON_GENERIC_PLATFORM_OBJECT_PARAM_METHODS).
+            (src_in / 'StrBoxList.java').write_text(
+                'package pkg;\n'
+                'import java.util.AbstractList;\n'
+                'public final class StrBoxList extends AbstractList<String> {\n'
+                '    @Override public String get(int i) { return "s" + i; }\n'
+                '    @Override public int size() { return 2; }\n'
+                '    @Override public boolean contains(Object o) { return "s0".equals(o); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            cls_in = p / 'cls_in'
+            cls_in.mkdir()
+            subprocess.run(
+                [
+                    'javac', '--release', '17', '-d', str(cls_in),
+                    str(src_in / 'Maker.java'),
+                    str(src_in / 'KtRawComp.java'),
+                    str(src_in / 'RobustMaker.java'),
+                    str(src_in / 'StrBoxList.java'),
+                ],
+                check=True, capture_output=True, text=True,
+            )
+
+            # Patch KtRawComp.class: `<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Comparator<TT;>;` -> raw Comparator
+            kt_cls = cls_in / 'pkg' / 'KtRawComp.class'
+            kt_cls.write_bytes(
+                _replace_cp_utf8(
+                    kt_cls.read_bytes(),
+                    b'<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Comparator<TT;>;',
+                    b'<T:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/Comparator;',
+                )
+            )
+
+            # Add class Signature `Ljava/lang/Object;Lpkg/Maker<Ljava/lang/String;>;` onto RobustMaker.class
+            # by compiling a signature donor class with identical constant layout and taking its class Signature,
+            # or simpler: compile donor `class RobustMaker implements Maker<String>` and copy its class-level
+            # attributes onto the raw-methods RobustMaker.class!
+            donor_src = p / 'donor_src' / 'pkg'
+            donor_src.mkdir(parents=True)
+            (donor_src / 'Maker.java').write_text(
+                'package pkg;\npublic interface Maker<T> {}\n', encoding='utf-8'
+            )
+            (donor_src / 'RobustMaker.java').write_text(
+                'package pkg;\n'
+                'public final class RobustMaker implements Maker<String> {\n'
+                '    public Object create(int x) { return "item#" + x; }\n'
+                '    public Object[] newArray(int n) { return new String[n]; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            donor_cls = p / 'donor_cls'
+            donor_cls.mkdir()
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(donor_cls), str(donor_src / 'Maker.java'), str(donor_src / 'RobustMaker.java')],
+                check=True, capture_output=True, text=True,
+            )
+            # Replace RobustMaker.class with donor's RobustMaker.class! Notice donor's `Maker<T>` had NO methods at compile time,
+            # so donor's `RobustMaker.class` has class Signature `Ljava/lang/Object;Lpkg/Maker<Ljava/lang/String;>;` AND non-bridge
+            # `Object create(int)` + `Object[] newArray(int)` with NO method @Signature — while runtime DEX gets full `Maker<T>`!
+            shutil.copyfile(donor_cls / 'pkg' / 'RobustMaker.class', cls_in / 'pkg' / 'RobustMaker.class')
+
+            dex_dir = p / 'dex'
+            dex_dir.mkdir()
+            subprocess.run(
+                [
+                    'java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_dir),
+                    str(cls_in / 'pkg' / 'Maker.class'),
+                    str(cls_in / 'pkg' / 'KtRawComp.class'),
+                    str(cls_in / 'pkg' / 'RobustMaker.class'),
+                    str(cls_in / 'pkg' / 'StrBoxList.class'),
+                ],
+                check=True, capture_output=True, text=True,
+            )
+            dex_bytes = (dex_dir / 'classes.dex').read_bytes()
+            h = AscHandler()
+            out_src = p / 'out_src' / 'pkg'
+            out_src.mkdir(parents=True)
+            out_files = []
+            for cname in ('Maker', 'KtRawComp', 'RobustMaker', 'StrBoxList'):
+                code = h.getclass(dex_bytes, f'Lpkg/{cname};')
+                fp = out_src / f'{cname}.java'
+                fp.write_text(code, encoding='utf-8')
+                out_files.append(str(fp))
+
+            kt_java = (out_src / 'KtRawComp.java').read_text(encoding='utf-8')
+            self.assertIn('compare(Object ', kt_java)
+            rm_java = (out_src / 'RobustMaker.java').read_text(encoding='utf-8')
+            self.assertNotIn('Maker<String>', rm_java)
+            self.assertIn('implements Maker', rm_java)
+            sb_java = (out_src / 'StrBoxList.java').read_text(encoding='utf-8')
+            self.assertIn('AbstractList<String>', sb_java)
+
+            runner = p / 'out_src' / 'Run.java'
+            runner.write_text(
+                'import pkg.*;\n'
+                'public class Run {\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static void main(String[] args) {\n'
+                '        int cmp = new KtRawComp().compare("b", "a");\n'
+                '        Maker m = new RobustMaker();\n'
+                '        StrBoxList l = new StrBoxList();\n'
+                '        System.out.print((cmp > 0) + "|" + m.create(7) + "|" + m.newArray(3).length + "|" + l.get(1) + "|" + l.contains("s0"));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            out_cls = p / 'out_cls'
+            out_cls.mkdir()
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(out_cls)] + out_files + [str(runner)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{kt_java}\n{rm_java}\n{sb_java}')
+            run = subprocess.run(['java', '-cp', str(out_cls), 'Run'], capture_output=True, text=True, check=True)
+            self.assertEqual(run.stdout, 'true|item#7|3|s1|true')
+
 
 if __name__ == '__main__':
     unittest.main()
