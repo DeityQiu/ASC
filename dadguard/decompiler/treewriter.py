@@ -341,7 +341,7 @@ class TreeWriter(Writer):
             descriptor = variable.get_type() or 'unknownType'
             init_part = (' = %s' % default_value(descriptor)) if variable.v in proven else ''
             self.line(
-                '%s v%s%s;' % (self._shown_type(descriptor), variable.name, init_part),
+                '%s %s%s;' % (self._shown_type(descriptor), self.var_name(variable), init_part),
                 "DECLARATION",
             )
             variable.declared = True
@@ -706,8 +706,8 @@ class TreeWriter(Writer):
             p_init = var.param_init
             pname = 'this' if p_init.this else self.param_name(p_init.v)
             self.line(
-                '%s v%s = %s; // ASC: parameter register reused for another type'
-                % (self._shown_type(descriptor), var.name, pname),
+                '%s %s = %s; // ASC: parameter register reused for another type'
+                % (self._shown_type(descriptor), self.var_name(var), pname),
                 "DECLARATION",
             )
             var.declared = True
@@ -723,10 +723,10 @@ class TreeWriter(Writer):
             descriptor = var.get_type() or 'Ljava/lang/Object;'
             need_init = has_dispatch or descriptor not in ('F', 'D') or var.v in self.unseen
             self.line(
-                '%s v%s%s; // ASC: split mixed primitive/reference register'
+                '%s %s%s; // ASC: split mixed primitive/reference register'
                 % (
                     self._shown_type(descriptor),
-                    var.name,
+                    self.var_name(var),
                     ' = %s' % default_value(descriptor) if need_init else '',
                 ),
                 "DECLARATION",
@@ -877,7 +877,7 @@ class TreeWriter(Writer):
                                         vdesc = var.get_type() or 'unknownType'
                                         init_s = (' = %s' % default_value(vdesc)) if vk in self.unseen else ''
                                         self.line(
-                                            '%s v%s%s;' % (self._shown_type(vdesc), var.name, init_s),
+                                            '%s %s%s;' % (self._shown_type(vdesc), self.var_name(var), init_s),
                                             "DECLARATION",
                                         )
                                         var.declared = True
@@ -1053,8 +1053,8 @@ class TreeWriter(Writer):
                 descriptor = var.get_type() or 'unknownType'
                 marks = (len(self.buffer), len(self.buffer2))
                 self.write(
-                    '%s%s v%s = %s' % (
-                        self.space(), self._shown_type(descriptor), var.name,
+                    '%s%s %s = %s' % (
+                        self.space(), self._shown_type(descriptor), self.var_name(var),
                         default_value(descriptor),
                     ),
                     data="DECLARATION",
@@ -1213,7 +1213,9 @@ class TreeWriter(Writer):
         return found
 
     def _rethrow_catch_name(self):
-        taken = set((getattr(self.method, 'var_to_name', None) or {}).values())
+        taken = {str(v) for v in (getattr(self.method, 'var_to_name', None) or {}).values()}
+        taken.update(getattr(self, 'param_names', {}).values())
+        taken.update(getattr(self.method, '_debug_local_names', ()))
         name = 'asc_t'
         idx = 1
         while name in taken:

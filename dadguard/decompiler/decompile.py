@@ -41,6 +41,7 @@ import dadguard.decompiler.util as util
 from dadguard.core import dex
 from dadguard.core.analysis import analysis
 from dadguard.decompiler.dataflow import (
+    _eval_children,
     build_def_use,
     dead_code_elimination,
     place_declarations,
@@ -52,11 +53,17 @@ from dadguard.decompiler.dataflow import (
 from dadguard.decompiler.graph import construct, simplify, split_if_nodes
 from dadguard.decompiler.instruction import (
     AssignExpression,
+    BaseClass,
     InvokeInstruction,
+    IRForm,
+    MoveExceptionExpression,
     MoveExpression,
     NewInstance,
     Param,
+    StaticExpression,
+    StaticInstruction,
     ThisParam,
+    Variable,
 )
 from dadguard.decompiler.consttype import type_constants
 from dadguard.decompiler.node import reset_node_ids
@@ -75,9 +82,360 @@ from dadguard.decompiler.regions import (
     drop_self_protection,
     drop_unreachable_catches,
 )
-from dadguard.decompiler.writer import Writer, string as java_string
+from dadguard.decompiler.writer import Writer, _MADE_UP, string as java_string
 from dadguard.decompiler.treewriter import TreeWriter
 from dadguard.util import readFile
+
+
+_JAVA_LANG_RESERVED_NAMES = frozenset((
+    'Boolean', 'Byte', 'Character', 'CharSequence', 'Class', 'ClassLoader',
+    'Cloneable', 'Comparable', 'Compiler', 'Double', 'Enum', 'Error',
+    'Exception', 'Float', 'InheritableThreadLocal', 'Integer', 'Iterable',
+    'Long', 'Math', 'Number', 'Object', 'Package', 'Process', 'ProcessBuilder',
+    'Readable', 'Runnable', 'Runtime', 'RuntimeException', 'SecurityManager',
+    'Short', 'StackTraceElement', 'StrictMath', 'String', 'StringBuffer',
+    'StringBuilder', 'System', 'Thread', 'ThreadGroup', 'ThreadLocal',
+    'Throwable', 'Void', 'AscRethrow', 'AscThrows', 'AscStatic', 'AscCmp',
+    'AscClass',
+))
+
+
+def _debug_type_compatible(dbg_type: Union[str, None], var_type: Union[str, None]) -> bool:
+    if not dbg_type or not var_type:
+        return True
+    dt = dbg_type.replace(' ', '')
+    vt = var_type.replace(' ', '')
+    if dt == vt:
+        return True
+    if dt == 'Z' or vt == 'Z':
+        return dt == vt
+    if dt in ('B', 'S', 'C', 'I') and vt in ('B', 'S', 'C', 'I'):
+        return True
+    if dt[:1] in ('L', '[') and vt[:1] in ('L', '['):
+        return True
+    return False
+
+
+def _extract_dex_debug_info(method):
+    """Return `(parameter_names, {reg: [(start_pc, end_pc, name, type_desc)]})` from DEX debug_info_item."""
+    try:
+        code = method.get_code()
+        if code is None or not getattr(code, 'debug_info_off', 0):
+            return None, {}
+        dbg = code.get_debug()
+        if dbg is None:
+            return None, {}
+        pnames = dbg.get_translated_parameter_names()
+        if not any(isinstance(x, str) and x for x in pnames):
+            pnames = None
+        cm = dbg.CM
+        total_units = max(code.get_length(), 1)
+        pc = 0
+        active = {}
+        last_ended = {}
+        intervals = defaultdict(list)
+        for bc in dbg.get_bytecodes():
+            op = bc.get_op_value()
+            if op == dex.DBG_END_SEQUENCE:
+                break
+            if op == dex.DBG_ADVANCE_PC:
+                pc += bc.format[0][0]
+            elif op in (dex.DBG_START_LOCAL, dex.DBG_START_LOCAL_EXTENDED):
+                reg = bc.format[0][0]
+                if reg in active:
+                    s_pc, p_nm, p_tp = active.pop(reg)
+                    intervals[reg].append((s_pc, max(s_pc, pc), p_nm, p_tp))
+                nm_idx = bc.format[1][0]
+                tp_idx = bc.format[2][0]
+                nm = cm.get_string(nm_idx) if nm_idx != -1 else None
+                tp = cm.get_type(tp_idx) if tp_idx != -1 else None
+                if isinstance(nm, str) and nm:
+                    active[reg] = (pc, nm, tp)
+            elif op == dex.DBG_END_LOCAL:
+                reg = bc.format[0][0]
+                if reg in active:
+                    s_pc, p_nm, p_tp = active.pop(reg)
+                    intervals[reg].append((s_pc, max(s_pc, pc), p_nm, p_tp))
+                    last_ended[reg] = (p_nm, p_tp)
+            elif op == dex.DBG_RESTART_LOCAL:
+                reg = bc.format[0][0]
+                if reg not in active and reg in last_ended:
+                    p_nm, p_tp = last_ended[reg]
+                    active[reg] = (pc, p_nm, p_tp)
+            elif op >= 0x0A:
+                pc += (op - 0x0A) // 15
+        for reg, (s_pc, p_nm, p_tp) in active.items():
+            intervals[reg].append((s_pc, max(s_pc, total_units), p_nm, p_tp))
+        return pnames, dict(intervals)
+    except Exception:
+        return None, {}
+
+
+def _clean_debug_ident(raw, forbidden) -> Union[str, None]:
+    if not isinstance(raw, str) or not raw:
+        return None
+    if '$' in raw or '<' in raw or '>' in raw or '/' in raw or ' ' in raw:
+        return None
+    shown = util.java_name(raw)
+    if not shown or shown == '_' or shown in forbidden or _MADE_UP.match(shown):
+        return None
+    return shown
+
+
+def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
+    """Populate `dvmethod.parameter_names` and SSA `Variable.debug_name` from DEX `debug_info_item`."""
+    dbg_pnames, intervals_by_reg = _extract_dex_debug_info(dvmethod.method)
+    has_existing_pnames = bool(getattr(dvmethod, 'parameter_names', None))
+    if not dbg_pnames and not intervals_by_reg and not has_existing_pnames:
+        return
+
+    forbidden = set(_JAVA_LANG_RESERVED_NAMES)
+    cls_desc = getattr(dvmethod, 'cls_name', '') or ''
+    if cls_desc.startswith('L') and cls_desc.endswith(';'):
+        tail = cls_desc[1:-1].rsplit('/', 1)[-1]
+        for seg in tail.split('$'):
+            if seg:
+                forbidden.add(util.java_name(seg))
+        shown_cls = util.get_type(cls_desc)
+        for seg in shown_cls.split('.'):
+            if seg:
+                forbidden.add(seg)
+    generic = getattr(dvmethod, 'generic', None)
+    if generic and generic[0]:
+        for tok in generic[0].replace('<', ' ').replace('>', ' ').replace(',', ' ').split():
+            if tok and tok[0].isalpha():
+                forbidden.add(tok)
+
+    var_order = []
+    var_seen = {}
+    var_def_pcs = defaultdict(list)
+
+    def _register_var(v_obj, def_pc=None):
+        if isinstance(v_obj, Variable) and not isinstance(v_obj, Param):
+            if v_obj.v not in var_seen:
+                var_seen[v_obj.v] = v_obj
+                var_order.append(v_obj)
+            if def_pc is not None and def_pc not in var_def_pcs[v_obj.v]:
+                var_def_pcs[v_obj.v].append(def_pc)
+
+    seen_forms = set()
+
+    def _walk_form(form, is_top_stmt=False):
+        if not isinstance(form, IRForm) or id(form) in seen_forms:
+            return
+        seen_forms.add(id(form))
+        end_pc = getattr(form, 'dex_end_pc', None)
+        if isinstance(form, BaseClass):
+            cls_s = getattr(form, 'cls', None)
+            if isinstance(cls_s, str) and cls_s not in ('this', 'super') and cls_s:
+                forbidden.add(cls_s.split('.')[0])
+        elif isinstance(form, (StaticExpression, StaticInstruction)):
+            cls_s = getattr(form, 'cls', None)
+            if isinstance(cls_s, str) and cls_s:
+                forbidden.add(cls_s.split('.')[0])
+        elif isinstance(form, Variable):
+            _register_var(form)
+        if isinstance(form, (AssignExpression, MoveExpression)) and form.lhs is not None:
+            lhs_v = (getattr(form, 'var_map', None) or {}).get(form.lhs)
+            _register_var(lhs_v, end_pc)
+        elif isinstance(form, MoveExceptionExpression):
+            exc_v = (getattr(form, 'var_map', None) or {}).get(form.ref)
+            _register_var(exc_v, end_pc)
+        if hasattr(form, 'base'):
+            b_obj = (getattr(form, 'var_map', None) or {}).get(form.base)
+            if isinstance(b_obj, BaseClass):
+                _walk_form(b_obj)
+        for child in _eval_children(form):
+            if child is not form and isinstance(child, IRForm):
+                _walk_form(child)
+        if hasattr(form, 'if_true') and hasattr(form, 'if_false'):
+            for t_ch in (getattr(form, 'if_true', None), getattr(form, 'if_false', None)):
+                if isinstance(t_ch, IRForm):
+                    _walk_form(t_ch)
+            t_cd = getattr(form, 'cond', None)
+            if isinstance(t_cd, tuple):
+                _walk_cond(t_cd)
+            elif isinstance(t_cd, IRForm):
+                _walk_form(t_cd)
+        for fol in getattr(form, 'followers', ()) or ():
+            _walk_form(fol)
+
+    def _walk_cond(cond):
+        if not cond:
+            return
+        if cond[0] == 'ins':
+            for ins in cond[1].get_ins()[-1:]:
+                _walk_form(ins)
+            return
+        for part in cond[1:]:
+            if isinstance(part, tuple):
+                _walk_cond(part)
+
+    decl_only_vars = []
+
+    def _walk_stmts(stmts):
+        for stmt in stmts or ():
+            if isinstance(stmt, structure.Basic):
+                for var in getattr(stmt.node, 'var_to_declare', ()):
+                    decl_only_vars.append(var)
+                for ins in stmt.instructions:
+                    _walk_form(ins, is_top_stmt=True)
+            elif isinstance(stmt, structure.If):
+                _walk_cond(stmt.cond)
+                _walk_stmts(stmt.then)
+                _walk_stmts(stmt.orelse)
+            elif isinstance(stmt, structure.Loop):
+                _walk_cond(stmt.cond)
+                _walk_stmts(stmt.body)
+            elif isinstance(stmt, structure.Switch):
+                if stmt.subject is not None:
+                    _walk_form(stmt.subject)
+                else:
+                    for ins in stmt.node.get_ins()[-1:]:
+                        _walk_form(ins)
+                for _, _, gbody in stmt.groups:
+                    _walk_stmts(gbody)
+            elif isinstance(stmt, structure.Try):
+                for res_ins in stmt.resources or ():
+                    _walk_form(res_ins, is_top_stmt=True)
+                _walk_stmts(stmt.body)
+                for catch in stmt.catches:
+                    if catch.exception is not None:
+                        _walk_form(catch.exception, is_top_stmt=True)
+                    _walk_stmts(catch.body)
+                if stmt.final is not None:
+                    _walk_stmts(stmt.final)
+            elif isinstance(stmt, structure.Sync):
+                _walk_form(stmt.enter)
+                _walk_stmts(stmt.body)
+            elif isinstance(stmt, structure.Block):
+                _walk_stmts(stmt.body)
+            else:
+                for sub in structure._bodies(stmt):
+                    _walk_stmts(sub)
+
+    if tree is not None:
+        _walk_stmts(tree)
+    elif graph is not None:
+        for node in getattr(graph, 'rpo', ()):
+            for ins in node.get_ins():
+                _walk_form(ins)
+    if graph is not None:
+        for var in getattr(graph, 'param_inits', ()):
+            if var.v in var_seen:
+                _register_var(var)
+        for var in getattr(graph, 'default_inits', ()):
+            if var.v in var_seen:
+                _register_var(var)
+    for var in decl_only_vars:
+        if var.v in var_seen:
+            _register_var(var)
+
+    dvmethod._forbidden_debug_names = frozenset(forbidden)
+
+    params = list(dvmethod.lparams)
+    if 'static' not in dvmethod.access:
+        params = params[1:]
+    if dvmethod.name == '<init>' and getattr(dvmethod, 'enum_rebuilt', False):
+        extras = dvmethod.enum_info[1].get(
+            enums.key(dvmethod.method.get_descriptor()), ()
+        )
+        params = enums.without(params, extras)
+
+    if not has_existing_pnames and dbg_pnames and params:
+        aligned = None
+        if len(dbg_pnames) == len(params):
+            aligned = list(dbg_pnames)
+        elif (
+            dvmethod.name == '<init>'
+            and 0 < len(dbg_pnames) < len(params)
+            and len(params) - len(dbg_pnames) <= 2
+        ):
+            aligned = [None] * (len(params) - len(dbg_pnames)) + list(dbg_pnames)
+        if aligned is not None:
+            cleaned = []
+            seen_p = set()
+            for raw in aligned:
+                c_nm = _clean_debug_ident(raw, forbidden)
+                if c_nm is not None and c_nm not in seen_p:
+                    seen_p.add(c_nm)
+                    cleaned.append(c_nm)
+                else:
+                    cleaned.append(None)
+            if any(x is not None for x in cleaned):
+                dvmethod.parameter_names = cleaned
+
+    taken = set(forbidden)
+    for p_reg in dvmethod.lparams:
+        taken.add('p%s' % p_reg)
+    cur_pnames = getattr(dvmethod, 'parameter_names', None)
+    if cur_pnames and len(cur_pnames) == len(params):
+        p_shown = []
+        ok_p = True
+        for raw in cur_pnames:
+            if raw is None:
+                continue
+            s_nm = util.java_name(raw)
+            if not s_nm or s_nm == '_' or s_nm in p_shown or s_nm in forbidden or _MADE_UP.match(s_nm):
+                ok_p = False
+                break
+            p_shown.append(s_nm)
+        if ok_p:
+            taken.update(p_shown)
+
+    if not intervals_by_reg or not var_order:
+        return
+
+    chosen_locals = set()
+    for var in var_order:
+        head = str(var.name).split('_', 1)[0]
+        if not head.isdigit():
+            continue
+        orig_reg = int(head)
+        ivs = intervals_by_reg.get(orig_reg)
+        if not ivs:
+            continue
+        v_type = var.get_type()
+        compat = [iv for iv in ivs if _debug_type_compatible(iv[3], v_type)]
+        if not compat:
+            continue
+        def_pcs = var_def_pcs.get(var.v, ())
+        matched_names = []
+        if def_pcs:
+            exact = [
+                iv[2]
+                for iv in compat
+                if any(pc == iv[0] or pc + 1 == iv[0] for pc in def_pcs)
+            ]
+            if exact:
+                matched_names = exact
+            else:
+                containing = [
+                    iv[2]
+                    for iv in compat
+                    if any(iv[0] <= pc <= iv[1] for pc in def_pcs)
+                ]
+                if containing:
+                    matched_names = containing
+        elif len({iv[2] for iv in compat}) == 1:
+            matched_names = [compat[0][2]]
+
+        uniq_raw = list(dict.fromkeys(matched_names))
+        if len(uniq_raw) != 1:
+            continue
+        base_nm = _clean_debug_ident(uniq_raw[0], forbidden)
+        if base_nm is None:
+            continue
+        cand = base_nm
+        suffix = 2
+        while cand in taken or _MADE_UP.match(cand):
+            cand = '%s_%d' % (base_nm, suffix)
+            suffix += 1
+        var.debug_name = cand
+        taken.add(cand)
+        chosen_locals.add(cand)
+
+    dvmethod._debug_local_names = frozenset(chosen_locals)
 
 
 
@@ -147,6 +505,7 @@ class DvMethod:
 
         # Native methods... no blocks.
         if self.start_block is None:
+            _assign_debug_names(self)
             self.writer = Writer(None, self)
             self.writer.write_method()
             return
@@ -228,6 +587,7 @@ class DvMethod:
                 graph, constructor=self.name == '<init>'
             )
         tree, caught = self.tree
+        _assign_debug_names(self, graph, tree)
         self.writer = TreeWriter(graph, self, tree, caught)
         self.writer.write_method()
 

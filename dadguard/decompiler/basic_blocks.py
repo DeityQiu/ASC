@@ -375,10 +375,16 @@ def build_node_from_block(block, vmap, gen_ret, exception_type=None):
             lins.append(_ins(ins, vmap, exception_type))
         else:
             lins.append(_ins(ins, vmap))
+        end_pc = (idx + ins.get_length()) // 2
+        if lins:
+            lins[-1].dex_end_pc = end_pc
+        before_len = len(lins)
         if uninit or opcode in (0x22, 0x70, 0x76):
             _track_uninitialized(
                 opcode, lins, vmap, uninit, aliases, deferred
             )
+        for extra_ir in lins[before_len:]:
+            extra_ir.dex_end_pc = end_pc
         idx += ins.get_length()
     if deferred:
         # the constructor is called in another block: put the copies back

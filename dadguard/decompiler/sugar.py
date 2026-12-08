@@ -2106,6 +2106,10 @@ def _ternaries(root, caught=(), return_type=None, generic_return=False):
                                         assign.lhs = target_var.v
                                         assign.var_map[target_var.v] = target_var
                                         assign.rhs = tern
+                                        for src_i in (b_then.instructions[0], b_else.instructions[0]):
+                                            if hasattr(src_i, 'dex_end_pc'):
+                                                assign.dex_end_pc = src_i.dex_end_pc
+                                                break
                                         mnode = _TernaryNode(
                                             b_then.node,
                                             _merge_decls(*cond_nodes, b_then.node, b_else.node),

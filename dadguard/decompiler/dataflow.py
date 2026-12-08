@@ -323,6 +323,8 @@ def _fold_move_results(graph, du, ud):
                 continue
             target = ins.var_map[ins.lhs]
             call.replace_lhs(target)
+            if hasattr(ins, 'dex_end_pc'):
+                call.dex_end_pc = ins.dex_end_pc
             call.var_map.pop(tmp, None)
             du.pop((tmp, loc - 1))
             ud.pop((tmp, loc))

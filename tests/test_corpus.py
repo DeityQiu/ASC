@@ -7349,21 +7349,32 @@ def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
                 if body_spec is not None:
                     regs, ins_sz, outs_sz, fn = body_spec
                     raw_body = fn(ctx)
-                    if isinstance(raw_body, tuple):
-                        insns, tries = raw_body
+                    if isinstance(raw_body, tuple) and len(raw_body) == 3:
+                        insns, tries, dbg_bytes = raw_body
+                    elif isinstance(raw_body, tuple):
+                        insns, tries, dbg_bytes = raw_body[0], raw_body[1], None
                     else:
-                        insns, tries = raw_body, ()
-                    code_items.append(((cs['desc'], mn, ret, tuple(params)), regs, ins_sz, outs_sz, insns, tries))
+                        insns, tries, dbg_bytes = raw_body, (), None
+                    code_items.append(((cs['desc'], mn, ret, tuple(params)), regs, ins_sz, outs_sz, insns, tries, dbg_bytes))
+
+    dbg_offs = {}
+    dbg_entries = [(mkey, db) for mkey, _, _, _, _, _, db in code_items if db]
+    if dbg_entries:
+        first_dbg = len(buf)
+        for mkey, db in dbg_entries:
+            dbg_offs[mkey] = len(buf)
+            buf.extend(db)
+        sections.append((0x2003, len(dbg_entries), first_dbg))
 
     code_offs = {}
     if code_items:
         buf.extend(b'\0' * (-len(buf) % 4))
         first_code = len(buf)
-        for mkey, regs, ins_sz, outs_sz, insns, tries in code_items:
+        for mkey, regs, ins_sz, outs_sz, insns, tries, _ in code_items:
             buf.extend(b'\0' * (-len(buf) % 4))
             code_offs[mkey] = len(buf)
             u_cnt = len(insns) // 2
-            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, len(tries), 0, u_cnt) + insns)
+            buf.extend(struct.pack('<HHHHII', regs, ins_sz, outs_sz, len(tries), dbg_offs.get(mkey, 0), u_cnt) + insns)
             if tries:
                 if u_cnt & 1:
                     buf.extend(b'\x00\x00')
@@ -11116,6 +11127,124 @@ class RoadmapCoverageTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{src_k}\n{src_caller}')
+
+    def test_dex_debug_info_recovers_parameter_local_and_catch_names_safely(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from tests.dex_fixture import uleb
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # public static int compute(int limit, String label)
+        # regs=5, ins=2 -> v0=acc, v1=idx/err, v2=tmp, v3=limit(p3), v4=label(p4)
+        # Loop 1 & Loop 2 both reuse v1 with DBG_START_LOCAL "idx" -> idx and idx_2;
+        # v2 uses DBG_START_LOCAL "System" while calling System.identityHashCode(label) -> rejected so System is not obscured!
+        # Catch handler uses DBG_START_LOCAL "err" on move-exception v1.
+        def compute_fn(c):
+            m_id = c['m'][(b'Ljava/lang/System;', b'identityHashCode', b'I', (b'Ljava/lang/Object;',))]
+            insns = (
+                b'\x12\x00'                          # 0000 (1u): const/4 v0, 0           -> end_pc 1 (acc)
+                + b'\x12\x01'                        # 0001 (1u): const/4 v1, 0           -> end_pc 2 (idx #1)
+                + struct.pack('<BBh', 0x35, 0x31, 6) # 0002 (2u): if-ge v1, v3, +6 -> 0008
+                + b'\xb0\x10'                        # 0004 (1u): add-int/2addr v0, v1
+                + b'\xd8\x01\x01\x01'                # 0005 (2u): add-int/lit8 v1, v1, 1
+                + b'\x28\xfb'                        # 0007 (1u): goto -5 -> 0002
+                + b'\x12\x01'                        # 0008 (1u): const/4 v1, 0           -> end_pc 9 (idx #2)
+                + struct.pack('<BBh', 0x35, 0x31, 6) # 0009 (2u): if-ge v1, v3, +6 -> 000f
+                + b'\xb0\x10'                        # 000b (1u): add-int/2addr v0, v1
+                + b'\xd8\x01\x01\x01'                # 000c (2u): add-int/lit8 v1, v1, 1
+                + b'\x28\xfb'                        # 000e (1u): goto -5 -> 0009
+                + struct.pack('<BBHH', 0x71, 0x10, m_id, 0x0004)  # 000f (3u): invoke-static {v4}, System.identityHashCode
+                + b'\x0a\x02'                        # 0012 (1u): move-result v2          -> end_pc 19 (0x13) ("System" -> rejected!)
+                + b'\xb0\x20'                        # 0013 (1u): add-int/2addr v0, v2
+                + b'\x0f\x00'                        # 0014 (1u): return v0
+                + b'\x0d\x01'                        # 0015 (1u): move-exception v1       -> end_pc 22 (0x16) ("err")
+                + struct.pack('<BBHH', 0x71, 0x10, m_id, 0x0001)  # 0016 (3u): invoke-static {v1}, System.identityHashCode
+                + b'\x0a\x02'                        # 0019 (1u): move-result v2
+                + b'\x0f\x02'                        # 001a (1u): return v2
+            )
+            tries = [(0x000f, 5, [(c['t'][b'Ljava/lang/RuntimeException;'], 0x0015)], None)]
+            s_p1 = lambda b: uleb(c['s'][b] + 1)
+            t_p1 = lambda b: uleb(c['t'][b] + 1)
+            dbg = (
+                uleb(10)  # line_start
+                + uleb(2) + s_p1(b'limit') + s_p1(b'label')
+                + b'\x01' + uleb(1)  # pc = 1
+                + b'\x03' + uleb(0) + s_p1(b'acc') + t_p1(b'I')
+                + b'\x01' + uleb(1)  # pc = 2
+                + b'\x03' + uleb(1) + s_p1(b'idx') + t_p1(b'I')
+                + b'\x01' + uleb(6)  # pc = 8
+                + b'\x05' + uleb(1)  # END_LOCAL v1
+                + b'\x01' + uleb(1)  # pc = 9
+                + b'\x03' + uleb(1) + s_p1(b'idx') + t_p1(b'I')
+                + b'\x01' + uleb(6)  # pc = 15 (0x0f)
+                + b'\x05' + uleb(1)  # END_LOCAL v1
+                + b'\x01' + uleb(4)  # pc = 19 (0x13)
+                + b'\x03' + uleb(2) + s_p1(b'System') + t_p1(b'I')
+                + b'\x01' + uleb(3)  # pc = 22 (0x16)
+                + b'\x03' + uleb(1) + s_p1(b'err') + t_p1(b'Ljava/lang/RuntimeException;')
+                + b'\x00'
+            )
+            return insns, tries, dbg
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/DebugSample;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_strings': [b'limit', b'label', b'acc', b'idx', b'System', b'err'],
+                    'extra_types': [b'Ljava/lang/RuntimeException;'],
+                    'directs': [
+                        (
+                            b'compute',
+                            b'I',
+                            (b'I', b'Ljava/lang/String;'),
+                            0x0009,
+                            (5, 2, 1, compute_fn),
+                        ),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/System;', b'identityHashCode', b'I', (b'Ljava/lang/Object;',)),
+            ],
+        )
+
+        src = AscHandler().getclass(dex, 'Lpkg/DebugSample;')
+        self.assertIn('public static int compute(int limit, String label)', src)
+        self.assertIn('int acc = 0;', src)
+        self.assertIn('int idx = 0;', src)
+        self.assertIn('int idx_2 = 0;', src)
+        self.assertIn('catch (RuntimeException err)', src)
+        self.assertNotIn('int System', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'DebugSample.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        int base = System.identityHashCode("hi");\n'
+                    '        int got = pkg.DebugSample.compute(4, "hi") - base;\n'
+                    '        System.out.print(got);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'DebugSample.java'), str(p / 'Run.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '12')
 
 
 if __name__ == '__main__':

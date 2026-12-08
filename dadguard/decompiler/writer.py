@@ -546,10 +546,21 @@ class Writer:
             inline.kept.add(info.descriptor)
             return False
         names, lines, declared = {}, [], []
+        inner_names = set()
+        if info.captures:
+            def _collect_inner(toks):
+                for tok in toks or ():
+                    if len(tok) >= 2:
+                        if isinstance(tok[1], list):
+                            _collect_inner(tok[1])
+                        elif tok[0] in ('NAME_ARG', 'NAME_PARAM', 'NAME_VARIABLE', 'NAME_CLASS_EXCEPTION'):
+                            inner_names.add(str(tok[1]))
+
+            _collect_inner(info.body)
         for index, field, field_type in info.captures:
             name = java_name(field)
             number = 1
-            while name in self.capture_names:
+            while name in self.capture_names or name in inner_names:
                 number += 1
                 name = '%s_%d' % (java_name(field), number)
             self.capture_names.add(name)
@@ -742,6 +753,8 @@ class Writer:
         proto = ''
         self.write_ext(('PARENTHESIS_START', '('))
         self.param_names = self._parameter_names(params)
+        self.capture_names.update(self.param_names.values())
+        self.capture_names.update(getattr(self.method, '_debug_local_names', ()))
         if params_type:
             java_types = [get_type(p_type) for p_type in params_type]
             # A signature lists only source-level parameters; when the
@@ -893,9 +906,9 @@ class Writer:
         # at some place it is read: assigned.py)
         unseen = getattr(self, 'unseen', ())
         text = ''.join(
-            '%s%s v%s%s;\n'
+            '%s%s %s%s;\n'
             % (
-                slot[3], get_type(var.get_type() or 'unknownType'), var.name,
+                slot[3], get_type(var.get_type() or 'unknownType'), self.var_name(var),
                 ' = %s' % default_value(var.get_type() or 'unknownType')
                 if var.v in unseen else '',
             )
@@ -904,12 +917,15 @@ class Writer:
         self.main_buffer[slot[1]] = text
         self.main_buffer2[slot[2]] = ('DECLARATION', text)
 
+    def var_name(self, var):
+        return getattr(var, 'debug_name', None) or ('v%s' % var.name)
+
     def visit_decl(self, var):
         if not var.declared:
             var_type = var.get_type() or 'unknownType'
             marks = (len(self.buffer), len(self.buffer2))
             self.write(
-                '{}{} v{}'.format(self.space(), self._shown_type(var_type), var.name),
+                '{}{} {}'.format(self.space(), self._shown_type(var_type), self.var_name(var)),
                 data="DECLARATION",
             )
             self.end_ins()
@@ -942,25 +958,38 @@ class Writer:
             self._declared_here(var, *marks)
         else:
             self._check_scope(var)
-        self.write('v%s' % var.name)
-        self.write_ext(('NAME_VARIABLE', 'v%s' % var.name, var, var_type))
+        vname = self.var_name(var)
+        self.write(vname)
+        self.write_ext(('NAME_VARIABLE', vname, var, var_type))
 
     def _parameter_names(self, params):
         """
         {register: name} for the parameters that have a name of their own
-        (decompile.DvMethod.parameter_names: from Kotlin metadata). None of
-        them is used if they do not fit the parameters there are, repeat,
-        or look like a name this writer makes up itself.
+        (decompile.DvMethod.parameter_names: from Kotlin metadata or DEX
+        debug_info_item). None entries fall back to default `pN`; the whole
+        list is rejected if non-None names repeat or look made up.
         """
         names = getattr(self.method, 'parameter_names', None)
         if not names or len(names) != len(params):
             return {}
-        shown = [java_name(name) for name in names]
-        if len(set(shown)) != len(shown) or any(
-            _MADE_UP.match(name) for name in shown
-        ):
-            return {}
-        return dict(zip(params, shown))
+        forbidden = getattr(self.method, '_forbidden_debug_names', ())
+        shown_pairs = []
+        seen = set()
+        for param, raw in zip(params, names):
+            if raw is None:
+                continue
+            shown = java_name(raw)
+            if (
+                not shown
+                or shown == '_'
+                or shown in seen
+                or shown in forbidden
+                or _MADE_UP.match(shown)
+            ):
+                return {}
+            seen.add(shown)
+            shown_pairs.append((param, shown))
+        return dict(shown_pairs)
 
     def param_name(self, param):
         return getattr(self, 'param_names', {}).get(param) or 'p%s' % param
@@ -1617,23 +1646,24 @@ class Writer:
             # the type of this clause; the variable may be shared with
             # another clause and carry that one's type
             var_type = types[0]
+        vname = self.var_name(var)
         if len(types) > 1:
             # catch (A | B e)
             self.write(
-                '{} v{}'.format(' | '.join(map(get_type, types)), var.name)
+                '{} {}'.format(' | '.join(map(get_type, types)), vname)
             )
             for pos, _type in enumerate(types):
                 if pos:
                     self.write_ext(('OPERATOR', ' | '))
                 self.write_ext(('EXCEPTION_TYPE', get_type(_type), _type))
         else:
-            self.write('{} v{}'.format(get_type(var_type), var.name))
+            self.write('{} {}'.format(get_type(var_type), vname))
             self.write_ext(
                 ('EXCEPTION_TYPE', '%s' % get_type(var_type), data.type)
             )
         self.write_ext(('SPACE', ' '))
         self.write_ext(
-            ('NAME_CLASS_EXCEPTION', 'v%s' % var.name, data.type, data)
+            ('NAME_CLASS_EXCEPTION', vname, data.type, data)
         )
 
     def _own_lock(self, ref):

@@ -7543,6 +7543,8 @@ class DalvikCode:
 
         :returns: `DebugInfoItem` object
         """
+        if not self.debug_info_off:
+            return None
         return self.CM.get_debug_off(self.debug_info_off)
 
     def get_bc(self) -> DCode:
@@ -8291,8 +8293,11 @@ class ClassManager:
         return idx
 
     def get_debug_off(self, off: int) -> DebugInfoItem:
-        self.buff.seek(off)
-        return DebugInfoItem(self.buff, self)
+        if not off:
+            return None
+        stream = getattr(self.buff, "raw", self.buff)
+        stream.seek(off)
+        return DebugInfoItem(stream, self)
 
 
 class MapList:
