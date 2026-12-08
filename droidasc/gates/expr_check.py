@@ -735,11 +735,17 @@ def _scan_jvm_method(
         if op_c in (0x09, 0x0A):
             lv = op_c - 0x09
             return (frozenset({'NULL_ZERO' if lv == 0 else 'CONST'}), _lit_l(lv))
+        if op_c in (0x0B, 0x0C, 0x0D):
+            fb = 0 if op_c == 0x0B else (0x3F800000 if op_c == 0x0C else 0x40000000)
+            return (frozenset({'NULL_ZERO' if fb == 0 else 'CONST'}), _lit_f_bits(fb))
+        if op_c in (0x0E, 0x0F):
+            db = 0 if op_c == 0x0E else 0x3FF0000000000000
+            return (frozenset({'NULL_ZERO' if db == 0 else 'CONST'}), _lit_d_bits(db))
         if op_c == 0x10:
             bv = _b(code_bytes, pc_c + 1)[0]
             return (frozenset({'NULL_ZERO' if bv == 0 else 'CONST'}), _lit_i(bv))
         if op_c == 0x11:
-            sv = _h(code_bytes, pc_c + 1)[0]
+            sv = struct.unpack_from('>h', code_bytes, pc_c + 1)[0]
             return (frozenset({'NULL_ZERO' if sv == 0 else 'CONST'}), _lit_i(sv))
         if op_c in (0x12, 0x13, 0x14):
             ci = code_bytes[pc_c + 1] if op_c == 0x12 else struct.unpack_from('>H', code_bytes, pc_c + 1)[0]
@@ -763,14 +769,22 @@ def _scan_jvm_method(
                 if c_it_r is not None:
                     jvm_all_pure_ret_bis[bi_r] = (bins_r[1][2], ('CONST_IT', c_it_r))
     jvm_pure_ireturn_bis = {bi_r for bi_r, (rop_k, l_sl) in jvm_all_pure_ret_bis.items() if rop_k == 0xAC and l_sl is None}
+
+    def _is_jvm_bool_ret_join(j_b, sl_b) -> bool:
+        return (
+            j_b == 'RET'
+            or (sl_b is None and j_b in jvm_pure_ireturn_bis)
+            or (sl_b is not None and jvm_all_pure_ret_bis.get(j_b) == (0xAC, sl_b))
+        )
+
     jvm_bool_ret_lit_of_blk = {}
     for bi_k, (c_val, j_bi, slot_k) in bool_const_sole_succ.items():
-        if j_bi == 'RET' or (slot_k is None and j_bi in jvm_pure_ireturn_bis):
+        if _is_jvm_bool_ret_join(j_bi, slot_k):
             jvm_bool_ret_lit_of_blk[bi_k] = c_val
     pure_bool_expr_cond_bis = {
         cb
         for (j_bi, slot_k), arms in by_join_arm.items()
-        if j_bi != 'RET' and not (slot_k is None and j_bi in jvm_pure_ireturn_bis) and (arms[0] or arms[1])
+        if not _is_jvm_bool_ret_join(j_bi, slot_k) and (arms[0] or arms[1])
         for b_a in (arms[0] + arms[1])
         for cb in bool_arm_conds.get(b_a, ())
     }
@@ -3303,7 +3317,13 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 rc_k, rp_k, rtag_k = rt_info
                                 if rc_k == 'V':
                                     return ('RET_V',)
+                                if cm_ret == 'F' and isinstance(rtag_k, tuple) and len(rtag_k) == 2 and rtag_k[0] in ('LIT_F', 'LIT_I'):
+                                    return ('RET_FBITS', int(rtag_k[1]) & 0xFFFFFFFF)
+                                if cm_ret == 'D' and isinstance(rtag_k, tuple) and len(rtag_k) == 2 and rtag_k[0] in ('LIT_D', 'LIT_L'):
+                                    return ('RET_DBITS', int(rtag_k[1]) & 0xFFFFFFFFFFFFFFFF)
                                 iv_r = _tag_int_val(rtag_k)
+                                if cm_ret.startswith(('L', '[')) and iv_r == 0:
+                                    return ('RET_NULL',)
                                 if iv_r is not None:
                                     return ('RET_LIT', iv_r)
                                 p_norm = rp_k if is_cls_side else shift_d_p(rp_k)
@@ -3432,12 +3452,16 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
                         def _atom_compat(ad, ac) -> bool:
                             if ad[0] == ac[0]:
-                                if ad[0] in ('EV', 'RET_V', 'RET_LIT', 'PASS'):
+                                if ad[0] in ('EV', 'RET_V', 'RET_LIT', 'RET_FBITS', 'RET_DBITS', 'RET_NULL', 'PASS'):
                                     return ad == ac
-                                return prov_compatible(ad[1], ac[1], is_ref=('REF' in {rc for rc, _, _ in eff_c['returns']}), slot_desc=cm_ret)
+                                return prov_compatible(ad[1], ac[1], is_ref=cm_ret.startswith(('L', '[')), slot_desc=cm_ret)
                             # Shared post-dominator variable/void return vs duplicated arm variable/void return
                             if {ad[0], ac[0]} in ({'PASS', 'RET_P'}, {'PASS', 'RET_V'}):
                                 return True
+                            # Merged nullable local reference return (`v = cond ? obj : null; return v;`) vs split `return null`
+                            if cm_ret.startswith(('L', '[')) and {ad[0], ac[0]} == {'RET_NULL', 'RET_P'}:
+                                rp_a = ad if ad[0] == 'RET_P' else ac
+                                return 'NULL_ZERO' in rp_a[1] and len(rp_a[1]) > 1
                             # Primitive boolean return where one side collapsed 0/1 diamond to boolean expr provenance
                             if cm_ret == 'Z' and {ad[0], ac[0]} == {'RET_LIT', 'RET_P'}:
                                 lit_a = ad if ad[0] == 'RET_LIT' else ac
@@ -3482,12 +3506,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         def _pair_outs_compat(outs_d, outs_c) -> bool:
                             od0, od1 = outs_d
                             oc0, oc1 = outs_c
-                            if _outs_compat(od0, oc0) and _outs_compat(od1, oc1):
-                                return True
-                            d_asym = not _outs_compat(od0, od1)
-                            c_asym = not _outs_compat(oc0, oc1)
+                            d_asym = od0 != od1
+                            c_asym = oc0 != oc1
                             if d_asym != c_asym:
                                 return False
+                            if _outs_compat(od0, oc0) and _outs_compat(od1, oc1):
+                                return True
                             # Factor out tail-duplicated post-merge continuation events (`_repeat_returns` / `finally`)
                             # common to BOTH arms of a branch while preserving strict arm asymmetry.
                             nod0, nod1 = _strip_common_tail_evs(od0, od1)

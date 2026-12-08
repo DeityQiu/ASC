@@ -886,6 +886,124 @@ class ExprCheckTests(unittest.TestCase):
             for gk in ('arith_shifts', 'array_shifts', 'return_shifts', 'monitor_shifts', 'try_shifts', 'polarity_shifts'):
                 self.assertEqual(res[gk], [], gk)
 
+    def test_gate16_return_atoms_float_bits_sipush_and_null_ref_counterexamples(self):
+        # 1) Big-endian `sipush 256; ireturn` vs DEX `const/16 256; return` (and counterexample 257 / swapped)
+        # 2) Float IEEE-754 bit return atoms `0.5f` vs `1.0f` (`LIT_I` on DEX vs `LIT_F` on JVM, plus `-0.0f` vs `+0.0f` counterexample)
+        # 3) Local-slot boolean return join `boolean r = false; if (a) { if (b) r = true; } return r;` (and `!b` counterexample)
+        # 4) Reference `null` vs non-null parameter `return z ? null : s;` (swapped `!z` counterexample must fire!)
+        def fn_sipush256(_c):
+            return (
+                b'\x13\x00\x0a\x00'  # const/16 v0, 10
+                + b'\x37\x01\x05\x00'  # if-le v1(p0), v0 -> +5
+                + b'\x13\x00\x00\x01'  # const/16 v0, 256
+                + b'\x0f\x00'          # return v0
+                + b'\x13\x00\xa0\x00'  # const/16 v0, 160
+                + b'\x0f\x00'          # return v0
+            )
+
+        def fn_float_ternary(_c):
+            return (
+                b'\x38\x01\x05\x00'    # if-eqz v1(p0) -> +5
+                + b'\x15\x00\x00\x3f'  # const/high16 v0, 0x3f000000 (0.5f)
+                + b'\x0f\x00'          # return v0
+                + b'\x15\x00\x80\x3f'  # const/high16 v0, 0x3f800000 (1.0f)
+                + b'\x0f\x00'          # return v0
+            )
+
+        def fn_float_signed_zero(_c):
+            return (
+                b'\x38\x01\x04\x00'    # if-eqz v1(p0) -> +4
+                + b'\x12\x00\x0f\x00'  # const/4 v0, 0 (+0.0f); return v0
+                + b'\x15\x00\x00\x80'  # const/high16 v0, 0x80000000 (-0.0f)
+                + b'\x0f\x00'          # return v0
+            )
+
+        def fn_local_bool(_c):
+            return (
+                b'\x38\x01\x06\x00'    # if-eqz v1(p0:Z) -> +6 (ret 0)
+                + b'\x38\x02\x04\x00'  # if-eqz v2(p1:Z) -> +4 (ret 0)
+                + b'\x12\x10\x0f\x00'  # const/4 v0, 1; return v0
+                + b'\x12\x00\x0f\x00'  # const/4 v0, 0; return v0
+            )
+
+        def fn_null_or_param(_c):
+            return (
+                b'\x38\x01\x04\x00'    # if-eqz v1(p0:Z) -> +4 (return s)
+                + b'\x12\x00\x11\x00'  # const/4 v0, 0; return-object v0
+                + b'\x11\x02'          # return-object v2(p1:String)
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'sipush256', b'I', (b'I',), 0x0009, (2, 1, 0, fn_sipush256)),
+                        (b'floatTernary', b'F', (b'I',), 0x0009, (2, 1, 0, fn_float_ternary)),
+                        (b'floatSignedZero', b'F', (b'I',), 0x0009, (2, 1, 0, fn_float_signed_zero)),
+                        (b'localBool', b'Z', (b'Z', b'Z'), 0x0009, (3, 2, 0, fn_local_bool)),
+                        (b'nullOrParam', b'Ljava/lang/String;', (b'Z', b'Ljava/lang/String;'), 0x0009, (3, 2, 0, fn_null_or_param)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'ret_atom.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int sipush256(int x) { if (x > 10) return 256; return 160; }\n'
+                    '    public static float floatTernary(int x) { return x != 0 ? 0.5f : 1.0f; }\n'
+                    '    public static float floatSignedZero(int x) { return x != 0 ? 0.0f : -0.0f; }\n'
+                    '    public static boolean localBool(boolean a, boolean b) {\n'
+                    '        boolean r = false;\n'
+                    '        if (a) { if (b) { r = true; } }\n'
+                    '        return r;\n'
+                    '    }\n'
+                    '    public static String nullOrParam(boolean z, String s) { return z ? null : s; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int sipush256(int x) { if (x > 10) return 1; return 160; }\n'
+                    '    public static float floatTernary(int x) { return x != 0 ? 1.0f : 0.5f; }\n'
+                    '    public static float floatSignedZero(int x) { return x != 0 ? -0.0f : 0.0f; }\n'
+                    '    public static boolean localBool(boolean a, boolean b) {\n'
+                    '        boolean r = false;\n'
+                    '        if (a) { if (!b) { r = true; } }\n'
+                    '        return r;\n'
+                    '    }\n'
+                    '    public static String nullOrParam(boolean z, String s) { return !z ? null : s; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'sipush256', 'floatTernary', 'floatSignedZero', 'localBool', 'nullOrParam'})
+
 
 if __name__ == '__main__':
     unittest.main()
