@@ -12501,6 +12501,103 @@ class RoadmapCoverageTests(unittest.TestCase):
             self.assertIn(field_tok, sync_after, body)
             self.assertIn('postChoreographer', sync_after, body)
 
+    def test_this_register_overwritten_with_null_preserves_null_assignment(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            f_id = c['f'][(b'Lpkg/FragNode;', b'who', b'Ljava/lang/String;')]
+            f_ch = c['f'][(b'Lpkg/FragNode;', b'child', b'Lpkg/FragNode;')]
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, m_obj, 0x0000)
+                + struct.pack('<BBH', 0x5B, 0x01, f_id)
+                + struct.pack('<BBH', 0x5B, 0x02, f_ch)
+                + b'\x0e\x00'
+            )
+
+        # Fragment.findFragmentByWho(String who):
+        #   v1 = this, v2 = who
+        #   if (who.equals(this.who)) return v1;
+        #   if (this.child == null) { v1 = 0 (null); goto ret; }
+        #   v1 = this.child.findByWho(who); goto ret;
+        def fn_find(c):
+            f_id = c['f'][(b'Lpkg/FragNode;', b'who', b'Ljava/lang/String;')]
+            f_ch = c['f'][(b'Lpkg/FragNode;', b'child', b'Lpkg/FragNode;')]
+            m_eq = c['m'][(b'Ljava/lang/String;', b'equals', b'Z', (b'Ljava/lang/Object;',))]
+            m_fb = c['m'][(b'Lpkg/FragNode;', b'findByWho', b'Lpkg/FragNode;', (b'Ljava/lang/String;',))]
+            return (
+                struct.pack('<BBH', 0x54, 0x10, f_id)             # 0000 (2u): iget-object v0, v1(this), who
+                + struct.pack('<BBHH', 0x6E, 0x20, m_eq, 0x0002)  # 0002 (3u): invoke-virtual {v2, v0}, String.equals
+                + b'\x0a\x00'                                     # 0005 (1u): move-result v0
+                + struct.pack('<BBh', 0x38, 0x00, 3)              # 0006 (2u): if-eqz v0, +3 -> 0009
+                + b'\x11\x01'                                     # 0008 (1u): return-object v1
+                + struct.pack('<BBH', 0x54, 0x10, f_ch)           # 0009 (2u): iget-object v0, v1(this), child
+                + struct.pack('<BBh', 0x38, 0x00, 9)              # 000b (2u): if-eqz v0, +9 -> 0014
+                + struct.pack('<BBH', 0x54, 0x10, f_ch)           # 000d (2u): iget-object v0, v1(this), child
+                + struct.pack('<BBHH', 0x6E, 0x20, m_fb, 0x0020)  # 000f (3u): invoke-virtual {v0, v2}, findByWho
+                + b'\x0c\x01'                                     # 0012 (1u): move-result-object v1
+                + struct.pack('<Bb', 0x28, -11)                   # 0013 (1u): goto -11 -> 0008
+                + b'\x12\x01'                                     # 0014 (1u): const/4 v1, 0 (null!)
+                + struct.pack('<Bb', 0x28, -13)                   # 0015 (1u): goto -13 -> 0008
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/FragNode;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [
+                        (b'who', b'Ljava/lang/String;', 0x0001),
+                        (b'child', b'Lpkg/FragNode;', 0x0001),
+                    ],
+                    'directs': [
+                        (b'<init>', b'V', (b'Ljava/lang/String;', b'Lpkg/FragNode;'), 0x10001, (3, 3, 1, fn_init)),
+                    ],
+                    'virtuals': [
+                        (b'findByWho', b'Lpkg/FragNode;', (b'Ljava/lang/String;',), 0x0001, (3, 2, 2, fn_find)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/String;', b'equals', b'Z', (b'Ljava/lang/Object;',)),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/FragNode;')
+        self.assertIn('null', src)
+        self.assertNotIn('int v1_p = 0;', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'FragNode.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.FragNode;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        FragNode leaf = new FragNode("leaf", null);\n'
+                    '        FragNode root = new FragNode("root", leaf);\n'
+                    '        System.out.print((root.findByWho("root") == root) + ":" + (root.findByWho("leaf") == leaf) + ":" + (root.findByWho("none") == null));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'FragNode.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true:true:true')
+
 
 if __name__ == '__main__':
     unittest.main()

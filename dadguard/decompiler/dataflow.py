@@ -1033,6 +1033,21 @@ def _use_expects_category(ins, reg, want_ref):
     return None
 
 
+def _is_polymorphic_zero_def(graph, loc):
+    ins = graph.get_ins_from_loc(loc)
+    if ins is None:
+        return False
+    try:
+        rhs = ins.get_rhs()
+    except Exception:
+        rhs = None
+    if type(rhs) is Constant and rhs.type == 'I' and rhs.cst2 == 0:
+        return True
+    if type(rhs) is Variable and getattr(rhs, 'weak', False) and getattr(rhs, 'zero', False):
+        return True
+    return False
+
+
 def _split_incompatible_params(
     graph, lvars, DU, UD, typed, param_candidates, taken, nb_vars
 ):
@@ -1047,10 +1062,23 @@ def _split_incompatible_params(
         ptype = param_var.type
         p_ref = True if param_var.this else (isinstance(ptype, str) and ptype[:1] in 'L[')
         body_types = [_defined_type(graph, d) for d in body_defs]
+
+        def _is_cross_def(d, dt):
+            if not (isinstance(dt, str) and dt and ((dt[:1] in 'L[') != p_ref)):
+                return False
+            if p_ref and _is_polymorphic_zero_def(graph, d):
+                du_d = [u for u in DU.get((orig_key, d), ()) if graph.get_ins_from_loc(u) is not None]
+                if not du_d or not all(
+                    _use_expects_category(graph.get_ins_from_loc(u), orig_key, False) is True
+                    for u in du_d
+                ):
+                    return False
+            return True
+
         cross_defs = [
             d
             for d, dt in zip(body_defs, body_types)
-            if isinstance(dt, str) and dt and ((dt[:1] in 'L[') != p_ref)
+            if _is_cross_def(d, dt)
         ]
         name = '%s_p' % param_var.name
         while name in taken:
