@@ -1793,3 +1793,85 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
   2. **有 `javac`、无 `android.jar`（清空 `ASC_CLASSPATH`/`ANDROID_HOME`）**：自动回退 `javac --should-stop=ifNoError=PARSE` 语法校验，返回 `syntax_status="syntax_ok"`、`compile_status="unavailable"`（提示设置 `ASC_CLASSPATH` 或 `ANDROID_HOME`）及 `gate_status="unavailable"`，零异常；
   3. **无 `javac`（清空 `JAVA_HOME` 与 `PATH`）**：返回 `compile_status="unavailable"`（提示 `javac not found`）与 `gate_status="unavailable"`，零异常；同时 `get_apk_summary`（含 `native_libraries`）、`find_xrefs(find_type="resource"|"native")`、`get_dalvik_bytecode(include_hex=true)` 全部开箱即用。
 - **主流 MCP 客户端配置片段**：已在 `README.md` 补齐 **Claude Code**（`claude mcp add` 与 `.mcp.json`）、**OpenAI Codex**（`codex mcp add` 与 `~/.codex/config.toml`）及 **Cursor**（`.cursor/mcp.json`）的即拷即用配置片段（未修改本机任何用户 MCP 配置文件）。
+
+---
+
+## 第三期复核闭环：`StringConcatFactory` 逐段门禁核验、第二组高区分度 Agent 评测、默认字节裁剪、四大包头部编译错误消除与调试名五类冲突加固（2026-12-08）
+
+按优先级依次完成第三期复核全部 5 项闭环，全部通过全套自包含回归单测（`--require-decompiler`，`0` 跳过）与 **10 道字节码/CFG/数据流等价门禁**：
+
+### 1. `StringBuilder` → `+` 折叠的门禁盲区消除与 14-APK 全量核验（方案 `(b)`，Commit `db955fa`）
+
+- **方案选择与理由**：选用 **方案 `(b)`**——在 `tests/java_invoke_check.py` 中直接解析 `.class` 常量池 `CONSTANT_InvokeDynamic` 的动态方法描述符 `dyn_desc` + `BootstrapMethods` 属性中 `java/lang/invoke/StringConcatFactory`（`makeConcatWithConstants` / `makeConcat`）的 `recipe` 模板（`\x01` 动态槽位、`\x02` 绑定静态常量池常量及字面量分段）——**无需在门禁编译时传 `-XDstringConcat=inline` 篡改默认 `javac` 代码生成路径**，即可直接对生产态 JDK 17/21 `javac` 默认产出的 JEP 280 `invokedynamic` 字节码逐操作数、逐常量段与 DEX `StringBuilder.<init>` + `append*` + `toString()` 链精确对账。
+- **逐段对账规则与 JDK 15+ `JDK-8245969` 隐蔽盲区修复**：
+  1. 将 `indy` 每个动态形参槽位归一为 7 类精确语义类别：`Z`、`C`、`I`（含 `B`/`S`/`I`，对应 `StringBuilder.append(int)`）、`J`、`F`、`D`、`REF`（排除 `[C`，因 `StringBuilder.append(char[])` 输出字符内容而 `StringConcatFactory` 对 `Object`/`char[]` 调 `String.valueOf(Object)` 输出 `"[C@hash"`），要求动态类别序列与相邻字面量拼接结果跟 DEX 侧 `StringBuilder` 链 100% 匹配；任何 `char ↔ int`、`boolean ↔ int`、`char[] ↔ Object` 或常量段漂移立即记入 `overload_shifts`。
+  2. 同步发现并消除 JDK 15+（`JDK-8245969`）第二层门禁盲区：新版 `javac` 在 `invokedynamic makeConcatWithConstants` 之前会为每个非 `String` 引用类型槽位预先生成 `invokestatic java/lang/String.valueOf:(Ljava/lang/Object;)Ljava/lang/String;`，此前不仅使该批方法落入 `missing_or_extra` 逃逸 `indy` 配方核验，更使它们跳过第 2 道 `order_shifts` 调用顺序门禁。现按该方法已解析 `indy` 中 `REF` 槽位总数封顶配对吸收 `javac` 侧预生成的 `String.valueOf(Object)`（保留任何未配对的真实 `String.valueOf` 重载漂移），让数千个含对象拼接的方法重归第 1、第 2 道门禁严格受检。
+- **五项折叠前置安全条件逐一核验与单测固化（`dadguard/decompiler/sugar.py`、`consttype.py`、`tests/test_invoke_check.py`、`tests/test_corpus.py`）**：
+  1. `append(char[])`（`([C)Ljava/lang/StringBuilder;` 与 `([CII)`）及静态类型为 `[C`（即使形式描述符被拓宽为 `append(Object)`）：`sugar.py` 与 `consttype.py` 双重拦截，绝不折成 `+`；
+  2. `append(CharSequence, int, int)` 等多参切片重载：仅放行单参 `append`，多参保持原调用；
+  3. 初始容量构造 `new StringBuilder(int)` / `new StringBuilder(CharSequence)`：仅放行 `<init>()V` 与 `<init>(Ljava/lang/String;)V`，绝不将容量整数当作首段字符串；
+  4. `sb` 在链中途被读或逃逸（如 `sb.length()`、`sb.setLength(...)`、作为实参传入其他调用或跨分支存活）：要求 `def-use` 链外用次数严格为 `0`；
+  5. **跨可能抛异常调用的求值顺序保持**：新增前向扫描守卫——凡 `new StringBuilder` 到 `toString()` 之间穿插独立语句，或后续某段 `append(arg_j)` 自身可能抛异常/含方法调用且其前面的某段 `arg_i (i < j)` 读取了在 `new StringBuilder` 与 `append(arg_j)` 之间可能被写入的局部变量/字段/数组时，拒绝把 `arg_i` 推迟到 `toString()` 位置求值，确保异常路径与副作用顺序零改变。
+- **14 个 APK 全量重跑结果（`860,107` 个字节码比对方法）**：**14 个应用全部 `0` 处 `StringConcatFactory` / `StringBuilder` 折叠偏移（`concat_ovl = 0`、`concat_miss = 0`）**；消除 `JDK-8245969` 盲区与 `char[]` 误折叠后，全语料 `overload_shifts` 从 `28` 骤降至 **`1*`**（`MT2.26.4` `7→0`、`rednote` `4→0`、`weixin8080` `14→0`、`meituan` `3→1*` 仅剩既有的非拼接 `@hide` `ShortcutManager.disableShortcuts`），逾 `6,200` 个对象拼接方法从 `missing_or_extra` 回归门禁 1 & 2 并全部通过（`Clash` `miss: 261→3`、`MT2.26.4` `1,013→7`、`app-release` `713→6`、`meituan` `797→30`、`rednote` `1,506→4`、`weixin8080` `1,500→172`）。
+
+### 2. 第二组高区分度端到端 Agent 逆向评测（Tier-2 12 题）与 `confidence.fidelity="exact"` 正向信任信号（Commits `81a04fa`、`b4e5423`）
+
+- **题集设计（`tests/agent_eval/questions_tier2.json`，5 个 APK 共 12 题 / `62` 个确定性真值字段，真值全由原始 DEX 字节码与二进制 AXML 人工核定并在评测期间移出磁盘）**：
+  - **优势/高压实战场景（8 题）**：重度混淆四 DEX `MT2.26.4.apk`（`T01` 跨 DEX JNI 混淆调用链 + AIDL 描述符、`T02` `0x7f0c015d` 跨二进制布局与代码资源反查）、18-DEX 超级应用 `weixin8080`（`273 MB` / `255,001` 类：`T03` `classes10.dex ↔ classes18.dex` 跨 DEX native 守卫与异常码、`T04` `MMProtocalJni` 跨 DEX JNI 建链条件）、20-DEX 超级应用 `rednote-9-41-0.apk`（`165 MB` / `297,876` 类：`T05` `libxysponge.so` native 注册与加载链、`T06` Robust 热修复桩 + `memorySponge` native 门控）、`jadx` 反编译失败方法 `KernelSU_v0.9.5`（`T07` `L2.a.l0`、`T08` `T2.a.K` Jetpack Compose + `0x7f...` 资源 ID）；
+  - **专门对 Droid ASC 不利的场景（4 题，`Clash.apk`）**：`T09` 含局部状态机的复杂协程 `FilesDesign$requestSearch$2.invokeSuspend`、`T10` 多挂起点 Kotlin 协程服务 `ClashService$startObserver$1`、`T11` Lambda 密集型 UI `LogcatDesign`、`T12` 需通读整类 28 个委托方法与字段的 `ClashManager`。
+- **正向可信度元信息（`confidence: {"fidelity": "exact"}`）**：当方法/类无任何 `// ASC:` 合成降级、无未恢复状态机且无失败方法时，显式返回 `"confidence": {"fidelity": "exact"}`（并在 `list_methods` 紧凑行直接标注 `[native]` / `[abstract]`）。**实测效果显著：Tier-2 全部 12 题（49 次 MCP 调用）中 Agent 调用 `get_dalvik_bytecode` 次数降为 `0` 次（`0 B`）**，彻底消除了此前 `K5` 为二次核验而额外消耗 `46.9 KB` 字节码载荷的现象。
+- **双盲隔离 Subagent 头对头实测总表与胜负如实披露**：
+
+| 评测维度 / 切片 | **`droidasc mcp`（`81a04fa`）** | **`jadx 1.5.5` CLI（`-Xmx8g --no-res`）** | 对比与胜负归因 |
+| --- | :---: | :---: | --- |
+| **整题准确率 / 字段准确率** | **`12 / 12` (`100%`)** / **`62 / 62` (`100%`)** | `12 / 12` (`100%`) / `62 / 62` (`100%`)* | *`jadx` 默认结构化模式在 **5 道题上直接失败**：`T03` 微信 18-DEX 全包反编译 **600s 超时**（58% 中断丢失跨 DEX 调用方 `dy0.a`，被迫再跑 `211.7s` `--fallback` 裸指令转储），`T07`/`T08`/`T09`/`T10` 共 4 题触发 `Method dump skipped` 被迫降级 `--show-bad-code`；ASC 全部 12 题一次直出干净结构化 Java |
+| **总工具调用次数（报错数）** | **`49` 次（`0` 报错）** | `65` 次（`0` 报错） | **`droidasc mcp` 工具调用少 `24.6%`** |
+| **工具响应净载荷字节（含 5 包 MCP 握手总字节）** | **`160,240 B`**（含 5 次握手 **`190,565 B`**） | `296,410 B` | **`droidasc mcp` 净载荷省 `45.9%`（含 5 包握手仍省 `35.7%`）**，`get_dalvik_bytecode` 调用为 **`0`** |
+| **工具端总墙钟执行耗时** | **`26.73 s` (`26,730 ms`)** | `1,399.15 s` (`23.32 min`) | **`droidasc mcp` 快 `52.34x`**（微信 `T03+T04`：`1.2s` vs `812.6s` **快 `677x`**；小红书 `T05+T06`：`6.4s` vs `173.8s` **快 `27x`**；MT `T01+T02`：`5.7s` vs `69.9s` **快 `12x`**） |
+| **如实报告 `jadx` 占优的 3 道题（Losses）** | `T06`: `3` 次 / `3,424 B`<br>`T08`: `3` 次 / `22,685 B`<br>`T12`: `6` 次 / `15,064 B` | **`T06`: `0` 次 / `0 B`**<br>**`T08`: `6` 次 / `11,920 B`**<br>**`T12`: `2` 次 / `28,755 B`** | 1. **`T06`**：`jadx` 在 `T05` 单类反编译 `XySponge`（134 行）已读完整个类故 `T06` 零增量调用（但 `T05+T06` 合计 ASC `8,821 B / 6.4s` 仍优于 `jadx` `15,142 B / 173.8s`）；<br>2. **`T08`（`jadx` 字节少 `1.90x`）**：Jetpack Compose 巨型状态方法 `T2.a.K` 长达 430 行，`jadx_grep` 定位后只切片读了 3 小段，而 `get_method_source` 一次返回了完整方法体 `21.9 KB`；<br>3. **`T12`（`jadx` 轮次少 `3x`）**：通读整类 28 个方法时 `jadx` 一次读整文件仅 `2` 轮（`28.8 KB`），而 Agent 习惯用按方法 MCP 工具查了 `6` 轮（字节更省 `15.1 KB`，但多花 4 轮交互） |
+| **其余不利题（`T09`/`T10` 协程、`T11` Lambda 密集 UI）** | `T09`: **`8` 次 / `26.8 KB`**<br>`T10`: **`6` 次 / `36.1 KB`**<br>`T11`: **`3` 次 / `24.3 KB`** | `T09`: `10` 次 / `70.9 KB`<br>`T10`: `8` 次 / `59.7 KB`<br>`T11`: `7` 次 / `37.2 KB` | 复杂协程上 `jadx` 在 `$requestSearch$2` 与 `$startObserver$1` 双双 `Method dump skipped`，导致 `Clash` 4 道不利题合计 ASC 仍以 **`23` 次 / `102.4 KB` 优于 `jadx` `27` 次 / `196.5 KB`（字节省 `47.9%`）** |
+
+### 3. 第一组 18 题字节数成本逐题审计与默认载荷瘦身（Commit `81a04fa`）
+
+- **逐题归因（此前 18 题总净载荷 `236,773 B > jadx 212,627 B` 的全部 6 道超标题）**：
+  1. **每次 `get_method_source` 默认附带完整 `callees` / `fields` / `strings` 结构化引用表**（占 `get_method_source` JSON 体积约 **`28%～42%`**，而源码文本本身已包含全部调用与字符串）：直接推高了 `C6`（`20,480 B` vs `9,604 B`）、`C9`（`2,015 B` vs `524 B`）、`K2`（`4,305 B` vs `2,921 B`）、`K9`（`16,576 B` vs `10,470 B`）；
+  2. **缺乏正向高保真信号导致 `K5` 额外拉取 `46,892 B` 整方法 Dalvik 字节码**（`K5` 单题 `96,237 B` vs `jadx` `30,581 B`，一题即多出 `+65.7 KB`，大于全卷总差额 `+24.1 KB` 的 2.7 倍），且 `get_dalvik_bytecode` 此前无默认指令条数分页；
+  3. **跨题同文件缓存效应**：`K4`（`4,235 B` vs `0 B`）与 `K8`（`1,918 B` vs `0 B`）中 `jadx` 已在 `K1`（读整份 `Natives.java` `12.2 KB`）和 `K7`（读整份 `U0/b.java` `8.2 KB`）把后续题目方法一并装入上下文（`K1+K4` 合计 ASC `12.0 KB → 4.2 KB < jadx 12.9 KB`；`K7+K8` 合计 ASC `6.2 KB → 5.0 KB < jadx 8.2 KB`）。
+- **默认瘦身措施（`81a04fa`，`tools/list` 维持 `5,901 B <= 6,000 B`）**：(1) `get_method_source` 默认省略 `callees`/`fields`/`strings`（仅 `include_refs=true` 或 `verbose=true` 时返回）；(2) 干净结构化输出返回 `"confidence": {"fidelity": "exact"}`；(3) `list_methods` 紧凑行直接带 `[native]`/`[abstract]`（`K1` 无需再拉方法源码核验 `ACC_NATIVE`）；(4) `get_dalvik_bytecode` 默认分页 `offset=0, limit=200`。
+- **瘦身前后 18 题字节复放对比**：原 56 次完全相同调用下净载荷从 **`236,773 B` 降至 `171,681 B`（`-27.5%`，已比 `jadx` `212,627 B` 低 `19.3%`；其中 `K2` `4,305 → 2,606 B` 直接反超 `jadx` `2,921 B`）**；计入 `fidelity="exact"` 省去 `K5` 冗余字节码核验与 `[native]` 标记后进一步降至 **`153,859 B`（`-35.0%`，比 `jadx` 低 `27.6%`）**。
+
+### 4. 四大包剩余 `javac` 编译错误前五成因普查与高占比根因逐提交消除（Commits `31a09e6`、`4a05a87`）
+
+- **修复前四大包 Top-5 `javac` 错误成因普查（基线 `db955fa`）**：
+  - **`app-release.apk`**（`9,766 / 11,546`，`84.58%`，`25,601` 错）：① `cannot find symbol` `22,462`（**87.7%**：经查 `res/xml/splits0.xml` 确认为 **AAB 动态特性 Base Split APK**，缺失其他 split 模块与可选三方 SDK 类，属外部环境缺包而非反编译错误）；② `incompatible types: T -> T` `1,140`；③ **`enum classes may not be instantiated` `542`**；④ **`constructor M cannot be applied to given types` `211`**（主因同为未还原枚举的合成构造器调用）；⑤ `annotation interface not applicable` `205`。
+  - **`tiktok-44-3-1.apk`**（`15,895 / 20,304`，`78.29%`，`16,269` 错）：① `cannot find symbol` `3,183`；② **`name clash` `2,808`**；③ `incompatible types` `2,761`；④ `method M cannot be applied` `468`；⑤ `constructor M cannot be applied` `437`。
+  - **`com.zhiliaoapp.musically_44.4.3.apk`**（`16,386 / 20,753`，`78.96%`，`13,895` 错）：① **`name clash` `2,752`**；② `incompatible types` `2,355`；③ `cannot find symbol` `1,201`；④ `constructor M cannot be applied` `466`；⑤ `method M is already defined` `112`（另有 `enum classes may not be instantiated` `84`）。
+  - **`rednote-9-41-0.apk`**（`17,274 / 21,128`，`81.76%`，`15,076` 错）：① `incompatible types` `3,838`；② `cannot find symbol` `3,298`；③ **`name clash` `1,928`**；④ `incompatible types: T -> T` `555`；⑤ **`X is not abstract and does not override abstract method M in Creator` `189`**（各父接口名合计 `567+`）。
+- **按跨包合计最高可修根因严格“一成因一提交”修复**：
+  1. **Commit `31a09e6`（根因 #1：类级与方法级 `@dalvik.annotation.Signature` 局部剥离擦除不一致——跨包合计 `8,000+` 条 `name clash` + `does not override abstract method`）**：R8 常出现两类相反的半擦除签名——(a) 保留类级参数化接口（如 `implements Parcelable.Creator<PreviewConfig>`）却剥离非 bridge 实现方法的 `@Signature`（方法退化为 `Object[] newArray(int)`）；(b) 类签名将泛型父接口擦除为原始类型（如 `class _1CIU<T> implements Comparator`）却保留方法级 `@Signature`（`int compare(T, T)`，而 JLS §4.8 要求原始父类型的方法形参擦除为 `Object`）。在 `DvClass._reconcile_generic_supers` 与 `_reconcile_method_generic`（同时覆盖 APK 内与 `platform_api` 泛型父类型）双向对齐后，**单提交在四大包净增 `+5,093` 个零错编译文件、消除 `-18,383` 条 `javac` 语义错误（`musically` `name clash` `2,752 → 116` `-95.8%`，`tiktok-44` `2,808` 跌出前五，`rednote` `1,928 → 472` `-75.5%` 且 `Creator` 覆写错误跌出前五）**。
+  2. **Commit `4a05a87`（根因 #2：`filled-new-array(/range)` 无字段枚举常量与单表达式多常量内联还原——跨包 `626+` 条 `enum classes may not be instantiated` + 关联构造器报错）**：D8/R8 编译枚举 `$VALUES` 初始化（尤其 Protobuf `FieldType` 等 50+ 常量枚举）时用 `filled-new-array(/range)` 直接组装数组，并对仅入组而不保留静态字段的枚举常量省去 `sput-object`，导致多个 `new MyEnum("NAME", ordinal, ...)` 同时内联进同一条 `FilledArrayExpression`（旧 `plan.creations` 以顶层指令作单值字典键互相覆盖且未识别 `FilledArrayExpression` 槽位）。扩展 `enums.py` 与 `writer.py` 支持 `FilledArrayExpression` 逐槽还原与单指令多常量列表后，**`app-release.apk` `enum classes may not be instantiated`（原 `542` 条）跌出前五，单提交净增 `+66` 个零错文件、消除 `-509` 条语义错误**。
+
+| 检查点 | `app-release.apk`（`11,546` 文件）<br>零错 / 错数 / `comp_top` / `cmp_m` / 10 道门禁 | `rednote-9-41-0.apk`（`21,128` 文件）<br>零错 / 错数 / `comp_top` / `cmp_m` / 10 道门禁 | `tiktok-44-3-1.apk`（`20,304` 文件）<br>零错 / 错数 / `comp_top` / `cmp_m` / 10 道门禁 | `musically_44.4.3.apk`（`20,753` 文件）<br>零错 / 错数 / `comp_top` / `cmp_m` / 10 道门禁 |
+| --- | --- | --- | --- | --- |
+| **Baseline** (`db955fa`) | `9,766` (**84.58%**) / `25,601` / `9,719` / `35,201`<br>`0/1*/2*/0(0)/0/0 \| 0/0/0/0` | `17,274` (**81.76%**) / `15,076` / `17,273` / `97,481`<br>`0/0/1*/0(0)/0/6* \| 2*/0/0/0` | `15,895` (**78.29%**) / `16,269` / `14,277` / `61,624`<br>`0/0/6*/0(0)/0/0 \| 0/0/0/0` | `16,386` (**78.96%**) / `13,895` / `16,379` / `76,836`<br>`0/0/2*/0(0)/0/0 \| 0/0/0/0` |
+| **After 4A** (`31a09e6`) | `9,766` (84.58%) / `25,599` / `9,725` / `35,132`<br>`0/1*/2*/0(0)/0/0 \| 0/0/0/0` | **`18,857` (89.25%, `+1,583`)** / **`9,830` (`-5,246`)** / `18,554` / `105,658`<br>`0/0/1*/0(0)/0/6* \| 2*/0/0/0` | **`17,533` (86.35%, `+1,638`)** / **`9,976` (`-6,293`)** / `14,202` / `54,403`<br>`0/0/5*/0(0)/0/0 \| 0/0/0/0` | **`18,258` (87.98%, `+1,872`)** / **`7,053` (`-6,842`)** / `17,649` / `80,355`<br>`0/0/2*/0(0)/0/0 \| 0/0/0/0` |
+| **After 4B** (`4a05a87`) | **`9,832` (85.16%, `+66`)** / **`25,090` (`-509`)** / `9,789` / `35,339`<br>`0/1*/2*/0(0)/0/0 \| 0/0/0/0` | **`18,857` (89.25%)** / **`9,830`** / `18,554` / `105,686`<br>`0/0/1*/0(0)/0/6* \| 2*/0/0/0` | **`17,533` (86.35%)** / **`9,976`** / `14,182` / `54,345`<br>`0/0/5*/0(0)/0/0 \| 0/0/0/0` | **`18,258` (87.98%)** / **`7,053`** / `17,649` / `80,355`<br>`0/0/2*/0(0)/0/0 \| 0/0/0/0` |
+| **两提交合计净收益** | **`+66` 零错文件 (`+0.58pp`) / `-511` 错** | **`+1,583` 零错文件 (`+7.49pp`) / `-5,246` 错 (`-34.8%`)** | **`+1,638` 零错文件 (`+8.06pp`) / `-6,293` 错 (`-38.7%`)** | **`+1,872` 零错文件 (`+9.02pp`) / `-6,842` 错 (`-49.2%`)** |
+
+- *注（10 道门禁格式：`ovl/ord/prv/cst(fcst)/fld/typ | cond/sw/loop/path`）*：四大包累计新增 **`+5,159` 个零错文件**（总零错率 **`80.46% → 87.45%`**，`+6.99pp`）、消除 **`-18,892` 条语义错误**（剔除 `app-release` AAB 分包缺失符号后 **`-39.05%`**），且 **10 道等价门禁零新增偏移**。
+
+### 5. `debug_info_item` 变量名恢复（`9c05dd4`）五类命名冲突全覆盖加固与前后 10 道门禁对照（Commit `4e0a4ab`）
+
+- **五类冲突逐项审查与加固（`dadguard/decompiler/decompile.py`、`writer.py`，单测 `test_debug_info_all_five_collision_categories_compile_cleanly` 经 `javac --release 17` 编译运行验证）**：
+  1. **与类字段重名**：静态字段（含外围类静态字段）对形参与局部变量一律禁用；`<clinit>`（因本类静态字段赋值写为无限定 `FIELD = val;`）及所有方法的**局部变量**禁用本类、外围类与继承链（`util._fields_of`）全部实例/静态字段名，杜绝 `<clinit>` 赋值自遮蔽或局部遮蔽字段，同时保留构造器/Setter 形参 `public Foo(int count) { this.count = count; }` 的标准 Java 习惯写法；
+  2. **与内部类、已 `import` 类名或包根重名**：遍历类签名、方法/异常/注解泛型、整个 AST/IR 引用的所有类型描述符与内联匿名/Lambda 成员类（`inline.registry`）的 `_forbidden_debug_names`，连同 `enums.members` 全部嵌套类名、`JAVA_LANG_NAMES`、`util._roots` / `util._packages` / `util._local_names` 一并加入禁用集，彻底防止局部变量遮蔽 `import ext.Helper;`（`Helper.ping(...)`）、内部类 `Inner` 或包前缀 `ext`；
+  3. **与关键字及受限上下文关键字重名**：53 个 Java 关键字与字面量（`int`、`return`、`class` 等）统一经 `util.java_name` 转义为 `int_`、`return_`、`class_`，Java 10+/14+ 受限关键字 `var`、`yield` 同步转义为 `var_`、`yield_`，Java 9+ 保留单下划线 `_` 直接拒绝回退至 `pN`/`vN`；
+  4. **同作用域多变量重名（含捕获与合成变量）**：重复形参名仅首个保留、后续回退 `pN`；同方法内局部变量与形参、外层匿名捕获、已有局部变量、`pN`/`vN` 默认名碰撞时自动递增 `_2`/`_3` 后缀，并将 `_SYNTHETIC_LOCAL_RESERVED`（`asc_t`/`asc_e`/`asc_end`）与 `_fallback_local_names` 同步注册进 `Writer.capture_names`；
+  5. **同一 Dalvik 寄存器拆出的多个 SSA 变量**：按三档优先级绑定——① `def_pcs` 精确命中 `DBG_START_LOCAL` 起点（`pc == start` 或 `pc + 1 == start`）优先；② `def_pcs` 落在活跃区间 `[start, end]` 内次之；③ 无定值 PC 的默认初值变量仅在该寄存器无任何 ①/② 命中时才允许匹配——确保区间前临时定义绝不抢占后续局部名，且同寄存器多段同名区间确定性消歧为 `slot`、`slot_2`（跨类型复用如 `int` 后接 `String` 则各自按类型兼容匹配 `slot` 与 `label`）。
+- **带调试信息应用的前后 10 道门禁与编译率对照**：全量扫描 14 个主语料 APK 的 `debug_info_item` 确认 `Postern_3.1.3_Apkpure.apk` 含完整调试变量表（`2,274` 个方法含 `3,904` 个非空形参名、`724` 个方法含 `3,008` 条局部变量区间；`app-release.apk` 全部 `54,362` 个代码方法及其他 12 个 R8/ProGuard 发布包均为 `0`）：
+
+| `Postern_3.1.3_Apkpure.apk` 检查点 | 零错编译文件 / 总数 | `javac` 语义错误数 | `comp_top` / `cmp_m` / `cfg_m` | 形参名恢复（非空 `debug_info_item`） | 具名局部变量数（冲突拦截/消歧） | **10 道等价门禁 `ovl(miss)/ord/prv/cst(fcst)/fld/typ \| cond/sw/loop/path`** |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **恢复前基线**（`73fca54`，未启用 `debug_info_item`） | **`190 / 193` (`98.45%`)** | **`9`** | `190` / `3,109` / `3,107` | `0 / 3,904` (`0.00%`) | `0` | **`0(0)/0/0/0(0)/0/0 \| 0/0/0/0`** |
+| **初版恢复**（`9c05dd4` / `db955fa`） | **`190 / 193` (`98.45%`)** | **`9`** | `190` / `3,109` / `3,107` | `3,896 / 3,904` (`99.80%`；全形参口径 `94.41%`) | `1,945` | **`0(0)/0/0/0(0)/0/0 \| 0/0/0/0`** |
+| **五类冲突加固后**（**`4e0a4ab`**） | **`190 / 193` (`98.45%`)** | **`9`** | `190` / `3,109` / `3,107` | **`3,896 / 3,904` (`99.80%`)** | **`1,933`**（新增拦截 `16` 处局部与类字段重名，消歧 `244` 处同作用域/拆分寄存器重名） | **`0(0)/0/0/0(0)/0/0 \| 0/0/0/0`** |
