@@ -4877,9 +4877,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         def _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c) -> bool:
                             if _raw_pair_outs_compat(outs_d, outs_c):
                                 return True
-                            # Shared post-dominator `PASS` on one side vs tail-duplicated continuation (`return lit` /
-                            # post-merge cleanup / `finally`) on the other side: expand `PASS` to `_cont_sig(pdom)`
-                            # ONLY when doing so preserves intra-side arm asymmetry (`(eo0 != eo1) == (o0 != o1)`).
+                            # One-sided shared post-dominator `PASS` vs already-unshared (`_repeat_returns`) tail
+                            # duplication on the other side: never expand BOTH sides from asymmetric to symmetric.
+                            if eouts_d != outs_d and _raw_pair_outs_compat(eouts_d, outs_c):
+                                return True
+                            if eouts_c != outs_c and _raw_pair_outs_compat(outs_d, eouts_c):
+                                return True
                             d_cands = [outs_d]
                             if eouts_d != outs_d and (eouts_d[0] != eouts_d[1]) == (outs_d[0] != outs_d[1]):
                                 d_cands.append(eouts_d)

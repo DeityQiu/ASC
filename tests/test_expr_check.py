@@ -2987,6 +2987,86 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'printDag', 'rangeDag'})
 
+    def test_gate16_onesided_tail_duplication_vs_shared_pdom_and_two_sided_flip_counterexample(self):
+        """Gate 16 matches one-sided `_repeat_returns` tail duplication of an identical post-dominator event, while rejecting two-sided shared-pdom flips."""
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_shared_same_ev(c):
+            m_ev = c['m'][(b'Lp/ExprProbe;', b'emitByte', b'V', (b'I',))]
+            return (
+                b'\x3d\x01\x06\x00'                            # 0000: if-lez v1(x) -> +6 (0006: tail)
+                + b'\x12\x10'                                  # 0002: const/4 v0, 1
+                + struct.pack('<BBHH', 0x71, 0x10, m_ev, 0)    # 0003: invoke-static emitByte(v0)
+                + b'\x12\x20'                                  # 0006: tail: const/4 v0, 2
+                + struct.pack('<BBHH', 0x71, 0x10, m_ev, 0)    # 0007: invoke-static emitByte(v0)
+                + b'\x0e\x00'                                  # 000a: return-void
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'emitByte', b'V', (b'I',), 0x0009, (1, 1, 0, fn_nop)),
+                        (b'writeVarInt', b'V', (b'I',), 0x0009, (2, 1, 0, fn_shared_same_ev)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_onesided_pdom_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void emitByte(int b) {}\n'
+                    '    public static void writeVarInt(int x) {\n'
+                    '        if (x <= 0) { emitByte(2); return; }\n'
+                    '        emitByte(1);\n'
+                    '        emitByte(2);\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            # Counterexample: when Java keeps the shared post-dominator `emitByte(2)` WITHOUT tail duplication
+            # AND flips `x > 0` to `x < 0` (`if (x < 0) emitByte(1); emitByte(2);`), BOTH raw outcomes are
+            # asymmetric with opposite polarity and MUST NOT both collapse to `({emitByte}, {emitByte})`!
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void emitByte(int b) {}\n'
+                    '    public static void writeVarInt(int x) {\n'
+                    '        if (x < 0) { emitByte(1); }\n'
+                    '        emitByte(2);\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'writeVarInt'})
+
 
 if __name__ == '__main__':
     unittest.main()
