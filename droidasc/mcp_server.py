@@ -3,6 +3,7 @@
 import bisect
 from collections import Counter, OrderedDict
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,34 @@ def _format_class_descriptor(name: str) -> str:
     return "L" + name.replace(".", "/") + ";"
 
 
+_SPECIFIC_SYNTHETIC_FLAGS = (
+    "is_missing_abstract_stub",
+    "is_state_machine",
+    "is_partial_state_machine",
+    "has_overbroad_try",
+    "has_unstructured_locks",
+    "has_pre_super_statements",
+)
+
+
+def _compute_fidelity(conf: dict) -> str:
+    """Compute truthful tiered fidelity: 'verified', 'clean_unverified', 'synthetic', 'degraded', or 'failed'."""
+    if not conf.get("decompiled_cleanly", True):
+        return "failed"
+    if (
+        conf.get("omitted_in_source")
+        or conf.get("has_asc_synthetic")
+        or any(conf.get(f) for f in _SPECIFIC_SYNTHETIC_FLAGS)
+        or conf.get("asc_markers")
+    ):
+        return "synthetic"
+    if conf.get("compile_status") in ("compile_error", "syntax_error") or conf.get("has_gate_shifts"):
+        return "degraded"
+    if conf.get("compile_status") == "compiled_ok" and conf.get("gate_status") == "verified_zero_shifts":
+        return "verified"
+    return "clean_unverified"
+
+
 def _confidence_of(text: str, compile_info: dict = None) -> dict:
     markers = [m.group(0).strip() for m in _ASC_COMMENT_RE.finditer(text)]
     decompiled_cleanly = (
@@ -117,11 +146,7 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
         or "asc_end: {" in text
     )
     conf = {
-        "fidelity": (
-            "exact"
-            if (decompiled_cleanly and not has_asc_synthetic)
-            else ("failed" if not decompiled_cleanly else "synthetic")
-        ),
+        "fidelity": "clean_unverified",
         "decompiled_cleanly": decompiled_cleanly,
         "is_missing_abstract_stub": is_missing_abstract_stub,
         "has_asc_synthetic": has_asc_synthetic,
@@ -152,17 +177,8 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
                 conf["gate_shifts"] = compile_info["gate_shifts"]
             if compile_info.get("gate_unavailable_reason"):
                 conf["gate_unavailable_reason"] = compile_info["gate_unavailable_reason"]
+    conf["fidelity"] = _compute_fidelity(conf)
     return conf
-
-
-_SPECIFIC_SYNTHETIC_FLAGS = (
-    "is_missing_abstract_stub",
-    "is_state_machine",
-    "is_partial_state_machine",
-    "has_overbroad_try",
-    "has_unstructured_locks",
-    "has_pre_super_statements",
-)
 
 
 def _compact_confidence(
@@ -170,19 +186,11 @@ def _compact_confidence(
     include_markers: bool = True,
     include_positive: bool = False,
 ) -> dict:
-    """Strip default/unremarkable fields from `conf`, emitting `{"fidelity":"exact"}` when clean if `include_positive`."""
+    """Strip default/unremarkable fields from `conf`, emitting tiered `fidelity` ('verified' or 'clean_unverified') when clean if `include_positive`."""
     out = {}
-    is_clean_exact = (
-        conf.get("decompiled_cleanly", True)
-        and not conf.get("omitted_in_source")
-        and not conf.get("has_asc_synthetic")
-        and not any(conf.get(f) for f in _SPECIFIC_SYNTHETIC_FLAGS)
-        and not conf.get("asc_markers")
-        and conf.get("compile_status", "not_checked") not in ("compile_error", "syntax_error")
-        and not conf.get("has_gate_shifts")
-    )
-    if include_positive and is_clean_exact:
-        out["fidelity"] = "exact"
+    fid = _compute_fidelity(conf)
+    if include_positive and fid in ("verified", "clean_unverified"):
+        out["fidelity"] = fid
     if not conf.get("decompiled_cleanly", True):
         out["decompiled_cleanly"] = False
     has_specific = False
@@ -415,31 +423,35 @@ def _suggest_methods(selector: str, candidates: list, max_items: int = 5) -> lis
     return [item[3] for item in scored[:max_items]]
 
 
-def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Path, full_cp: str) -> dict:
-    """Run all 10 bytecode + provenance + static CFG equivalence gates against `out_dir` for `class_desc`."""
+def _run_class_gates(
+    apk_path: str,
+    dex_entry: str,
+    class_desc: str,
+    out_dir: Path,
+    full_cp: str,
+    model: dict = None,
+    base_cache: dict = None,
+) -> dict:
+    """Run all 15 bytecode, provenance, CFG, and expression/scope equivalence gates against `out_dir` for `class_desc`."""
     try:
-        import tests.java_cfg_check as cfg_mod
-        import tests.java_const_check as cc
-        import tests.java_field_type_check as ft
-        import tests.java_invoke_check as ic
-    except ImportError:
-        return {
-            "gate_status": "unavailable",
-            "has_gate_shifts": None,
-            "gate_unavailable_reason": (
-                "10-gate bytecode equivalence checkers (tests/java_*_check.py) are part of the "
-                "Droid ASC source repository test harness and are not bundled in the pip wheel."
-            ),
-        }
+        from droidasc.gates import (
+            _load_targeted_dex_model,
+            _reset_util_hooks,
+            compare_cfg,
+            compare_consts,
+            compare_expr_and_scopes,
+            compare_fields_and_types,
+            compare_invokes,
+        )
     except Exception as exc:
         return {
             "gate_status": "unavailable",
             "has_gate_shifts": None,
-            "gate_unavailable_reason": f"Failed to load gate checkers: {type(exc).__name__}: {exc}",
+            "gate_unavailable_reason": f"Failed to load droidasc.gates checkers: {type(exc).__name__}: {exc}",
         }
 
-    dex_arg = dex_entry or "all"
-    model = ic._load_dex_model(apk_path, dex_arg)
+    if model is None:
+        model = _load_targeted_dex_model(apk_path, [class_desc], base_cache=base_cache)
     try:
         prefix = class_desc[:-1] + "$"
         sub_records = {
@@ -448,12 +460,13 @@ def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Pa
             if d == class_desc or d.startswith(prefix)
         }
         sub_model = dict(model, cls_records=sub_records)
-        inv = ic.compare_invokes(sub_model, out_dir, classpath=full_cp)
-        cst = cc.compare_consts(sub_model, out_dir, classpath=full_cp)
-        ftc = ft.compare_fields_and_types(sub_model, out_dir, classpath=full_cp)
-        cfg = cfg_mod.compare_cfg(sub_model, out_dir, classpath=full_cp)
+        inv = compare_invokes(sub_model, out_dir, classpath=full_cp)
+        cst = compare_consts(sub_model, out_dir, classpath=full_cp)
+        ftc = compare_fields_and_types(sub_model, out_dir, classpath=full_cp)
+        cfg = compare_cfg(sub_model, out_dir, classpath=full_cp)
+        exp = compare_expr_and_scopes(sub_model, out_dir, classpath=full_cp)
     finally:
-        ic._reset_util_hooks()
+        _reset_util_hooks()
 
     buckets = {
         "overload": inv["overload_shifts"],
@@ -467,6 +480,11 @@ def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Pa
         "switch": cfg["switch_shifts"],
         "loop": cfg["loop_shifts"],
         "path": cfg["path_shifts"],
+        "arith": exp["arith_shifts"],
+        "array": exp["array_shifts"],
+        "return": exp["return_shifts"],
+        "monitor": exp["monitor_shifts"],
+        "try": exp["try_shifts"],
     }
     counts = {k: len(v) for k, v in buckets.items()}
     per_method = {}
@@ -475,7 +493,7 @@ def _run_class_gates(apk_path: str, dex_entry: str, class_desc: str, out_dir: Pa
             continue
         for entry in items:
             if isinstance(entry, (tuple, list)) and len(entry) >= 3:
-                mkey = (entry[1], entry[2])
+                mkey = f"{entry[1]}{entry[2]}"
                 per_method.setdefault(mkey, Counter())[k] += 1
 
     has_shifts = any(c > 0 for c in counts.values())
@@ -496,7 +514,7 @@ def _verify_java_compile(
     class_desc: str = None,
     stubs_cache: dict = None,
 ) -> dict:
-    """Run `javac` on `full_source` (generating `.class` + running 9 equivalence gates when dependencies are available)."""
+    """Run `javac` on `full_source` (generating targeted `.class` stubs + running all 15 equivalence gates)."""
     compiler = _find_javac()
     if not compiler:
         return {
@@ -521,6 +539,7 @@ def _verify_java_compile(
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / pkg_rel / f"{short_name}.java"
         out_dir = Path(tmp) / "out"
+        stubs_jar_path = Path(tmp) / "stubs.jar"
         src_path.parent.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         src_path.write_text(src_to_compile, encoding="utf-8")
@@ -555,14 +574,7 @@ def _verify_java_compile(
                 if line_range is None or (line_range[0] <= int(m.group(2)) <= line_range[1])
             ]
 
-        effective_cp = cp or ""
-        if try_full_compile:
-            cmd = list(base_cmd)
-            if effective_cp:
-                cmd += ["-cp", effective_cp]
-            cmd.append(str(src_path))
-            ok_label, err_label = "compiled_ok", "compile_error"
-        else:
+        if not try_full_compile:
             diags_p = run_parse_only()
             return {
                 "status": "syntax_error" if diags_p else "unavailable",
@@ -577,6 +589,37 @@ def _verify_java_compile(
                 "has_gate_shifts": None,
             }
 
+        targeted_model = None
+        base_cache = stubs_cache if stubs_cache is not None else {}
+        effective_cp = cp or ""
+        if apk_path and class_desc:
+            try:
+                from droidasc.gates import _load_targeted_dex_model, _reset_util_hooks, build_stubs
+
+                targeted_model = _load_targeted_dex_model(
+                    apk_path,
+                    [class_desc],
+                    source_text=src_to_compile,
+                    base_cache=base_cache,
+                )
+                try:
+                    build_stubs(targeted_model, stubs_jar_path)
+                finally:
+                    _reset_util_hooks()
+                effective_cp = (
+                    f"{stubs_jar_path}{os.pathsep}{effective_cp}"
+                    if effective_cp
+                    else str(stubs_jar_path)
+                )
+            except Exception:
+                targeted_model = None
+
+        cmd = list(base_cmd)
+        if effective_cp:
+            cmd += ["-cp", effective_cp]
+        cmd.append(str(src_path))
+        ok_label, err_label = "compiled_ok", "compile_error"
+
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         except Exception as exc:
@@ -588,36 +631,6 @@ def _verify_java_compile(
                 "gate_unavailable_reason": "javac execution failed.",
                 "has_gate_shifts": None,
             }
-
-        stubs_unavailable = False
-        if try_full_compile and proc.returncode != 0 and apk_path:
-            try:
-                import tests.java_invoke_check as ic
-
-                cache = stubs_cache if stubs_cache is not None else {}
-                stubs_jar = cache.get("jar")
-                if not stubs_jar or not os.path.isfile(stubs_jar):
-                    stub_dir = tempfile.mkdtemp(prefix="asc_mcp_stubs_")
-                    stubs_jar = os.path.join(stub_dir, "stubs.jar")
-                    m_all = ic._load_dex_model(apk_path, dex_entry or "all")
-                    try:
-                        ic.build_stubs(m_all, Path(stubs_jar))
-                    finally:
-                        ic._reset_util_hooks()
-                    cache["jar"] = stubs_jar
-                effective_cp = f"{effective_cp}{os.pathsep}{stubs_jar}" if effective_cp else stubs_jar
-                shutil.rmtree(out_dir, ignore_errors=True)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                proc = subprocess.run(
-                    base_cmd + ["-cp", effective_cp, str(src_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-            except ImportError:
-                stubs_unavailable = True
-            except Exception:
-                pass
 
         if not cp and try_full_compile and proc.returncode != 0:
             diags_p = run_parse_only()
@@ -631,23 +644,6 @@ def _verify_java_compile(
                 "diagnostics": diags_p[:50],
                 "gate_status": "unavailable",
                 "gate_unavailable_reason": "Full javac compilation requires android.jar (set ASC_CLASSPATH or ANDROID_HOME).",
-                "has_gate_shifts": None,
-            }
-
-        if stubs_unavailable and proc.returncode != 0 and (
-            "does not exist" in proc.stderr or "cannot find symbol" in proc.stderr
-        ):
-            diags_p = run_parse_only()
-            return {
-                "status": "syntax_error" if diags_p else "unavailable",
-                "syntax_status": "syntax_error" if diags_p else "syntax_ok",
-                "compile_unavailable_reason": (
-                    "Class references sibling APK classes and APK stub generator (tests/java_invoke_check.py) "
-                    "is not bundled in the pip wheel; run from a source checkout or add APK classes to ASC_CLASSPATH."
-                ),
-                "diagnostics": diags_p[:50],
-                "gate_status": "unavailable",
-                "gate_unavailable_reason": "9-gate checkers (tests/java_*_check.py) are only included in the source repository.",
                 "has_gate_shifts": None,
             }
 
@@ -665,7 +661,15 @@ def _verify_java_compile(
             "has_gate_shifts": None,
         }
         if res["status"] == "compiled_ok" and apk_path and class_desc:
-            gate_info = _run_class_gates(apk_path, dex_entry, class_desc, out_dir, effective_cp)
+            gate_info = _run_class_gates(
+                apk_path,
+                dex_entry,
+                class_desc,
+                out_dir,
+                effective_cp,
+                model=targeted_model,
+                base_cache=base_cache,
+            )
             res.update(gate_info)
         return res
 
@@ -1560,11 +1564,160 @@ class AgentSession:
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    def _apk_verify_digest(self) -> str:
+        cached = self.__dict__.get("_cached_apk_verify_digest")
+        if cached:
+            return cached
+        sib = getattr(self.asc_handler, "siblings", None)
+        apk_info = getattr(sib, "_apk_info", None) if sib is not None else None
+        if apk_info and len(apk_info) >= 3 and apk_info[2]:
+            digest = str(apk_info[2])
+        else:
+            try:
+                raw = Path(self.apk_path).read_bytes()
+                digest = hashlib.sha256(raw).hexdigest()[:32]
+            except OSError:
+                digest = str(self.apk_path)
+        self._cached_apk_verify_digest = digest
+        return digest
+
+    def _verify_cache_key(self, info: dict) -> str:
+        from droidasc.asc_client import disk_cache
+
+        src_sha = info.get("_source_sha256")
+        if not src_sha:
+            src_sha = hashlib.sha256(info["source"].encode("utf-8")).hexdigest()[:32]
+            info["_source_sha256"] = src_sha
+        return disk_cache.make_key("verify", [self._apk_verify_digest(), info["class_id"], src_sha])
+
+    def _lookup_cached_verify(self, info: dict):
+        mem = info.get("_cached_verify")
+        if isinstance(mem, dict):
+            return mem
+        from droidasc.asc_client import disk_cache
+
+        raw = disk_cache.read_json("verify", self._verify_cache_key(info))
+        if isinstance(raw, dict) and raw.get("status") == "compiled_ok":
+            info["_cached_verify"] = raw
+            return raw
+        return None
+
+    def _verify_or_load_class(self, info: dict) -> dict:
+        if _find_javac():
+            cached = self._lookup_cached_verify(info)
+            if cached is not None:
+                return cached
+        stubs_cache = self.__dict__.setdefault("_stubs_cache", {})
+        cinfo = _verify_java_compile(
+            info["source"],
+            apk_path=self.apk_path,
+            dex_entry=info["dex_name"],
+            class_desc=info["class_id"],
+            stubs_cache=stubs_cache,
+        )
+        self._reload_names()
+        if cinfo.get("status") == "compiled_ok" and cinfo.get("gate_status") in (
+            "verified_zero_shifts",
+            "shifts_detected",
+        ):
+            info["_cached_verify"] = cinfo
+            from droidasc.asc_client import disk_cache
+
+            disk_cache.write_json("verify", self._verify_cache_key(info), cinfo)
+        return cinfo
+
+    @staticmethod
+    def _apply_class_verify(conf: dict, cinfo: dict, explicit_verify: bool, verbose: bool) -> None:
+        if not explicit_verify and not verbose:
+            if (
+                cinfo.get("status") == "compiled_ok"
+                and cinfo.get("gate_status") == "verified_zero_shifts"
+            ):
+                tmp = dict(conf, compile_status="compiled_ok", gate_status="verified_zero_shifts", has_gate_shifts=False)
+                conf["fidelity"] = _compute_fidelity(tmp)
+            return
+        conf["compile_status"] = cinfo["status"]
+        if cinfo.get("diagnostics"):
+            conf["compile_diagnostics"] = cinfo["diagnostics"]
+        if cinfo.get("syntax_status"):
+            conf["syntax_status"] = cinfo["syntax_status"]
+        if cinfo.get("compile_unavailable_reason"):
+            conf["compile_unavailable_reason"] = cinfo["compile_unavailable_reason"]
+        conf["gate_status"] = cinfo.get("gate_status", "not_checked")
+        conf["has_gate_shifts"] = cinfo.get("has_gate_shifts")
+        if cinfo.get("gate_unavailable_reason"):
+            conf["gate_unavailable_reason"] = cinfo["gate_unavailable_reason"]
+        if "gate_shifts" in cinfo:
+            conf["gate_shifts"] = cinfo["gate_shifts"]
+            conf["gate_compared_methods"] = cinfo.get("gate_compared_methods", 0)
+        conf["fidelity"] = _compute_fidelity(conf)
+
+    @staticmethod
+    def _apply_method_verify(m: dict, m_conf: dict, cls_compile: dict, explicit_verify: bool, verbose: bool) -> None:
+        if m["start_line"] is not None and m["end_line"] is not None:
+            m_diags = [
+                d
+                for d in cls_compile.get("diagnostics", ())
+                if m["start_line"] <= d["line"] <= m["end_line"]
+            ]
+        else:
+            m_diags = []
+        per_m = cls_compile.get("per_method_shifts", {})
+        d_key = f"{m['dex_name']}{m['descriptor']}"
+        j_key = f"{m['java_name']}{m['descriptor']}"
+        m_shifts = (
+            per_m.get(d_key)
+            or per_m.get(j_key)
+            or per_m.get((m["dex_name"], m["descriptor"]))
+            or per_m.get((m["java_name"], m["descriptor"]))
+            or {}
+        )
+        has_m_shifts = bool(m_shifts)
+
+        if not explicit_verify and not verbose:
+            if (
+                cls_compile.get("status") == "compiled_ok"
+                and cls_compile.get("gate_status") in ("verified_zero_shifts", "shifts_detected")
+                and not has_m_shifts
+                and not m_diags
+            ):
+                tmp = dict(m_conf, compile_status="compiled_ok", gate_status="verified_zero_shifts", has_gate_shifts=False)
+                m_conf["fidelity"] = _compute_fidelity(tmp)
+            return
+
+        if cls_compile["status"] in ("compiled_ok", "syntax_ok") or (
+            cls_compile["status"] == "compile_error" and not m_diags
+        ):
+            if cls_compile["status"] == "compile_error" and not m_diags:
+                m_conf["compile_status"] = "method_clean_class_has_other_errors"
+            else:
+                m_conf["compile_status"] = cls_compile["status"]
+        else:
+            m_conf["compile_status"] = cls_compile["status"]
+        if m_diags or verbose:
+            m_conf["compile_diagnostics"] = m_diags
+        if cls_compile.get("syntax_status"):
+            m_conf["syntax_status"] = cls_compile["syntax_status"]
+        if cls_compile.get("compile_unavailable_reason"):
+            m_conf["compile_unavailable_reason"] = cls_compile["compile_unavailable_reason"]
+        if cls_compile.get("gate_status") in ("verified_zero_shifts", "shifts_detected"):
+            m_conf["gate_status"] = "shifts_detected" if has_m_shifts else "verified_zero_shifts"
+            m_conf["has_gate_shifts"] = has_m_shifts
+            if m_shifts or verbose:
+                m_conf["gate_shifts"] = m_shifts
+        else:
+            m_conf["gate_status"] = cls_compile.get("gate_status", "not_checked")
+            m_conf["has_gate_shifts"] = cls_compile.get("has_gate_shifts")
+            if cls_compile.get("gate_unavailable_reason"):
+                m_conf["gate_unavailable_reason"] = cls_compile["gate_unavailable_reason"]
+        m_conf["fidelity"] = _compute_fidelity(m_conf)
+
     def get_class_source(
         self,
         class_name: str,
         start_line: int = 1,
-        max_lines: int = 500,
+        max_lines: int = None,
+        max_bytes: int = None,
         include_methods: bool = False,
         verify_compile: bool = False,
         verbose: bool = False,
@@ -1572,49 +1725,58 @@ class AgentSession:
         t0 = time.perf_counter()
         info = self._resolve_and_load_class(class_name)
         total_lines = info["line_count"]
-        s_line = max(1, int(start_line))
-        m_lines = max(1, min(5000, int(max_lines))) if max_lines else total_lines
-        e_line = min(total_lines, s_line + m_lines - 1)
+        s_line = max(1, int(start_line or 1))
+
+        if max_lines is None and max_bytes is None:
+            m_lines = 5000
+            eff_max_bytes = 24000
+        elif max_lines is not None and int(max_lines) == 0:
+            m_lines = max(1, total_lines)
+            eff_max_bytes = max(0, int(max_bytes)) if max_bytes else 0
+        elif max_lines is not None:
+            m_lines = max(1, min(5000, int(max_lines)))
+            eff_max_bytes = max(0, int(max_bytes)) if max_bytes else 0
+        else:
+            raw_mb = int(max_bytes)
+            eff_max_bytes = max(0, raw_mb)
+            m_lines = max(1, total_lines) if eff_max_bytes == 0 else 5000
+
+        max_end = min(total_lines, s_line + m_lines - 1)
+        if eff_max_bytes > 0 and s_line <= max_end:
+            used_b = 0
+            e_line = s_line - 1
+            for ln_idx in range(s_line - 1, max_end):
+                ln_b = len(info["lines"][ln_idx].encode("utf-8")) + 1
+                if e_line >= s_line and used_b + ln_b > eff_max_bytes:
+                    break
+                used_b += ln_b
+                e_line = ln_idx + 1
+        else:
+            e_line = max_end
+
         sliced = "\n".join(info["lines"][s_line - 1 : e_line])
         if sliced and info["source"].endswith("\n"):
             sliced += "\n"
         conf = dict(info["confidence"])
-        if verify_compile:
-            stubs_cache = self.__dict__.setdefault("_stubs_cache", {})
-            cinfo = _verify_java_compile(
-                info["source"],
-                apk_path=self.apk_path,
-                dex_entry=info["dex_name"],
-                class_desc=info["class_id"],
-                stubs_cache=stubs_cache,
-            )
-            self._reload_names()
-            conf["compile_status"] = cinfo["status"]
-            if cinfo.get("diagnostics"):
-                conf["compile_diagnostics"] = cinfo["diagnostics"]
-            if cinfo.get("syntax_status"):
-                conf["syntax_status"] = cinfo["syntax_status"]
-            if cinfo.get("compile_unavailable_reason"):
-                conf["compile_unavailable_reason"] = cinfo["compile_unavailable_reason"]
-            conf["gate_status"] = cinfo.get("gate_status", "not_checked")
-            conf["has_gate_shifts"] = cinfo.get("has_gate_shifts")
-            if cinfo.get("gate_unavailable_reason"):
-                conf["gate_unavailable_reason"] = cinfo["gate_unavailable_reason"]
-            if "gate_shifts" in cinfo:
-                conf["gate_shifts"] = cinfo["gate_shifts"]
-                conf["gate_compared_methods"] = cinfo.get("gate_compared_methods", 0)
+        cinfo = self._verify_or_load_class(info) if verify_compile else self._lookup_cached_verify(info)
+        if cinfo is not None:
+            self._apply_class_verify(conf, cinfo, explicit_verify=verify_compile, verbose=verbose)
+        comp_conf = (
+            conf
+            if verbose
+            else _compact_confidence(conf, include_markers=True, include_positive=True)
+        )
+        if not verbose and conf.get("fidelity") == "verified":
+            comp_conf = {"fidelity": "verified", **{k: v for k, v in comp_conf.items() if k != "fidelity"}}
         res = {
             "class_id": info["class_id"],
             "dex_entry": info["dex_name"],
             "total_lines": total_lines,
             "start_line": s_line,
             "end_line": e_line,
+            "byte_length": len(sliced.encode("utf-8")),
             "has_more": e_line < total_lines,
-            "confidence": (
-                conf
-                if verbose
-                else _compact_confidence(conf, include_markers=True, include_positive=True)
-            ),
+            "confidence": comp_conf,
             "source": sliced,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -1632,6 +1794,12 @@ class AgentSession:
         target: str = None,
         class_name: str = None,
         method: str = None,
+        start_line: int = None,
+        end_line: int = None,
+        match: str = None,
+        regex: bool = False,
+        context_lines: int = 4,
+        full: bool = False,
         include_refs: bool = False,
         verify_compile: bool = False,
         verbose: bool = False,
@@ -1675,63 +1843,108 @@ class AgentSession:
                 f"Use list_methods(class_name='{info['class_id']}') to list all methods."
             )
 
-        cls_compile = None
-        if verify_compile:
-            stubs_cache = self.__dict__.setdefault("_stubs_cache", {})
-            cls_compile = _verify_java_compile(
-                info["source"],
-                apk_path=self.apk_path,
-                dex_entry=info["dex_name"],
-                class_desc=info["class_id"],
-                stubs_cache=stubs_cache,
-            )
-            self._reload_names()
+        cls_compile = (
+            self._verify_or_load_class(info) if verify_compile else self._lookup_cached_verify(info)
+        )
+        rx_match = None
+        if match is not None and str(match) != "":
+            rx_match = re.compile(str(match) if regex else re.escape(str(match)))
+        ctx_n = max(0, min(50, int(context_lines if context_lines is not None else 4)))
+        has_line_slice = start_line is not None or end_line is not None
+
         out_matches = []
         for m in matches:
             m_conf = dict(m["confidence"])
             if cls_compile is not None:
-                if m["start_line"] is not None and m["end_line"] is not None:
-                    m_diags = [
-                        d
-                        for d in cls_compile["diagnostics"]
-                        if m["start_line"] <= d["line"] <= m["end_line"]
-                    ]
-                else:
-                    m_diags = []
-                if cls_compile["status"] in ("compiled_ok", "syntax_ok") or (
-                    cls_compile["status"] == "compile_error" and not m_diags
-                ):
-                    if cls_compile["status"] == "compile_error" and not m_diags:
-                        m_conf["compile_status"] = "method_clean_class_has_other_errors"
+                self._apply_method_verify(
+                    m, m_conf, cls_compile, explicit_verify=verify_compile, verbose=verbose
+                )
+
+            comp_m_conf = (
+                m_conf
+                if verbose
+                else _compact_confidence(m_conf, include_markers=True, include_positive=True)
+            )
+            if not verbose and m_conf.get("fidelity") == "verified":
+                comp_m_conf = {"fidelity": "verified", **{k: v for k, v in comp_m_conf.items() if k != "fidelity"}}
+
+            raw_src = m["source"]
+            m_lines = raw_src.splitlines()
+            m_count = len(m_lines)
+            m_start = m["start_line"]
+            m_end = m["end_line"]
+            extra_meta = {}
+            rendered_src = raw_src
+
+            if not m.get("omitted_in_source") and m_start is not None and m_end is not None:
+                if rx_match is not None:
+                    hits = [idx for idx, ln in enumerate(m_lines) if rx_match.search(ln)]
+                    intervals = []
+                    for idx in hits:
+                        lo = max(0, idx - ctx_n)
+                        hi = min(m_count - 1, idx + ctx_n)
+                        if intervals and lo <= intervals[-1][1] + 1:
+                            intervals[-1][1] = max(intervals[-1][1], hi)
+                        else:
+                            intervals.append([lo, hi])
+                    hunks = []
+                    hunk_texts = []
+                    for lo, hi in intervals:
+                        h_txt = "\n".join(f"{m_start + k}: {m_lines[k]}" for k in range(lo, hi + 1))
+                        hunks.append(
+                            {
+                                "start_line": m_start + lo,
+                                "end_line": m_start + hi,
+                                "source": h_txt,
+                            }
+                        )
+                        hunk_texts.append(h_txt)
+                    rendered_src = ("\n// ...\n".join(hunk_texts) + "\n") if hunk_texts else ""
+                    extra_meta["sliced"] = True
+                    extra_meta["match_count"] = len(hits)
+                    extra_meta["snippets"] = hunks
+                elif has_line_slice:
+                    use_cls_rel = m_start == 1 or (
+                        (start_line is not None and int(start_line) >= m_start)
+                        or (end_line is not None and int(end_line) >= m_start)
+                    )
+                    if use_cls_rel:
+                        lo_c = max(m_start, int(start_line) if start_line is not None else m_start)
+                        hi_c = min(m_end, int(end_line) if end_line is not None else m_end)
                     else:
-                        m_conf["compile_status"] = cls_compile["status"]
-                else:
-                    m_conf["compile_status"] = cls_compile["status"]
-                if m_diags or verbose:
-                    m_conf["compile_diagnostics"] = m_diags
-                if cls_compile.get("syntax_status"):
-                    m_conf["syntax_status"] = cls_compile["syntax_status"]
-                if cls_compile.get("compile_unavailable_reason"):
-                    m_conf["compile_unavailable_reason"] = cls_compile["compile_unavailable_reason"]
-                if cls_compile.get("gate_status") in ("verified_zero_shifts", "shifts_detected"):
-                    per_m = cls_compile.get("per_method_shifts", {})
-                    m_shifts = (
-                        per_m.get((m["dex_name"], m["descriptor"]))
-                        or per_m.get((m["java_name"], m["descriptor"]))
-                        or {}
+                        s_rel = max(1, int(start_line) if start_line is not None else 1)
+                        e_rel = max(s_rel, int(end_line) if end_line is not None else m_count)
+                        lo_c = min(m_end, m_start + s_rel - 1)
+                        hi_c = min(m_end, m_start + e_rel - 1)
+                    if hi_c < lo_c:
+                        rendered_src = ""
+                    else:
+                        sl_part = m_lines[lo_c - m_start : hi_c - m_start + 1]
+                        rendered_src = "\n".join(sl_part) + ("\n" if sl_part else "")
+                    extra_meta["sliced"] = True
+                    extra_meta["slice_start_line"] = lo_c
+                    extra_meta["slice_end_line"] = hi_c
+                    extra_meta["has_more"] = hi_c < m_end
+                    if hi_c < m_end:
+                        extra_meta["next_start_line"] = hi_c + 1
+                elif not full and (m_count > 120 or len(raw_src) > 6000):
+                    head_n = min(25, m_count)
+                    byte_len = len(raw_src.encode("utf-8"))
+                    preview = "\n".join(m_lines[:head_n])
+                    rendered_src = (
+                        f"{preview}\n"
+                        f"        // ... [outlined {m_count} lines ({byte_len} B), L{m_start}-L{m_end}; "
+                        f"pass start_line/end_line, match='...', or full=true]\n"
                     )
-                    has_m_shifts = bool(m_shifts)
-                    m_conf["gate_status"] = (
-                        "shifts_detected" if has_m_shifts else "verified_zero_shifts"
-                    )
-                    m_conf["has_gate_shifts"] = has_m_shifts
-                    if m_shifts or verbose:
-                        m_conf["gate_shifts"] = m_shifts
-                else:
-                    m_conf["gate_status"] = cls_compile.get("gate_status", "not_checked")
-                    m_conf["has_gate_shifts"] = cls_compile.get("has_gate_shifts")
-                    if cls_compile.get("gate_unavailable_reason"):
-                        m_conf["gate_unavailable_reason"] = cls_compile["gate_unavailable_reason"]
+                    extra_meta["outlined"] = True
+                    extra_meta["signature"] = m_lines[0].strip() if m_lines else m["method_id"]
+                    extra_meta["byte_length"] = byte_len
+                    if m["callees"]:
+                        extra_meta["callees"] = m["callees"][:40]
+                    if m["fields"]:
+                        extra_meta["fields"] = m["fields"][:30]
+                    if m["strings"]:
+                        extra_meta["strings"] = m["strings"][:40]
 
             if verbose:
                 item_out = {
@@ -1744,11 +1957,12 @@ class AgentSession:
                     "start_line": m["start_line"],
                     "end_line": m["end_line"],
                     "line_count": m["line_count"],
-                    "confidence": m_conf,
+                    "confidence": comp_m_conf,
                     "callees": m["callees"],
                     "fields": m["fields"],
                     "strings": m["strings"],
-                    "source": m["source"],
+                    **extra_meta,
+                    "source": rendered_src,
                 }
             else:
                 item_out = {
@@ -1756,10 +1970,9 @@ class AgentSession:
                     "start_line": m["start_line"],
                     "end_line": m["end_line"],
                     "line_count": m["line_count"],
-                    "confidence": _compact_confidence(
-                        m_conf, include_markers=True, include_positive=True
-                    ),
-                    "source": m["source"],
+                    "confidence": comp_m_conf,
+                    **extra_meta,
+                    "source": rendered_src,
                 }
                 if m.get("java_name") and m["java_name"] != m["dex_name"] and m["dex_name"] not in ("<init>", "<clinit>"):
                     item_out["java_name"] = m["java_name"]
@@ -2994,7 +3207,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_package_tree",
-        "description": "Rank packages by class count. Optional `prefix` ('com.a'). Returns `packages` [{package, class_count, is_likely_library?}].",
+        "description": "Rank packages by class count (`prefix`='com.a'). Returns `packages` [{package, class_count, is_likely_library?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3006,7 +3219,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_classes",
-        "description": "List DEX class IDs ('Lcom/a/B;'). Filter by `prefix` or `query` (+`regex`). Returns `classes` (+`renamed`; `verbose=true` adds java_name).",
+        "description": "List DEX class IDs ('Lcom/a/B;'). Filter by `prefix`/`query` (+`regex`). Returns `classes` (+`renamed`; `verbose` adds java_name).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3021,7 +3234,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_methods",
-        "description": "List methods of `class_name` grouped by `class_id` (outer then inner/lambda): `'m(desc)ret Lstart-end [flags]'` (native/abstract/bridges `forwards_to`).",
+        "description": "List methods of `class_name` grouped by `class_id` (outer then inner/lambda): `'m(desc)ret Lstart-end [flags]'` (native/abstract/bridges).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3036,7 +3249,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_fields",
-        "description": "List DEX fields of `class_name` ('com.a.B'/'Lcom/a/B;'). Returns `fields` [{field_id ('Lcls;->f:Type'), access?, java_name?, initial_value?}].",
+        "description": "List DEX fields of `class_name`: [{field_id ('Lcls;->f:Type'), access?, java_name?, initial_value?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3048,13 +3261,19 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": "Java of one method (`target` or `class_name`+`method`). `confidence.fidelity:'exact'` means exact Java (skip Dalvik); `include_refs` adds callees/fields/strings.",
+        "description": "1 method Java (`target` or `class_name`+`method`). Outlines >120L methods (`match` or `start_line`..`end_line` slice, `full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 15 gates) or `'clean_unverified'`.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string"},
                 "class_name": {"type": "string"},
                 "method": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"},
+                "match": {"type": "string"},
+                "regex": {"type": "boolean"},
+                "context_lines": {"type": "integer"},
+                "full": {"type": "boolean"},
                 "include_refs": {"type": "boolean"},
                 "verify_compile": {"type": "boolean"},
                 "verbose": {"type": "boolean"},
@@ -3063,13 +3282,14 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": "Paginated class Java (`class_name`, `start_line`, `max_lines`). Prefer `list_methods`+`get_method_source` for single methods. Returns `source`, `total_lines`, `has_more`, `confidence`.",
+        "description": "Class Java by `max_bytes` (default 24000B: medium classes in 1 call) or `start_line`+`max_lines`. `verify_compile` runs javac+15 gates (`fidelity:'verified'`).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "class_name": {"type": "string"},
                 "start_line": {"type": "integer"},
                 "max_lines": {"type": "integer"},
+                "max_bytes": {"type": "integer"},
                 "include_methods": {"type": "boolean"},
                 "verify_compile": {"type": "boolean"},
                 "verbose": {"type": "boolean"},
@@ -3079,7 +3299,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_dalvik_bytecode",
-        "description": "Paginated raw Dalvik (`offset`/`limit`, default 200) + DEX patch offsets (`code_item_offset`, `insns_offset`) & `tries` (`include_hex` adds hex).",
+        "description": "Paginated Dalvik (`offset`/`limit`, default 200) + DEX patch offsets (`code_item_offset`, `insns_offset`) & `tries` (`include_hex` adds hex).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3094,7 +3314,7 @@ MCP_TOOLS = [
     },
     {
         "name": "find_xrefs",
-        "description": "FAST DEX/XML xrefs (<200ms). Prefer over `search_source`! `find_type`: `method`|`field`|`string`|`type`|`extends`|`impl`|`resource` ('0x7f...'/'R.type.name')|`native` (JNI). Target in `value`; `include_source_lines` adds line+snippet.",
+        "description": "FAST DEX/XML xrefs (<200ms); prefer over `search_source`! `find_type`: `method`|`field`|`string`|`type`|`extends`|`impl`|`resource`|`native`. Target in `value`; `include_source_lines` adds line+snippet.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3129,7 +3349,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_resources",
-        "description": "Query resources.arsc (`ids` ['0x7f110024'], `res_type`/`name`), `list_files=true` (res/, assets/), or decode binary XML/text at `file_path` (`start_line`/`max_lines`).",
+        "description": "Query resources.arsc (`ids`, `res_type`/`name`), `list_files=true` (res/, assets/), or decode XML/text at `file_path` (`start_line`/`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3159,7 +3379,7 @@ MCP_TOOLS = [
     },
     {
         "name": "set_comment",
-        "description": "Save `//` note on `target` ('Lcom/a/B;'/'Lcls;->f:Type'/'Lcls;->m(args)ret') in `<apk>.asc.json` across sessions & `export` (empty deletes).",
+        "description": "Save `//` note on `target` ('Lcom/a/B;'/'Lcls;->f:T'/'Lcls;->m(a)r') in `<apk>.asc.json` across sessions & `export` (empty deletes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3171,7 +3391,7 @@ MCP_TOOLS = [
     },
     {
         "name": "search_source",
-        "description": "PREFER `find_xrefs`! `pattern` search: `scope='class'|'method'|'field'` scans DEX names fast; `scope='code'` decompiles Java (pass `prefix` on large APKs; stops at `limit`/`max_seconds`).",
+        "description": "PREFER `find_xrefs`! `pattern` search: `scope='class'|'method'|'field'` (fast DEX names) or `'code'` (Java grep; set `prefix` on big APKs).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3248,6 +3468,12 @@ class StdioMcpServer:
                 target=args.get("target"),
                 class_name=args.get("class_name"),
                 method=args.get("method"),
+                start_line=args.get("start_line"),
+                end_line=args.get("end_line"),
+                match=args.get("match"),
+                regex=args.get("regex", False),
+                context_lines=args.get("context_lines", 4),
+                full=args.get("full", False),
                 include_refs=args.get("include_refs", False),
                 verify_compile=args.get("verify_compile", False),
                 verbose=args.get("verbose", False),
@@ -3256,7 +3482,8 @@ class StdioMcpServer:
             return self.session.get_class_source(
                 class_name=args["class_name"],
                 start_line=args.get("start_line", 1),
-                max_lines=args.get("max_lines", 500),
+                max_lines=args.get("max_lines"),
+                max_bytes=args.get("max_bytes"),
                 include_methods=args.get("include_methods", False),
                 verify_compile=args.get("verify_compile", False),
                 verbose=args.get("verbose", False),

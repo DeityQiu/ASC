@@ -129,6 +129,7 @@ def _handle_getclass(args):
                 class_name=args.dalvik_class,
                 method=method_sel,
                 verify_compile=verify_compile,
+                full=True,
             )
             if want_json:
                 return _emit_json(payload, getattr(args, "output", None))

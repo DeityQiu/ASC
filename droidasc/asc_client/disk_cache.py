@@ -34,6 +34,9 @@ _FORCE_DISABLED = False
 _CODE_HASH_CACHE = {}
 
 _CLIENT_DIR = Path(__file__).resolve().parent
+_REPO_DIR = _CLIENT_DIR.parents[1]
+_DEC_DIR = _REPO_DIR / "dadguard" / "decompiler"
+_GATES_DIR = _REPO_DIR / "droidasc" / "gates"
 _KIND_SOURCE_FILES = {
     "siblings": (
         _CLIENT_DIR / "disk_cache.py",
@@ -50,6 +53,26 @@ _KIND_SOURCE_FILES = {
         _CLIENT_DIR / "throws.py",
         _CLIENT_DIR / "platform_api.py",
         _CLIENT_DIR / "apk" / "dex_reader.py",
+    ),
+    "verify": (
+        _CLIENT_DIR / "disk_cache.py",
+        _REPO_DIR / "droidasc" / "mcp_server.py",
+        _DEC_DIR / "decompile.py",
+        _DEC_DIR / "writer.py",
+        _DEC_DIR / "treewriter.py",
+        _DEC_DIR / "sugar.py",
+        _DEC_DIR / "consttype.py",
+        _DEC_DIR / "regions.py",
+        _DEC_DIR / "enums.py",
+        _DEC_DIR / "signature.py",
+        _DEC_DIR / "imports.py",
+        _GATES_DIR / "__init__.py",
+        _GATES_DIR / "semantic_stats.py",
+        _GATES_DIR / "invoke_check.py",
+        _GATES_DIR / "const_check.py",
+        _GATES_DIR / "field_type_check.py",
+        _GATES_DIR / "cfg_check.py",
+        _GATES_DIR / "expr_check.py",
     ),
 }
 

@@ -356,6 +356,16 @@ Add to `.cursor/mcp.json` (workspace) or `~/.cursor/mcp.json` (global):
 
 Pass `--mapping /absolute/path/to/mapping.txt` or `--project /absolute/path/to/app.apk.asc.json` in `args` when starting with an existing ProGuard/R8 mapping or saved symbol database (or import one dynamically mid-session via `rename_symbol(import_mapping="...")`).
 
+### End-to-End Agent Reverse-Engineering Benchmark & Ground-Truth Isolation (`tests/agent_eval/`)
+
+The repository includes a reproducible 30-task (`128`-field) deterministic agent reverse-engineering benchmark comparing `droidasc mcp` against `jadx` CLI across 5 production APKs (`Clash.apk`, `KernelSU_v0.9.5_11872-release.apk`, obfuscated `MT2.26.4.apk`, 18-DEX `weixin8080`, and 20-DEX `rednote`):
+
+- `tests/agent_eval/questions.json` (18 Tier-1 tasks, 66 typed fields) & `tests/agent_eval/questions_tier2.json` (12 Tier-2 multi-DEX/obfuscated/coroutine tasks, 62 typed fields)
+- `tests/agent_eval/mcp_harness.py` (persistent UNIX-socket JSON-RPC 2.0 MCP daemon logger) & `tests/agent_eval/jadx_harness.py` (instrumented `jadx` CLI logger)
+- `tests/agent_eval/evaluate.py` & `tests/test_agent_eval.py` (programmatic rubric grader and JSONL payload/latency aggregator)
+
+**Ground-truth isolation protocol:** During live subagent evaluation runs, the ground-truth rubric files (`questions.json`, `questions_tier2.json`) were held sealed outside the workspace repository on disk until *after* both the `droidasc mcp` and `jadx` subagents submitted their final answer sheets; subagents received only a stripped prompt-only JSON (`id`, `apk_tag`, `prompt`, `answer_schema` field types — zero `ground_truth` or `valid_alternatives`) and accessed APKs exclusively via `mcp_harness.py` / `jadx_harness.py`. When re-running evaluations from a checkout containing `tests/agent_eval/questions*.json`, execute subagents from an isolated directory outside the repository with only the stripped prompt sheet exposed (see [`tests/agent_eval/README.md`](./tests/agent_eval/README.md)).
+
 # Sponsors
 
 | Sponsor | Amount |

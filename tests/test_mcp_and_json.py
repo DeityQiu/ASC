@@ -20,12 +20,17 @@ class McpAndJsonTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
+        self._env_patch = mock.patch.dict(
+            os.environ, {"DROIDASC_CACHE_DIR": str(self.tmp / "asc_cache")}
+        )
+        self._env_patch.start()
         self.apk = self.tmp / "corpus.apk"
         with zipfile.ZipFile(self.apk, "w", compression=zipfile.ZIP_STORED) as zf:
             zf.writestr("classes.dex", CORPUS_DEX.read_bytes())
             zf.writestr("assets/config.json", '{"env":"prod"}\n')
 
     def tearDown(self):
+        self._env_patch.stop()
         self._tmp.cleanup()
 
     def test_mcp_stdio_single_copy_budget_and_framing(self):
@@ -175,11 +180,11 @@ class McpAndJsonTests(unittest.TestCase):
         first_sig = g0["methods"][0].split(" ", 1)[0]
         first_mid = f"{g0['class_id']}->{first_sig}"
 
-        # Single-method retrieval, exact 1-based line slice match, and positive exact confidence
+        # Single-method retrieval, exact 1-based line slice match, and truthful clean_unverified tier
         msrc = session.get_method_source(target=first_mid)
         self.assertEqual(msrc["matched_count"], 1)
         m0 = msrc["matches"][0]
-        self.assertEqual(m0["confidence"], {"fidelity": "exact"})
+        self.assertEqual(m0["confidence"], {"fidelity": "clean_unverified"})
         self.assertNotIn("callees", m0)
         self.assertNotIn("fields", m0)
         self.assertNotIn("strings", m0)
@@ -274,7 +279,8 @@ class McpAndJsonTests(unittest.TestCase):
         if not _find_javac():
             return
 
-        # 2. Simulate pip-installed package where `tests.*` harness is absent
+        # 2. Simulate pip-installed package where `tests.*` harness is absent:
+        #    `droidasc.gates` is bundled in the wheel, so all 15 gates run and promote fidelity -> 'verified'!
         real_import = builtins.__import__
 
         def block_tests_import(name, *args, **kwargs):
@@ -288,8 +294,9 @@ class McpAndJsonTests(unittest.TestCase):
             )
         conf_pip = res_pip["matches"][0]["confidence"]
         self.assertEqual(conf_pip["compile_status"], "compiled_ok")
-        self.assertEqual(conf_pip["gate_status"], "unavailable")
-        self.assertIn("not bundled in the pip wheel", conf_pip["gate_unavailable_reason"])
+        self.assertEqual(conf_pip["gate_status"], "verified_zero_shifts")
+        self.assertIs(conf_pip["has_gate_shifts"], False)
+        self.assertEqual(conf_pip["fidelity"], "verified")
 
         # 3. Simulate Android class when android.jar (ASC_CLASSPATH / ANDROID_HOME) is missing
         with mock.patch("droidasc.mcp_server._find_android_classpath", return_value=""), mock.patch(
@@ -878,6 +885,151 @@ class McpAndJsonTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(json.loads(cli_nat.stdout)["total"], 1)
+
+    def test_tiered_fidelity_disk_cache_promotion_and_method_slicing_byte_budget(self):
+        """Tiered fidelity ('clean_unverified' -> 'verified' + disk_cache), method slicing/match/outline, and class max_bytes."""
+        import struct
+        from droidasc.mcp_server import AgentSession, StdioMcpServer, _find_javac
+        from test_corpus import _build_custom_dex
+
+        s1 = AgentSession(str(self.apk), threads=1)
+        m_unv = s1.get_method_source(class_name="corpus.Basics", method="concat")["matches"][0]
+        self.assertEqual(m_unv["confidence"], {"fidelity": "clean_unverified"})
+
+        if _find_javac():
+            m_ver = s1.get_method_source(
+                class_name="corpus.Basics", method="concat", verify_compile=True
+            )["matches"][0]
+            self.assertEqual(m_ver["confidence"]["fidelity"], "verified")
+            self.assertEqual(m_ver["confidence"]["gate_status"], "verified_zero_shifts")
+
+            # Fresh session without verify_compile=True promotes clean method automatically via disk_cache (kind='verify'),
+            # while whole-class confidence on Basics truthfully preserves its pre-super synthetic marker!
+            s2 = AgentSession(str(self.apk), threads=1)
+            m_cached = s2.get_method_source(class_name="corpus.Basics", method="concat")["matches"][0]
+            self.assertEqual(m_cached["confidence"], {"fidelity": "verified"})
+            c_basics = s2.get_class_source("Lcorpus/Basics;")
+            self.assertTrue(c_basics["confidence"].get("has_pre_super_statements"))
+            self.assertNotEqual(c_basics["confidence"].get("fidelity"), "verified")
+
+        # Build a synthetic APK with a >130-line method + >520-line (<24 KB) medium class
+        def make_long_method(c):
+            s_boot = c["s"][b"/dev/block/by-name/init_boot"]
+            s_cmd = c["s"][b"getprop ro.product.first_api_level"]
+            m_len = c["m"][(b"Ljava/lang/String;", b"length", b"I", ())]
+            code = bytearray()
+            code += struct.pack("<BBH", 0x1A, 0x00, s_boot)
+            code += struct.pack("<BBHH", 0x6E, 0x10, m_len, 0x0000)
+            code += b"\x0a\x01"  # move-result v1
+            for k in range(135):
+                # Conditional branch chain forcing >130 structured Java lines: `if (p0 == k) { v1 += k+1; }`
+                code += struct.pack("<BBH", 0x13, 0x02, k)  # const/16 v2, k
+                code += struct.pack("<BBh", 0x33, 0x23, 4)  # if-ne v3(p0), v2, +4
+                code += struct.pack("<BBBB", 0xD8, 0x01, 0x01, (k % 60) + 1)
+            code += struct.pack("<BBH", 0x1A, 0x00, s_cmd)
+            code += struct.pack("<BBHH", 0x6E, 0x10, m_len, 0x0000)
+            code += b"\x0a\x02\xb0\x21\x0f\x01"  # v1 += v2; return v1
+            return bytes(code)
+
+        def make_small_method(val):
+            return lambda _c: struct.pack("<BBH", 0x13, 0x00, val) + b"\x0f\x00"
+
+        directs = [(b"bigFlow", b"I", (b"I",), 0x0009, (4, 1, 1, make_long_method))]
+        for idx in range(55):
+            directs.append((f"helper{idx}".encode(), b"I", (), 0x0009, (1, 0, 0, make_small_method(idx + 1))))
+
+        med_dex = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lerg/MediumCls;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": directs,
+                    "extra_strings": [
+                        b"/dev/block/by-name/init_boot",
+                        b"getprop ro.product.first_api_level",
+                    ],
+                }
+            ],
+            extra_methods=[(b"Ljava/lang/String;", b"length", b"I", ())],
+        )
+        med_apk = self.tmp / "med.apk"
+        with zipfile.ZipFile(med_apk, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("classes.dex", med_dex)
+
+        esess = AgentSession(str(med_apk), threads=1)
+        esrv = StdioMcpServer(esess)
+
+        # 1. Medium class (>520 lines, <24 KB) returns completely in ONE get_class_source call!
+        cls_one = esrv.dispatch_tool("get_class_source", {"class_name": "Lerg/MediumCls;"})
+        self.assertGreater(cls_one["total_lines"], 500)
+        self.assertLess(cls_one["byte_length"], 24000)
+        self.assertFalse(cls_one["has_more"])
+        self.assertEqual(cls_one["end_line"], cls_one["total_lines"])
+        self.assertEqual(cls_one["confidence"], {"fidelity": "clean_unverified"})
+        if _find_javac():
+            cls_ver = esrv.dispatch_tool(
+                "get_class_source", {"class_name": "Lerg/MediumCls;", "verify_compile": True}
+            )
+            self.assertEqual(cls_ver["confidence"]["fidelity"], "verified")
+            self.assertEqual(
+                AgentSession(str(med_apk), threads=1).get_class_source("Lerg/MediumCls;")["confidence"],
+                {"fidelity": "verified"},
+            )
+
+        # Explicit small max_bytes paginates cleanly on whole-line boundaries
+        cls_p1 = esrv.dispatch_tool("get_class_source", {"class_name": "Lerg/MediumCls;", "max_bytes": 1500})
+        self.assertTrue(cls_p1["has_more"])
+        self.assertLessEqual(cls_p1["byte_length"], 1505)
+        self.assertEqual(cls_p1["next_start_line"], cls_p1["end_line"] + 1)
+
+        # 2. >120-line method auto-outlines by default with strings, callees, signature, and hint
+        m_out = esrv.dispatch_tool(
+            "get_method_source", {"class_name": "Lerg/MediumCls;", "method": "bigFlow"}
+        )["matches"][0]
+        self.assertTrue(m_out.get("outlined"))
+        self.assertGreater(m_out["line_count"], 120)
+        self.assertIn("/dev/block/by-name/init_boot", m_out.get("strings", []))
+        self.assertIn("getprop ro.product.first_api_level", m_out.get("strings", []))
+        self.assertLess(len(m_out["source"]), m_out["byte_length"])
+
+        # 3. `match` snippet search extracts matching hunks with exact class line numbers
+        m_snip = esrv.dispatch_tool(
+            "get_method_source",
+            {
+                "class_name": "Lerg/MediumCls;",
+                "method": "bigFlow",
+                "match": "init_boot|first_api_level",
+                "regex": True,
+                "context_lines": 2,
+            },
+        )["matches"][0]
+        self.assertTrue(m_snip.get("sliced"))
+        self.assertEqual(m_snip["match_count"], 2)
+        self.assertIn("init_boot", m_snip["source"])
+        self.assertIn("first_api_level", m_snip["source"])
+
+        # 4. `start_line`..`end_line` slice & `full=True` full body override
+        m_full = esrv.dispatch_tool(
+            "get_method_source",
+            {"class_name": "Lerg/MediumCls;", "method": "bigFlow", "full": True},
+        )["matches"][0]
+        self.assertFalse(m_full.get("outlined", False))
+        m_slice = esrv.dispatch_tool(
+            "get_method_source",
+            {
+                "class_name": "Lerg/MediumCls;",
+                "method": "bigFlow",
+                "start_line": m_full["start_line"],
+                "end_line": m_full["start_line"] + 9,
+            },
+        )["matches"][0]
+        self.assertTrue(m_slice.get("sliced"))
+        self.assertEqual(len(m_slice["source"].splitlines()), 10)
+        self.assertEqual(
+            m_slice["source"].splitlines(),
+            m_full["source"].splitlines()[:10],
+        )
 
 
 if __name__ == "__main__":

@@ -12,10 +12,16 @@ Deterministic 18-task Android reverse-engineering benchmark comparing an LLM age
 - `jadx_harness.py` — Instrumented `jadx` CLI wrapper exposing `decompile`, `single_class`, `list_files`, `grep`, and line-paginated `read_file`, recording every invocation and exact UTF-8 response byte count returned to the agent to JSONL.
 - `evaluate.py` — Deterministic programmatic grader and JSONL telemetry aggregator (`task_accuracy`, `field_accuracy`, `tool_calls`, `payload_bytes`, `handshake_bytes`, `total_tool_elapsed_ms`).
 
-## Reproducing an Isolated Evaluation
+## Reproducing an Isolated Evaluation (Ground-Truth Isolation Protocol)
 
-1. Export a prompt-only sheet (stripping `ground_truth` / `valid_alternatives`) so zero ground truth exists in the agent's context.
-2. Start persistent `droidasc mcp` daemons and run the MCP agent:
+During live benchmark runs (`questions.json` Tier-1 and `questions_tier2.json` Tier-2), **ground-truth answer rubrics were physically absent from the workspace repository on disk**:
+- The sealed ground-truth rubric (`tier2_ground_truth_sealed.json`) was held outside the repository until *after* both the `droidasc mcp` subagent and the `jadx` subagent submitted their final sealed answer sheets (`tier2_asc_answers.json`, `tier2_jadx_answers.json`), and only then committed as `tests/agent_eval/questions_tier2.json`.
+- Subagents received **only** a stripped prompt-only sheet (`id`, `apk_tag`, `category`, `prompt`, `answer_schema` field types — zero `ground_truth` or `valid_alternatives` values) and interacted exclusively with the target APKs via `mcp_harness.py` or `jadx_harness.py`.
+
+To reproduce an isolated evaluation from a checkout that already contains `tests/agent_eval/questions*.json`:
+
+1. Export a prompt-only sheet (stripping `ground_truth` / `valid_alternatives`) to an isolated working directory **outside** the repository checkout so zero ground-truth files are visible on disk or in the agent's context.
+2. Start persistent `droidasc mcp` daemons and run the MCP agent from that isolated directory:
    ```bash
    python -m tests.agent_eval.mcp_harness start --apk /path/to/Clash.apk --apk-tag clash --socket /tmp/clash.sock --log asc_mcp.jsonl
    python -m tests.agent_eval.mcp_harness list_tools --socket /tmp/clash.sock
@@ -23,7 +29,7 @@ Deterministic 18-task Android reverse-engineering benchmark comparing an LLM age
    python -m tests.agent_eval.mcp_harness stop --socket /tmp/clash.sock
    ```
 3. Run the `jadx` CLI agent in an isolated output directory via `tests/agent_eval/jadx_harness.py`.
-4. Grade both JSON answer sheets and telemetry logs:
+4. Grade both JSON answer sheets and telemetry logs (pass `--questions tests/agent_eval/questions_tier2.json` for Tier-2):
    ```bash
    python -m tests.agent_eval.evaluate \
      --asc-answers asc_answers.json --asc-log asc_mcp.jsonl \
