@@ -858,47 +858,56 @@ def _scan_jvm_method(
             return struct.unpack_from('>H', code_bytes, ins_tup[0] + 2)[0]
         return None
 
-    # Identify pure `*return`, `(*load slot | *const); [i2b/i2c/i2s]; *return` blocks and close backward
-    # over `goto` trampolines and `*store slot -> *load slot; *return` joins so pre-join arms retain exact outcomes.
+    def _strip_jvm_monexit_pairs(seq):
+        while len(seq) >= 2 and seq[-1][2] == 0xC3 and _jvm_load_slot_of(seq[-2]) is not None:
+            seq = seq[:-2]
+        return seq
+
+    # Identify pure `*return`, `(*load slot | *const); [i2b/i2c/i2s]; [aload mon; monitorexit]*; *return` blocks
+    # and close backward over `goto` trampolines, `*store slot -> *load slot` joins, and `monitorexit` blocks.
     jvm_all_pure_ret_bis = {}
     for bi_r, bins_r in enumerate(block_insns):
-        if len(bins_r) == 1 and bins_r[0][2] in (0xAC, 0xAD, 0xAE, 0xAF, 0xB0):
-            jvm_all_pure_ret_bis[bi_r] = (bins_r[0][2], None)
-        elif len(bins_r) == 2 and bins_r[1][2] in (0xAC, 0xAD, 0xAE, 0xAF, 0xB0):
-            l_sl = _jvm_load_slot_of(bins_r[0])
+        if not bins_r or bins_r[-1][2] not in (0xAC, 0xAD, 0xAE, 0xAF, 0xB0):
+            continue
+        rop_r = bins_r[-1][2]
+        body_r = _strip_jvm_monexit_pairs(bins_r[:-1])
+        if len(body_r) == 0:
+            jvm_all_pure_ret_bis[bi_r] = (rop_r, None)
+        elif len(body_r) == 1:
+            l_sl = _jvm_load_slot_of(body_r[0])
             if l_sl is not None:
-                jvm_all_pure_ret_bis[bi_r] = (bins_r[1][2], l_sl)
-            elif bins_r[1][2] == 0xAC and bins_r[0][2] in (0x91, 0x92, 0x93):
-                jvm_all_pure_ret_bis[bi_r] = (0xAC, ('NARROW_TOS', bins_r[0][2]))
+                jvm_all_pure_ret_bis[bi_r] = (rop_r, l_sl)
+            elif rop_r == 0xAC and body_r[0][2] in (0x91, 0x92, 0x93):
+                jvm_all_pure_ret_bis[bi_r] = (0xAC, ('NARROW_TOS', body_r[0][2]))
             else:
-                c_it_r = _jvm_const_it_of(bins_r[0])
+                c_it_r = _jvm_const_it_of(body_r[0])
                 if c_it_r is not None:
-                    jvm_all_pure_ret_bis[bi_r] = (bins_r[1][2], ('CONST_IT', c_it_r))
-        elif len(bins_r) == 3 and bins_r[2][2] in (0xAC, 0xAD, 0xAE, 0xAF, 0xB0):
-            if bins_r[2][2] == 0xAC and bins_r[1][2] in (0x91, 0x92, 0x93):
-                l_sl = _jvm_load_slot_of(bins_r[0])
+                    jvm_all_pure_ret_bis[bi_r] = (rop_r, ('CONST_IT', c_it_r))
+        elif len(body_r) == 2:
+            if rop_r == 0xAC and body_r[1][2] in (0x91, 0x92, 0x93):
+                l_sl = _jvm_load_slot_of(body_r[0])
                 if l_sl is not None:
-                    jvm_all_pure_ret_bis[bi_r] = (0xAC, ('NARROW_SLOT', l_sl, bins_r[1][2]))
+                    jvm_all_pure_ret_bis[bi_r] = (0xAC, ('NARROW_SLOT', l_sl, body_r[1][2]))
                 else:
-                    c_it_r = _jvm_const_it_of(bins_r[0])
+                    c_it_r = _jvm_const_it_of(body_r[0])
                     if c_it_r is not None:
-                        jvm_all_pure_ret_bis[bi_r] = (0xAC, ('CONST_IT', _narrow_int_it(c_it_r, bins_r[1][2])))
+                        jvm_all_pure_ret_bis[bi_r] = (0xAC, ('CONST_IT', _narrow_int_it(c_it_r, body_r[1][2])))
             else:
-                st_r3 = _jvm_store_slot_of(bins_r[0])
-                ld_r3 = _jvm_load_slot_of(bins_r[1])
+                st_r3 = _jvm_store_slot_of(body_r[0])
+                ld_r3 = _jvm_load_slot_of(body_r[1])
                 if st_r3 is not None and st_r3 == ld_r3:
-                    jvm_all_pure_ret_bis[bi_r] = (bins_r[2][2], None)
-        elif len(bins_r) == 4 and bins_r[3][2] in (0xAC, 0xAD, 0xAE, 0xAF, 0xB0):
-            st_r4 = _jvm_store_slot_of(bins_r[1])
-            ld_r4 = _jvm_load_slot_of(bins_r[2])
+                    jvm_all_pure_ret_bis[bi_r] = (rop_r, None)
+        elif len(body_r) == 3:
+            st_r4 = _jvm_store_slot_of(body_r[1])
+            ld_r4 = _jvm_load_slot_of(body_r[2])
             if st_r4 is not None and st_r4 == ld_r4:
-                l_src4 = _jvm_load_slot_of(bins_r[0])
+                l_src4 = _jvm_load_slot_of(body_r[0])
                 if l_src4 is not None:
-                    jvm_all_pure_ret_bis[bi_r] = (bins_r[3][2], l_src4)
+                    jvm_all_pure_ret_bis[bi_r] = (rop_r, l_src4)
                 else:
-                    c_it4 = _jvm_const_it_of(bins_r[0])
+                    c_it4 = _jvm_const_it_of(body_r[0])
                     if c_it4 is not None:
-                        jvm_all_pure_ret_bis[bi_r] = (bins_r[3][2], ('CONST_IT', c_it4))
+                        jvm_all_pure_ret_bis[bi_r] = (rop_r, ('CONST_IT', c_it4))
     chg_jret = True
     while chg_jret:
         chg_jret = False
@@ -909,12 +918,14 @@ def _scan_jvm_method(
             if nxt_g not in jvm_all_pure_ret_bis:
                 continue
             rop_n, spec_n = jvm_all_pure_ret_bis[nxt_g]
-            if len(bins_g) == 1 and bins_g[0][2] in (0xA7, 0xC8):
+            body_g = bins_g[:-1] if bins_g[-1][2] in (0xA7, 0xC8) else bins_g
+            body_g = _strip_jvm_monexit_pairs(body_g)
+            if len(body_g) == 0:
                 jvm_all_pure_ret_bis[bi_g] = (rop_n, spec_n)
                 chg_jret = True
                 continue
-            if len(bins_g) == 1 or (len(bins_g) == 2 and bins_g[1][2] in (0xA7, 0xC8)):
-                l_sl_g = _jvm_load_slot_of(bins_g[0])
+            if len(body_g) == 1:
+                l_sl_g = _jvm_load_slot_of(body_g[0])
                 if l_sl_g is not None:
                     if spec_n is None:
                         jvm_all_pure_ret_bis[bi_g] = (rop_n, l_sl_g)
@@ -923,7 +934,7 @@ def _scan_jvm_method(
                         jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_SLOT', l_sl_g, spec_n[1]))
                         chg_jret = True
                     continue
-                st_sl_g = _jvm_store_slot_of(bins_g[0])
+                st_sl_g = _jvm_store_slot_of(body_g[0])
                 if st_sl_g is not None:
                     if isinstance(spec_n, int) and spec_n == st_sl_g:
                         jvm_all_pure_ret_bis[bi_g] = (rop_n, None)
@@ -932,11 +943,11 @@ def _scan_jvm_method(
                         jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_TOS', spec_n[2]))
                         chg_jret = True
                     continue
-                if bins_g[0][2] in (0x91, 0x92, 0x93) and rop_n == 0xAC and spec_n is None:
-                    jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_TOS', bins_g[0][2]))
+                if body_g[0][2] in (0x91, 0x92, 0x93) and rop_n == 0xAC and spec_n is None:
+                    jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_TOS', body_g[0][2]))
                     chg_jret = True
                     continue
-                c_it_g = _jvm_const_it_of(bins_g[0])
+                c_it_g = _jvm_const_it_of(body_g[0])
                 if c_it_g is not None:
                     if spec_n is None:
                         jvm_all_pure_ret_bis[bi_g] = (rop_n, ('CONST_IT', c_it_g))
@@ -945,35 +956,60 @@ def _scan_jvm_method(
                         jvm_all_pure_ret_bis[bi_g] = (0xAC, ('CONST_IT', _narrow_int_it(c_it_g, spec_n[1])))
                         chg_jret = True
                 continue
-            if len(bins_g) == 2 or (len(bins_g) == 3 and bins_g[2][2] in (0xA7, 0xC8)):
-                if bins_g[1][2] == 0xC3 and _jvm_load_slot_of(bins_g[0]) is not None and (
-                    isinstance(spec_n, int)
-                    or (isinstance(spec_n, tuple) and spec_n[0] in ('CONST_IT', 'NARROW_SLOT'))
+            if len(body_g) == 2:
+                st0_g = _jvm_store_slot_of(body_g[0])
+                ld1_g = _jvm_load_slot_of(body_g[1])
+                if st0_g is not None and st0_g == ld1_g and (
+                    spec_n is None or (isinstance(spec_n, tuple) and spec_n[0] == 'NARROW_TOS')
                 ):
                     jvm_all_pure_ret_bis[bi_g] = (rop_n, spec_n)
                     chg_jret = True
                     continue
-                st_sl2 = _jvm_store_slot_of(bins_g[1])
+                st_sl2 = _jvm_store_slot_of(body_g[1])
                 if st_sl2 is not None:
                     if isinstance(spec_n, int) and spec_n == st_sl2:
-                        l_sl2 = _jvm_load_slot_of(bins_g[0])
+                        l_sl2 = _jvm_load_slot_of(body_g[0])
                         if l_sl2 is not None:
                             jvm_all_pure_ret_bis[bi_g] = (rop_n, l_sl2)
                             chg_jret = True
                         else:
-                            c_it2 = _jvm_const_it_of(bins_g[0])
+                            c_it2 = _jvm_const_it_of(body_g[0])
                             if c_it2 is not None:
                                 jvm_all_pure_ret_bis[bi_g] = (rop_n, ('CONST_IT', c_it2))
                                 chg_jret = True
                     elif isinstance(spec_n, tuple) and spec_n[0] == 'NARROW_SLOT' and spec_n[1] == st_sl2:
-                        l_sl2 = _jvm_load_slot_of(bins_g[0])
+                        l_sl2 = _jvm_load_slot_of(body_g[0])
                         if l_sl2 is not None:
                             jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_SLOT', l_sl2, spec_n[2]))
                             chg_jret = True
                         else:
-                            c_it2 = _jvm_const_it_of(bins_g[0])
+                            c_it2 = _jvm_const_it_of(body_g[0])
                             if c_it2 is not None:
                                 jvm_all_pure_ret_bis[bi_g] = (0xAC, ('CONST_IT', _narrow_int_it(c_it2, spec_n[2])))
+                                chg_jret = True
+            elif len(body_g) == 3:
+                st_sl3 = _jvm_store_slot_of(body_g[1])
+                ld_sl3 = _jvm_load_slot_of(body_g[2])
+                if st_sl3 is not None and st_sl3 == ld_sl3:
+                    if spec_n is None:
+                        l_sl3 = _jvm_load_slot_of(body_g[0])
+                        if l_sl3 is not None:
+                            jvm_all_pure_ret_bis[bi_g] = (rop_n, l_sl3)
+                            chg_jret = True
+                        else:
+                            c_it3 = _jvm_const_it_of(body_g[0])
+                            if c_it3 is not None:
+                                jvm_all_pure_ret_bis[bi_g] = (rop_n, ('CONST_IT', c_it3))
+                                chg_jret = True
+                    elif isinstance(spec_n, tuple) and spec_n[0] == 'NARROW_TOS':
+                        l_sl3 = _jvm_load_slot_of(body_g[0])
+                        if l_sl3 is not None:
+                            jvm_all_pure_ret_bis[bi_g] = (0xAC, ('NARROW_SLOT', l_sl3, spec_n[1]))
+                            chg_jret = True
+                        else:
+                            c_it3 = _jvm_const_it_of(body_g[0])
+                            if c_it3 is not None:
+                                jvm_all_pure_ret_bis[bi_g] = (0xAC, ('CONST_IT', _narrow_int_it(c_it3, spec_n[1])))
                                 chg_jret = True
     jvm_pure_ireturn_bis = {bi_r for bi_r, (rop_k, l_sl) in jvm_all_pure_ret_bis.items() if rop_k == 0xAC and l_sl is None}
 

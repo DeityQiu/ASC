@@ -2770,6 +2770,104 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'nullableParamIget'})
 
+    def test_gate16_synchronized_monitorexit_boolean_return_and_flip_counterexample(self):
+        """Gate 16 resolves javac `aload mon; monitorexit` return tails for synchronized boolean returns, and flags inverted polarity."""
+
+        def fn_sync_bool(c):
+            f_lock = c['f'][(b'Lp/ExprProbe;', b'lock', b'Ljava/lang/Object;')]
+            f_state = c['f'][(b'Lp/ExprProbe;', b'state', b'I')]
+            # regs=3, ins=1 -> v2=this
+            return (
+                struct.pack('<BBH', 0x54, 0x20, f_lock)  # 0000: iget-object v0, v2, lock
+                + b'\x1d\x00'                            # 0002: monitor-enter v0
+                + struct.pack('<BBH', 0x52, 0x21, f_state)  # 0003: iget v1, v2, state
+                + b'\x12\x42'                            # 0005: const/4 v2, 4
+                + b'\x33\x21\x04\x00'                    # 0006: if-ne v1, v2 -> +4 (000a)
+                + b'\x12\x11'                            # 0008: const/4 v1, 1
+                + b'\x28\x02'                            # 0009: goto +2 (000b)
+                + b'\x12\x01'                            # 000a: const/4 v1, 0
+                + b'\x1e\x00'                            # 000b: monitor-exit v0
+                + b'\x0f\x01'                            # 000c: return v1
+                + b'\x0d\x01'                            # 000d: move-exception v1
+                + b'\x1e\x00'                            # 000e: monitor-exit v0
+                + b'\x27\x01'                            # 000f: throw v1
+            )
+
+        tries_sync = [(3, 9, [], 0x000D), (0x000E, 1, [], 0x000D)]
+
+        def fn_sync_bool_with_tries(c):
+            return (fn_sync_bool(c), tries_sync)
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [
+                        (b'lock', b'Ljava/lang/Object;', 0x0001),
+                        (b'state', b'I', 0x0001),
+                    ],
+                    'virtuals': [
+                        (b'isConnected', b'Z', (), 0x0001, (3, 1, 0, fn_sync_bool_with_tries)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_sync_ret_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public Object lock;\n'
+                    '    public int state;\n'
+                    '    public boolean isConnected() {\n'
+                    '        Object m = this.lock;\n'
+                    '        synchronized (m) {\n'
+                    '            boolean r = (this.state != 4) ? false : true;\n'
+                    '            return r;\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public Object lock;\n'
+                    '    public int state;\n'
+                    '    public boolean isConnected() {\n'
+                    '        Object m = this.lock;\n'
+                    '        synchronized (m) {\n'
+                    '            boolean r = (this.state == 4) ? false : true;\n'
+                    '            return r;\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'isConnected'})
+
 
 if __name__ == '__main__':
     unittest.main()
