@@ -3442,6 +3442,147 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'seGuard'})
 
+    def test_gate16_one_arm_int_slot_zval_subset_and_twovar_sc_head_dup_counterexamples(self):
+        """Gate 16 keeps non-boolean 1-armed `slot = 1` as literal `1`, matches single-arm `Z_VAL` Phi flags, and handles `((a == b && X) || a != b)` while catching tail flips."""
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_count(_c):
+            return b'\x12\x20\x0f\x00'
+
+        def fn_flag(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_limit_gt1(c):
+            m_cnt = c['m'][(b'Lp/ExprProbe;', b'getCount', b'I', ())]
+            m_hit = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            # regs=3, ins=1 -> v2=mode(I)
+            # if (mode == 99) return; if (getCount() > 1) onHit();
+            return (
+                b'\x13\x00\x63\x00'                            # 0000: const/16 v0, 99
+                + b'\x33\x02\x03\x00'                          # 0002: if-ne v2, v0 -> +3 (0005)
+                + b'\x0e\x00'                                  # 0004: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_cnt, 0)   # 0005: invoke-static getCount()
+                + b'\x0a\x00'                                  # 0008: move-result v0
+                + b'\x12\x11'                                  # 0009: const/4 v1, 1
+                + b'\x37\x10\x05\x00'                          # 000a: if-le v0, v1 -> +5 (000f)
+                + struct.pack('<BBHH', 0x71, 0x00, m_hit, 0)   # 000c: invoke-static onHit()
+                + b'\x0e\x00'                                  # 000f: return-void
+            )
+
+        def fn_twovar_sc(c):
+            m_a = c['m'][(b'Lp/ExprProbe;', b'flagA', b'Z', ())]
+            m_b = c['m'][(b'Lp/ExprProbe;', b'flagB', b'Z', ())]
+            m_inv = c['m'][(b'Lp/ExprProbe;', b'invalidate', b'V', ())]
+            m_end = c['m'][(b'Lp/ExprProbe;', b'onEnd', b'V', ())]
+            # regs=3, ins=1 -> v2=xFlag(Z)
+            # DEX: a = flagA(); b = flagB(); if (a != b) goto inv; if (!xFlag) goto end; inv: invalidate(); end: onEnd();
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_a, 0)       # 0000: flagA()
+                + b'\x0a\x00'                                  # 0003: move-result v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_b, 0)     # 0004: flagB()
+                + b'\x0a\x01'                                  # 0007: move-result v1
+                + b'\x33\x10\x04\x00'                          # 0008: if-ne v0, v1 -> +4 (000c: inv)
+                + b'\x38\x02\x05\x00'                          # 000a: if-eqz v2 -> +5 (000f: end)
+                + struct.pack('<BBHH', 0x71, 0x00, m_inv, 0)   # 000c: inv: invalidate()
+                + struct.pack('<BBHH', 0x71, 0x00, m_end, 0)   # 000f: end: onEnd()
+                + b'\x0e\x00'                                  # 0012: return-void
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'onHit', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'invalidate', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onEnd', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'getCount', b'I', (), 0x0009, (1, 0, 0, fn_count)),
+                        (b'flagA', b'Z', (), 0x0009, (1, 0, 0, fn_flag)),
+                        (b'flagB', b'Z', (), 0x0009, (1, 0, 0, fn_flag)),
+                        (b'limitGt1', b'V', (b'I',), 0x0009, (3, 1, 0, fn_limit_gt1)),
+                        (b'twoVarSc', b'V', (b'Z',), 0x0009, (3, 1, 0, fn_twovar_sc)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_zval_sc2_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void invalidate() {}\n'
+                    '    public static void onEnd() {}\n'
+                    '    public static int getCount() { return 2; }\n'
+                    '    public static boolean flagA() { return true; }\n'
+                    '    public static boolean flagB() { return true; }\n'
+                    '    public static void limitGt1(int mode) {\n'
+                    '        int lim;\n'
+                    '        int one = 1;\n'
+                    '        if (mode == 99) return;\n'
+                    '        if (one != 0) { lim = 1; } else { lim = 9; }\n'
+                    '        if (getCount() > lim) onHit();\n'
+                    '    }\n'
+                    '    public static void twoVarSc(boolean xFlag) {\n'
+                    '        boolean a = flagA();\n'
+                    '        boolean b = flagB();\n'
+                    '        if ((a == b && xFlag) || a != b) invalidate();\n'
+                    '        onEnd();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void invalidate() {}\n'
+                    '    public static void onEnd() {}\n'
+                    '    public static int getCount() { return 2; }\n'
+                    '    public static boolean flagA() { return true; }\n'
+                    '    public static boolean flagB() { return true; }\n'
+                    '    public static void limitGt1(int mode) {\n'
+                    '        int lim;\n'
+                    '        int one = 1;\n'
+                    '        if (mode == 99) return;\n'
+                    '        if (one != 0) { lim = 1; } else { lim = 9; }\n'
+                    '        if (getCount() >= lim) onHit();\n'
+                    '    }\n'
+                    '    public static void twoVarSc(boolean xFlag) {\n'
+                    '        boolean a = flagA();\n'
+                    '        boolean b = flagB();\n'
+                    '        if ((a == b && xFlag) || a == b) invalidate();\n'
+                    '        onEnd();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'limitGt1', 'twoVarSc'})
+
 
 if __name__ == '__main__':
     unittest.main()

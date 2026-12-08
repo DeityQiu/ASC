@@ -739,6 +739,7 @@ def _scan_jvm_method(
             by_join_arm[(j_bi, slot_k)][c_val].append(bi_k)
 
     bool_arm_conds = {}
+    one_arm_bool_slot = {}
     cond_feeds_arms = collections.defaultdict(set)
     for (j_bi, slot_k), arms in by_join_arm.items():
         if arms[0] and arms[1]:
@@ -754,6 +755,7 @@ def _scan_jvm_method(
             if all(j_bi in norm_succs[p] or norm_succs[p] <= (norm_preds[b_arm] | {b_arm, j_bi}) for p in norm_preds[b_arm]):
                 fc = _collect_cond_chain(norm_preds[b_arm], {b_arm, j_bi})
                 bool_arm_conds[b_arm] = fc
+                one_arm_bool_slot[b_arm] = slot_k
                 for cb in fc:
                     cond_feeds_arms[cb].add(b_arm)
 
@@ -1051,6 +1053,8 @@ def _scan_jvm_method(
     work = collections.deque([0])
     in_work = {0}
     cond_prov_of_blk = {}
+    latest_const_taken = {}
+    pruned_const_taken = None
 
     def _join_entry(a_it, b_it):
         return _join_prov_tag(a_it, b_it)
@@ -1146,6 +1150,7 @@ def _scan_jvm_method(
                             break
 
             ev_for_scope = None
+            const_taken_bi = None
             if op == 0x00 or op in (0xA7, 0xC8, 0xC0):
                 pass
             elif op in (0xA8, 0xC9):
@@ -1153,10 +1158,21 @@ def _scan_jvm_method(
             elif op == 0x01:
                 stk.append((frozenset({'NULL_ZERO'}), _lit_i(0)))
             elif op in (0x03, 0x0B):
-                if op == 0x03 and idx_in_b == 0 and bi in bool_arm_conds:
+                if (
+                    op == 0x03
+                    and idx_in_b == 0
+                    and bi in bool_arm_conds
+                    and (
+                        bi not in one_arm_bool_slot
+                        or (one_arm_bool_slot[bi] in cur_loc and _is_z_compatible_tag(cur_loc[one_arm_bool_slot[bi]][1]))
+                    )
+                ):
                     u_cp = frozenset().union(*(cond_prov_of_blk.get(cb, frozenset()) for cb in bool_arm_conds[bi]))
                     non_lit = u_cp - _CONST_ONLY_PROV
-                    stk.append((frozenset(non_lit or u_cp or {'NULL_ZERO'}), 'Z_VAL'))
+                    if non_lit:
+                        stk.append((frozenset(non_lit), 'Z_VAL'))
+                    else:
+                        stk.append((frozenset({'NULL_ZERO'}), _lit_i(0)))
                 else:
                     stk.append((frozenset({'NULL_ZERO'}), _lit_i(0) if op == 0x03 else _lit_f_bits(0)))
             elif op in (0x09, 0x0E):
@@ -1165,10 +1181,21 @@ def _scan_jvm_method(
             elif op == 0x02:
                 stk.append((frozenset({'CONST'}), _lit_i(-1)))
             elif op in (0x04, 0x05, 0x06, 0x07, 0x08, 0x0C, 0x0D):
-                if op == 0x04 and idx_in_b == 0 and bi in bool_arm_conds:
+                if (
+                    op == 0x04
+                    and idx_in_b == 0
+                    and bi in bool_arm_conds
+                    and (
+                        bi not in one_arm_bool_slot
+                        or (one_arm_bool_slot[bi] in cur_loc and _is_z_compatible_tag(cur_loc[one_arm_bool_slot[bi]][1]))
+                    )
+                ):
                     u_cp = frozenset().union(*(cond_prov_of_blk.get(cb, frozenset()) for cb in bool_arm_conds[bi]))
                     non_lit = u_cp - _CONST_ONLY_PROV
-                    stk.append((frozenset(non_lit or u_cp or {'CONST'}), 'Z_VAL'))
+                    if non_lit:
+                        stk.append((frozenset(non_lit), 'Z_VAL'))
+                    else:
+                        stk.append((frozenset({'CONST'}), _lit_i(1)))
                 elif op <= 0x08:
                     stk.append((frozenset({'CONST'}), _lit_i(op - 0x03)))
                 else:
@@ -1446,6 +1473,25 @@ def _scan_jvm_method(
                 last_cmp_prov = None
                 last_cmp_pair = None
                 if record_out is None:
+                    if jtargets and falls and npc < n:
+                        tb_c0, fb_c0 = find_block(jtargets[0]), find_block(npc)
+                        if tb_c0 is not None and fb_c0 is not None and tb_c0 != fb_c0:
+                            opk_c0 = (
+                                {0x99: 'EQ', 0x9A: 'NE', 0x9B: 'LT', 0x9C: 'GE', 0x9D: 'GT', 0x9E: 'LE'}[op]
+                                if 0x99 <= op <= 0x9E
+                                else ('EQ' if op == 0xC6 else 'NE')
+                            )
+                            if eff_cmp is not None:
+                                tk_c0 = _eval_const_cmp_pair(eff_cmp[0], opk_c0, eff_cmp[1], eff_cmp[2])
+                            else:
+                                tk_c0 = _eval_const_cmp_pair(
+                                    'INT' if 0x99 <= op <= 0x9E else 'REF',
+                                    opk_c0,
+                                    p1,
+                                    (frozenset({'NULL_ZERO'}), _lit_i(0)),
+                                )
+                            if tk_c0 is not None:
+                                const_taken_bi = tb_c0 if tk_c0 else fb_c0
                     old_cp = cond_prov_of_blk.get(bi, frozenset())
                     new_cp = old_cp | cp_u
                     if new_cp != old_cp:
@@ -1496,6 +1542,13 @@ def _scan_jvm_method(
                 last_cmp_prov = None
                 last_cmp_pair = None
                 if record_out is None:
+                    if jtargets and falls and npc < n and op <= 0xA4:
+                        tb_c1, fb_c1 = find_block(jtargets[0]), find_block(npc)
+                        if tb_c1 is not None and fb_c1 is not None and tb_c1 != fb_c1:
+                            opk_c1 = {0x9F: 'EQ', 0xA0: 'NE', 0xA1: 'LT', 0xA2: 'GE', 0xA3: 'GT', 0xA4: 'LE'}[op]
+                            tk_c1 = _eval_const_cmp_pair('INT', opk_c1, l_br, r_br)
+                            if tk_c1 is not None:
+                                const_taken_bi = tb_c1 if tk_c1 else fb_c1
                     cp_u = (r_br[0] or frozenset()) | (l_br[0] or frozenset())
                     old_cp = cond_prov_of_blk.get(bi, frozenset())
                     new_cp = old_cp | cp_u
@@ -1703,10 +1756,17 @@ def _scan_jvm_method(
                             record_out['finally_events'].append(ev_for_scope)
 
             if record_out is None and idx_in_b == len(b_ins) - 1:
-                for jt in jtargets:
-                    merge_into(find_block(jt), cur_loc, stk, locks)
-                if falls and npc < n:
-                    merge_into(find_block(npc), cur_loc, stk, locks)
+                if const_taken_bi is not None:
+                    latest_const_taken[bi] = const_taken_bi
+                else:
+                    latest_const_taken.pop(bi, None)
+                if pruned_const_taken is not None and bi in pruned_const_taken:
+                    merge_into(pruned_const_taken[bi], cur_loc, stk, locks)
+                else:
+                    for jt in jtargets:
+                        merge_into(find_block(jt), cur_loc, stk, locks)
+                    if falls and npc < n:
+                        merge_into(find_block(npc), cur_loc, stk, locks)
             elif (
                 record_out is not None
                 and idx_in_b == len(b_ins) - 1
@@ -1743,6 +1803,17 @@ def _scan_jvm_method(
         bi = work.popleft()
         in_work.discard(bi)
         sim_block(bi, record_out=None)
+
+    if latest_const_taken:
+        pruned_const_taken = dict(latest_const_taken)
+        in_states = {0: (loc0, (), init_locks)}
+        cond_prov_of_blk.clear()
+        work = collections.deque([0])
+        in_work = {0}
+        while work:
+            bi = work.popleft()
+            in_work.discard(bi)
+            sim_block(bi, record_out=None)
 
     out = {
         'mflags': mflags,
@@ -5014,7 +5085,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     and is_z_c
                                     and pk_d == 'EQ_LIT'
                                     and bnd_d == 0
-                                    and (lp_d == _CONST_ONLY_PROV or lp_c == _CONST_ONLY_PROV)
+                                    and (
+                                        (bool(lp_d) and lp_d <= _CONST_ONLY_PROV)
+                                        or (bool(lp_c) and lp_c <= _CONST_ONLY_PROV)
+                                    )
                                 )
                                 if not is_phi_bool_flag and not prov_compatible(lp_d, lp_c, is_ref=(ref_d or ref_c)):
                                     return False
@@ -5050,7 +5124,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         fam_d == 'ORD'
                                         and z_d
                                         and z_c
-                                        and (p_d == _CONST_ONLY_PROV or p_c == _CONST_ONLY_PROV)
+                                        and (
+                                            (bool(p_d) and p_d <= _CONST_ONLY_PROV)
+                                            or (bool(p_c) and p_c <= _CONST_ONLY_PROV)
+                                        )
                                     )
 
                                 return (_eq_op_ok(lp_d, zpair_d[0], lp_c, zpair_c[0]) and _eq_op_ok(rp_d, zpair_d[1], rp_c, zpair_c[1])) or (
@@ -5086,23 +5163,33 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     return False
                                 return bool(allow_extra_bool_c and bc[7])
 
-                            def _is_sc_tail_split_of_sym_d(bc) -> bool:
+                            def _is_sc_dup_guard_c(bc) -> bool:
                                 if unmatched_d_br is not None:
                                     return False
                                 outs_c_s = bc[5] if bc[0] == 'LIT' else bc[6]
-                                if outs_c_s[0] == outs_c_s[1]:
-                                    return False
+                                c_is_sym = outs_c_s[0] == outs_c_s[1]
                                 for bd_s in d_brs:
                                     if bd_s[0] != bc[0]:
                                         continue
                                     outs_d_s = bd_s[5] if bd_s[0] == 'LIT' else bd_s[6]
-                                    if outs_d_s[0] != outs_d_s[1]:
+                                    d_is_sym = outs_d_s[0] == outs_d_s[1]
+                                    if c_is_sym == d_is_sym:
                                         continue
                                     if bd_s[0] == 'LIT':
+                                        is_pbf_s = (
+                                            bd_s[7]
+                                            and bc[7]
+                                            and bd_s[1] == 'EQ_LIT'
+                                            and bd_s[3] == 0
+                                            and (
+                                                (bool(bd_s[2]) and bd_s[2] <= _CONST_ONLY_PROV)
+                                                or (bool(bc[2]) and bc[2] <= _CONST_ONLY_PROV)
+                                            )
+                                        )
                                         if (
                                             bd_s[1] != bc[1]
                                             or bd_s[3] != bc[3]
-                                            or not prov_compatible(bd_s[2], bc[2], is_ref=(bd_s[4] or bc[4]))
+                                            or (not is_pbf_s and not prov_compatible(bd_s[2], bc[2], is_ref=(bd_s[4] or bc[4])))
                                         ):
                                             continue
                                     else:
@@ -5110,9 +5197,24 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                             continue
                                         ur_s = bd_s[5] or bc[5]
                                         if bd_s[1] == 'EQ':
+                                            zp_d_s, zp_c_s = bd_s[9], bc[9]
+
+                                            def _eq_s_ok(p_ds, z_ds, p_cs, z_cs):
+                                                if prov_compatible(p_ds, p_cs, is_ref=ur_s):
+                                                    return True
+                                                return bool(
+                                                    bd_s[2] == 'ORD'
+                                                    and z_ds
+                                                    and z_cs
+                                                    and (
+                                                        (bool(p_ds) and p_ds <= _CONST_ONLY_PROV)
+                                                        or (bool(p_cs) and p_cs <= _CONST_ONLY_PROV)
+                                                    )
+                                                )
+
                                             if not (
-                                                (prov_compatible(bd_s[3], bc[3], is_ref=ur_s) and prov_compatible(bd_s[4], bc[4], is_ref=ur_s))
-                                                or (prov_compatible(bd_s[3], bc[4], is_ref=ur_s) and prov_compatible(bd_s[4], bc[3], is_ref=ur_s))
+                                                (_eq_s_ok(bd_s[3], zp_d_s[0], bc[3], zp_c_s[0]) and _eq_s_ok(bd_s[4], zp_d_s[1], bc[4], zp_c_s[1]))
+                                                or (_eq_s_ok(bd_s[3], zp_d_s[0], bc[4], zp_c_s[1]) and _eq_s_ok(bd_s[4], zp_d_s[1], bc[3], zp_c_s[0]))
                                             ):
                                                 continue
                                         elif not (
@@ -5120,7 +5222,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                             and prov_compatible(bd_s[4], bc[4], is_ref=False)
                                         ):
                                             continue
-                                    if _outs_sub(outs_c_s[0], outs_d_s[0]) and _outs_sub(outs_c_s[1], outs_d_s[1]):
+                                    if d_is_sym and _outs_sub(outs_c_s[0], outs_d_s[0]) and _outs_sub(outs_c_s[1], outs_d_s[1]):
+                                        return True
+                                    if c_is_sym and _outs_sub(outs_d_s[0], outs_c_s[0]) and _outs_sub(outs_d_s[1], outs_c_s[1]):
                                         return True
                                 return False
 
@@ -5129,7 +5233,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     bc
                                     for bc in c_brs
                                     if not _is_benign_c_bool_widen(bc)
-                                    and not _is_sc_tail_split_of_sym_d(bc)
+                                    and not _is_sc_dup_guard_c(bc)
                                     and not any(_branch_compat(bd, bc) for bd in d_brs)
                                 ),
                                 None,
