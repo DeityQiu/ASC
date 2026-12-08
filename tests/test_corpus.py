@@ -11375,6 +11375,247 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'id=99,ok=true|ab')
 
+    def test_stringbuilder_edge_cases_and_eval_order_preservation(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from dadguard.decompiler import util
+        from droidasc.asc_client.asc_handler import AscHandler
+        from droidasc.asc_core.utils.decompiler import decompile_dex_bytes
+
+        # 1) subseq(CharSequence cs): append(CharSequence, int, int) MUST NOT fold
+        def fn_subseq(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init0 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            m_app = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/CharSequence;', b'I', b'I'))]
+            m_ts = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x10, m_init0, 0x0000)
+                + b'\x12\x11\x12\x32'
+                + struct.pack('<BBHH', 0x6E, 0x40, m_app, 0x2130)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)
+                + b'\x0c\x00\x11\x00'
+            )
+
+        # 2) cap(int n, String s): new StringBuilder(int) MUST NOT fold (neither dropping n nor appending n!)
+        def fn_cap(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_initi = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',))]
+            m_apps = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            m_ts = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x20, m_initi, 0x0010)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_apps, 0x0020)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)
+                + b'\x0c\x00\x11\x00'
+            )
+
+        # 3) midRead(String s): sb.length() mid-chain MUST NOT fold
+        def fn_mid_read(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init0 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            m_apps = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            m_appi = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            m_len = c['m'][(b'Ljava/lang/StringBuilder;', b'length', b'I', ())]
+            m_ts = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x10, m_init0, 0x0000)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_apps, 0x0020)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_len, 0x0000)
+                + b'\x0a\x01'
+                + struct.pack('<BBHH', 0x6E, 0x20, m_appi, 0x0010)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)
+                + b'\x0c\x00\x11\x00'
+            )
+
+        # 4) charAsInt(char ch): append(I) on char MUST print 65 (not 'A'), even under bare DvClass
+        def fn_char_as_int(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_inits = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_appi = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            m_ts = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'c='])
+                + struct.pack('<BBHH', 0x70, 0x20, m_inits, 0x0010)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_appi, 0x0020)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)
+                + b'\x0c\x00\x11\x00'
+            )
+
+        # 5) step(boolean fail): if (fail) throw new RuntimeException("boom"); STATE += 1; return STATE;
+        def fn_step(c):
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            f_st = c['f'][(b'Lpkg/SbEdge;', b'STATE', b'I')]
+            # regs=3 (v0, v1, p0=v2)
+            # u=0 (2): if-eqz v2, +8 -> u=8
+            # u=2 (2): new-instance v0, RuntimeException
+            # u=4 (2): const-string v1, "boom"
+            # u=6 (3): invoke-direct {v0, v1}, RuntimeException.<init>
+            # u=9 (1): throw v0 -> wait: u=2+2+2+3=9, throw at u=9 (1) -> u=10! So if-eqz jumps +10 -> u=10!
+            return (
+                struct.pack('<BBh', 0x38, 0x02, 10)
+                + struct.pack('<BBH', 0x22, 0x00, t_re)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'boom'])
+                + struct.pack('<BBHH', 0x70, 0x20, m_re, 0x0010)
+                + b'\x27\x00'
+                + struct.pack('<BBH', 0x60, 0x00, f_st)  # sget v0, STATE
+                + b'\xd8\x00\x00\x01'  # add-int/lit8 v0, v0, 1
+                + struct.pack('<BBH', 0x67, 0x00, f_st)  # sput v0, STATE
+                + b'\x0f\x00'
+            )
+
+        # 6) orderBeforeShortCircuit(boolean skip, boolean fail):
+        #    sb = new StringBuilder("r="); sb.append(step(fail));
+        #    return skip ? "skipped" : sb.toString();
+        #    Even when skip==true, step(fail) MUST STILL run (throwing if fail==true or incrementing STATE)!
+        def fn_short_circuit(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_inits = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_appi = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            m_ts = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            m_step = c['m'][(b'Lpkg/SbEdge;', b'step', b'I', (b'Z',))]
+            # regs=4 (v0=sb, v1=tmp, p0=v2=skip, p1=v3=fail)
+            # u=0 (2): new-instance v0, StringBuilder
+            # u=2 (2): const-string v1, "r="
+            # u=4 (3): invoke-direct {v0, v1}, StringBuilder.<init>(String)
+            # u=7 (3): invoke-static {v3}, step(Z)I
+            # u=10 (1): move-result v1
+            # u=11 (3): invoke-virtual {v0, v1}, StringBuilder.append(I)
+            # u=14 (2): if-eqz v2, +4 -> u=18
+            # u=16 (2): const-string v1, "skipped"
+            # u=18? wait: u=16+2=18, return-object v1 at u=18 (1) -> u=19! So if-eqz jumps +5 -> u=19!
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'r='])
+                + struct.pack('<BBHH', 0x70, 0x20, m_inits, 0x0010)
+                + struct.pack('<BBHH', 0x71, 0x10, m_step, 0x0003)
+                + b'\x0a\x01'
+                + struct.pack('<BBHH', 0x6E, 0x20, m_appi, 0x0010)
+                + struct.pack('<BBh', 0x38, 0x02, 5)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'skipped'])
+                + b'\x11\x01'
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)
+                + b'\x0c\x01\x11\x01'
+            )
+
+        # 7) orderBeforeFieldRead(boolean fail):
+        #    sb = new StringBuilder("s="); sb.append(step(fail));
+        #    return STATE + ":" + sb.toString();  (reads STATE AFTER step(fail) mutated STATE!)
+        def fn_field_read(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init0 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            m_inits = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_appi = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            m_apps = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            m_ts = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            m_step = c['m'][(b'Lpkg/SbEdge;', b'step', b'I', (b'Z',))]
+            f_st = c['f'][(b'Lpkg/SbEdge;', b'STATE', b'I')]
+            # regs=4 (v0=sb1, v1=sb2, v2=tmp, p0=v3=fail)
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBH', 0x1A, 0x02, c['s'][b's='])
+                + struct.pack('<BBHH', 0x70, 0x20, m_inits, 0x0020)
+                + struct.pack('<BBHH', 0x71, 0x10, m_step, 0x0003)
+                + b'\x0a\x02'
+                + struct.pack('<BBHH', 0x6E, 0x20, m_appi, 0x0020)
+                + struct.pack('<BBH', 0x22, 0x01, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x10, m_init0, 0x0001)
+                + struct.pack('<BBH', 0x60, 0x02, f_st)  # sget v2, STATE (AFTER step!)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_appi, 0x0021)
+                + struct.pack('<BBH', 0x1A, 0x02, c['s'][b':'])
+                + struct.pack('<BBHH', 0x6E, 0x20, m_apps, 0x0021)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000)
+                + b'\x0c\x02'
+                + struct.pack('<BBHH', 0x6E, 0x20, m_apps, 0x0021)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0001)
+                + b'\x0c\x02\x11\x02'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SbEdge;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_strings': [b'c=', b'boom', b'r=', b'skipped', b's=', b':'],
+                    'sfields': [(b'STATE', b'I', 0x0009)],
+                    'directs': [
+                        (b'subseq', b'Ljava/lang/String;', (b'Ljava/lang/CharSequence;',), 0x0009, (4, 1, 4, fn_subseq)),
+                        (b'cap', b'Ljava/lang/String;', (b'I', b'Ljava/lang/String;'), 0x0009, (3, 2, 2, fn_cap)),
+                        (b'midRead', b'Ljava/lang/String;', (b'Ljava/lang/String;',), 0x0009, (3, 1, 2, fn_mid_read)),
+                        (b'charAsInt', b'Ljava/lang/String;', (b'C',), 0x0009, (3, 1, 2, fn_char_as_int)),
+                        (b'step', b'I', (b'Z',), 0x0009, (3, 1, 2, fn_step)),
+                        (b'orderShortCircuit', b'Ljava/lang/String;', (b'Z', b'Z'), 0x0009, (4, 2, 2, fn_short_circuit)),
+                        (b'orderFieldRead', b'Ljava/lang/String;', (b'Z',), 0x0009, (4, 1, 2, fn_field_read)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', ()),
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',)),
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/CharSequence;', b'I', b'I')),
+                (b'Ljava/lang/StringBuilder;', b'length', b'I', ()),
+                (b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ()),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', (b'Ljava/lang/String;',)),
+            ],
+        )
+
+        # Bare DvClass (util.constructions is None): charAsInt MUST NOT fold append(I) on char without cast!
+        util.set_constructions(None)
+        bare_src = decompile_dex_bytes(dex, 'Lpkg/SbEdge;')
+        self.assertNotIn('"c=" + p2;', bare_src)
+
+        src = AscHandler().getclass(dex, 'Lpkg/SbEdge;')
+        self.assertIn('.append(p3, 1, 3)', src)
+        self.assertIn('new StringBuilder(p1)', src)
+        self.assertIn('.length()', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SbEdge.java').write_text(src, encoding='utf-8')
+                (p / 'BareWrap.java').write_text(
+                    bare_src.replace('package pkg;', '').replace('public class SbEdge', 'class BareSbEdge'),
+                    encoding='utf-8',
+                )
+                (p / 'Run.java').write_text(
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        String a = pkg.SbEdge.subseq("abcdef");\n'
+                    '        String b = pkg.SbEdge.cap(16, "hi");\n'
+                    '        String c = pkg.SbEdge.midRead("xy");\n'
+                    '        String d1 = pkg.SbEdge.charAsInt(\'A\');\n'
+                    '        String d2 = BareSbEdge.charAsInt(\'A\');\n'
+                    '        boolean threw = false;\n'
+                    '        try { pkg.SbEdge.orderShortCircuit(true, true); } catch (RuntimeException e) { threw = true; }\n'
+                    '        String e1 = pkg.SbEdge.orderShortCircuit(true, false);\n'
+                    '        String f1 = pkg.SbEdge.orderFieldRead(false);\n'
+                    '        System.out.print(a + "|" + b + "|" + c + "|" + d1 + "|" + d2 + "|" + threw + "|" + pkg.SbEdge.STATE + "|" + e1 + "|" + f1);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SbEdge.java'), str(p / 'BareWrap.java'), str(p / 'Run.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{src}\n---\n{bare_src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'bc|hi|xy2|c=65|c=65|true|2|skipped|2:s=2')
+
 
 if __name__ == '__main__':
     unittest.main()

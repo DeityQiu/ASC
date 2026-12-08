@@ -128,8 +128,284 @@ def is_boxing(owner: str, name: str, desc: str) -> bool:
     )
 
 
+_SB_REF_APPEND_DESCS = frozenset((
+    '(Ljava/lang/String;)Ljava/lang/StringBuilder;',
+    '(Ljava/lang/Object;)Ljava/lang/StringBuilder;',
+    '(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;',
+    '(Ljava/lang/StringBuffer;)Ljava/lang/StringBuilder;',
+))
+_SB_PRIM_APPEND_CATS = {
+    '(Z)Ljava/lang/StringBuilder;': 'Z',
+    '(C)Ljava/lang/StringBuilder;': 'C',
+    '(I)Ljava/lang/StringBuilder;': 'I',
+    '(J)Ljava/lang/StringBuilder;': 'J',
+    '(F)Ljava/lang/StringBuilder;': 'F',
+    '(D)Ljava/lang/StringBuilder;': 'D',
+}
+_CONCAT_CAT_TO_SB_DESC = {
+    'Z': '(Z)Ljava/lang/StringBuilder;',
+    'C': '(C)Ljava/lang/StringBuilder;',
+    'I': '(I)Ljava/lang/StringBuilder;',
+    'J': '(J)Ljava/lang/StringBuilder;',
+    'F': '(F)Ljava/lang/StringBuilder;',
+    'D': '(D)Ljava/lang/StringBuilder;',
+    'REF': '(@CONCAT_REF;)Ljava/lang/StringBuilder;',
+}
+
+
+def _concat_param_cat(p_desc: str) -> str:
+    if p_desc in ('Z', 'C', 'J', 'F', 'D'):
+        return p_desc
+    if p_desc in ('B', 'S', 'I'):
+        return 'I'
+    return 'REF'
+
+
+def _decode_mutf8_units(raw: bytes) -> bytes:
+    """Decode MUTF-8 bytes losslessly into big-endian UTF-16 code units (2 bytes/char)."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        b0 = raw[i]
+        if b0 < 0x80:
+            out.append(0)
+            out.append(b0)
+            i += 1
+        elif (b0 & 0xE0) == 0xC0 and i + 1 < n:
+            b1 = raw[i + 1]
+            if b0 == 0xC0 and b1 == 0x80:
+                out.extend(b'\x00\x00')
+            else:
+                unit = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+                out.append((unit >> 8) & 0xFF)
+                out.append(unit & 0xFF)
+            i += 2
+        elif (b0 & 0xF0) == 0xE0 and i + 2 < n:
+            b1 = raw[i + 1]
+            b2 = raw[i + 2]
+            unit = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            out.append((unit >> 8) & 0xFF)
+            out.append(unit & 0xFF)
+            i += 3
+        else:
+            out.extend(b'\xff\xfd')
+            i += 1
+    return bytes(out)
+
+
+def _get_dex_raw_u16(dex, sidx: int, cache: dict) -> bytes:
+    res = cache.get(sidx)
+    if res is not None:
+        return res
+    str_idx_off = dex.header.strings[0]
+    string_off = _I(dex.buf, str_idx_off + sidx * 4)[0]
+    utf16_size, pos = _read_uleb(dex.buf, string_off)
+    end = pos + utf16_size
+    if end >= len(dex.buf) or dex.buf[end] != 0:
+        raw_buf = getattr(dex.buf, 'obj', None)
+        if hasattr(raw_buf, 'find') and len(raw_buf) == len(dex.buf):
+            end = raw_buf.find(b'\x00', pos, len(dex.buf))
+        else:
+            end = pos
+            while end < len(dex.buf) and dex.buf[end] != 0:
+                end += 1
+    res = _decode_mutf8_units(bytes(dex.buf[pos:end]))
+    cache[sidx] = res
+    return res
+
+
+def _cp_item_to_u16(item, cp_u16) -> bytes:
+    if item is None:
+        return b''
+    tag = item[0]
+    if tag == 8:
+        return cp_u16[item[1]] or b''
+    if tag == 'utf8':
+        return item[1].encode('utf-16-be', 'surrogatepass')
+    if tag == 3 and len(item) >= 3:
+        return str(item[2]).encode('utf-16-be')
+    if tag == 5 and len(item) >= 3:
+        return str(item[2]).encode('utf-16-be')
+    if tag == 4 and len(item) >= 3:
+        fval = struct.unpack('>f', struct.pack('>i', item[2]))[0]
+        return repr(fval).encode('utf-16-be')
+    if tag == 6 and len(item) >= 3:
+        dval = struct.unpack('>d', struct.pack('>q', item[2]))[0]
+        return repr(dval).encode('utf-16-be')
+    return b''
+
+
+def _parse_string_concat_indy(bsm_name: str, dyn_desc: str, b_args: tuple, cp: list, cp_u16: list):
+    """Parse StringConcatFactory call site into `(dyn_cats, norm_segments, lit_chunks, dyn_params)`.
+
+    `norm_segments` is the alternating canonical tuple `(lit_0_u16, cat_0, lit_1_u16, ..., lit_m_u16)`.
+    """
+    params, _ = split_params(dyn_desc)
+    dyn_params = tuple(params)
+    dyn_cats = tuple(_concat_param_cat(p) for p in dyn_params)
+    if bsm_name == 'makeConcat' or not b_args:
+        segs = [b'']
+        for c in dyn_cats:
+            segs.append(c)
+            segs.append(b'')
+        return dyn_cats, tuple(segs), 0, dyn_params
+
+    r_item = cp[b_args[0]]
+    if r_item is not None and r_item[0] == 8:
+        recipe_u16 = cp_u16[r_item[1]] or b''
+    elif b_args[0] < len(cp_u16) and cp_u16[b_args[0]] is not None:
+        recipe_u16 = cp_u16[b_args[0]]
+    else:
+        recipe_u16 = b''
+
+    segs = []
+    cur_lit = bytearray()
+    dyn_i = 0
+    cst_i = 0
+    lit_chunks = 0
+    in_lit_chunk = False
+    for k in range(0, len(recipe_u16), 2):
+        unit = (recipe_u16[k] << 8) | recipe_u16[k + 1]
+        if unit == 1:
+            if in_lit_chunk:
+                lit_chunks += 1
+                in_lit_chunk = False
+            segs.append(bytes(cur_lit))
+            cur_lit.clear()
+            cat = dyn_cats[dyn_i] if dyn_i < len(dyn_cats) else 'REF'
+            dyn_i += 1
+            segs.append(cat)
+        elif unit == 2:
+            if in_lit_chunk:
+                lit_chunks += 1
+                in_lit_chunk = False
+            c_idx = 1 + cst_i
+            cst_i += 1
+            if c_idx < len(b_args):
+                c_u16 = _cp_item_to_u16(cp[b_args[c_idx]], cp_u16)
+                if c_u16:
+                    lit_chunks += 1
+                    cur_lit.extend(c_u16)
+        else:
+            in_lit_chunk = True
+            cur_lit.extend(recipe_u16[k : k + 2])
+    if in_lit_chunk:
+        lit_chunks += 1
+    segs.append(bytes(cur_lit))
+    while dyn_i < len(dyn_cats):
+        segs.append(dyn_cats[dyn_i])
+        segs.append(b'')
+        dyn_i += 1
+    return dyn_cats, tuple(segs), lit_chunks, dyn_params
+
+
+def _format_norm_segments(segs: tuple) -> str:
+    parts = []
+    for s in segs:
+        if isinstance(s, tuple) and len(s) == 2:
+            tk, tv = s
+            if tk == 'LIT':
+                if tv:
+                    txt = tv.decode('utf-16-be', 'replace')
+                    if len(txt) > 24:
+                        txt = txt[:24] + '...'
+                    parts.append(repr(txt))
+            else:
+                parts.append(f'<{tv}>')
+        elif isinstance(s, bytes):
+            if s:
+                txt = s.decode('utf-16-be', 'replace')
+                if len(txt) > 24:
+                    txt = txt[:24] + '...'
+                parts.append(repr(txt))
+        else:
+            parts.append(f'<{s}>')
+    return '+'.join(parts) if parts else '""'
+
+
+def _indy_matches_dex_tokens(
+    dex_toks: tuple,
+    norm_segs: tuple,
+    indy_params: tuple,
+    m_ldc_u16: set,
+    has_str_getstatic: bool,
+) -> bool:
+    """Match an atomic DEX StringBuilder token sequence against a StringConcatFactory recipe.
+
+    Allows a DEX constant string `('LIT', u16)` to match either:
+      (a) an exact UTF-16BE slice of the static StringConcatFactory recipe string, or
+      (b) a dynamic `String`/`CharSequence` operand (`\x01`) when D8/R8 CSE or loop-hoisting
+          kept the constant in a non-final Java local variable (verified by requiring `u16`
+          in the compiled method's `ldc` string constants or a `String` `getstatic`).
+    """
+    indy_toks = []
+    for k, seg in enumerate(norm_segs):
+        if k % 2 == 0:
+            if seg:
+                indy_toks.append(('LIT', seg))
+        else:
+            p_i = (k - 1) // 2
+            raw_p = indy_params[p_i] if p_i < len(indy_params) else ''
+            indy_toks.append(('DYN', seg, raw_p))
+    n_d = len(dex_toks)
+    n_j = len(indy_toks)
+    memo = {}
+
+    def _dp(i: int, j: int, off: int) -> bool:
+        state = (i, j, off)
+        cached = memo.get(state)
+        if cached is not None:
+            return cached
+        if i == n_d:
+            ans = (j == n_j and off == 0)
+            memo[state] = ans
+            return ans
+        dk, dv = dex_toks[i]
+        ans = False
+        if dk == 'DYN':
+            if off == 0 and j < n_j and indy_toks[j][0] == 'DYN' and indy_toks[j][1] == dv:
+                ans = _dp(i + 1, j + 1, 0)
+        else:
+            if len(dv) == 0:
+                if _dp(i + 1, j, off):
+                    ans = True
+                elif (
+                    off == 0
+                    and j < n_j
+                    and indy_toks[j][0] == 'DYN'
+                    and indy_toks[j][2] in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;')
+                    and (b'' in m_ldc_u16 or has_str_getstatic)
+                    and _dp(i + 1, j + 1, 0)
+                ):
+                    ans = True
+            else:
+                if j < n_j and indy_toks[j][0] == 'LIT' and indy_toks[j][1].startswith(dv, off):
+                    noff = off + len(dv)
+                    if (
+                        _dp(i + 1, j + 1, 0)
+                        if noff == len(indy_toks[j][1])
+                        else _dp(i + 1, j, noff)
+                    ):
+                        ans = True
+                if (
+                    not ans
+                    and off == 0
+                    and j < n_j
+                    and indy_toks[j][0] == 'DYN'
+                    and indy_toks[j][2] in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;')
+                    and (dv in m_ldc_u16 or has_str_getstatic)
+                    and _dp(i + 1, j + 1, 0)
+                ):
+                    ans = True
+        memo[state] = ans
+        return ans
+
+    return _dp(0, 0, 0)
+
+
 def is_string_builder(owner: str, name: str) -> bool:
-    return owner in ('java/lang/StringBuilder', 'java/lang/StringBuffer') and name in (
+    return owner == 'java/lang/StringBuilder' and name in (
         '<init>',
         'append',
         'toString',
@@ -231,6 +507,7 @@ def parse_class_header(data: bytes):
     cp_count = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     cp = [None] * cp_count
+    cp_u16 = [None] * cp_count
     i = 1
     while i < cp_count:
         tag = data[pos]
@@ -238,7 +515,9 @@ def parse_class_header(data: bytes):
         if tag == 1:
             ln = struct.unpack_from('>H', data, pos)[0]
             pos += 2
-            cp[i] = data[pos : pos + ln].decode('utf-8', 'replace')
+            raw = data[pos : pos + ln]
+            cp[i] = raw.decode('utf-8', 'replace')
+            cp_u16[i] = _decode_mutf8_units(raw)
             pos += ln
         elif tag in (7, 8, 16, 19, 20):
             cp[i] = struct.unpack_from('>H', data, pos)[0]
@@ -267,13 +546,21 @@ def parse_class_header(data: bytes):
     fcount = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     fields = []
+    field_cstrs = {}
     for _ in range(fcount):
         fflags, fname_idx, fdesc_idx, ac = struct.unpack_from('>HHHH', data, pos)
         pos += 8
-        fields.append((cp[fname_idx], cp[fdesc_idx], fflags))
+        fn_h, fd_h = cp[fname_idx], cp[fdesc_idx]
+        fields.append((fn_h, fd_h, fflags))
         for _ in range(ac):
+            an_idx = struct.unpack_from('>H', data, pos)[0]
             pos += 2
             al = struct.unpack_from('>I', data, pos)[0]
+            if fd_h == 'Ljava/lang/String;' and cp[an_idx] == 'ConstantValue' and al == 2:
+                cv_idx = struct.unpack_from('>H', data, pos + 4)[0]
+                u_idx = cp[cv_idx] if cv_idx < len(cp) else None
+                if isinstance(u_idx, int) and u_idx < len(cp_u16) and cp_u16[u_idx] is not None:
+                    field_cstrs[fn_h] = cp_u16[u_idx]
             pos += 4 + al
     mcount = struct.unpack_from('>H', data, pos)[0]
     pos += 2
@@ -306,7 +593,7 @@ def parse_class_header(data: bytes):
             pos += 4 + al
     if not has_any_init and (cflags & 0x0200) == 0:
         empty_zero_init = True
-    return this_cls, sup_cls, tuple(itfs), tuple(methods), tuple(fields), cflags, empty_zero_init
+    return this_cls, sup_cls, tuple(itfs), tuple(methods), tuple(fields), cflags, empty_zero_init, field_cstrs
 
 
 def parse_class_file(data: bytes):
@@ -317,6 +604,7 @@ def parse_class_file(data: bytes):
     cp_count = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     cp = [None] * cp_count
+    cp_u16 = [None] * cp_count
     i = 1
     while i < cp_count:
         tag = data[pos]
@@ -324,7 +612,9 @@ def parse_class_file(data: bytes):
         if tag == 1:
             ln = struct.unpack_from('>H', data, pos)[0]
             pos += 2
-            cp[i] = ('utf8', data[pos : pos + ln].decode('utf-8', 'replace'))
+            raw = data[pos : pos + ln]
+            cp[i] = ('utf8', raw.decode('utf-8', 'replace'))
+            cp_u16[i] = _decode_mutf8_units(raw)
             pos += ln
         elif tag in (7, 8, 16, 19, 20):
             idx = struct.unpack_from('>H', data, pos)[0]
@@ -337,11 +627,11 @@ def parse_class_file(data: bytes):
         elif tag in (3, 4):
             val = struct.unpack_from('>i', data, pos)[0]
             pos += 4
-            cp[i] = (tag, val == 0)
+            cp[i] = (tag, val == 0, val)
         elif tag in (5, 6):
             val = struct.unpack_from('>q', data, pos)[0]
             pos += 8
-            cp[i] = (tag, val == 0)
+            cp[i] = (tag, val == 0, val)
             i += 1
         elif tag == 15:
             rk, ri = struct.unpack_from('>BH', data, pos)
@@ -363,13 +653,21 @@ def parse_class_file(data: bytes):
     fcount = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     decl_fields = []
+    field_cstrs = {}
     for _ in range(fcount):
         fflags, fname_idx, fdesc_idx, ac = struct.unpack_from('>HHHH', data, pos)
         pos += 8
-        decl_fields.append((cp[fname_idx][1], cp[fdesc_idx][1], fflags))
+        fn_c, fd_c = cp[fname_idx][1], cp[fdesc_idx][1]
+        decl_fields.append((fn_c, fd_c, fflags))
         for _ in range(ac):
+            an_idx = struct.unpack_from('>H', data, pos)[0]
             pos += 2
             al = struct.unpack_from('>I', data, pos)[0]
+            if fd_c == 'Ljava/lang/String;' and cp[an_idx][1] == 'ConstantValue' and al == 2:
+                cv_idx = struct.unpack_from('>H', data, pos + 4)[0]
+                cv_item = cp[cv_idx] if cv_idx < len(cp) else None
+                if cv_item is not None and cv_item[0] == 8 and cp_u16[cv_item[1]] is not None:
+                    field_cstrs[fn_c] = cp_u16[cv_item[1]]
             pos += 4 + al
 
     mcount = struct.unpack_from('>H', data, pos)[0]
@@ -427,12 +725,16 @@ def parse_class_file(data: bytes):
     methods = {}
     order_methods = {}
     prov_methods = {}
+    str_info_methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         invokes = []
+        ldc_u16_set = set()
+        has_str_getstatic = False
         if code_bytes is None:
             methods[(mname, mdesc)] = (mflags, invokes)
             order_methods[(mname, mdesc)] = (mflags, [], {}, frozenset())
             prov_methods[(mname, mdesc)] = ()
+            str_info_methods[(mname, mdesc)] = (frozenset(), False)
             continue
         n = len(code_bytes)
         leaders = {0}
@@ -472,6 +774,8 @@ def parse_class_file(data: bytes):
                         tmh = cp[b_args[1]]
                         if tmh and tmh[0] == 15:
                             target = (tmh[1],) + resolve_ref(tmh[2])
+                    elif bsm_owner == 'java/lang/invoke/StringConcatFactory':
+                        target = _parse_string_concat_indy(bsm_name, dyn_desc, b_args, cp, cp_u16)
                     inv_item = ('indy', bsm_owner, bsm_name, dyn_desc, dyn_name, target)
                     invokes.append(inv_item)
                     info = inv_item
@@ -480,6 +784,8 @@ def parse_class_file(data: bytes):
                 idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
                 owner, fname, fdesc = resolve_ref(idx)
                 fkind = {0xB2: 'sget', 0xB3: 'sput', 0xB4: 'iget', 0xB5: 'iput'}[op]
+                if op == 0xB2 and fdesc in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;'):
+                    has_str_getstatic = True
                 info = (fkind, owner, fname, fdesc)
                 npc = pc + 3
             elif 0x99 <= op <= 0xA6 or op in (0xC6, 0xC7):
@@ -539,8 +845,20 @@ def parse_class_file(data: bytes):
                 sub = code_bytes[pc + 1]
                 npc = pc + (6 if sub == 0x84 else 4)
             elif op in (0x10, 0x12, 0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A, 0xBC):
+                if op == 0x12:
+                    cidx = code_bytes[pc + 1]
+                    if cidx < len(cp) and cp[cidx] is not None and cp[cidx][0] == 8:
+                        u16 = cp_u16[cp[cidx][1]]
+                        if u16 is not None:
+                            ldc_u16_set.add(u16)
                 npc = pc + 2
             elif op in (0x11, 0x13, 0x14, 0x84, 0xBB, 0xBD, 0xC0, 0xC1):
+                if op == 0x13:
+                    cidx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                    if cidx < len(cp) and cp[cidx] is not None and cp[cidx][0] == 8:
+                        u16 = cp_u16[cp[cidx][1]]
+                        if u16 is not None:
+                            ldc_u16_set.add(u16)
                 npc = pc + 3
             elif op == 0xC5:
                 info = ('multi', code_bytes[pc + 3])
@@ -749,15 +1067,18 @@ def parse_class_file(data: bytes):
         prov_methods[(mname, mdesc)] = _compute_jvm_call_provenance(
             mflags, mname, mdesc, code_bytes, exc_table, insns, b_ranges, find_block, cp
         )
+        str_info_methods[(mname, mdesc)] = (frozenset(ldc_u16_set), has_str_getstatic)
     return {
         'this': this_cls,
         'super': sup_cls,
         'interfaces': itfs,
         'flags': cflags,
         'fields': tuple(decl_fields),
+        'field_cstrs': field_cstrs,
         'methods': methods,
         'order_methods': order_methods,
         'prov_methods': prov_methods,
+        'str_info_methods': str_info_methods,
     }
 
 
@@ -1812,6 +2133,486 @@ def scan_dex_method_invokes(dex, method):
             break
         pos += known.oplen * 2
     return invokes
+
+
+def _sb_segs_add_lit(segs: tuple, lit_u16: bytes) -> tuple:
+    return segs + (('LIT', lit_u16),)
+
+
+def _sb_segs_add_dyn(segs: tuple, cat: str) -> tuple:
+    return segs + (('DYN', cat),)
+
+
+def _sb_segs_splice(outer_segs: tuple, inner_segs: tuple) -> tuple:
+    return outer_segs + inner_segs
+
+
+def _empty_dex_sb_info():
+    return {
+        'const_str_inits': 0,
+        'nested_sb_inits': 0,
+        'const_ref_appends': 0,
+        'empty_const_appends': 0,
+        'nested_sb_appends': 0,
+        'complete_chains': [],
+    }
+
+
+def _merge_dex_sb_info(dst: dict, src: dict):
+    for k in (
+        'const_str_inits',
+        'nested_sb_inits',
+        'const_ref_appends',
+        'empty_const_appends',
+        'nested_sb_appends',
+    ):
+        dst[k] += src[k]
+    dst['complete_chains'].extend(src['complete_chains'])
+
+
+def scan_dex_sb_info(dex, method, const_str_lookup=None, str_cache: dict = None):
+    """Extract StringBuilder literal/nested arguments and canonical chain segment sets."""
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    off = method._code_off
+    if off == 0:
+        return _empty_dex_sb_info()
+    if str_cache is None:
+        str_cache = {}
+    buf = dex.buf
+    tries_size = _H(buf, off + 6)[0]
+    insns_size = _I(buf, off + 12)[0]
+    if insns_size == 0:
+        return _empty_dex_sb_info()
+    start = off + 16
+    end = start + insns_size * 2
+
+    leaders = {0}
+    tries_list = []
+    if tries_size > 0:
+        tries_pos = end + (2 if insns_size % 2 else 0)
+        handlers_base = tries_pos + 8 * tries_size
+        for k in range(tries_size):
+            t_start = _I(buf, tries_pos + 8 * k)[0]
+            t_cnt = _H(buf, tries_pos + 8 * k + 4)[0]
+            h_off = _H(buf, tries_pos + 8 * k + 6)[0]
+            if 0 <= t_start < insns_size:
+                leaders.add(t_start)
+            if 0 <= t_start + t_cnt < insns_size:
+                leaders.add(t_start + t_cnt)
+            hp = handlers_base + h_off
+            h_sz, hp = _read_sleb(buf, hp)
+            h_addrs = []
+            for _ in range(abs(h_sz)):
+                _, hp = _read_uleb(buf, hp)
+                h_addr, hp = _read_uleb(buf, hp)
+                if 0 <= h_addr < insns_size:
+                    leaders.add(h_addr)
+                    h_addrs.append(h_addr)
+            if h_sz <= 0:
+                ca_addr, hp = _read_uleb(buf, hp)
+                if 0 <= ca_addr < insns_size:
+                    leaders.add(ca_addr)
+                    h_addrs.append(ca_addr)
+            tries_list.append((t_start, t_start + t_cnt, tuple(h_addrs)))
+
+    pos = start
+    insns = []
+    has_sb = False
+    while pos < end:
+        u = (pos - start) // 2
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            if kind == 1:
+                units = count * 2 + 4
+            elif kind == 2:
+                units = count * 4 + 2
+            else:
+                units = (_I(buf, pos + 4)[0] * count + 1) // 2 + 4
+            pos += units * 2
+            continue
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        ulen = known.oplen
+        jtargets = ()
+        falls = True
+        if op == 0x28:
+            t = u + _b(buf, pos + 1)[0]
+            jtargets = (t,)
+            falls = False
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op == 0x29:
+            t = u + _h(buf, pos + 2)[0]
+            jtargets = (t,)
+            falls = False
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op == 0x2A:
+            t = u + _i(buf, pos + 2)[0]
+            jtargets = (t,)
+            falls = False
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif 0x32 <= op <= 0x3D:
+            t = u + _h(buf, pos + 2)[0]
+            jtargets = (t,)
+            leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x2B, 0x2C):
+            pay_rel = _i(buf, pos + 2)[0]
+            pay_pos = start + (u + pay_rel) * 2
+            sw_t = []
+            if start <= pay_pos < end and buf[pay_pos] == 0:
+                pkind, pcnt = buf[pay_pos + 1], _H(buf, pay_pos + 2)[0]
+                if pkind == 1:
+                    for k in range(pcnt):
+                        sw_t.append(u + _i(buf, pay_pos + 8 + 4 * k)[0])
+                elif pkind == 2:
+                    for k in range(pcnt):
+                        sw_t.append(u + _i(buf, pay_pos + 4 + 4 * pcnt + 4 * k)[0])
+            jtargets = tuple(set(sw_t))
+            for t in jtargets:
+                leaders.add(t)
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27):
+            falls = False
+            if u + ulen < insns_size:
+                leaders.add(u + ulen)
+        elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
+            if dex.get_method(_H(buf, pos + 2)[0]).cls.fullname == 'Ljava/lang/StringBuilder;':
+                has_sb = True
+        insns.append((u, u + ulen, pos, op, jtargets, falls))
+        pos += ulen * 2
+
+    if not has_sb or not insns:
+        return _empty_dex_sb_info()
+
+    s_leaders = sorted(l for l in leaders if 0 <= l < insns_size)
+    b_ranges = [
+        (lpc, s_leaders[bi + 1] if bi + 1 < len(s_leaders) else insns_size)
+        for bi, lpc in enumerate(s_leaders)
+    ]
+    block_of_u = {lpc: bi for bi, (lpc, _) in enumerate(b_ranges)}
+
+    def find_block(tu):
+        if tu in block_of_u:
+            return block_of_u[tu]
+        for bi_k, (su, eu) in enumerate(b_ranges):
+            if su <= tu < eu:
+                return bi_k
+        return None
+
+    block_insns = [[] for _ in b_ranges]
+    bi_cur = 0
+    for item in insns:
+        while bi_cur + 1 < len(b_ranges) and item[0] >= b_ranges[bi_cur + 1][0]:
+            bi_cur += 1
+        block_insns[bi_cur].append(item)
+
+    def _join_val(a, b):
+        return a if a == b else 'DYN'
+
+    in_states = {0: ({}, 'DYN')}
+    work = collections.deque([0])
+    in_work = {0}
+    site_records = {}
+
+    def merge_into(target_bi, new_regs, new_res):
+        if target_bi is None:
+            return
+        prev = in_states.get(target_bi)
+        if prev is None:
+            in_states[target_bi] = (dict(new_regs), new_res)
+            if target_bi not in in_work:
+                in_work.add(target_bi)
+                work.append(target_bi)
+            return
+        old_regs, old_res = prev
+        changed = False
+        merged_regs = dict(old_regs)
+        for k in set(old_regs) | set(new_regs):
+            mj = _join_val(old_regs.get(k, 'DYN'), new_regs.get(k, 'DYN'))
+            if k not in old_regs or mj != old_regs[k]:
+                merged_regs[k] = mj
+                changed = True
+        merged_res = _join_val(old_res, new_res)
+        if merged_res != old_res:
+            changed = True
+        if changed:
+            in_states[target_bi] = (merged_regs, merged_res)
+            if target_bi not in in_work:
+                in_work.add(target_bi)
+                work.append(target_bi)
+
+    def _replace_sb_aliases(regs_dict, old_val, new_val):
+        for rk, rv in list(regs_dict.items()):
+            if rv == old_val:
+                regs_dict[rk] = new_val
+
+    while work:
+        bi = work.popleft()
+        in_work.discard(bi)
+        in_regs, in_res = in_states[bi]
+        cur_regs = dict(in_regs)
+        last_res = in_res
+        b_ins = block_insns[bi]
+
+        for idx_in_b, (u, nu, ipos, op, jtargets, falls) in enumerate(b_ins):
+            no_throw = (
+                op == 0x00
+                or (0x01 <= op <= 0x19)
+                or (0x28 <= op <= 0x3D)
+                or (0x7B <= op <= 0x92)
+                or (0x95 <= op <= 0xB2)
+                or (0xB5 <= op <= 0xDA)
+                or (0xDD <= op <= 0xE2)
+            )
+            if tries_list and not no_throw:
+                for ts, te, h_addrs in tries_list:
+                    if ts <= u < te:
+                        for h_addr in h_addrs:
+                            merge_into(find_block(h_addr), cur_regs, 'DYN')
+
+            if op == 0x00 or op in (0x0E, 0x0F, 0x10, 0x11, 0x1D, 0x1E, 0x26, 0x27) or (0x28 <= op <= 0x3D):
+                pass
+            elif op == 0x1F:
+                a = buf[ipos + 1]
+                tdesc = dex.get_type(_H(buf, ipos + 2)[0]).descriptor
+                if tdesc not in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;', 'Ljava/lang/Object;'):
+                    cur_regs[a] = 'DYN'
+            elif op in (0x01, 0x04, 0x07):
+                a = buf[ipos + 1] & 0xF
+                b = (buf[ipos + 1] >> 4) & 0xF
+                cur_regs[a] = cur_regs.get(b, 'DYN') if op == 0x07 else 'DYN'
+                if op == 0x04:
+                    cur_regs[a + 1] = 'DYN'
+            elif op in (0x02, 0x05, 0x08):
+                a = buf[ipos + 1]
+                b = _H(buf, ipos + 2)[0]
+                cur_regs[a] = cur_regs.get(b, 'DYN') if op == 0x08 else 'DYN'
+                if op == 0x05:
+                    cur_regs[a + 1] = 'DYN'
+            elif op in (0x03, 0x06, 0x09):
+                a = _H(buf, ipos + 2)[0]
+                b = _H(buf, ipos + 4)[0]
+                cur_regs[a] = cur_regs.get(b, 'DYN') if op == 0x09 else 'DYN'
+                if op == 0x06:
+                    cur_regs[a + 1] = 'DYN'
+            elif op in (0x0A, 0x0B, 0x0C):
+                a = buf[ipos + 1]
+                cur_regs[a] = last_res if op == 0x0C else 'DYN'
+                if op == 0x0B:
+                    cur_regs[a + 1] = 'DYN'
+            elif op == 0x0D:
+                cur_regs[buf[ipos + 1]] = 'DYN'
+            elif op == 0x12:
+                cur_regs[buf[ipos + 1] & 0xF] = 'DYN'
+            elif op in (0x13, 0x14, 0x15, 0x1C, 0xFE, 0xFF):
+                cur_regs[buf[ipos + 1]] = 'DYN'
+            elif op in (0x16, 0x17, 0x18, 0x19):
+                a = buf[ipos + 1]
+                cur_regs[a] = cur_regs[a + 1] = 'DYN'
+            elif op == 0x1A:
+                cur_regs[buf[ipos + 1]] = ('STR', _get_dex_raw_u16(dex, _H(buf, ipos + 2)[0], str_cache))
+            elif op == 0x1B:
+                cur_regs[buf[ipos + 1]] = ('STR', _get_dex_raw_u16(dex, _I(buf, ipos + 2)[0], str_cache))
+            elif op in (0x20, 0x21, 0x23):
+                cur_regs[buf[ipos + 1] & 0xF] = 'DYN'
+            elif op == 0x22:
+                a = buf[ipos + 1]
+                tdesc = dex.get_type(_H(buf, ipos + 2)[0]).descriptor
+                cur_regs[a] = ('SB_UNINIT', u) if tdesc == 'Ljava/lang/StringBuilder;' else 'DYN'
+            elif op in (0x24, 0x25):
+                last_res = 'DYN'
+            elif 0x44 <= op <= 0x4A:
+                a = buf[ipos + 1]
+                cur_regs[a] = 'DYN'
+                if op == 0x45:
+                    cur_regs[a + 1] = 'DYN'
+            elif (0x4B <= op <= 0x51) or (0x59 <= op <= 0x5F) or (0x67 <= op <= 0x6D):
+                pass
+            elif 0x52 <= op <= 0x58:
+                a = buf[ipos + 1] & 0xF
+                cur_regs[a] = 'DYN'
+                if op == 0x53:
+                    cur_regs[a + 1] = 'DYN'
+            elif 0x60 <= op <= 0x66:
+                a = buf[ipos + 1]
+                val = 'DYN'
+                if op == 0x62 and const_str_lookup is not None:
+                    df = dex.get_field(_H(buf, ipos + 2)[0])
+                    if df.type.descriptor == 'Ljava/lang/String;':
+                        fo_d = df.cls.fullname
+                        fo_i = fo_d[1:-1] if fo_d.startswith('L') else fo_d
+                        c_u16 = const_str_lookup(fo_i, df.name)
+                        if c_u16 is not None:
+                            val = ('STR', c_u16)
+                cur_regs[a] = val
+                if op == 0x61:
+                    cur_regs[a + 1] = 'DYN'
+            elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
+                dm_c = dex.get_method(_H(buf, ipos + 2)[0])
+                owner_desc = dm_c.cls.fullname
+                if op <= 0x72:
+                    argc = (buf[ipos + 1] >> 4) & 0xF
+                    g = buf[ipos + 1] & 0xF
+                    w = _H(buf, ipos + 4)[0]
+                    arg_regs = [w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, (w >> 12) & 0xF, g][:argc]
+                else:
+                    argc = buf[ipos + 1]
+                    c0 = _H(buf, ipos + 4)[0]
+                    arg_regs = list(range(c0, c0 + argc))
+
+                last_res = 'DYN'
+                if owner_desc == 'Ljava/lang/StringBuilder;' and arg_regs:
+                    proto = dm_c.prototype
+                    p_str = ''.join(p.descriptor for p in proto.parameters_type)
+                    r_str = dex.get_type(proto.return_type_idx).descriptor
+                    cdesc = f'({p_str}){r_str}'
+                    m_nm = dm_c.name
+                    recv_v = cur_regs.get(arg_regs[0], 'DYN')
+                    arg1_v = cur_regs.get(arg_regs[1], 'DYN') if len(arg_regs) >= 2 else 'DYN'
+
+                    if m_nm == '<init>':
+                        if cdesc == '()V':
+                            if isinstance(recv_v, tuple) and recv_v[0] == 'SB_UNINIT':
+                                _replace_sb_aliases(
+                                    cur_regs, recv_v, ('SB', recv_v[1], frozenset({()}))
+                                )
+                            site_records[u] = ('init_empty',)
+                        elif cdesc == '(Ljava/lang/String;)V':
+                            if isinstance(arg1_v, tuple) and arg1_v[0] == 'STR':
+                                site_records[u] = ('init_const_str',)
+                                if isinstance(recv_v, tuple) and recv_v[0] == 'SB_UNINIT':
+                                    _replace_sb_aliases(
+                                        cur_regs, recv_v, ('SB', recv_v[1], frozenset({(('LIT', arg1_v[1]),)}))
+                                    )
+                            elif isinstance(arg1_v, tuple) and arg1_v[0] == 'SB_STR':
+                                site_records[u] = ('init_nested_sb',)
+                                if isinstance(recv_v, tuple) and recv_v[0] == 'SB_UNINIT':
+                                    _replace_sb_aliases(
+                                        cur_regs, recv_v, ('SB', recv_v[1], arg1_v[2])
+                                    )
+                            else:
+                                site_records[u] = ('init_dyn',)
+                                if isinstance(recv_v, tuple) and recv_v[0] == 'SB_UNINIT':
+                                    _replace_sb_aliases(cur_regs, recv_v, 'DYN')
+                        else:
+                            site_records[u] = ('init_other',)
+                            if isinstance(recv_v, tuple) and recv_v[0] == 'SB_UNINIT':
+                                _replace_sb_aliases(cur_regs, recv_v, 'DYN')
+                    elif m_nm == 'append':
+                        prim_cat = _SB_PRIM_APPEND_CATS.get(cdesc)
+                        if prim_cat is not None:
+                            if isinstance(recv_v, tuple) and recv_v[0] == 'SB':
+                                nxt_set = frozenset(
+                                    _sb_segs_add_dyn(s, prim_cat) for s in recv_v[2] if len(s) <= 512
+                                )
+                                nxt_v = ('SB', recv_v[1], nxt_set) if nxt_set else 'DYN'
+                                _replace_sb_aliases(cur_regs, recv_v, nxt_v)
+                                last_res = nxt_v
+                        elif cdesc in _SB_REF_APPEND_DESCS:
+                            if isinstance(arg1_v, tuple) and arg1_v[0] == 'STR':
+                                site_records[u] = ('append_const_str', len(arg1_v[1]) == 0)
+                                if isinstance(recv_v, tuple) and recv_v[0] == 'SB':
+                                    nxt_set = frozenset(
+                                        _sb_segs_add_lit(s, arg1_v[1]) for s in recv_v[2] if len(s) <= 512
+                                    )
+                                    nxt_v = ('SB', recv_v[1], nxt_set) if nxt_set else 'DYN'
+                                    _replace_sb_aliases(cur_regs, recv_v, nxt_v)
+                                    last_res = nxt_v
+                            elif isinstance(arg1_v, tuple) and arg1_v[0] == 'SB_STR':
+                                site_records[u] = ('append_nested_sb',)
+                                if isinstance(recv_v, tuple) and recv_v[0] == 'SB':
+                                    cands = []
+                                    for s in recv_v[2]:
+                                        if len(s) <= 512:
+                                            cands.append(_sb_segs_add_dyn(s, 'REF'))
+                                            for iv in arg1_v[2]:
+                                                if len(s) + len(iv) <= 512:
+                                                    cands.append(_sb_segs_splice(s, iv))
+                                    nxt_set = frozenset(cands[:12])
+                                    nxt_v = ('SB', recv_v[1], nxt_set) if nxt_set else 'DYN'
+                                    _replace_sb_aliases(cur_regs, recv_v, nxt_v)
+                                    last_res = nxt_v
+                            else:
+                                site_records[u] = ('append_dyn_ref',)
+                                if isinstance(recv_v, tuple) and recv_v[0] == 'SB':
+                                    nxt_set = frozenset(
+                                        _sb_segs_add_dyn(s, 'REF') for s in recv_v[2] if len(s) <= 512
+                                    )
+                                    nxt_v = ('SB', recv_v[1], nxt_set) if nxt_set else 'DYN'
+                                    _replace_sb_aliases(cur_regs, recv_v, nxt_v)
+                                    last_res = nxt_v
+                        else:
+                            site_records[u] = ('append_other',)
+                            if isinstance(recv_v, tuple) and recv_v[0] == 'SB':
+                                _replace_sb_aliases(cur_regs, recv_v, 'DYN')
+                    elif m_nm == 'toString' and cdesc == '()Ljava/lang/String;':
+                        if isinstance(recv_v, tuple) and recv_v[0] == 'SB':
+                            site_records[u] = ('tostr_chain', recv_v[2])
+                            last_res = ('SB_STR', recv_v[1], recv_v[2])
+                        else:
+                            site_records[u] = ('tostr_dyn',)
+                    else:
+                        if isinstance(recv_v, tuple) and recv_v[0] in ('SB', 'SB_UNINIT'):
+                            _replace_sb_aliases(cur_regs, recv_v, 'DYN')
+                else:
+                    # Any non-StringBuilder call passing an SB instance invalidates straight-line folding
+                    for ar in arg_regs:
+                        av = cur_regs.get(ar)
+                        if isinstance(av, tuple) and av[0] in ('SB', 'SB_UNINIT'):
+                            _replace_sb_aliases(cur_regs, av, 'DYN')
+            elif (0x7B <= op <= 0x8F) or (0xB0 <= op <= 0xCF):
+                a = buf[ipos + 1] & 0xF
+                cur_regs[a] = 'DYN'
+                if (
+                    op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B)
+                    or (0xBB <= op <= 0xC5)
+                    or (0xCB <= op <= 0xCF)
+                ):
+                    cur_regs[a + 1] = 'DYN'
+            elif (0x90 <= op <= 0xAF) or (0xD8 <= op <= 0xE2) or (0x2D <= op <= 0x31):
+                a = buf[ipos + 1]
+                cur_regs[a] = 'DYN'
+                if (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF):
+                    cur_regs[a + 1] = 'DYN'
+            elif 0xD0 <= op <= 0xD7:
+                cur_regs[buf[ipos + 1] & 0xF] = 'DYN'
+            else:
+                last_res = 'DYN'
+
+            if idx_in_b == len(b_ins) - 1:
+                for jt in jtargets:
+                    merge_into(find_block(jt), cur_regs, last_res)
+                if falls and nu < insns_size:
+                    merge_into(find_block(nu), cur_regs, last_res)
+
+    info = _empty_dex_sb_info()
+    for u in sorted(site_records):
+        rec = site_records[u]
+        tag = rec[0]
+        if tag == 'init_const_str':
+            info['const_str_inits'] += 1
+        elif tag == 'init_nested_sb':
+            info['nested_sb_inits'] += 1
+        elif tag == 'append_const_str':
+            info['const_ref_appends'] += 1
+            if rec[1]:
+                info['empty_const_appends'] += 1
+        elif tag == 'append_nested_sb':
+            info['nested_sb_appends'] += 1
+        elif tag == 'tostr_chain':
+            info['complete_chains'].append(rec[1])
+    return info
 
 
 def _count_bare_dex_news(dex, method) -> int:
@@ -2978,10 +3779,10 @@ class _ClasspathLookup:
                 continue
             hdr = parse_class_header(data)
             if hdr is not None:
-                _, sup, itfs, methods, fields, cflags, empty_zero_init = hdr
+                _, sup, itfs, methods, fields, cflags, empty_zero_init, field_cstrs = hdr
                 sup_d = f'L{sup};' if sup else None
                 itf_ds = tuple(f'L{i};' for i in itfs)
-                parsed = (sup_d, itf_ds, methods, fields, cflags, empty_zero_init)
+                parsed = (sup_d, itf_ds, methods, fields, cflags, empty_zero_init, field_cstrs)
                 break
         self.cache[desc] = parsed
         return parsed
@@ -3418,6 +4219,46 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     missing_or_extra = []
     order_shifts = []
     provenance_shifts = []
+    cstr_field_cache = {}
+    dex_str_u16_cache = {}
+
+    def lookup_const_str_field(owner_int: str, raw_fname: str):
+        key = (owner_int, raw_fname)
+        if key in cstr_field_cache:
+            return cstr_field_cache[key]
+        start_d = f'L{owner_int};'
+        q = [start_d]
+        seen = set()
+        res = None
+        while q and res is None:
+            cur = q.pop(0)
+            if not cur or cur in seen:
+                continue
+            seen.add(cur)
+            bname = bin_name_of.get(cur)
+            shown_candidates = {raw_fname, util.field_name(util.field_alias(cur, raw_fname, 'Ljava/lang/String;')), util.java_name(raw_fname)}
+            if bname and bname in compiled_classes:
+                fc = compiled_classes[bname].get('field_cstrs') or {}
+                for cand in shown_candidates:
+                    if cand in fc:
+                        res = fc[cand]
+                        break
+            else:
+                cph = cp_lookup.get(cur)
+                if cph is not None and len(cph) >= 7:
+                    fc = cph[6] or {}
+                    for cand in shown_candidates:
+                        if cand in fc:
+                            res = fc[cand]
+                            break
+            if res is None:
+                sup, itfs = get_hierarchy(cur)
+                for itf in itfs:
+                    q.append(itf)
+                if sup:
+                    q.append(sup)
+        cstr_field_cache[key] = res
+        return res
 
     def resolve_field(owner_int: str, fname: str, fdesc: str, is_cls_side: bool):
         key = (owner_int, fname, fdesc, is_cls_side)
@@ -3558,20 +4399,42 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 m_noise = collections.Counter()
                 m_sugar = collections.Counter()
                 had_indy_concat = False
+                indy_concats = []
                 cinvs = []
+                base_str_info = cinfo.get('str_info_methods', {}).get((cmname, cmdesc), (frozenset(), False))
+                cur_ldc_u16 = set(base_str_info[0])
+                cur_has_str_getstatic = bool(base_str_info[1])
 
                 def expand_cinvs(inv_list, owner_bin, loc_lambdas, depth=0):
-                    nonlocal had_indy_concat
+                    nonlocal had_indy_concat, cur_has_str_getstatic
                     for item in inv_list:
                         if item[0] == 'indy':
                             _, bsm_owner, _, _, _, target = item
                             if bsm_owner == 'java/lang/invoke/StringConcatFactory':
                                 m_noise['string_concat'] += 1
                                 had_indy_concat = True
+                                if target is not None:
+                                    dyn_cats, norm_segs, lit_chunks, dyn_params = target
+                                    indy_concats.append((dyn_cats, norm_segs, lit_chunks, dyn_params))
+                                    cinvs.append(('special', 'java/lang/StringBuilder', '<init>', '(@CONCAT_INIT;)V'))
+                                    for cat in dyn_cats:
+                                        cinvs.append(
+                                            ('virtual', 'java/lang/StringBuilder', 'append', _CONCAT_CAT_TO_SB_DESC[cat])
+                                        )
+                                    cinvs.append(
+                                        ('virtual', 'java/lang/StringBuilder', 'toString', '()Ljava/lang/String;')
+                                    )
                             elif bsm_owner == 'java/lang/invoke/LambdaMetafactory' and target:
                                 rk, towner, tname, tdesc = target
                                 if towner == owner_bin and (tname, tdesc) in loc_lambdas and depth < 4:
                                     m_noise['lambda_desugar'] += 1
+                                    owner_ci = anon_compiled.get(owner_bin) or (cinfo if owner_bin == bin_name else None)
+                                    if owner_ci is not None:
+                                        lsi = owner_ci.get('str_info_methods', {}).get((tname, tdesc))
+                                        if lsi is not None:
+                                            cur_ldc_u16.update(lsi[0])
+                                            if lsi[1]:
+                                                cur_has_str_getstatic = True
                                     expand_cinvs(
                                         loc_lambdas[(tname, tdesc)], owner_bin, loc_lambdas, depth + 1
                                     )
@@ -3596,6 +4459,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 continue
                             if cname == '<init>' and cowner in anon_compiled and depth < 4:
                                 acinfo = anon_compiled[cowner]
+                                for asi in acinfo.get('str_info_methods', {}).values():
+                                    cur_ldc_u16.update(asi[0])
+                                    if asi[1]:
+                                        cur_has_str_getstatic = True
                                 alambdas = {
                                     (amn, amd): ainvs
                                     for (amn, amd), (amf, ainvs) in acinfo['methods'].items()
@@ -3606,7 +4473,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                         continue
                                     if amn == '<init>':
                                         for sub in ainvs:
-                                            if sub[0] != 'indy' and not (
+                                            if sub[0] == 'indy':
+                                                expand_cinvs([sub], cowner, alambdas, depth + 1)
+                                            elif not (
                                                 sub[2] == '<init>' and sub[1] in ('java/lang/Object', cowner)
                                             ):
                                                 cinvs.append(
@@ -3622,6 +4491,11 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 asc_static_bin = f'{bin_name}$AscStatic'
                 if cmname == '<clinit>' and asc_static_bin in anon_compiled:
                     as_info = anon_compiled[asc_static_bin]
+                    as_si = as_info.get('str_info_methods', {}).get(('<clinit>', '()V'))
+                    if as_si is not None:
+                        cur_ldc_u16.update(as_si[0])
+                        if as_si[1]:
+                            cur_has_str_getstatic = True
                     as_clinit = as_info['methods'].get(('<clinit>', '()V'))
                     if as_clinit is not None:
                         as_lambdas = {
@@ -3636,6 +4510,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 top_dex_prefix = desc[1:-1].split('$', 1)[0] + '$'
                 top_bin_prefix = bin_name.split('$', 1)[0] + '$'
                 expanded_dinvs = []
+                dex_sb_cache_map = dex_str_u16_cache.setdefault(id(dex), {})
+                dex_sb_info = (
+                    scan_dex_sb_info(dex, dm, lookup_const_str_field, dex_sb_cache_map)
+                    if had_indy_concat
+                    else _empty_dex_sb_info()
+                )
 
                 def expand_dinvs(d_list, depth=0):
                     for dkind, downer, dname, ddesc in d_list:
@@ -3648,9 +4528,15 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             and depth < 4
                         ):
                             idex, _, icdef, _ = cls_records[downer_desc]
+                            idex_cache = dex_str_u16_cache.setdefault(id(idex), {})
                             for im in icdef.methods:
                                 if not im._code_off:
                                     continue
+                                if had_indy_concat:
+                                    _merge_dex_sb_info(
+                                        dex_sb_info,
+                                        scan_dex_sb_info(idex, im, lookup_const_str_field, idex_cache),
+                                    )
                                 sub_invs = scan_dex_method_invokes(idex, im) or []
                                 if im.name == '<init>':
                                     for sk, so, sn, sd in sub_invs:
@@ -3831,7 +4717,20 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             or (o.endswith('$AscClass') and n == 'of' and d == '(Ljava/lang/String;)Ljava/lang/Class;')
                         ):
                             return True
-                        if is_string_builder(o, n) and (o_has_sb_c if side == 'dex' else o_has_sb_d):
+                        if (
+                            o == 'java/lang/StringBuilder'
+                            and (o_has_sb_c if side == 'dex' else o_has_sb_d)
+                            and (
+                                (n == '<init>' and d in ('()V', '(I)V', '(Ljava/lang/String;)V', '(Ljava/lang/CharSequence;)V'))
+                                or (n == 'append' and (d in _SB_PRIM_APPEND_CATS or d in _SB_REF_APPEND_DESCS or d in ('([C)Ljava/lang/StringBuilder;', '([CII)Ljava/lang/StringBuilder;', '(Ljava/lang/CharSequence;II)Ljava/lang/StringBuilder;')))
+                                or (n == 'toString' and d == '()Ljava/lang/String;')
+                            )
+                        ):
+                            return True
+                        if (
+                            o_has_indy_concat
+                            and (o, n, d) == ('java/lang/String', 'valueOf', '(Ljava/lang/Object;)Ljava/lang/String;')
+                        ):
                             return True
                         if (
                             (n == 'ordinal' and d == '()I' and is_enum_owner(o))
@@ -4310,6 +5209,15 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 common = d_counter & c_counter
                 d_rem = list((d_counter - common).elements())
                 c_rem = list((c_counter - common).elements())
+                if had_indy_concat:
+                    rem_tag_init = dex_sb_info['const_str_inits'] + dex_sb_info['nested_sb_inits']
+                    for idx_dr, dc_item in enumerate(d_rem):
+                        if (
+                            rem_tag_init > 0
+                            and dc_item == ('init', 'java/lang/StringBuilder', '<init>', '(Ljava/lang/String;)V')
+                        ):
+                            d_rem[idx_dr] = ('init', 'java/lang/StringBuilder', '<init>', '(@CONST_STR_INIT;)V')
+                            rem_tag_init -= 1
 
                 def _anon_sibling_swap(oa, ob):
                     if ob.startswith('@anon:'):
@@ -4360,6 +5268,23 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     kb, ob, nb, db = call_b
                     if na != nb:
                         return None
+                    if oa == 'java/lang/StringBuilder' and ob == 'java/lang/StringBuilder':
+                        if (
+                            na == '<init>'
+                            and ka == 'init'
+                            and kb == 'init'
+                            and db == '(@CONCAT_INIT;)V'
+                            and da in ('()V', '(@CONST_STR_INIT;)V')
+                        ):
+                            return 'string_concat'
+                        if (
+                            na == 'append'
+                            and ka == 'virt'
+                            and kb == 'virt'
+                            and da in _SB_REF_APPEND_DESCS
+                            and (db == '(@CONCAT_REF;)Ljava/lang/StringBuilder;' or db in _SB_REF_APPEND_DESCS)
+                        ):
+                            return 'string_concat' if db.startswith('(@') else 'receiver_hierarchy'
                     pa, ra = da[: da.index(')') + 1], da[da.index(')') + 1 :]
                     pb, rb = db[: db.index(')') + 1], db[db.index(')') + 1 :]
                     if pa != pb or not same_return(ra, rb):
@@ -4459,6 +5384,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 _edge_prio = {
                     'receiver_hierarchy': 0,
                     'invoke_super_ancestor': 0,
+                    'string_concat': 0,
                     'r8_constructor_inline': 1,
                     'virtual_override_chain': 2,
                     'bridge_or_twin_rename': 3,
@@ -4498,6 +5424,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 c_rem = [cc for idx_c, cc in enumerate(c_rem) if match_c[idx_c] == -1]
 
                 d_all = list(d_counter.keys())
+                if had_indy_concat and (dex_sb_info['const_str_inits'] + dex_sb_info['nested_sb_inits']) > 0:
+                    d_all.append(('init', 'java/lang/StringBuilder', '<init>', '(@CONST_STR_INIT;)V'))
                 c_all = list(c_counter.keys())
                 d_rem = [
                     dc
@@ -4516,8 +5444,6 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     )
                 ]
 
-                has_sb_d = any(is_string_builder(o, n) for _, o, n, _ in d_all)
-                has_sb_c = had_indy_concat or any(is_string_builder(o, n) for _, o, n, _ in c_all)
                 has_close_d = any(
                     (n == 'close' and d == '()V') or n == 'closeFinally' for _, _, n, d in d_all
                 )
@@ -4533,10 +5459,46 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         for im in icd.methods
                     )
 
+                indy_lit_chunk_cap = sum(lc for _, _, lc, _ in indy_concats) + dex_sb_info['empty_const_appends']
+                indy_ref_slot_cap = sum(dc.count('REF') for dc, _, _, _ in indy_concats)
+                dex_unmatched_str_valof = sum(
+                    1 for _k, o, n, _d in d_rem if o == 'java/lang/String' and n == 'valueOf'
+                )
+                nested_sb_cap = dex_sb_info['nested_sb_appends'] + dex_sb_info['nested_sb_inits']
+                had_dup_sugar = m_sugar['tail_or_finally_duplication'] > 0
+
+                def _untag_sb_desc(d: str) -> str:
+                    if d == '(@CONST_STR_INIT;)V':
+                        return '(Ljava/lang/String;)V'
+                    return d
+
                 def filter_sugar(items, side):
                     leftover = []
                     rem_clinit_gn = bare_dex_news if side == 'javac' else 0
                     rem_clinit_fn = bare_dex_news if side == 'javac' else 0
+                    if side == 'javac' and had_indy_concat:
+                        c_obj_valof_cnt = sum(
+                            1
+                            for _k, o, n, d in items
+                            if (o, n, d) == ('java/lang/String', 'valueOf', '(Ljava/lang/Object;)Ljava/lang/String;')
+                        )
+                        avail_valof = max(0, c_obj_valof_cnt - dex_unmatched_str_valof)
+                        rem_javac_concat_valof = avail_valof if had_dup_sugar else min(avail_valof, indy_ref_slot_cap)
+                    else:
+                        rem_javac_concat_valof = 0
+                    if side == 'dex' and had_indy_concat:
+                        dex_const_cap = dex_sb_info['const_ref_appends'] + dex_sb_info['nested_sb_appends']
+                        rem_sb_const_append = (
+                            dex_const_cap
+                            if had_dup_sugar
+                            else min(dex_const_cap, indy_lit_chunk_cap + dex_sb_info['nested_sb_appends'])
+                        )
+                        rem_sb_nested_init = nested_sb_cap
+                        rem_sb_nested_tostr = nested_sb_cap
+                    else:
+                        rem_sb_const_append = 0
+                        rem_sb_nested_init = 0
+                        rem_sb_nested_tostr = 0
                     for _k, o, n, d in items:
                         if is_boxing(o, n, d):
                             m_sugar['boxing'] += 1
@@ -4554,9 +5516,53 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             ('java/lang/IllegalStateException', '<init>', '()V'),
                         ) and side == 'javac':
                             m_sugar['asc_helper'] += 1
-                        elif is_string_builder(o, n) and (
-                            has_sb_c if side == 'dex' else has_sb_d
+                        elif (
+                            side == 'javac'
+                            and (o, n, d) == ('java/lang/String', 'valueOf', '(Ljava/lang/Object;)Ljava/lang/String;')
+                            and rem_javac_concat_valof > 0
                         ):
+                            rem_javac_concat_valof -= 1
+                            m_sugar['string_concat'] += 1
+                        elif (
+                            side == 'dex'
+                            and o == 'java/lang/StringBuilder'
+                            and n == 'append'
+                            and d in _SB_REF_APPEND_DESCS
+                            and rem_sb_const_append > 0
+                        ):
+                            rem_sb_const_append -= 1
+                            m_sugar['string_concat'] += 1
+                        elif (
+                            side == 'javac'
+                            and (o, n, d) == ('java/lang/String', 'valueOf', '(Ljava/lang/Object;)Ljava/lang/String;')
+                            and rem_javac_concat_valof > 0
+                        ):
+                            rem_javac_concat_valof -= 1
+                            m_sugar['string_concat'] += 1
+                        elif (
+                            side == 'dex'
+                            and o == 'java/lang/StringBuilder'
+                            and n == '<init>'
+                            and d in ('()V', '(@CONST_STR_INIT;)V')
+                            and rem_sb_nested_init > 0
+                        ):
+                            rem_sb_nested_init -= 1
+                            m_sugar['string_concat'] += 1
+                        elif (
+                            side == 'javac'
+                            and (o, n, d) == ('java/lang/String', 'valueOf', '(Ljava/lang/Object;)Ljava/lang/String;')
+                            and rem_javac_concat_valof > 0
+                        ):
+                            rem_javac_concat_valof -= 1
+                            m_sugar['string_concat'] += 1
+                        elif (
+                            side == 'dex'
+                            and o == 'java/lang/StringBuilder'
+                            and n == 'toString'
+                            and d == '()Ljava/lang/String;'
+                            and rem_sb_nested_tostr > 0
+                        ):
+                            rem_sb_nested_tostr -= 1
                             m_sugar['string_concat'] += 1
                         elif (
                             (n == 'ordinal' and d == '()I' and is_enum_owner(o))
@@ -4613,11 +5619,68 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         ):
                             m_sugar['bridge_or_twin_rename'] += 1
                         else:
-                            leftover.append((o, n, d))
+                            leftover.append((o, n, _untag_sb_desc(d)))
                     return leftover
 
                 d_left = filter_sugar(d_rem, 'dex')
                 c_left = filter_sugar(c_rem, 'javac')
+
+                if not d_left and not c_left and indy_concats:
+                    dex_chains = dex_sb_info['complete_chains']
+                    # Bipartite match each StringConcatFactory recipe+operand sequence against DEX chains
+                    c_adj = [
+                        [
+                            j
+                            for j, vset in enumerate(dex_chains)
+                            if any(
+                                _indy_matches_dex_tokens(
+                                    dtoks, norm_segs, dyn_params, cur_ldc_u16, cur_has_str_getstatic
+                                )
+                                for dtoks in vset
+                            )
+                        ]
+                        for _, norm_segs, _, dyn_params in indy_concats
+                    ]
+                    if had_dup_sugar:
+                        unmatched_indy = [
+                            idx_ic for idx_ic, edges_ic in enumerate(c_adj) if not edges_ic
+                        ]
+                    else:
+                        d_chain_match = [-1] * len(dex_chains)
+
+                        def _aug_chain(u_ic, vis_dc):
+                            for v_dc in c_adj[u_ic]:
+                                if vis_dc[v_dc]:
+                                    continue
+                                vis_dc[v_dc] = True
+                                if d_chain_match[v_dc] == -1 or _aug_chain(d_chain_match[v_dc], vis_dc):
+                                    d_chain_match[v_dc] = u_ic
+                                    return True
+                            return False
+
+                        unmatched_indy = [
+                            u_ic
+                            for u_ic in range(len(indy_concats))
+                            if not _aug_chain(u_ic, [False] * len(dex_chains))
+                        ]
+                    if unmatched_indy:
+                        bad_segs = indy_concats[unmatched_indy[0]][1]
+                        avail_fmt = (
+                            '|'.join(_format_norm_segments( next(iter(vs)) ) for vs in dex_chains[:3] if vs)
+                            or 'none'
+                        )
+                        overload_shifts.append((
+                            bin_name,
+                            cmname,
+                            cmdesc,
+                            ('java/lang/StringBuilder', 'concat_recipe', avail_fmt),
+                            ('java/lang/invoke/StringConcatFactory', 'concat_recipe', _format_norm_segments(bad_segs)),
+                        ))
+                        combined = m_noise + m_sugar
+                        noise.update(combined)
+                        for k in combined:
+                            noise_methods[k] += 1
+                        continue
 
                 combined = m_noise + m_sugar
                 noise.update(combined)

@@ -23,12 +23,14 @@ what stays is the code the bytecode has, which is correct as it is.
 from collections import Counter
 
 from dadguard.decompiler.instruction import (
+    ArrayLengthExpression,
     ArrayLoadExpression,
     AssignExpression,
     CheckCastExpression,
     ConditionalExpression,
     ConditionalZExpression,
     Constant,
+    InstanceExpression,
     InvokeInstruction,
     InvokeStaticInstruction,
     IRForm,
@@ -36,6 +38,7 @@ from dadguard.decompiler.instruction import (
     MoveExpression,
     NewInstance,
     Param,
+    RawConstant,
     ReturnInstruction,
     StaticExpression,
     StringConcatExpression,
@@ -89,7 +92,7 @@ def _forms(body):
         if isinstance(statement, (If, Loop)):
             yield from _cond_tests(statement.cond)
         elif isinstance(statement, Switch):
-            yield statement.node.get_ins()[-1]
+            yield statement.subject if statement.subject is not None else statement.node.get_ins()[-1]
         elif isinstance(statement, Sync):
             yield statement.enter
         elif isinstance(statement, Try):
@@ -2195,18 +2198,61 @@ _BOX_UNBOX_PAIRS = {
     ('java/lang/Double', 'doubleValue', '()D'): ('D', '(D)Ljava/lang/Double;'),
 }
 
-_SAFE_SB_APPEND_DESCS = frozenset((
-    '(Ljava/lang/String;)Ljava/lang/StringBuilder;',
-    '(Ljava/lang/Object;)Ljava/lang/StringBuilder;',
-    '(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;',
-    '(Ljava/lang/StringBuffer;)Ljava/lang/StringBuilder;',
-    '(I)Ljava/lang/StringBuilder;',
-    '(J)Ljava/lang/StringBuilder;',
-    '(F)Ljava/lang/StringBuilder;',
-    '(D)Ljava/lang/StringBuilder;',
-    '(Z)Ljava/lang/StringBuilder;',
-    '(C)Ljava/lang/StringBuilder;',
-))
+_SB_APPEND_EXPECTED_KIND = {
+    '(Ljava/lang/String;)Ljava/lang/StringBuilder;': 'REF',
+    '(Ljava/lang/Object;)Ljava/lang/StringBuilder;': 'REF',
+    '(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;': 'REF',
+    '(Ljava/lang/StringBuffer;)Ljava/lang/StringBuilder;': 'REF',
+    '(I)Ljava/lang/StringBuilder;': 'I',
+    '(J)Ljava/lang/StringBuilder;': 'J',
+    '(F)Ljava/lang/StringBuilder;': 'F',
+    '(D)Ljava/lang/StringBuilder;': 'D',
+    '(Z)Ljava/lang/StringBuilder;': 'Z',
+    '(C)Ljava/lang/StringBuilder;': 'C',
+}
+
+
+def _sb_arg_matches_append_kind(part, expected_kind: str) -> bool:
+    pt = _expr_type(part)
+    if not isinstance(pt, str):
+        return False
+    if expected_kind == 'Z':
+        return pt == 'Z'
+    if expected_kind == 'C':
+        return pt == 'C'
+    if expected_kind == 'I':
+        return pt in ('B', 'S', 'I')
+    if expected_kind == 'J':
+        return pt == 'J'
+    if expected_kind == 'F':
+        return pt == 'F'
+    if expected_kind == 'D':
+        return pt == 'D'
+    if expected_kind == 'REF':
+        if pt in ('[C', 'null') or _is_untyped_null_expr(part):
+            return False
+        return pt[:1] in ('L', '[')
+    return False
+
+
+def _is_str_literal_const(node) -> bool:
+    return (
+        isinstance(node, Constant)
+        and node.get_type() == 'Ljava/lang/String;'
+        and isinstance(getattr(node, 'cst', None), str)
+    )
+
+
+def _is_untyped_null_expr(node) -> bool:
+    if isinstance(node, RawConstant) and node.cst == 'null':
+        return True
+    if getattr(node, 'cst', None) == 'null':
+        return True
+    if isinstance(node, Constant) and (
+        node.cst2 == 'null' or not isinstance(getattr(node, 'cst', None), str)
+    ):
+        return True
+    return False
 
 
 def _unwrap_box_roundtrip(node):
@@ -2326,13 +2372,29 @@ def _sb_ordered_children(node):
     return _ordered_children(node)
 
 
-def _find_unique_sb_tostring(root_ins, sb_key):
-    """Return `(tostr_call, has_prior_effect)` if `root_ins` contains a single `sb.toString()` call and no other use of `sb_key`."""
+def _find_unique_sb_tostring(
+    root_ins,
+    sb_key,
+    chain_has_side_effect: bool = False,
+    chain_may_throw: bool = False,
+):
+    """Return `(tostr_call, must_hoist)` if `root_ins` contains a single `sb.toString()` call and no other use of `sb_key`."""
     from dadguard.decompiler.writer import _expr_has_effect, _unwrap_coerced
 
     matches = []
 
-    def scan(node, prior_eff):
+    def _is_heap_read(n) -> bool:
+        return isinstance(
+            n,
+            (
+                InstanceExpression,
+                StaticExpression,
+                ArrayLoadExpression,
+                ArrayLengthExpression,
+            ),
+        )
+
+    def scan(node, prior_eff, in_cond):
         node = _unwrap_coerced(node)
         if not isinstance(node, IRForm):
             return prior_eff
@@ -2346,18 +2408,32 @@ def _find_unique_sb_tostring(root_ins, sb_key):
             and (node.triple[0], node.name, node.triple[2].replace(' ', ''))
             == ('java/lang/StringBuilder', 'toString', '()Ljava/lang/String;')
         ):
-            matches.append((node, prior_eff))
+            must_hoist = prior_eff or (in_cond and (chain_has_side_effect or chain_may_throw))
+            matches.append((node, must_hoist))
             return True
+        if isinstance(node, TernaryExpression):
+            c_eff = prior_eff
+            for t_ins in _cond_tests(node.cond):
+                c_eff = scan(t_ins, c_eff, in_cond)
+            t_eff = scan(node.if_true, c_eff, True)
+            f_eff = scan(node.if_false, c_eff, True)
+            return c_eff or t_eff or f_eff or _expr_has_effect(node)
+        if isinstance(node, ConditionalExpression):
+            vmap = getattr(node, 'var_map', None) or {}
+            c_eff = scan(vmap.get(node.arg1), prior_eff, in_cond)
+            r_eff = scan(vmap.get(node.arg2), c_eff, True)
+            return c_eff or r_eff or _expr_has_effect(node)
         cur_eff = prior_eff
         for ch in _sb_ordered_children(node):
             if isinstance(ch, tuple):
                 for t_ins in _cond_tests(ch):
-                    cur_eff = scan(t_ins, cur_eff)
+                    cur_eff = scan(t_ins, cur_eff, in_cond)
             else:
-                cur_eff = scan(ch, cur_eff)
-        return cur_eff or _expr_has_effect(node)
+                cur_eff = scan(ch, cur_eff, in_cond)
+        own_eff = _expr_has_effect(node) or (chain_has_side_effect and _is_heap_read(node))
+        return cur_eff or own_eff
 
-    scan(root_ins, False)
+    scan(root_ins, False, False)
     if len(matches) != 1:
         return None, False
     tostr_call, prior_eff = matches[0]
@@ -2525,17 +2601,15 @@ def _stringbuilder_chains(root, caught=()) -> bool:
                     and ins_app.rhs.triple[0] == 'java/lang/StringBuilder'
                 ):
                     app_desc = ins_app.rhs.triple[2].replace(' ', '')
+                    expected_kind = _SB_APPEND_EXPECTED_KIND.get(app_desc)
                     part = ins_app.rhs.var_map.get(ins_app.rhs.args[0])
                     if (
-                        app_desc not in _SAFE_SB_APPEND_DESCS
+                        expected_kind is None
                         or not isinstance(part, IRForm)
                         or sb_key in part.get_used_vars()
                         or not _ok_ternary_expr(part)
+                        or not _sb_arg_matches_append_kind(part, expected_kind)
                     ):
-                        ok_chain = False
-                        break
-                    pt = _expr_type(part)
-                    if pt == '[C' and not isinstance(part, CheckCastExpression):
                         ok_chain = False
                         break
                     if _is_compile_time_non_string_const(part):
@@ -2564,21 +2638,38 @@ def _stringbuilder_chains(root, caught=()) -> bool:
                 i += 1
                 continue
 
-            tostr_call, has_prior_eff = _find_unique_sb_tostring(ins_end, sb_key)
+            from dadguard.decompiler.writer import _expr_has_effect
+
+            chain_has_side_eff = any(p.has_side_effect() for p in parts)
+            chain_may_throw = any(_expr_has_effect(p) for p in parts)
+            tostr_call, has_prior_eff = _find_unique_sb_tostring(
+                ins_end,
+                sb_key,
+                chain_has_side_effect=chain_has_side_eff,
+                chain_may_throw=chain_may_throw,
+            )
             if tostr_call is None:
                 i += 1
                 continue
 
+            if all(_is_str_literal_const(p) for p in parts):
+                i += 1
+                continue
+            if any(
+                _is_str_literal_const(parts[k]) and _is_str_literal_const(parts[k + 1])
+                for k in range(len(parts) - 1)
+            ):
+                i += 1
+                continue
+
             if len(parts) == 1:
-                if not (
-                    isinstance(parts[0], Constant)
-                    and parts[0].get_type() == 'Ljava/lang/String;'
-                    and isinstance(getattr(parts[0], 'cst', None), str)
-                ):
+                if not _is_str_literal_const(parts[0]):
                     parts = [Constant('', 'Ljava/lang/String;'), parts[0]]
             else:
                 t0, t1 = _expr_type(parts[0]), _expr_type(parts[1])
-                if t0 != 'Ljava/lang/String;' and t1 != 'Ljava/lang/String;':
+                s0 = t0 == 'Ljava/lang/String;' and not _is_untyped_null_expr(parts[0])
+                s1 = t1 == 'Ljava/lang/String;' and not _is_untyped_null_expr(parts[1])
+                if not s0 and not s1:
                     parts = [Constant('', 'Ljava/lang/String;')] + parts
 
             concat_expr = parts[0] if len(parts) == 1 else StringConcatExpression(parts)

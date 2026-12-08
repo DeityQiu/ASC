@@ -1865,6 +1865,219 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(by_method['mCollapsedNull'][0], 'collapsed_to_null')
             self.assertEqual(by_method['mSpuriousNull'][0], 'spurious_null')
 
+    def test_string_concat_factory_gate_verifies_operand_types_and_recipes(self):
+        import struct
+        from tests.test_corpus import _build_custom_dex
+
+        def _sb_init_const(c, lit: bytes):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][lit])
+                + struct.pack('<BBHH', 0x70, 0x20, m_init, 0x0010)
+            )
+
+        def _sb_tostr_ret(c):
+            m_ts = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            return struct.pack('<BBHH', 0x6E, 0x10, m_ts, 0x0000) + b'\x0c\x00\x11\x00'
+
+        # 1) mCharAsInt(char p2): new StringBuilder("v=").append((int) p2).toString()
+        def fn_char_as_int(c):
+            m_app_i = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            return _sb_init_const(c, b'v=') + struct.pack('<BBHH', 0x6E, 0x20, m_app_i, 0x0020) + _sb_tostr_ret(c)
+
+        # 2) mByteShort(byte p2, short p3): new StringBuilder("bs=").append((int)p2).append("\x01").append((int)p3).toString()
+        def fn_byte_short(c):
+            m_app_i = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            m_app_s = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            return (
+                _sb_init_const(c, b'bs=')
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_i, 0x0020)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'\x01'])
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_s, 0x0010)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_i, 0x0030)
+                + _sb_tostr_ret(c)
+            )
+
+        # 3) mBool(boolean p2): new StringBuilder("z=").append(p2).toString()
+        def fn_bool(c):
+            m_app_z = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Z',))]
+            return _sb_init_const(c, b'z=') + struct.pack('<BBHH', 0x6E, 0x20, m_app_z, 0x0020) + _sb_tostr_ret(c)
+
+        # 4) mCharArr(char[] p2): new StringBuilder("ca=").append(p2).toString()
+        def fn_char_arr(c):
+            m_app_ca = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'[C',))]
+            return _sb_init_const(c, b'ca=') + struct.pack('<BBHH', 0x6E, 0x20, m_app_ca, 0x0020) + _sb_tostr_ret(c)
+
+        # 5) mSubSeq(CharSequence p2): new StringBuilder().append(p2, 0, 1).toString()
+        def fn_subseq(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init0 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            m_app_cs = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/CharSequence;', b'I', b'I'))]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x10, m_init0, 0x0000)
+                + b'\x12\x01\x12\x12'  # v1=0, v2=1; param cs is v3
+                + struct.pack('<BBHH', 0x6E, 0x40, m_app_cs, 0x2130)
+                + _sb_tostr_ret(c)
+            )
+
+        # 6) mCapInit(int p2, String p3): new StringBuilder(p2).append(p3).toString()
+        def fn_cap_init(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_initi = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',))]
+            m_app_s = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x20, m_initi, 0x0020)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_s, 0x0030)
+                + _sb_tostr_ret(c)
+            )
+
+        # 7) mDynStrInit(String p2, int p3): new StringBuilder(p2).append(p3).toString()
+        def fn_dyn_str_init(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_inits = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_app_i = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x20, m_inits, 0x0020)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_i, 0x0030)
+                + _sb_tostr_ret(c)
+            )
+
+        # 8) mRecipe(int p2): new StringBuilder("k=").append(p2).toString()
+        def fn_recipe(c):
+            m_app_i = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            return _sb_init_const(c, b'k=') + struct.pack('<BBHH', 0x6E, 0x20, m_app_i, 0x0020) + _sb_tostr_ret(c)
+
+        # 9) mCseConst(String p2, int p3): const-string v1, "/"; new StringBuilder().append(v1).append(p3).toString()
+        def fn_cse_const(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init0 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            m_app_s = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            m_app_i = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',))]
+            return (
+                struct.pack('<BBH', 0x1A, 0x01, c['s'][b'/'])
+                + struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x10, m_init0, 0x0000)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_s, 0x0010)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_i, 0x0030)
+                + _sb_tostr_ret(c)
+            )
+
+        # 10) mObj(Object p2): new StringBuilder("o=").append(p2).toString() (JDK 15+ javac emits String.valueOf(Object) + indy)
+        def fn_obj(c):
+            m_app_o = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/Object;',))]
+            return _sb_init_const(c, b'o=') + struct.pack('<BBHH', 0x6E, 0x20, m_app_o, 0x0020) + _sb_tostr_ret(c)
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ConcatProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_strings': [b'v=', b'bs=', b'\x01', b'z=', b'ca=', b'k=', b'/', b'o='],
+                    'directs': [
+                        (b'mCharAsInt', b'Ljava/lang/String;', (b'C',), 0x0009, (3, 1, 2, fn_char_as_int)),
+                        (b'mByteShort', b'Ljava/lang/String;', (b'B', b'S'), 0x0009, (4, 2, 2, fn_byte_short)),
+                        (b'mBool', b'Ljava/lang/String;', (b'Z',), 0x0009, (3, 1, 2, fn_bool)),
+                        (b'mCharArr', b'Ljava/lang/String;', (b'[C',), 0x0009, (3, 1, 2, fn_char_arr)),
+                        (b'mSubSeq', b'Ljava/lang/String;', (b'Ljava/lang/CharSequence;',), 0x0009, (4, 1, 4, fn_subseq)),
+                        (b'mCapInit', b'Ljava/lang/String;', (b'I', b'Ljava/lang/String;'), 0x0009, (4, 2, 2, fn_cap_init)),
+                        (b'mDynStrInit', b'Ljava/lang/String;', (b'Ljava/lang/String;', b'I'), 0x0009, (4, 2, 2, fn_dyn_str_init)),
+                        (b'mRecipe', b'Ljava/lang/String;', (b'I',), 0x0009, (3, 1, 2, fn_recipe)),
+                        (b'mCseConst', b'Ljava/lang/String;', (b'Ljava/lang/String;', b'I'), 0x0009, (4, 2, 2, fn_cse_const)),
+                        (b'mObj', b'Ljava/lang/String;', (b'Ljava/lang/Object;',), 0x0009, (3, 1, 2, fn_obj)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', ()),
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'I',)),
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'I',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Z',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'[C',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/Object;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/CharSequence;', b'I', b'I')),
+                (b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ()),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_path = t / 'classes.dex'
+            dex_path.write_bytes(dex_bytes)
+
+            # A) Faithful source (including StringConcatFactory with \u0001 literal -> \x02 bootstrap constant & byte/short -> I)
+            src_good = t / 'good_src'
+            out_good = t / 'good_out'
+            src_good.mkdir()
+            out_good.mkdir()
+            (src_good / 'ConcatProbe.java').write_text(
+                'package p;\n'
+                'public class ConcatProbe {\n'
+                '    public static String mCharAsInt(char c) { return "v=" + ((int) c); }\n'
+                '    public static String mByteShort(byte b, short s) { return "bs=" + b + "\\u0001" + s; }\n'
+                '    public static String mBool(boolean z) { return "z=" + z; }\n'
+                '    public static String mCharArr(char[] ca) { StringBuilder sb = new StringBuilder("ca="); sb.append(ca); return sb.toString(); }\n'
+                '    public static String mSubSeq(CharSequence cs) { StringBuilder sb = new StringBuilder(); sb.append(cs, 0, 1); return sb.toString(); }\n'
+                '    public static String mCapInit(int cap, String s) { StringBuilder sb = new StringBuilder(cap); sb.append(s); return sb.toString(); }\n'
+                '    public static String mDynStrInit(String s, int x) { StringBuilder sb = new StringBuilder(s); sb.append(x); return sb.toString(); }\n'
+                '    public static String mRecipe(int x) { return "k=" + x; }\n'
+                '    public static String mCseConst(String unused, int x) { String sep = "/"; return sep + x; }\n'
+                '    public static String mObj(Object obj) { return "o=" + obj; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_good), str(src_good / 'ConcatProbe.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                good_res = compare_invokes(model, out_good)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(good_res['overload_shifts'], [])
+            self.assertEqual(good_res['missing_or_extra'], [])
+            self.assertEqual(good_res['order_shifts'], [])
+
+            # B) Mutated source exercising EVERY former StringConcatFactory blindspot
+            src_bad = t / 'bad_src'
+            out_bad = t / 'bad_out'
+            src_bad.mkdir()
+            out_bad.mkdir()
+            (src_bad / 'ConcatProbe.java').write_text(
+                'package p;\n'
+                'public class ConcatProbe {\n'
+                '    public static String mCharAsInt(char c) { return "v=" + c; }\n'
+                '    public static String mByteShort(byte b, short s) { return "bs=" + b + "\\u0001" + s; }\n'
+                '    public static String mBool(boolean z) { return "z=" + (z ? 1 : 0); }\n'
+                '    public static String mCharArr(char[] ca) { return "ca=" + ca; }\n'
+                '    public static String mSubSeq(CharSequence cs) { return "" + cs; }\n'
+                '    public static String mCapInit(int cap, String s) { return "" + s; }\n'
+                '    public static String mDynStrInit(String s, int x) { return s + x; }\n'
+                '    public static String mRecipe(int x) { return x + "k="; }\n'
+                '    public static String mCseConst(String wrongVar, int x) { return wrongVar + x; }\n'
+                '    public static String mObj(Object obj) { return obj + "o="; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_bad), str(src_bad / 'ConcatProbe.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                bad_res = compare_invokes(model, out_bad)
+            finally:
+                _reset_util_hooks()
+            flagged = {m_n for _, m_n, _, _, _ in bad_res['overload_shifts']} | {
+                m_n for _, m_n, _, _, _ in bad_res['missing_or_extra']
+            }
+            self.assertEqual(
+                flagged,
+                {'mCharAsInt', 'mBool', 'mCharArr', 'mSubSeq', 'mCapInit', 'mDynStrInit', 'mRecipe', 'mCseConst', 'mObj'},
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

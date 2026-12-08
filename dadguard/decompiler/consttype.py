@@ -657,6 +657,23 @@ class _Typer:
                         True, actual, *extra,
                     ):
                         node.var_map[key] = Narrowed(child, ptype)
+                elif (
+                    actual == 'C'
+                    and ptype == 'I'
+                    and (owner, node.name)
+                    in (
+                        ('java/lang/StringBuilder', 'append'),
+                        ('java/lang/StringBuilder', 'insert'),
+                        ('java/lang/StringBuffer', 'append'),
+                        ('java/lang/StringBuffer', 'insert'),
+                        ('java/io/PrintStream', 'print'),
+                        ('java/io/PrintStream', 'println'),
+                        ('java/io/PrintWriter', 'print'),
+                        ('java/io/PrintWriter', 'println'),
+                        ('java/lang/String', 'valueOf'),
+                    )
+                ):
+                    node.var_map[key] = Narrowed(child, ptype)
         elif ptype[:1] in ('L', '['):
             known = util.constructions
             null = type(child) is RawConstant and child.cst == 'null'
