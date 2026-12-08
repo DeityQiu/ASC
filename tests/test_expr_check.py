@@ -2337,6 +2337,131 @@ class ExprCheckTests(unittest.TestCase):
             flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
             self.assertEqual(flagged, {'dynJniLive', 'divRemFlip'})
 
+    def test_gate16_rel_eq_ord_phi_boolean_flags_and_counterexamples(self):
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        # KernelSU `A0/g_.c` / `t/w_.g` pattern:
+        # DEX materializes `b1` (0/1 Phi with intervening work() so not pure diamond)
+        # and compares `if (flag != b1) onHit(); else onMiss();` via `if-eq flag, b1`.
+        def fn_flag_eq_phi_bool(c):
+            m_h = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_m = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            # regs=4, ins=2 -> v2=p0(Z), v3=p1(F):
+            # v0 = 0; if (p1 < 0.0f) v0 = 1; if (p0 != v0) onHit(); else onMiss();
+            return (
+                b'\x12\x00'                                       # u=0: const/4 v0, 0 (b = false)
+                + b'\x12\x01'                                     # u=1: const/4 v1, 0 (0.0f)
+                + b'\x2d\x01\x03\x01'                             # u=2..3: cmpl-float v1, v3(p1), v1(0.0f)
+                + b'\x3b\x01\x03\x00'                             # u=4..5: if-ltz v1, +3 -> u=7
+                + b'\x12\x10'                                     # u=6: const/4 v0, 1 (b = true)
+                + b'\x32\x02\x06\x00'                             # u=7..8: if-eq v2(p0), v0(b), +6 -> u=13 (onMiss)
+                + struct.pack('<BBHH', 0x71, 0x00, m_h, 0)        # u=9..11: onHit()
+                + b'\x0e\x00'                                     # u=12: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_m, 0)        # u=13..15: onMiss()
+                + b'\x0e\x00'                                     # u=16: return-void
+            )
+
+        # Negative counterexample: non-boolean {0, 2} Phi compared against {0, 1} boolean param!
+        def fn_nonbool02_eq_bool(c):
+            m_h = c['m'][(b'Lp/ExprProbe;', b'onHit', b'V', ())]
+            m_m = c['m'][(b'Lp/ExprProbe;', b'onMiss', b'V', ())]
+            # regs=4, ins=2 -> v2=p0(Z), v3=p1(I)
+            return (
+                b'\x12\x00'                                       # u=0: const/4 v0, 0
+                + b'\x3d\x03\x03\x00'                             # u=1..2: if-lez v3(p1), +3 -> u=4
+                + b'\x12\x20'                                     # u=3: const/4 v0, 2 (NOT {0,1}!)
+                + b'\x32\x02\x06\x00'                             # u=4..5: if-eq v2(p0), v0, +6 -> u=10
+                + struct.pack('<BBHH', 0x71, 0x00, m_h, 0)        # u=6..8: onHit()
+                + b'\x0e\x00'                                     # u=9: return-void
+                + struct.pack('<BBHH', 0x71, 0x00, m_m, 0)        # u=10..12: onMiss()
+                + b'\x0e\x00'                                     # u=13: return-void
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'work', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onHit', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onMiss', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'flagNeqPhiBool', b'V', (b'Z', b'F'), 0x0009, (4, 2, 0, fn_flag_eq_phi_bool)),
+                        (b'flagNeqPhiBoolFlip', b'V', (b'Z', b'F'), 0x0009, (4, 2, 0, fn_flag_eq_phi_bool)),
+                        (b'nonBool02NeqBool', b'V', (b'Z', b'I'), 0x0009, (4, 2, 0, fn_nonbool02_eq_bool)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_rel_zphi_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            eq_cls = _compile_java(
+                work / 'eq',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void work() {}\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static void flagNeqPhiBool(boolean flag, float f) {\n'
+                    '        boolean b = (f < 0.0f);\n'
+                    '        if (flag != b) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void flagNeqPhiBoolFlip(boolean flag, float f) {\n'
+                    '        boolean b = (f < 0.0f);\n'
+                    '        if (flag != b) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void nonBool02NeqBool(boolean flag, int x) {\n'
+                    '        int v = (x > 0) ? 2 : 0;\n'
+                    '        if ((flag ? 1 : 0) != v) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                eq_res = compare_expr_and_scopes(model, eq_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(eq_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void work() {}\n'
+                    '    public static void onHit() {}\n'
+                    '    public static void onMiss() {}\n'
+                    '    public static void flagNeqPhiBool(boolean flag, float f) {\n'
+                    '        boolean b = (f < 0.0f);\n'
+                    '        if (flag != b) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void flagNeqPhiBoolFlip(boolean flag, float f) {\n'
+                    '        boolean b = (f < 0.0f);\n'
+                    '        if (flag == b) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '    public static void nonBool02NeqBool(boolean flag, int x) {\n'
+                    '        boolean b = (x > 0);\n'
+                    '        if (flag != b) onHit(); else onMiss();\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'flagNeqPhiBoolFlip', 'nonBool02NeqBool'})
+
 
 if __name__ == '__main__':
     unittest.main()

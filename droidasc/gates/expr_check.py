@@ -4336,18 +4336,19 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 else:
                                     fam = 'FD' if dom_b in ('FLOAT', 'DOUBLE') else 'ORD'
                                     is_ref_c = (dom_b == 'REF') or (op_eff in ('EQ', 'NE') and fam == 'ORD')
+                                    lz_b, rz_b = lt_b == 'Z_VAL', rt_b == 'Z_VAL'
                                     if op_eff == 'EQ':
-                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b)))
+                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b), (lz_b, rz_b)))
                                     elif op_eff == 'NE':
-                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b)))
+                                        items_out.append(('REL', 'EQ', fam, lp_b, rp_b, is_ref_c, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b), (lz_b, rz_b)))
                                     elif op_eff == 'LT':
-                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b)))
+                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b), (lz_b, rz_b)))
                                     elif op_eff == 'GE':
-                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b)))
+                                        items_out.append(('REL', 'LT', fam, lp_b, rp_b, False, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b), (lz_b, rz_b)))
                                     elif op_eff == 'GT':
-                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b)))
+                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (ot_b, of_b), is_pure_bool_br, (eot_b, eof_b), (rz_b, lz_b)))
                                     else:  # LE
-                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b)))
+                                        items_out.append(('REL', 'LT', fam, rp_b, lp_b, False, (of_b, ot_b), is_pure_bool_br, (eof_b, eot_b), (rz_b, lz_b)))
                             return items_out
 
                         def _atom_compat(ad, ac) -> bool:
@@ -4479,16 +4480,26 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 if not is_phi_bool_flag and not prov_compatible(lp_d, lp_c, is_ref=(ref_d or ref_c)):
                                     return False
                                 return _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c)
-                            _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _, eouts_d = bd
-                            _, pk_c, fam_c, lp_c, rp_c, ref_c, outs_c, _, eouts_c = bc
+                            _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _, eouts_d, zpair_d = bd
+                            _, pk_c, fam_c, lp_c, rp_c, ref_c, outs_c, _, eouts_c, zpair_c = bc
                             if pk_d != pk_c or fam_d != fam_c:
                                 return False
                             if not _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c):
                                 return False
                             use_r = ref_d or ref_c
                             if pk_d == 'EQ':
-                                return (prov_compatible(lp_d, lp_c, is_ref=use_r) and prov_compatible(rp_d, rp_c, is_ref=use_r)) or (
-                                    prov_compatible(lp_d, rp_c, is_ref=use_r) and prov_compatible(rp_d, lp_c, is_ref=use_r)
+                                def _eq_op_ok(p_d, z_d, p_c, z_c):
+                                    if prov_compatible(p_d, p_c, is_ref=use_r):
+                                        return True
+                                    return bool(
+                                        fam_d == 'ORD'
+                                        and z_d
+                                        and z_c
+                                        and (p_d == _CONST_ONLY_PROV or p_c == _CONST_ONLY_PROV)
+                                    )
+
+                                return (_eq_op_ok(lp_d, zpair_d[0], lp_c, zpair_c[0]) and _eq_op_ok(rp_d, zpair_d[1], rp_c, zpair_c[1])) or (
+                                    _eq_op_ok(lp_d, zpair_d[0], rp_c, zpair_c[1]) and _eq_op_ok(rp_d, zpair_d[1], lp_c, zpair_c[0])
                                 )
                             return prov_compatible(lp_d, lp_c, is_ref=False) and prov_compatible(rp_d, rp_c, is_ref=False)
 
