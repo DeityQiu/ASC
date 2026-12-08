@@ -1721,3 +1721,75 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
   - `const_shifts = 0`、`field_const_shifts = 0`、`field_shifts = 0`、`switch_shifts = 0`、`loop_shifts = 0` 在全部 14 个 APK 的 **`862,307`** 个字节码对齐方法与 **`850,380`** 个 CFG 对齐方法上 **100% 为 `0`**；阶段 2 遗留的 `2†` 真实无名包遮蔽（`BNApp64` `typ 1†`、`rednote` `ovl 1†`）及复测新捕获的 `rednote` `La;.onBindViewHolder` 无名包导入遮蔽均已清零（对应方法均编译通过且门禁 `0` 偏移）；
   - `overload = 1*`（`meituan` `ShortcutUtils.disablePinnedShortcut` 命中 `android-all.jar` `@hide` 重载）、`order = 3*`（`BNApp64` 既有 R8 `Object.toString()` 虚派发与 `CVCProvider.<clinit>` 静态表初始化）、`path = 1*`（`MT2.26.4` `l._ܽ۟ۡ.<clinit>` 短路互斥条件在路径不敏感静态图上的表面边，已由阶段 4e 从 `3*` 压降至 `1*`）、`cond = 5*`（`Clash` `okhttp3.internal.Util.<clinit>`、`MT2.26.4` `l._ۗۙۨ._ۢ`、`KernelSU` `u3.b_.<clinit>`、`rednote` `MediaSessionCompat$...$b__.a` 与 `swipeback.a_.d`，均为 R8 保留的编译期常量比较被 `javac` 常量折叠）；
   - `type = 25*`：除既有 `23*`（`BNApp64` `9*`、`rednote` `5*`、`tiktok-30-9-4` 前 `7*` 的 Jetpack Compose `MutableVector<T>` 泛型数组字段访问及 `weixin8080` `2*` 嵌套匿名类名差异）与阶段 4d 已核验的 `reqable` `1*`（`StoreProductConversionsKt.toStoreProduct`）外，`tiktok-30-9-4` 新增 `+2,090` 个零错文件后新进入门禁的唯一 `+1*`（`X._1dn.invoke`，`compiled_top_files` `13,441 → 15,531`、`compared_methods` `69,484 → 77,954`）经逐指令核验同样为良性：局部变量 `v0_34` 静态类型已为 `X._0HB`，`javac` 自动省去冗余 `(X._0HB) v0_34` 强转，同时同方法重载消歧 `((_0CB) null)` 生成 `aconst_null; checkcast LX/0CB;`（JVMS §6.5 对 `null` 永不抛异常），运行时行为 100% 等价。
+
+## 阶段 4/5 复核三项必修闭环：磁盘缓存安全加固、`mark_synchronized` 根因修复 + 第 10 道来源门禁、`ACC_FINAL` 显式标记（2026-12-08）
+
+1. **必修 1（Commit `8b4400d`）：跨 DEX 磁盘缓存安全与正确性全面重构（`droidasc/asc_client/disk_cache.py`、`siblings.py`、`throws.py`）**：
+   - **消除共享 `/tmp` + `pickle` 反序列化任意代码执行风险**：彻底移除 `tempfile.gettempdir()` 与 `pickle`，统一迁移至用户私有缓存目录（`$DROIDASC_CACHE_DIR` / `$XDG_CACHE_HOME/droidasc` / `~/.cache/droidasc`，POSIX 强制目录 `0700`、文件 `0600`、`O_NOFOLLOW` 防符号链接穿越及 `fstat().st_uid == os.getuid()` 属主校验），序列化改为受限解压上限的 `zlib` + 严格 Schema 类型校验的纯 UTF-8 JSON（`asc-cache-*.json.zl`）；篡改字节、属主不符、权限过宽或 Schema 不符均静默回退至内存重建且输出 100% 一致。
+   - **防伪造 DEX 头撞键与代码变更自动失效**：缓存键组合 ZIP Central Directory **CRC-32 + 压缩/未压缩精确字节数 + 条目首/中/尾边界原始 SHA-256**（裸 `.dex` 取全量文件 SHA-256）、`platform_api.bin` 指纹以及**生成跨 DEX 表的 Python 源码模块内容 SHA-256**——恶意 APK 伪造 DEX 头 20 字节 SHA-1 无法撞键，任何表构建代码改动无需手工递增版本号即自动失效旧缓存。
+   - **开关、配额与运维入口**：所有 CLI 子命令（含 `droidasc mcp`）支持 `--no-cache` 与环境变量 `DROIDASC_NO_CACHE=1`，默认配额 `DROIDASC_CACHE_MAX_MB=256` 自动按 `mtime` 淘汰旧条目，并新增 `droidasc cache [--clear] [--dir] [--json]`（文档见 `docs/AGENT_GUIDE.md` 第 6 节）。
+2. **必修 2（Commit `339da9d`）：`MT2.26.4.apk` `l/_۟᩻ᩳ.java` `mark_synchronized` 丢赋值根因修复、14-APK `cfg_proven_initialized` 全量普查与第 10 道引用来源等价门禁（`provenance_shifts`）**：
+   - **(a) `regions.mark_synchronized` 根因修复**：`Ll/۟᩻ᩳ;->ܿ(Ll/᩵᩻ᩳ;Ll/᩵᩻ᩳ;I)V` 中同步异常桩块在 `monitor-exit; throw` 前执行了在外层 `catch (Throwable)` 存活的参数备份 `v15_0_p = this`；旧 `mark_synchronized` 无条件剔除整个同步 handler 导致 `v15_0_p = this` 丢失（此前曾被无根据的 `= null` 掩盖并在该异常路径制造伪造 NPE），同时 `_repair_site_npe_into_further` 将 `monitor-enter` 误当 NPE 跳板，且 `cfg_proven_initialized` 未把 `catch_type == 'Ljava/lang/Throwable;'`（catch-all）计为异常传播终点。三处同步修复后，`MT2.26.4.apk` `l/_۟᩻ᩳ.java` 零错通过 `javac`，**`MT2.26.4.apk` 零错编译文件回升至 `24,065 → 24,067 / 24,626`（`97.73%`），`compiled_top_files` `24,065 → 24,067`，`compared_methods` `143,476 → 143,520`，全部 10 道门禁新增偏移为 `0`**。
+   - **(b) 14 个 APK 全量 `1,164,201` 方法 `cfg_proven_initialized` 拒绝变量普查**：全量扫描 14 个 APK 的 **全部 212 个 DEX、`1,164,201` 个含字节码方法**（`0` 崩溃、`0` 超时）：共 `978` 个跨块默认初值候选局部变量中，`960` 个（**`98.16%`**）通过字节码 CFG 必达定值证明，`18` 个（**`1.84%`**，分布在 8 个 APK 的 `16` 个方法内，`MT2.26.4.apk` 修复后为 **`0`**）被保守拦截；逐一人工核验字节码归类为三类良性保守拒绝——(1) **混合原始/引用类型共用寄存器拆分** `10` 个（`55.6%`，另一分支写 int `0` 而引用半边未写）；(2) **跨 handler 非结构化裸 `monitor-enter/exit`** `4` 个（`22.2%`，无 `synchronized` 折叠）；(3) **块级 `const-string` `Throwable` 异常边过近似** `4` 个（`22.2%`，`v = 0` 与 `const-string` 同块且外层 `catch (Throwable)` 读取 `v`）——**14 个应用 `1,164,201` 个方法中再无第二例 IR/结构化丢赋值缺陷（`0 / 18`）**。
+   - **(c) 新增第 10 道门禁 `provenance_shifts`（调用接收者与引用实参定义到达来源门禁）**：在 `tests/java_invoke_check.py` 与 `droidasc/mcp_server.py`（`verify_compile=True`）中对 Dalvik 字节码与重编译 `.class` JVM 字节码同步做方法内前向抽象数据流不动点求解，追踪每个非静态调用 `recv` 与引用类型实参 `arg#k` 的来源集合（`THIS`、`PARAM(i)`、`NULL`、`STRING(...)`、`CLASS(...)`、`FIELD(owner,name,desc)`、`CALL_RET(name,arity)`、`NEW(type)`、`ARRAY_ELEM`、`CAUGHT_EX`），一旦出现如 `{'THIS'} → {'NULL'}` 的不相交漂移立即报警；实测精准捕获修复前 `l/_۟᩻ᩳ.class` 的 `recv: ['THIS'] -> ['NULL']` 真实回归，修复后 `0` 报警。
+3. **必修 3（Commit `b9f16ed`）：被省略 `ACC_FINAL` 字段显式 `// ASC:` 合成标记与 MCP `list_fields` 对齐**：
+   - 凡 DEX 字段带 `ACC_FINAL` 但因字节码违反 Java 编译期确定赋值规则而在源码省去 `final` 关键字时，统一在字段声明上方输出 `// ASC: DEX ACC_FINAL omitted for javac definite-assignment` 并保留行内 `/* final */`（自动计入 MCP `confidence.has_asc_synthetic=true` 与 `confidence.asc_markers`，写入 `docs/AGENT_GUIDE.md` 第 4.19 节），同时 `list_fields` 始终按原始 DEX `access_flags` 报告 `"final"`。
+
+---
+
+## 第三期（Phase 3A–3D）：可读性定量对标 `jadx 1.5.5`、端到端 Agent 逆向评测、缺口能力补齐与独立打包接入（2026-12-08）
+
+### 3A. 开源应用可读性定量对标 `jadx 1.5.5` 与高频差距根因消除
+
+在开源应用 **`Clash.apk`**（Kotlin 协程 + R8 合并，`2,613` 类）、**`KernelSU_v0.9.5_11872-release.apk`**（R8 混淆 + Jetpack Compose + JNI，`3,719` 顶层类）及保留完整 `debug_info_item` 的 **`Postern_3.1.3_Apkpure.apk`** 上与 `jadx 1.5.5` 做全量逐方法定量对照，定位并按占比逐根因完成 3 组独立提交（全部通过 `573+` 单测与 **10 道等价门禁**）：
+
+1. **Commit `282455f` + `a017642` + `fb73c04`（`L` 开头混淆包名描述符误判与 JLS §10.7 数组 `.clone()` 伪检查异常消除）**：
+   - **根因**：`KernelSU` 中 R8 将 `kotlin.jvm.internal.Intrinsics` 重命名为 `LL2/k;`（内部名 `L2/k` 以大写 `L` 开头），`treewriter.py` 原判据 `owner[0] not in 'L['` 误将 `L2/k` 当作已带 `L...;` 描述符，导致 `throws` 查询全部失配并在 `2,554` 个方法外围套上冗余的 `// ASC: catches undeclared checked exception(s)` + `asc_rethrow`；同时 `T[].clone()` 按 JLS §10.7 不抛 `CloneNotSupportedException`。同步修复 `treewriter.py`、`cli.py`、`mcp_server.py`、`imports.py`、`search.py` 与 `throws.py`/`constructions.py` 后，**`KernelSU` 含合成标记方法占比从 `31.02%` 骤降至 `9.41%`（应用包 `me.weishu.kernelsu` 从 `20.41%` 降至 `2.17%`），零错编译顶层文件进一步提升 `+3`（`3,680 → 3,683 / 3,719`，`99.03%`，`compared_methods` `14,311 → 14,340`）**。
+2. **Commit `9c05dd4`（DEX `debug_info_item` 真实形参名与局部变量名恢复）**：
+   - **根因**：`dex_builder.py` 单类切片重构时未回填 `orig_header[8:12]` 的重定位 `debug_info_off`，且 `dadguard` `ClassManager.get_debug_off` 调错 `self.buff.seek`（应为 `self.buff.raw.seek`），导致此前 DEX 调试符号表 100% 静默失效。修复偏移并在 `dataflow.py` / `decompile.py` 按字节码 PC 活跃区间、静态类型兼容性及 JLS §6.4.2 防包名遮蔽规则绑定名字后，**`Postern` 真实语义形参名从 `0.03%` 跃升至 `94.41%`、真实语义局部变量名从 `11.29%` 跃升至 `71.53%`**（零编译回退、10 道门禁全 `0`）。（注：发布版 `Clash` 与 `KernelSU` 已由 R8 剥离 `debug_info_item` 且改写 `@kotlin.Metadata` 形参名；`jadx` 在无调试信息时按类型启发式猜名如 `str`/`i`/`z`，而 Droid ASC 有意保持确定性 `p1`/`v0` 以免伪造不存在的业务语义。）
+3. **Commit `c9bd0d5`（Kotlin / R8 丢弃返回值的多语句 `StringBuilder` 链折叠与冗余装箱/拆箱消除）**：
+   - **根因**：`kotlinc` 与新版 R8 调用 `sb.append(x)` 时不生成 `move-result-object` 链式串联，而是对同一局部变量 `sb` 连续发出多条无返回值的 `sb.append(...)` 语句再 `sb.toString()`，单次使用内联无法折叠；同时顺带修复 `writer._ordered_children` 在 `ThrowExpression` / `ArrayLoadExpression` / `ArrayLengthExpression` / `Monitor*` 上的子节点属性名遗漏。在 `sugar.py` 中安全折叠直线块内 `new StringBuilder([str])` + 单参非 `char[]`/非纯数值 `append` + `toString()` 为 `"..." + a + b`，并消去 `Integer.valueOf(x).intValue()` 等 8 类无副作用同类型装箱拆箱往返后，**`Clash.apk` 未折叠 `StringBuilder` 方法从 `617` 降至 `178`（`-71.2%`；核心包 `com.github.kr328.clash` 从 `76 → 6`，`-92.1%`），`+` 字符串拼接还原方法从 `4 → 467`（核心包 `0 → 71`，反超 `jadx` 的 `60`），`KernelSU` 未折叠 `StringBuilder` 从 `743 → 377`（`me.weishu.kernelsu` `1 → 0`）**。
+
+| 切片 / 指标 | Droid ASC（3A 前 → **3A 后**） | `jadx 1.5.5` | 对标结论 |
+| --- | :---: | :---: | --- |
+| **`Clash.apk` 全包（`2,613` 类）** 反编译失败方法数 | `0` → **`0` (`0.00%`)** | `322` (`2.81%`) | ASC **零丢方法**（`jadx` 丢弃 `322` 个复杂协程/业务方法） |
+| `Clash.apk` 全包 对齐方法 Token 比 / 未折叠 `StringBuilder` / `+` 拼接方法 | `1.107x` → **`1.091x`** / `617` → **`178`** / `4` → **`467`** | `1.000x` / `68` / `477` | `+` 字符串模板还原追平 `jadx`，冗余装箱拆箱 **`5` < `jadx` `16`** |
+| **`Clash` 核心包 `com.github.kr328.clash`** 失败方法 / 对齐 Token 比 / 未折叠 `SB` | **`0`** / `1.060x` → **`1.044x`** / `76` → **`6`** | `115` / `1.000x` / `1` | 核心业务代码 Token 差距仅 **`4.4%`**，且无 `jadx` 的 `115` 处失败空洞 |
+| **`KernelSU_v0.9.5` 全包（`3,719` 顶层类）** 失败方法 / 合成标记方法占比 | **`0`** / `31.02%` → **`9.41%`** | `461` / `4.08%`* | 消除 `LL2/k;` 误判后合成标记密度从 `17.02` 降至 **`7.76 / 千行`**（低于 `jadx` 告警密度 `20.73 / 千行`） |
+| **`KernelSU` 核心包 `me.weishu.kernelsu`** 对齐 Token 比 / 合成标记方法占比 | `1.269x` → **`1.165x`** / `20.41%` → **`2.17%`** | `1.000x` / `0.00%` | 状态机 `0%`、标签跳转 `0%`、未折叠 `StringBuilder` `0` |
+| **`Postern_3.1.3`（带 `debug_info_item`）** 语义形参名 / 语义局部变量名 | `0.03%` → **`94.41%`** / `11.29%` → **`71.53%`** | `98.92%` / `97.78%` | `debug_info_item` 形参与局部变量名完整打通，10 道门禁全 `0` |
+
+### 3B. 18 题端到端 Agent 逆向任务头对头实测（`tests/agent_eval/`，Commit `a729f66`）
+
+在 `tests/agent_eval/` 中入库 **18 道有唯一确定性真值（共 `66` 个类型化断言字段）的开源应用逆向题目**（`Clash.apk` `C1`–`C9` 9 题 + `KernelSU_v0.9.5` `K1`–`K9` 9 题，覆盖功能入口 `entry_point` 4 题、字符串交叉引用 `string_xref` 4 题、校验条件 `validation_condition` 5 题、跨类/JNI 调用链 `call_chain` 5 题），连同常驻 JSON-RPC stdio MCP 客户端记录器 `mcp_harness.py`、`jadx 1.5.5` CLI 记录器 `jadx_harness.py` 与程序化判分脚本 `evaluate.py`。评测期间**磁盘上零真值文件**，由两个完全隔离的同模型 Subagent 分别**仅用 `droidasc mcp`** 与**仅用 `jadx 1.5.5` CLI** 独立作答：
+
+| 评测维度 | **`droidasc mcp`（标准 MCP 会话，暴露 `tools/list`）** | **`jadx 1.5.5` CLI** | 对比与实证归因 |
+| --- | :---: | :---: | --- |
+| **整题准确率 / 字段级准确率** | **`18 / 18` (`100.0%`)** / **`66 / 66` (`100.0%`)** | **`18 / 18` (`100.0%`)** / **`66 / 66` (`100.0%`)** | 双方均全部答对（`K5` 中 ASC 额外反编译出 `jadx` 丢弃的 `Lf3/c;->k` `11071` 校验卡） |
+| **总工具调用次数（报错调用数）** | **`56` 次（`0` 报错）** | `66` 次（`1` 报错） | **`droidasc mcp` 少 `15.2%` 工具调用**，零报错 |
+| **其中 `Clash.apk`（`C1`–`C9` 9 题）调用次数 / 响应净字节数** | **`19` 次 / `75,548 B` (`73.8 KB`)** | `34` 次 / `120,101 B` (`117.3 KB`) | **`Clash` 上调用次数少 `44.1%`、消耗上下文响应字节少 `37.1%`** |
+| **全 18 题工具响应净字节数（含 MCP 握手 `tools/list` 总字节）** | **`236,773 B`**（含双包握手 `249,077 B`）* | `212,627 B`（另加全包预反编译落盘 I/O） | *`KernelSU` 上 ASC 多出的 `~68 KB` 全部来自 `K5`：因 ASC 完整还原了 `LT2/a;->b` 与 `jadx` 丢弃的 `Lf3/c;->k` 两处 `11071` 版本门禁，Agent 主动调用 `get_dalvik_bytecode`（`46.9 KB`）交叉核验两方法字节码；前 18 题首轮命中共仅 `37` 次调用 / `~154 KB` |
+| **工具端总墙钟执行耗时** | **`10.67 s` (`10,666.7 ms`)** | `20.92 s` (`20,922.9 ms`) | **`droidasc mcp` 工具响应快 `1.96x`**（按需 mmap + 内存 AST 缓存 `0.1 ms` 命中） |
+| **典型复杂协程方法（`C5` `MainActivity.access$startClash`）** | **`1` 次 `get_method_source`（`0.2 ms`，`7,804 B`）直出完整逻辑与行内 `/* R.string.no_profile_selected */`** | **`11` 次调用**（`jadx` 报 `Method dump skipped` 丢弃整个方法体，被迫查 `Profile.java`、合成 Lambda、`strings.xml` 与 `NewProfileActivity` 旁路拼凑推断） | 直接印证“零丢方法 + 行内资源注释”对 Agent 推理链路稳定性的决定性价值 |
+
+- *首轮诊断收获与闭环*：在未向独立 CLI 子 Agent 暴露 `tools/list` Schema 的首轮盲测中，Agent 仍取得 **`18 / 18`（`100%`）** 与 **`52` 次调用**，但因凭猜测向 `find_xrefs` 传了未定义参数名 `target`/`query`（触发旧代码 `value=""` 默认匹配全包前 50 条字符串，浪费 `87.5 KB`），直接推动了 3C 在 `StdioMcpServer.dispatch_tool` 中加入严格未知参数拦截与 `find_xrefs` 非空 `value` 校验。
+
+### 3C. 对照 `jadx` 剩余能力缺口按 Agent 价值排序、工作量评估与首批高价值能力落地（Commit `f47c99f`）
+
+| 价值排序 | 能力项（对照 `jadx` / `jadx-ai-mcp`） | 对逆向 Agent 的核心价值 | 工作量评估 | 状态 |
+| :---: | --- | --- | :---: | :---: |
+| **#1** | **`R.id` / `0x7f...` / `R.type.name` 跨 DEX + 二进制 XML 反向交叉引用（`find_xrefs(find_type="resource")`）** + `get_resources` 大文件按行分页 | 告别全包 `search_source(scope="code")` 秒/分钟级反编译扫描；`100 ms` 级直接从 DEX 指令（含 `const/high16 0x7fXX0000`、`const`、`*-switch-payload`、`fill-array-data`、静态字段初值）与全部混淆 `res/*.xml` / `AndroidManifest.xml` 二进制 AXML 定位资源引用点及 1-based 源码/XML 行号 | 中小（`~280` 行） | **✅ 已落地（`f47c99f`）** |
+| **#2** | **Smali / 原始 DEX 二进制补丁定位信息与完整异常表（`get_dalvik_bytecode` + `--dalvik --hex`）** | 在原始 `classesN.dex`（而非单类重排切片）上精确给出 `code_item_offset`、`insns_offset`、`insns_byte_size`、`outs_size`，补全 `tries` 的 `end_unit`、`handlers: [{type, handler_unit}]` 与 `catch_all_unit`，并在 `include_hex=true` / `--hex` 下输出 `[0x文件偏移] 原始16位hex指令字 \| PC: 助记符`，Agent 可直接用于二进制打补丁或偏移 Hook | 中小（`~150` 行） | **✅ 已落地（`f47c99f`）** |
+| **#3** | **MCP 会话内动态导入 ProGuard / R8 `mapping.txt`（`rename_symbol(import_mapping=...)`）** | 允许 Agent 在分析中途生成或发现 `mapping.txt` 后无需重启 MCP 进程即可一键合并进 `<apk>.asc.json` 并刷新全会话反编译视图（同时保持 `class_id`/`method_id` 锁定原始 DEX 描述符） | 小（`~30` 行） | **✅ 已落地（`f47c99f`）** |
+| **#4** | **全包 `ACC_NATIVE` JNI 方法快速枚举 + 标准 JNI C 导出符号修饰（`find_xrefs(find_type="native")`）+ `get_apk_summary` `native_libraries` 清单 + MCP 参数防呆** | `get_apk_summary` 首屏即报 `lib/<abi>/*.so` 清单；`find_xrefs(find_type="native")` 毫秒级列出所有 `native` 方法并按 JNI 规范第 2 章直接算出 `jni_short_symbol`（`Java_...`）与重载 `jni_long_symbol`（`Java_...__...`），零手工转义直连 IDA / Ghidra / Frida；同时拦截未知工具参数与空 `value` | 小（`~140` 行） | **✅ 已落地（`f47c99f`）**（`tools/list` JSON-RPC 全包维持 **`5,884 B <= 6,000 B`**） |
+| **#5** | Kotlin `@kotlin.Metadata` 属性 `getter/setter`、`data class` `componentN`/`copy` 与原始 Kotlin 类名注释装饰 | 在未混淆 Kotlin 库上提升可读性注释；但商业发布包（如 `KernelSU`、`BNApp64`）大多经 R8 压缩或剥离 `d2` 名称，边际收益低于 #1–#4 | 中（`~400` 行） | 规划备选（当前已支持 `@Metadata` 函数与构造器形参名恢复） |
+| **#6** | Kotlin `suspend` 协程状态机（`invokeSuspend` `switch (this.label)`）高层伪 `suspend` 语法逆向脱糖 | 可进一步压缩协程样板代码 Token，但伪 Kotlin 语法无法通过 `javac` 编译及 10 道字节码等价门禁（且 `jadx 1.5.5` 同样未脱糖、反而在复杂协程上抛 `JadxOverflowException` 丢方法） | 大（`~1,200` 行） | 有意不做（保持 100% `javac` 可编译 Java 与 10 道门禁可验证性） |
+| **#7** | APK Signature Scheme v2/v3/v4 签名证书链内置 ASN.1 解析工具 | 方便无外部工具时查签名指纹，但主机 CLI 通常已有 `apksigner`/`keytool`，对代码逆向主链路优先级最低 | 大（`~900` 行） | 暂缓 |
+
+### 3D. 干净虚拟环境 `pip install` 轮子冒烟验证与主流 Agent 客户端接入配置
+
+- **干净 venv 轮子安装与三档 `verify_compile=true` 降级实测**：在仓库外独立目录创建全新 Python 3.12 虚拟环境执行非 editable `pip install .`（确认 `droidasc` / `dadguard` 均自 `site-packages` 加载且 `tests` 包不存在），从仓库外工作目录通过 stdio JSON-RPC 2.0 启动 `droidasc mcp` 逐档实测：
+  1. **有 `javac`、`pip` 轮子不含仓库 `tests/`**：纯 Java 类 `compile_status="compiled_ok"`，`gate_status="unavailable"`，`gate_unavailable_reason` 精确提示 `10-gate bytecode equivalence checkers (tests/java_*_check.py) ... not bundled in the pip wheel`；
+  2. **有 `javac`、无 `android.jar`（清空 `ASC_CLASSPATH`/`ANDROID_HOME`）**：自动回退 `javac --should-stop=ifNoError=PARSE` 语法校验，返回 `syntax_status="syntax_ok"`、`compile_status="unavailable"`（提示设置 `ASC_CLASSPATH` 或 `ANDROID_HOME`）及 `gate_status="unavailable"`，零异常；
+  3. **无 `javac`（清空 `JAVA_HOME` 与 `PATH`）**：返回 `compile_status="unavailable"`（提示 `javac not found`）与 `gate_status="unavailable"`，零异常；同时 `get_apk_summary`（含 `native_libraries`）、`find_xrefs(find_type="resource"|"native")`、`get_dalvik_bytecode(include_hex=true)` 全部开箱即用。
+- **主流 MCP 客户端配置片段**：已在 `README.md` 补齐 **Claude Code**（`claude mcp add` 与 `.mcp.json`）、**OpenAI Codex**（`codex mcp add` 与 `~/.codex/config.toml`）及 **Cursor**（`.cursor/mcp.json`）的即拷即用配置片段（未修改本机任何用户 MCP 配置文件）。

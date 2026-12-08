@@ -290,6 +290,72 @@ The other markers that can appear in a method body:
 
 You can also use `python main.py` as before — it delegates to the same entry point.
 
+# Headless MCP Server for AI Agents (`droidasc mcp`)
+
+Droid ASC ships a built-in, zero-dependency **headless JSON-RPC 2.0 stdio MCP server** (`droidasc mcp <apk>`) engineered for AI reverse-engineering agents (see [`docs/AGENT_GUIDE.md`](./docs/AGENT_GUIDE.md) for all 14 tools, confidence metadata, `verify_compile=true` degradation tiers, and synthetic `// ASC:` construct semantics).
+
+### Claude Code
+
+Register via the Claude Code CLI (or add to your project `.mcp.json`):
+
+```bash
+claude mcp add droidasc -- droidasc mcp /absolute/path/to/app.apk
+```
+
+```json
+{
+  "mcpServers": {
+    "droidasc": {
+      "command": "droidasc",
+      "args": ["mcp", "/absolute/path/to/app.apk"],
+      "env": {
+        "ASC_CLASSPATH": "/optional/path/to/android.jar"
+      }
+    }
+  }
+}
+```
+
+### OpenAI Codex
+
+Register via `codex mcp` or add to `~/.codex/config.toml`:
+
+```bash
+codex mcp add droidasc -- droidasc mcp /absolute/path/to/app.apk
+```
+
+```toml
+[mcp_servers.droidasc]
+command = "droidasc"
+args = ["mcp", "/absolute/path/to/app.apk"]
+
+[mcp_servers.droidasc.env]
+ASC_CLASSPATH = "/optional/path/to/android.jar"
+```
+
+### Cursor
+
+Add to `.cursor/mcp.json` (workspace) or `~/.cursor/mcp.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "droidasc": {
+      "command": "droidasc",
+      "args": [
+        "mcp",
+        "/absolute/path/to/app.apk"
+      ],
+      "env": {
+        "ASC_CLASSPATH": "/optional/path/to/android.jar"
+      }
+    }
+  }
+}
+```
+
+Pass `--mapping /absolute/path/to/mapping.txt` or `--project /absolute/path/to/app.apk.asc.json` in `args` when starting with an existing ProGuard/R8 mapping or saved symbol database (or import one dynamically mid-session via `rename_symbol(import_mapping="...")`).
+
 # Sponsors
 
 | Sponsor | Amount |
