@@ -641,6 +641,77 @@ class CfgCheckTests(unittest.TestCase):
                     finally:
                         _reset_util_hooks()
 
+    def test_mechanical_cross_block_const_cmp_rule_with_negative_counterexample(self):
+        # M7: Cross-block proven-constant `cmp-long` (JLS §15.28 constant folding across short-circuit &&)
+        def fn_const_long_ok(_c):
+            # v0..v1 = 0L; if (p0(v3) == 0) goto L_end (+6); cmp-long v2, v0, v0; if-ltz v2, L_end (+3); return v3; L_end: return 0
+            return (
+                b'\x16\x00\x00\x00'          # u=0: const-wide/16 v0, 0
+                + b'\x38\x03\x07\x00'        # u=2: if-eqz v3(p0), +7 -> u=9
+                + b'\x31\x02\x00\x00'        # u=4: cmp-long v2, v0, v0 (in block 1!)
+                + b'\x3c\x02\x03\x00'        # u=6: if-gtz v2, +3 -> u=9
+                + b'\x0f\x03'                # u=8: return v3
+                + b'\x12\x02\x0f\x02'        # u=9: const/4 v2, 0; return v2
+            )
+
+        def fn_param_long_real(_c):
+            # p0..p1 (v3..v4) is non-constant long parameter; p2 (v5) is boolean flag!
+            # v0..v1 = 0L; if (v5 == 0) goto L_end; cmp-long v2, v3, v0; if-ltz v2, L_end; return v5; L_end: return 0
+            return (
+                b'\x16\x00\x00\x00'          # u=0: const-wide/16 v0, 0
+                + b'\x38\x05\x07\x00'        # u=2: if-eqz v5(p2), +7 -> u=9
+                + b'\x31\x02\x03\x00'        # u=4: cmp-long v2, v3(paramLong), v0
+                + b'\x3a\x02\x03\x00'        # u=6: if-ltz v2, +3 -> u=9
+                + b'\x0f\x05'                # u=8: return v5
+                + b'\x12\x02\x0f\x02'        # u=9: const/4 v2, 0; return v2
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ConstCmpProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'constLongFolded', b'I', (b'I',), 0x0009, (4, 1, 0, fn_const_long_ok)),
+                        (b'paramLongMustNotFold', b'I', (b'J', b'I'), 0x0009, (6, 3, 0, fn_param_long_real)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+            cls_d = _compile_java(
+                t / 'j',
+                {
+                    'p/ConstCmpProbe.java': (
+                        'package p;\n'
+                        'public class ConstCmpProbe {\n'
+                        '    public static int constLongFolded(int x) {\n'
+                        '        if (x != 0 && (0L <= 0L)) return x;\n'
+                        '        return 0;\n'
+                        '    }\n'
+                        '    // Negative counterexample: buggy Java lost `paramLong >= 0L`!\n'
+                        '    public static int paramLongMustNotFold(long paramLong, int x) {\n'
+                        '        if (x != 0) return x;\n'
+                        '        return 0;\n'
+                        '    }\n'
+                        '}\n'
+                    )
+                },
+            )
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                res = cfg_mod.compare_cfg(model, cls_d)
+            finally:
+                _reset_util_hooks()
+            cond_methods = {m_n for _, m_n, _, _ in res['cond_shifts']}
+            self.assertNotIn('constLongFolded', cond_methods)
+            self.assertIn('paramLongMustNotFold', cond_methods)
+
 
 if __name__ == '__main__':
     unittest.main()

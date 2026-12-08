@@ -611,6 +611,174 @@ class FieldTypeCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual(res['field_shifts'], [])
 
+    def test_mechanical_type_rules_with_negative_counterexamples(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        def obj_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        # Nested depth-1 anonymous class Lp/Outer$1 -> Lp/Outer$1$1 vs named Lp/Outer$NamedHelper
+        def anon1_run(c):
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lp/Outer$1$1;'])
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Outer$1$1;', b'<init>', b'V', ())], 0x0000)
+                + struct.pack('<BBHH', 0x72, 0x10, c['m'][(b'Ljava/lang/Runnable;', b'run', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def outer_nested_anon(c):
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lp/Outer$1;'])
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Outer$1;', b'<init>', b'V', ())], 0x0000)
+                + struct.pack('<BBHH', 0x72, 0x10, c['m'][(b'Ljava/lang/Runnable;', b'run', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def outer_named_helper(c):
+            return (
+                struct.pack('<BBH', 0x22, 0x00, c['t'][b'Lp/Outer$NamedHelper;'])
+                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Lp/Outer$NamedHelper;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        # Cast rule M5b: DEX has check-cast String on Object param p0 (actually String field/local),
+        # while Java has ((CharSequence) null) overload disambiguation vs non-null ((CharSequence) p0)
+        def outer_null_disambig(c):
+            return (
+                struct.pack('<BBH', 0x1F, 0x00, c['t'][b'Ljava/lang/String;'])  # check-cast v0(p0), String
+                + b'\x12\x01'  # const/4 v1, 0 (null)
+                + struct.pack(
+                    '<BBHH',
+                    0x71,
+                    0x20,
+                    c['m'][(b'Lp/Outer;', b'sink', b'V', (b'Ljava/lang/CharSequence;', b'Ljava/lang/String;'))],
+                    0x0001,
+                )
+                + b'\x0e\x00'
+            )
+
+        def nop_ret(_c):
+            return b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/Outer;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'sink', b'V', (b'Ljava/lang/CharSequence;', b'Ljava/lang/String;'), 0x0009, (2, 2, 0, nop_ret)),
+                        (b'nestedAnon', b'V', (), 0x0009, (1, 0, 1, outer_nested_anon)),
+                        (b'makeNamed', b'V', (), 0x0009, (1, 0, 1, outer_named_helper)),
+                        (b'nullCast', b'V', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 2, outer_null_disambig)),
+                    ],
+                },
+                {
+                    'desc': b'Lp/Outer$1;',
+                    'access': 0x0000,
+                    'super': b'Ljava/lang/Object;',
+                    'interfaces': [b'Ljava/lang/Runnable;'],
+                    'directs': [(b'<init>', b'V', (), 0x10000, (1, 1, 1, obj_init))],
+                    'virtuals': [(b'run', b'V', (), 0x0001, (1, 1, 1, anon1_run))],
+                },
+                {
+                    'desc': b'Lp/Outer$1$1;',
+                    'access': 0x0000,
+                    'super': b'Ljava/lang/Object;',
+                    'interfaces': [b'Ljava/lang/Runnable;'],
+                    'directs': [(b'<init>', b'V', (), 0x10000, (1, 1, 1, obj_init))],
+                    'virtuals': [(b'run', b'V', (), 0x0001, (1, 1, 0, nop_ret))],
+                },
+                {
+                    'desc': b'Lp/Outer$NamedHelper;',
+                    'access': 0x0009,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, obj_init))],
+                },
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Runnable;', b'run', b'V', ()),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+
+            # A) Faithful nested anonymous class + ((CharSequence) null) disambiguation -> 0 type_shifts
+            src_good = t / 'good_src'
+            cls_good = t / 'good_cls'
+            src_good.mkdir()
+            cls_good.mkdir()
+            (src_good / 'Outer.java').write_text(
+                'package p;\n'
+                'public class Outer {\n'
+                '    public static class NamedHelper {}\n'
+                '    public static void sink(CharSequence a, String b) {}\n'
+                '    public static void sink(Integer a, String b) {}\n'
+                '    public static void nestedAnon() {\n'
+                '        new Runnable() {\n'
+                '            @Override public void run() {\n'
+                '                new Runnable() {\n'
+                '                    @Override public void run() {}\n'
+                '                }.run();\n'
+                '            }\n'
+                '        }.run();\n'
+                '    }\n'
+                '    public static void makeNamed() { new NamedHelper(); }\n'
+                '    public static void nullCast(Object x) {\n'
+                '        String s = (String) x;\n'
+                '        sink((Integer) null, s);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(cls_good), str(src_good / 'Outer.java')], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                good_res = compare_fields_and_types(model, cls_good)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(good_res['type_shifts'], [])
+            self.assertEqual(good_res['type_missing_or_extra'], [])
+
+            # B) Negative counterexamples:
+            # 1) Missing NamedHelper allocation when NamedHelper.class is uncompiled must NOT be
+            #    swallowed as an inlined anonymous class -> type_missing_or_extra MUST fire!
+            # 2) Non-null checkcast `(CharSequence) x` instead of `(String) x` is NOT `aconst_null; checkcast`
+            #    -> type_shifts MUST fire!
+            src_bad = t / 'bad_src'
+            cls_bad = t / 'bad_cls'
+            src_bad.mkdir()
+            cls_bad.mkdir()
+            (src_bad / 'Outer.java').write_text(
+                'package p;\n'
+                'public class Outer {\n'
+                '    public static void sink(CharSequence a, String b) {}\n'
+                '    public static void sink(Integer a, String b) {}\n'
+                '    public static void makeNamed() { new Object() {}; }\n'
+                '    public static void nullCast(Object x) {\n'
+                '        sink((Integer) x, "");\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(cls_bad), str(src_bad / 'Outer.java')], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                bad_res = compare_fields_and_types(model, cls_bad)
+            finally:
+                _reset_util_hooks()
+            shift_methods = {m_n for _, m_n, _, _, _ in bad_res['type_shifts']}
+            self.assertIn('nullCast', shift_methods)
+            self.assertIn('makeNamed', shift_methods)
+
 
 if __name__ == '__main__':
     unittest.main()

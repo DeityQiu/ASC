@@ -2078,6 +2078,214 @@ class InvokeCheckTests(unittest.TestCase):
                 {'mCharAsInt', 'mBool', 'mCharArr', 'mSubSeq', 'mCapInit', 'mDynStrInit', 'mRecipe', 'mCseConst', 'mObj'},
             )
 
+    def test_mechanical_provenance_and_order_rules_with_negative_counterexamples(self):
+        import struct
+        from tests.test_corpus import _build_custom_dex
+
+        # M1: mUnary([I p1, int p2): Character.isHighSurrogate((char) p1[0]); System.arraycopy(p1, 0, p1, 0, p1.length)
+        def fn_unary(c):
+            m_surr = c['m'][(b'Ljava/lang/Character;', b'isHighSurrogate', b'Z', (b'C',))]
+            m_ac = c['m'][(b'Ljava/lang/System;', b'arraycopy', b'V', (b'Ljava/lang/Object;', b'I', b'Ljava/lang/Object;', b'I', b'I'))]
+            return (
+                b'\x12\x00'  # const/4 v0, 0
+                + struct.pack('<BBBB', 0x44, 0x01, 0x02, 0x00)  # aget v1, v2(p0), v0
+                + b'\x8e\x11'  # int-to-char v1, v1
+                + struct.pack('<BBHH', 0x71, 0x10, m_surr, 0x0001)
+                + b'\x21\x21'  # array-length v1, v2(p0)
+                + struct.pack('<BBHH', 0x71, 0x51, m_ac, 0x0202)  # arraycopy(v2, v0, v2, v0, v1)
+                + b'\x0e\x00'
+            )
+
+        # M2: mPrimType(int p0): Array.newInstance(int.class, p0) via DEX const-class I
+        def fn_prim_type(c):
+            m_ni = c['m'][(b'Ljava/lang/reflect/Array;', b'newInstance', b'Ljava/lang/Object;', (b'Ljava/lang/Class;', b'I'))]
+            return (
+                struct.pack('<BBH', 0x1C, 0x00, c['t'][b'I'])
+                + struct.pack('<BBHH', 0x71, 0x20, m_ni, 0x0010)
+                + b'\x0c\x00\x11\x00'
+            )
+
+        # M3: mBigUnbox(BigInteger p0, BigInteger p1): sinkInt(p0.intValue()) via Number.intValue()
+        def fn_big_unbox(c):
+            m_iv = c['m'][(b'Ljava/lang/Number;', b'intValue', b'I', ())]
+            m_si = c['m'][(b'Lp/MechProbe;', b'sinkInt', b'V', (b'I',))]
+            return (
+                struct.pack('<BBHH', 0x6E, 0x10, m_iv, 0x0001)  # p0 is v1
+                + b'\x0a\x00'
+                + struct.pack('<BBHH', 0x71, 0x10, m_si, 0x0000)
+                + b'\x0e\x00'
+            )
+
+        # M4: mBoolDiamond(Map p0, boolean p1, boolean p2): p0.put("k", Boolean.valueOf(!p1))
+        def fn_bool_diamond(c):
+            m_bv = c['m'][(b'Ljava/lang/Boolean;', b'valueOf', b'Ljava/lang/Boolean;', (b'Z',))]
+            m_put = c['m'][(b'Ljava/util/Map;', b'put', b'Ljava/lang/Object;', (b'Ljava/lang/Object;', b'Ljava/lang/Object;'))]
+            return (
+                struct.pack('<BBBB', 0xDF, 0x00, 0x03, 0x01)  # xor-int/lit8 v0, v3(p1), 1
+                + struct.pack('<BBHH', 0x71, 0x10, m_bv, 0x0000)
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'mBoolDiamond'])
+                + struct.pack('<BBHH', 0x72, 0x30, m_put, 0x0012)  # p0 is v2
+                + b'\x0e\x00'
+            )
+
+        # M6: mCloneOrder(Object[] p0, List p1): p1.getClass(); sinkArr((Object[]) p0.clone())
+        def fn_clone_order(c):
+            m_cl = c['m'][(b'Ljava/lang/Object;', b'clone', b'Ljava/lang/Object;', ())]
+            m_sa = c['m'][(b'Lp/MechProbe;', b'sinkArr', b'V', (b'[Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBHH', 0x6E, 0x10, m_cl, 0x0001)  # p0 is v1
+                + b'\x0c\x00'
+                + struct.pack('<BBH', 0x1F, 0x00, c['t'][b'[Ljava/lang/Object;'])
+                + struct.pack('<BBHH', 0x71, 0x10, m_sa, 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/MechProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'CUSTOM_TYPE', b'Ljava/lang/Class;', 0x0009)],
+                    'directs': [
+                        (b'sinkInt', b'V', (b'I',), 0x0009, (1, 1, 0, fn_nop)),
+                        (b'sinkArr', b'V', (b'[Ljava/lang/Object;',), 0x0009, (1, 1, 0, fn_nop)),
+                        (b'mUnary', b'V', (b'[I', b'I'), 0x0009, (4, 2, 5, fn_unary)),
+                        (b'mPrimType', b'Ljava/lang/Object;', (b'I',), 0x0009, (2, 1, 2, fn_prim_type)),
+                        (b'mBigUnbox', b'V', (b'Ljava/math/BigInteger;', b'Ljava/math/BigInteger;'), 0x0009, (3, 2, 1, fn_big_unbox)),
+                        (b'mBoolDiamond', b'V', (b'Ljava/util/Map;', b'Z', b'Z'), 0x0009, (5, 3, 3, fn_bool_diamond)),
+                        (b'mCloneOrder', b'V', (b'[Ljava/lang/Object;', b'Ljava/util/List;'), 0x0009, (3, 2, 1, fn_clone_order)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Character;', b'isHighSurrogate', b'Z', (b'C',)),
+                (b'Ljava/lang/System;', b'arraycopy', b'V', (b'Ljava/lang/Object;', b'I', b'Ljava/lang/Object;', b'I', b'I')),
+                (b'Ljava/lang/reflect/Array;', b'newInstance', b'Ljava/lang/Object;', (b'Ljava/lang/Class;', b'I')),
+                (b'Ljava/lang/Number;', b'intValue', b'I', ()),
+                (b'Ljava/lang/Boolean;', b'valueOf', b'Ljava/lang/Boolean;', (b'Z',)),
+                (b'Ljava/util/Map;', b'put', b'Ljava/lang/Object;', (b'Ljava/lang/Object;', b'Ljava/lang/Object;')),
+                (b'Ljava/lang/Object;', b'clone', b'Ljava/lang/Object;', ()),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_path = t / 'classes.dex'
+            dex_path.write_bytes(dex_bytes)
+
+            # A) Faithful source exercising M1, M2, M3, M4, M6 -> 0 shifts across all gates
+            src_good = t / 'good_src'
+            out_good = t / 'good_out'
+            src_good.mkdir()
+            out_good.mkdir()
+            (src_good / 'MechProbe.java').write_text(
+                'package p;\n'
+                'import java.lang.reflect.Array;\n'
+                'import java.math.BigInteger;\n'
+                'import java.util.List;\n'
+                'import java.util.Map;\n'
+                'public class MechProbe {\n'
+                '    public static Class<?> CUSTOM_TYPE;\n'
+                '    public static void sinkInt(int v) {}\n'
+                '    public static void sinkArr(Object[] a) {}\n'
+                '    public static void mUnary(int[] arr, int wrong) {\n'
+                '        Character.isHighSurrogate((char) arr[0]);\n'
+                '        Object poly = arr;\n'
+                '        System.arraycopy(arr, 0, arr, 0, Array.getLength(poly));\n'
+                '    }\n'
+                '    public static Object mPrimType(int n) { return Array.newInstance(int.class, n); }\n'
+                '    public static void mBigUnbox(BigInteger a, BigInteger b) { sinkInt(a.intValue()); }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static void mBoolDiamond(Map m, boolean z1, boolean z2) { m.put("mBoolDiamond", !z1); }\n'
+                '    public static void mCloneOrder(Object[] arr, List<?> list) {\n'
+                '        list.getClass();\n'
+                '        sinkArr(arr.clone());\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_good), str(src_good / 'MechProbe.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                good_res = compare_invokes(model, out_good)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(good_res['overload_shifts'], [])
+            self.assertEqual(good_res['missing_or_extra'], [])
+            self.assertEqual(good_res['order_shifts'], [])
+            self.assertEqual(good_res['provenance_shifts'], [])
+
+            # B) Negative counterexamples proving real semantic bugs are NEVER masked by M1..M4, M6
+            src_bad = t / 'bad_src'
+            out_bad = t / 'bad_out'
+            src_bad.mkdir()
+            out_bad.mkdir()
+            (src_bad / 'MechProbe.java').write_text(
+                'package p;\n'
+                'import java.lang.reflect.Array;\n'
+                'import java.math.BigInteger;\n'
+                'import java.util.List;\n'
+                'import java.util.Map;\n'
+                'public class MechProbe {\n'
+                '    public static Class<?> CUSTOM_TYPE;\n'
+                '    public static void sinkInt(int v) {}\n'
+                '    public static void sinkArr(Object[] a) {}\n'
+                '    public static void mUnary(int[] arr, int wrong) {\n'
+                '        Character.isHighSurrogate((char) wrong);\n'
+                '        System.arraycopy(arr, 0, arr, 0, arr.length);\n'
+                '    }\n'
+                '    public static Object mPrimType(int n) { return Array.newInstance(CUSTOM_TYPE, n); }\n'
+                '    public static void mBigUnbox(BigInteger a, BigInteger b) { sinkInt(b.intValue()); }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static void mBoolDiamond(Map m, boolean z1, boolean z2) { m.put("mBoolDiamond", false); }\n'
+                '    public static void mCloneOrder(Object[] arr, List<?> list) {\n'
+                '        sinkArr(arr);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_bad), str(src_bad / 'MechProbe.java')], check=True)
+            model = _load_dex_model(str(dex_path), 'classes.dex')
+            try:
+                bad_res = compare_invokes(model, out_bad)
+            finally:
+                _reset_util_hooks()
+            prov_flagged = {m_n for _, m_n, _, _, _ in bad_res['provenance_shifts']}
+            self.assertEqual(prov_flagged, {'mUnary', 'mPrimType', 'mBigUnbox', 'mBoolDiamond'})
+            miss_flagged = {m_n for _, m_n, _, _, _ in bad_res['missing_or_extra']}
+            self.assertIn('mCloneOrder', miss_flagged)
+
+            # C) Additional M4 negative counterexamples: `!z2` (wrong boolean param) and `null`
+            for bad_expr, expected_rhs in [('!z2', ['PARAM#2']), ('null', ['NULL_ZERO'])]:
+                tag = 'z2' if bad_expr == '!z2' else 'null'
+                src_c = t / f'c_{tag}_src'
+                out_c = t / f'c_{tag}_out'
+                src_c.mkdir()
+                out_c.mkdir()
+                (src_c / 'MechProbe.java').write_text(
+                    'package p;\n'
+                    'import java.util.Map;\n'
+                    'public class MechProbe {\n'
+                    '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                    f'    public static void mBoolDiamond(Map m, boolean z1, boolean z2) {{ m.put("mBoolDiamond", {bad_expr}); }}\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                subprocess.run([JAVAC, '-d', str(out_c), str(src_c / 'MechProbe.java')], check=True)
+                model = _load_dex_model(str(dex_path), 'classes.dex')
+                try:
+                    c_res = compare_invokes(model, out_c)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual(len(c_res['provenance_shifts']), 1)
+                self.assertEqual(c_res['provenance_shifts'][0][4][0], 'disjoint')
+                self.assertEqual(c_res['provenance_shifts'][0][4][3], expected_rhs)
+
 
 if __name__ == '__main__':
     unittest.main()
