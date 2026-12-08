@@ -28,12 +28,9 @@ stays as it is: one error where the exception comes from.
 """
 
 import collections
-import hashlib
-import json
-import os
 import struct
-import tempfile
 
+from droidasc.asc_client import disk_cache
 from droidasc.asc_client.apk.dex_reader import _decode_name, _read_string_data_bytes
 
 THROWABLE = 'Ljava/lang/Throwable;'
@@ -1135,26 +1132,43 @@ class Thrown:
         return tuple(found.get(name + descriptor.replace(' ', ''), ()))
 
 
-def _cache_path(fingerprints):
+def _cache_key(fingerprints) -> str | None:
+    if not fingerprints:
+        return None
     from droidasc.asc_client import platform_api
 
-    # (the answer is that of this program, this platform file, this app)
-    digest = hashlib.sha1(
-        repr((VERSION, platform_api.get().source, sorted(fingerprints))).encode('utf-8')
-    ).hexdigest()
-    return os.path.join(tempfile.gettempdir(), 'asc-throws-%s.json' % digest[:20])
+    return disk_cache.make_key(
+        'throws',
+        [VERSION, str(platform_api.get().source), sorted(str(f) for f in fingerprints)],
+    )
+
+
+def _cache_path(fingerprints) -> str | None:
+    key = _cache_key(fingerprints)
+    if key is None:
+        return None
+    return str(disk_cache._entry_path(disk_cache.get_cache_dir(), 'throws', key))
 
 
 def load_cached(fingerprints):
-    """Return cached ``Thrown`` for ``fingerprints`` if already on disk, else ``None``."""
-    if not fingerprints:
+    """Return cached ``Thrown`` for ``fingerprints`` if valid in user-private cache, else ``None``."""
+    key = _cache_key(fingerprints)
+    if key is None:
         return None
-    path = _cache_path(fingerprints)
-    try:
-        with open(path, encoding='utf-8') as kept:
-            return Thrown(json.load(kept))
-    except (OSError, ValueError):
+    raw = disk_cache.read_json('throws', key)
+    if not isinstance(raw, dict):
         return None
+    table = {}
+    for cls, methods in raw.items():
+        if not isinstance(cls, str) or not isinstance(methods, dict):
+            return None
+        clean_m = {}
+        for sig, excs in methods.items():
+            if not isinstance(sig, str) or not isinstance(excs, list) or not all(isinstance(e, str) for e in excs):
+                return None
+            clean_m[sig] = excs
+        table[cls] = clean_m
+    return Thrown(table)
 
 
 def from_scans(scans, fingerprints=None):
@@ -1164,7 +1178,7 @@ def from_scans(scans, fingerprints=None):
     cached = load_cached(fingerprints)
     if cached is not None:
         return cached
-    path = _cache_path(fingerprints) if fingerprints else None
+    key = _cache_key(fingerprints)
     table = {}
     ok = False
     try:
@@ -1174,14 +1188,8 @@ def from_scans(scans, fingerprints=None):
         solved = {}
     for (cls, name, descriptor), exceptions in solved.items():
         table.setdefault(cls, {})[name + descriptor] = list(exceptions)
-    if ok and path is not None:
-        try:
-            temporary = '%s.%d' % (path, os.getpid())
-            with open(temporary, 'w', encoding='utf-8') as kept:
-                json.dump(table, kept)
-            os.replace(temporary, path)
-        except OSError:
-            pass
+    if ok and key is not None:
+        disk_cache.write_json('throws', key, table)
     return Thrown(table)
 
 

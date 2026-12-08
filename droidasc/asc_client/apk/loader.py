@@ -155,6 +155,50 @@ def _parse_top_dex_entries(mm : mmap.mmap):
     return entries
 
 
+def _parse_cd_dex_crcs(mm : mmap.mmap) -> dict:
+    """Return ``{local_header_off: crc32_uint32}`` for top-level DEX entries from the ZIP central directory."""
+    if is_dex(mm):
+        return {}
+    try:
+        cd_off, cd_end = _central_directory(mm)
+    except ValueError:
+        return {}
+    crcs = {}
+    pos = cd_off
+    while True:
+        pos = mm.find(b"classes", pos, cd_end)
+        if pos < 0:
+            break
+        header_off = pos - 46
+        pos += 7
+        if header_off < cd_off or mm[header_off:header_off + 4] != _CD_SIG:
+            continue
+        name_len = _U16_FROM(mm, header_off + 28)[0]
+        name_start = header_off + 46
+        name_end = name_start + name_len
+        if name_end > cd_end:
+            continue
+        name_bytes = mm[name_start:name_end]
+        if name_bytes.endswith(_DEX_SUFFIX) and _SLASH not in name_bytes:
+            lh_off = _U32_FROM(mm, header_off + 42)[0]
+            crcs[lh_off] = _U32_FROM(mm, header_off + 16)[0]
+    if crcs:
+        return crcs
+    ptr = cd_off
+    while ptr + 46 <= cd_end:
+        if mm[ptr:ptr + 4] != _CD_SIG:
+            break
+        name_len = _U16_FROM(mm, ptr + 28)[0]
+        extra_len = _U16_FROM(mm, ptr + 30)[0]
+        comment_len = _U16_FROM(mm, ptr + 32)[0]
+        name_end = ptr + 46 + name_len
+        name_bytes = mm[ptr + 46:name_end]
+        if name_bytes.endswith(_DEX_SUFFIX) and _SLASH not in name_bytes:
+            crcs[_U32_FROM(mm, ptr + 42)[0]] = _U32_FROM(mm, ptr + 16)[0]
+        ptr = name_end + extra_len + comment_len
+    return crcs
+
+
 def _central_directory(mm : mmap.mmap):
     eocd_idx = _find_eocd(mm)
     if eocd_idx < 0:

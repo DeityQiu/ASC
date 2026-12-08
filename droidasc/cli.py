@@ -701,8 +701,17 @@ def _run_gui(argv):
     parser.add_argument("--gui", action="store_true", help="Launch GUI.")
     parser.add_argument("--threads", "--thread", type=int, default=8, help="Worker count.")
     parser.add_argument("--debug", action="store_true", help="Enable debug mode.")
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable reading and writing the user-private cross-DEX disk cache.",
+    )
     parser.add_argument("--gui-foreground", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if getattr(args, "no_cache", False):
+        from droidasc.asc_client import disk_cache
+
+        disk_cache.set_enabled(False)
 
     if not args.debug and not args.gui_foreground:
         cmd = [
@@ -714,6 +723,8 @@ def _run_gui(argv):
             "--threads",
             str(args.threads),
         ]
+        if getattr(args, "no_cache", False):
+            cmd.append("--no-cache")
         creationflags = 0
         start_new_session = False
         if os.name == "nt":
@@ -737,6 +748,35 @@ def _run_gui(argv):
     launch_gui(inputs.prepare(args.apk_path), max_workers=args.threads, debug=args.debug)
 
 
+def _handle_cache(args):
+    from droidasc.asc_client import disk_cache
+
+    if getattr(args, "clear", False):
+        payload = disk_cache.clear_cache()
+        payload["action"] = "cleared"
+        payload.update(disk_cache.cache_status())
+    else:
+        payload = disk_cache.cache_status()
+        payload["action"] = "status"
+    if getattr(args, "json", False):
+        return _emit_json(payload)
+    if getattr(args, "dir_only", False) and not getattr(args, "clear", False):
+        sys.stdout.write(payload["cache_dir"] + "\n")
+        return
+    if payload["action"] == "cleared":
+        sys.stdout.write(
+            f"Cleared {payload['removed_files']} file(s) ({payload['freed_bytes']} bytes) from {payload['cache_dir']}\n"
+        )
+    else:
+        sys.stdout.write(
+            f"cache_dir: {payload['cache_dir']}\n"
+            f"enabled: {payload['enabled']}\n"
+            f"files: {payload['files']}\n"
+            f"total_bytes: {payload['total_bytes']}\n"
+            f"max_bytes: {payload['max_bytes']}\n"
+        )
+
+
 def main():
     if len(sys.argv) == 1:
         _build_main_parser().print_help()
@@ -749,6 +789,14 @@ def main():
     args = parser.parse_args()
 
     try:
+        if getattr(args, "no_cache", False) or getattr(args, "global_no_cache", False):
+            from droidasc.asc_client import disk_cache
+
+            disk_cache.set_enabled(False)
+        if args.command == "cache":
+            _handle_cache(args)
+            return
+
         # (a bundle of APKs or a jar is made into something APK-shaped first)
         from droidasc.asc_client import inputs
 
@@ -811,6 +859,12 @@ def _build_main_parser():
   droidasc findrefs app.apk method notify --class MainActivity --fuzzy-class -o method_refs.txt
   droidasc findrefs app.apk field apiKey -o field_refs.txt
 """,
+    )
+    parser.add_argument(
+        "--no-cache",
+        dest="global_no_cache",
+        action="store_true",
+        help="Disable reading and writing the user-private cross-DEX disk cache.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1136,6 +1190,41 @@ def _build_main_parser():
     field_parser.add_argument("--class", dest="class_name", default=None, help="Dalvik class or fuzzy class pattern.")
     field_parser.add_argument("--fuzzy-class", action="store_true", help="Treat --class as fuzzy match.")
     field_parser.add_argument("--exact", action="store_true", help="Match the field name exactly instead of as a substring.")
+
+    for with_cache in (
+        getclass_parser,
+        listclass_parser,
+        getmanifest_parser,
+        getres_parser,
+        export_parser,
+        grep_parser,
+        mcp_parser,
+        rename_parser,
+        comment_parser,
+        names_parser,
+        findrefs_parser,
+    ):
+        with_cache.add_argument(
+            "--no-cache",
+            action="store_true",
+            help="Disable reading and writing the user-private cross-DEX disk cache.",
+        )
+
+    cache_parser = subparsers.add_parser(
+        "cache",
+        help="Inspect or clear the user-private cross-DEX disk cache (~/.cache/droidasc).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  droidasc cache
+  droidasc cache --clear
+  droidasc cache --clear --json
+  droidasc cache --dir
+""",
+    )
+    cache_parser.add_argument("--debug", action="store_true", help="Enable debug output.")
+    cache_parser.add_argument("--clear", action="store_true", help="Remove all cached cross-DEX files.")
+    cache_parser.add_argument("--dir", dest="dir_only", action="store_true", help="Print only the resolved cache directory path.")
+    cache_parser.add_argument("--json", action="store_true", help="Emit structured JSON.")
 
     for sub_p in (string_parser, type_parser, method_parser, field_parser):
         sub_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON.")

@@ -184,3 +184,18 @@ DEX bytecode (especially after Kotlin coroutines, R8 whole-program optimization,
 | **Bytecode behavioral equivalence** | Constructor field reordering, `Float.compare` `-0.0`/`NaN` drift, inverted `NaN` guards, exception-order inversions, and ~55–58% `javac` clean rate on R8 APKs | Verified across **9 bytecode + static CFG gates** and **25,100 Dalvik-vs-JVM differential execution vectors (`0` shifts)**; `98.75%` (`Clash`) and `97.73%` (`MT`) `javac` zero-error rate |
 | **Cross-reference granularity** | `get_xrefs_to_class` / `method` / `field` (no string/inheritance xrefs with 1-based caller source line snippets in one call) | Unified `find_xrefs` across `method`, `field`, `type`, `string`, `extends`, and `impl` across all DEXes, with optional 1-based caller source line + snippet (`include_source_lines=true`) |
 | **Persistent agent memory & Frida alignment** | In-GUI volatile renames; default `--rename-flags` mutates non-ASCII/keyword identifiers away from runtime ART names | Persistent `<apk>.asc.json` (`rename_symbol`, `set_comment`) + `--mapping` support; every symbol returns both rendered Java name and exact runtime Dalvik ID (`dex_name`, `Lpkg/Cls;->m(desc)ret`) for Frida/Xposed/JNI |
+
+---
+
+## 6. User-Private Cross-DEX Disk Cache & Security Controls
+
+To accelerate repeated queries and multi-session workflows on large multi-DEX APKs (`weixin8080` 18-DEX warm startup `< 30 ms`), Droid ASC caches cross-DEX `Siblings` and `throws` tables on disk under strict untrusted-input security invariants:
+
+- **Private location & POSIX permissions**: Stored under `$DROIDASC_CACHE_DIR` (if set), else `$XDG_CACHE_HOME/droidasc` or `~/.cache/droidasc` (`%LOCALAPPDATA%\droidasc\cache` on Windows) — **never** in shared `/tmp`. Directories are created with mode `0700` and cache files with `0600`; on POSIX, symlinks (`lstat` / `O_NOFOLLOW`), foreign-UID files/directories (`st_uid != os.getuid()`), and group/world permission bits are rejected with an automatic fallback to in-memory recomputation.
+- **Non-executable pure-data format**: Entries (`asc-cache-*.json.zl`) use bounded `zlib` + UTF-8 JSON with strict schema type validation (never `pickle` or `marshal`).
+- **Collision-resistant & auto-invalidating keys**: Cache keys combine ZIP Central Directory CRC-32, compressed/uncompressed entry sizes, raw entry SHA-256 slices, platform API metadata, and the **SHA-256 content hash of Droid ASC's table-builder Python modules** — forged DEX header SHA-1 fields cannot collide keys, and code edits invalidate stale entries automatically.
+- **Flags, environment variables, & size cap**:
+  - `--no-cache` (accepted on any CLI subcommand, e.g. `droidasc export app.apk -o out/ --no-cache` or `droidasc mcp app.apk --no-cache`) or `DROIDASC_NO_CACHE=1`: disables all disk cache reads and writes.
+  - `DROIDASC_CACHE_DIR=/custom/path`: overrides the cache directory.
+  - `DROIDASC_CACHE_MAX_MB=256` (default `256` MB; `0` disables caching): automatically evicts oldest entries when total cache usage exceeds the budget.
+  - `droidasc cache` / `droidasc cache --clear [--json]`: inspects or purges all cached entries.

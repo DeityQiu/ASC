@@ -22,12 +22,10 @@ kept.
 
 import bisect
 import hashlib
-import os
-import pickle
 import struct
-import tempfile
 import zlib
 
+from droidasc.asc_client import disk_cache
 from droidasc.asc_client.apk.dex_reader import (
     class_table,
     enum_classes,
@@ -37,71 +35,118 @@ from droidasc.asc_client.apk.dex_reader import (
 )
 
 ENUM = "Ljava/lang/Enum;"
-SIBLINGS_CACHE_VERSION = 1
 _IN_WORKER = False
 _U16_FROM = struct.Struct("<H").unpack_from
 _U32_FROM = struct.Struct("<I").unpack_from
+_FINGERPRINT_MEMO = {}
 
 
 def fingerprint(dex_buf):
-    """What tells one DEX from another: its length and SHA-1 signature."""
-    return len(dex_buf), bytes(memoryview(dex_buf)[12:32])
+    """What tells one DEX from another: its length and cryptographic SHA-256 digest."""
+    if isinstance(dex_buf, bytes):
+        hit = _FINGERPRINT_MEMO.get(id(dex_buf))
+        if hit is not None and hit[0] is dex_buf:
+            return hit[1]
+        mark = (len(dex_buf), hashlib.sha256(dex_buf).digest()[:20])
+        if len(_FINGERPRINT_MEMO) >= 8:
+            _FINGERPRINT_MEMO.clear()
+        _FINGERPRINT_MEMO[id(dex_buf)] = (dex_buf, mark)
+        return mark
+    mv = memoryview(dex_buf)
+    return len(mv), hashlib.sha256(mv).digest()[:20]
 
 
-def _siblings_cache_path(cache_digest: str) -> str:
-    return os.path.join(tempfile.gettempdir(), "asc-siblings-%s.pkl" % cache_digest)
-
-
-def _peek_entry_head(mm, entry) -> bytes:
-    """Decompress at most the first 112 bytes of a DEX entry (~5 us)."""
+def _entry_data_slice(mm, entry):
+    """Return ``(data_off, data_len, lh_meta)`` for a ZIP entry, or ``(0, len(mm), None)`` for bare DEX."""
     from droidasc.asc_client.apk.loader import _LH_SIG, _WHOLE_FILE
 
     _name, uncomp_size, comp_size, lh_off, comp_method = entry
     if lh_off == _WHOLE_FILE:
-        return bytes(memoryview(mm)[: min(112, len(mm))])
+        return 0, len(mm), None
     if lh_off < 0 or lh_off + 30 > len(mm) or mm[lh_off : lh_off + 4] != _LH_SIG:
-        return b""
+        return -1, 0, None
+    flags_lh = _U16_FROM(mm, lh_off + 6)[0]
+    crc_lh = _U32_FROM(mm, lh_off + 14)[0]
+    comp_lh = _U32_FROM(mm, lh_off + 18)[0]
+    uncomp_lh = _U32_FROM(mm, lh_off + 22)[0]
     name_len = _U16_FROM(mm, lh_off + 26)[0]
     extra_len = _U16_FROM(mm, lh_off + 28)[0]
     data_off = lh_off + 30 + name_len + extra_len
-    if data_off >= len(mm):
+    if data_off > len(mm):
+        return -1, 0, None
+    raw_len = comp_size if comp_method in (0, 8) else (uncomp_size or comp_size)
+    data_len = max(0, min(len(mm) - data_off, raw_len))
+    return data_off, data_len, [flags_lh, crc_lh, comp_lh, uncomp_lh]
+
+
+def _peek_entry_head(mm, entry, data_off: int, data_len: int) -> bytes:
+    """Decompress at most the first 112 bytes of a DEX entry (~5 us)."""
+    from droidasc.asc_client.apk.loader import _WHOLE_FILE
+
+    if entry[3] == _WHOLE_FILE:
+        return bytes(memoryview(mm)[: min(112, len(mm))])
+    if data_off < 0 or data_len <= 0:
         return b""
-    if comp_method == 8:
-        end = min(len(mm), data_off + min(comp_size, 1024))
-        return zlib.decompressobj(-15).decompress(memoryview(mm)[data_off:end], 112)
-    size = comp_size if comp_method == 0 else (uncomp_size or comp_size)
-    return bytes(memoryview(mm)[data_off : min(len(mm), data_off + min(size, 112))])
-
-
-def _peek_apk_fingerprint(apk_path: str, mm, entries: list):
-    """Return ``(cache_digest, exact_marks_or_None)`` from 112-byte DEX headers without full inflation."""
-    parts = []
-    exact_marks = []
-    all_exact = True
-    for entry in entries:
-        head = _peek_entry_head(mm, entry)
-        if len(head) >= 0x40 and head[:4] == b"dex\n":
-            file_sz, hdr_sz = _U32_FROM(head, 32)[0], _U32_FROM(head, 36)[0]
-            sha1 = bytes(head[12:32])
-            parts.append((entry[0], entry[1], entry[2], file_sz, sha1))
-            uncomp = entry[1] or entry[2]
-            if hdr_sz == 0x70 and (not uncomp or file_sz == uncomp):
-                exact_marks.append(repr((file_sz, sha1)))
-            else:
-                all_exact = False
-        else:
-            all_exact = False
-            parts.append((entry[0], entry[1], entry[2], entry[3], entry[4]))
-    if not all_exact:
+    if entry[4] == 8:
+        end = data_off + min(data_len, 1024)
         try:
-            st = os.stat(apk_path)
-            parts.append((st.st_size, st.st_mtime_ns))
-        except OSError:
-            pass
-    digest = hashlib.sha1(
-        repr((SIBLINGS_CACHE_VERSION, parts)).encode("utf-8")
-    ).hexdigest()[:20]
-    return digest, (exact_marks if all_exact and exact_marks else None)
+            return zlib.decompressobj(-15).decompress(memoryview(mm)[data_off:end], 112)
+        except zlib.error:
+            return b""
+    return bytes(memoryview(mm)[data_off : data_off + min(data_len, 112)])
+
+
+def _sample_sha256(mm, data_off: int, data_len: int) -> str:
+    """Hash raw entry bytes (full SHA-256 if <= 32 KB, else 3 x 4 KB boundary/mid slices)."""
+    if data_off < 0 or data_len <= 0:
+        return ""
+    mv = memoryview(mm)
+    h = hashlib.sha256()
+    if data_len <= 32768:
+        h.update(mv[data_off : data_off + data_len])
+    else:
+        win = 4096
+        mid = data_off + (data_len - win) // 2
+        end = data_off + data_len - win
+        h.update(mv[data_off : data_off + win])
+        h.update(mv[mid : mid + win])
+        h.update(mv[end : end + win])
+    return h.hexdigest()[:32]
+
+
+def _peek_apk_fingerprint(_apk_path: str, mm, entries: list):
+    """Build collision-resistant cache keys from ZIP CRC-32, sizes, boundary SHA-256, and DEX headers."""
+    from droidasc.asc_client import platform_api
+    from droidasc.asc_client.apk.loader import _WHOLE_FILE, _parse_cd_dex_crcs
+
+    cd_crcs = _parse_cd_dex_crcs(mm)
+    entry_parts = []
+    for entry in entries:
+        name, uncomp_size, comp_size, lh_off, comp_method = entry
+        if lh_off == _WHOLE_FILE:
+            full_sha = hashlib.sha256(memoryview(mm)).hexdigest()
+            entry_parts.append(["raw_dex", name, len(mm), full_sha])
+            continue
+        data_off, data_len, lh_meta = _entry_data_slice(mm, entry)
+        head = _peek_entry_head(mm, entry, data_off, data_len)
+        sample_hash = _sample_sha256(mm, data_off, data_len)
+        crc_cd = cd_crcs.get(lh_off, -1)
+        entry_parts.append([
+            "zip_dex",
+            name,
+            int(crc_cd),
+            int(uncomp_size),
+            int(comp_size),
+            int(comp_method),
+            int(lh_off),
+            lh_meta,
+            head.hex(),
+            sample_hash,
+        ])
+    apk_payload = [len(mm), str(platform_api.get().source), entry_parts]
+    digest = disk_cache.make_key("siblings", apk_payload)
+    entry_fps = [repr(part) for part in entry_parts]
+    return digest, (entry_fps if entry_fps else None)
 
 
 def _extract_buffer_bundle(buf: bytes, need_hierarchy_and_wanted: bool, need_throws: bool):
@@ -200,25 +245,161 @@ class Siblings:
         cache_digest = self._apk_info[2]
         if not cache_digest:
             return False
-        path = _siblings_cache_path(cache_digest)
+        raw = disk_cache.read_json("siblings", cache_digest)
+        if not isinstance(raw, dict):
+            return False
         try:
-            with open(path, "rb") as fp:
-                state = pickle.load(fp)
-            (
-                self._tables,
-                roots0,
-                roots1,
-                self._places,
-                self._members,
-                self._inner,
-                self._classes,
-                self._where,
-                self._wanted,
-            ) = state
-            self._roots = (set(roots0), set(roots1))
-            self._mark_set = frozenset(mark for _, mark, _ in self._tables)
+            raw_tables = raw["tables"]
+            if not isinstance(raw_tables, list):
+                return False
+            tables = []
+            places_list = []
+            for item in raw_tables:
+                if not isinstance(item, list) or len(item) != 3:
+                    return False
+                idx, raw_mark, enums_d = item
+                if (
+                    not isinstance(idx, int)
+                    or not isinstance(raw_mark, list)
+                    or len(raw_mark) != 2
+                    or not isinstance(raw_mark[0], int)
+                    or not isinstance(raw_mark[1], str)
+                    or not isinstance(enums_d, dict)
+                ):
+                    return False
+                if not all(isinstance(k, str) and isinstance(v, str) for k, v in enums_d.items()):
+                    return False
+                mark = (raw_mark[0], bytes.fromhex(raw_mark[1]))
+                tables.append((idx, mark, enums_d))
+                places_list.append((idx, mark))
+
+            roots = raw["roots"]
+            if (
+                not isinstance(roots, list)
+                or len(roots) != 2
+                or not all(isinstance(r, list) and all(isinstance(s, str) for s in r) for r in roots)
+            ):
+                return False
+
+            n_places = len(places_list)
+            raw_places = raw["places"]
+            if not isinstance(raw_places, dict):
+                return False
+            places = {}
+            for k, pid in raw_places.items():
+                if not isinstance(k, str) or not isinstance(pid, int) or pid < 0 or pid >= n_places:
+                    return False
+                places[k] = places_list[pid]
+
+            members = raw["members"]
+            if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+                return False
+
+            raw_inner = raw["inner"]
+            if not isinstance(raw_inner, list) or len(raw_inner) != 4:
+                return False
+            raw_enc, raw_ch, raw_nn, raw_ex = raw_inner
+            if (
+                not isinstance(raw_enc, dict)
+                or not isinstance(raw_ch, dict)
+                or not isinstance(raw_nn, list)
+                or not isinstance(raw_ex, list)
+            ):
+                return False
+            enclosing = {}
+            for k, v in raw_enc.items():
+                if (
+                    not isinstance(k, str)
+                    or not isinstance(v, list)
+                    or len(v) != 2
+                    or not isinstance(v[0], str)
+                    or not (v[1] is None or isinstance(v[1], str))
+                ):
+                    return False
+                enclosing[k] = (v[0], v[1])
+            children = {}
+            for k, vals in raw_ch.items():
+                if not isinstance(k, str) or not isinstance(vals, list) or not all(isinstance(x, str) for x in vals):
+                    return False
+                children[k] = list(vals)
+            if not all(isinstance(x, str) for x in raw_nn):
+                return False
+            non_nested = set(raw_nn)
+            excluded = set()
+            for pair in raw_ex:
+                if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(x, str) for x in pair):
+                    return False
+                excluded.add((pair[0], pair[1]))
+
+            raw_classes = raw["classes"]
+            if not isinstance(raw_classes, dict):
+                return False
+            classes = {}
+            for k, v in raw_classes.items():
+                if (
+                    not isinstance(k, str)
+                    or not isinstance(v, list)
+                    or len(v) != 3
+                    or not (v[0] is None or isinstance(v[0], str))
+                    or not isinstance(v[1], list)
+                    or not all(isinstance(x, str) for x in v[1])
+                    or not isinstance(v[2], int)
+                ):
+                    return False
+                classes[k] = (v[0], tuple(v[1]), v[2])
+
+            raw_where = raw["where"]
+            if not isinstance(raw_where, dict):
+                return False
+            where = {}
+            for k, pid in raw_where.items():
+                if not isinstance(k, str) or not isinstance(pid, int) or pid < 0 or pid >= n_places:
+                    return False
+                where[k] = places_list[pid]
+
+            raw_wanted = raw["wanted"]
+            if not isinstance(raw_wanted, dict):
+                return False
+            wanted = {}
+            for k, cmap in raw_wanted.items():
+                if not isinstance(k, str) or not isinstance(cmap, dict):
+                    return False
+                if not all(isinstance(ck, str) and isinstance(cv, str) for ck, cv in cmap.items()):
+                    return False
+                wanted[k] = dict(cmap)
+
+            thrown_obj = None
+            raw_thrown = raw.get("thrown")
+            if raw_thrown is not None:
+                if not isinstance(raw_thrown, dict):
+                    return False
+                from droidasc.asc_client import throws
+
+                th_table = {}
+                for cls, mmap in raw_thrown.items():
+                    if not isinstance(cls, str) or not isinstance(mmap, dict):
+                        return False
+                    clean_m = {}
+                    for sig, excs in mmap.items():
+                        if not isinstance(sig, str) or not isinstance(excs, list) or not all(isinstance(e, str) for e in excs):
+                            return False
+                        clean_m[sig] = excs
+                    th_table[cls] = clean_m
+                thrown_obj = throws.Thrown(th_table)
+
+            self._tables = tables
+            self._roots = (set(roots[0]), set(roots[1]))
+            self._places = places
+            self._members = members
+            self._inner = (enclosing, children, non_nested, excluded)
+            self._classes = classes
+            self._where = where
+            self._wanted = wanted
+            if thrown_obj is not None:
+                self._thrown = thrown_obj
+            self._mark_set = frozenset(mark for _, mark, _ in tables)
             return True
-        except Exception:
+        except (KeyError, ValueError, TypeError):
             return False
 
     def _save_disk_cache(self):
@@ -226,28 +407,44 @@ class Siblings:
             return
         if self._tables is None or self._classes is None or self._wanted is None:
             return
-        path = _siblings_cache_path(self._apk_info[2])
-        tmp_path = "%s.%d" % (path, os.getpid())
+        place_to_id = {
+            (idx, mark): pid for pid, (idx, mark, _) in enumerate(self._tables)
+        }
         try:
-            state = (
-                self._tables,
-                self._roots[0],
-                self._roots[1],
-                self._places,
-                self._members,
-                self._inner,
-                self._classes,
-                self._where,
-                self._wanted,
-            )
-            with open(tmp_path, "wb") as fp:
-                pickle.dump(state, fp, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp_path, path)
-        except OSError:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+            enc, ch, nn, ex = self._inner
+            payload = {
+                "tables": [
+                    [idx, [mark[0], mark[1].hex()], enums_d]
+                    for idx, mark, enums_d in self._tables
+                ],
+                "roots": [sorted(self._roots[0]), sorted(self._roots[1])],
+                "places": {
+                    k: place_to_id[pl]
+                    for k, pl in self._places.items()
+                    if pl in place_to_id
+                },
+                "members": self._members,
+                "inner": [
+                    {k: [v[0], v[1]] for k, v in enc.items()},
+                    ch,
+                    sorted(nn),
+                    sorted([a, b] for a, b in ex),
+                ],
+                "classes": {
+                    k: [v[0], list(v[1]), int(v[2])]
+                    for k, v in self._classes.items()
+                },
+                "where": {
+                    k: place_to_id[pl]
+                    for k, pl in self._where.items()
+                    if pl in place_to_id
+                },
+                "wanted": self._wanted,
+                "thrown": self._thrown.table if self._thrown is not None else None,
+            }
+            disk_cache.write_json("siblings", self._apk_info[2], payload)
+        except Exception:
+            pass
 
     def _merge_bundles(self, indexed_bundles, include_hw: bool, include_throws: bool):
         tables = []
@@ -363,7 +560,11 @@ class Siblings:
         if include_throws and th_scans:
             from droidasc.asc_client import throws
 
-            marks = [repr(mark) for _, mark, _ in tables]
+            marks = (
+                self._apk_info[3]
+                if (self._apk_info is not None and self._apk_info[3])
+                else [repr(mark) for _, mark, _ in tables]
+            )
             self._thrown = throws.from_scans(th_scans, marks)
 
     def _compute_apk_unified(self, want_throws: bool = False):
@@ -667,12 +868,18 @@ class Siblings:
         if self._thrown is None:
             from droidasc.asc_client import throws
 
-            marks = [repr(mark) for _, mark, _ in self.tables()]
+            self.tables()
             if self._thrown is not None:
                 return self._thrown
+            marks = (
+                self._apk_info[3]
+                if (self._apk_info is not None and self._apk_info[3])
+                else [repr(mark) for _, mark, _ in self._tables]
+            )
             cached = throws.load_cached(marks)
             if cached is not None:
                 self._thrown = cached
+                self._save_disk_cache()
                 return self._thrown
 
             def buffers():
@@ -680,6 +887,7 @@ class Siblings:
                     yield from self._load(index)
 
             self._thrown = throws.for_buffers(buffers, marks)
+            self._save_disk_cache()
         return self._thrown
 
     def wanted(self, descriptor):
