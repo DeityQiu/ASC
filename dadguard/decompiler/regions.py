@@ -192,9 +192,41 @@ def _node_may_throw(node):
 # -- synchronized ------------------------------------------------------------
 
 
+def _is_const_reg_assign(ins):
+    return (
+        isinstance(ins, AssignExpression)
+        and ins.lhs is not None
+        and isinstance(ins.rhs, Constant)
+    )
+
+
+def _is_kotlin_inline_marker(ins):
+    if not (isinstance(ins, AssignExpression) and ins.lhs is None):
+        return False
+    rhs = ins.rhs
+    return isinstance(rhs, InvokeInstruction) and getattr(
+        rhs, 'triple', ('', '', '')
+    )[:2] in (
+        ('Lkotlin/jvm/internal/InlineMarker;', 'finallyStart'),
+        ('Lkotlin/jvm/internal/InlineMarker;', 'finallyEnd'),
+    )
+
+
+def _clone_stub_reg_write(ins):
+    if isinstance(ins, MoveExpression):
+        return MoveExpression(
+            ins.var_map[ins.lhs], ins.var_map[ins.rhs], ins.kind
+        )
+    lhs_var = ins.var_map[ins.lhs]
+    c = ins.rhs
+    return AssignExpression(
+        lhs_var, Constant(c.cst, c.type, c.cst2, c.clsdesc)
+    )
+
+
 def _stub(graph, node, target):
     """Whether node is a handler that only takes the exception (and moves
-    registers about) before going on at target."""
+    registers or sets local constant flags) before going on at target."""
     instructions = node.get_ins()
     return (
         node.in_catch
@@ -202,7 +234,10 @@ def _stub(graph, node, target):
         and graph.sucs(node) == [target]
         and bool(instructions)
         and isinstance(instructions[0], MoveExceptionExpression)
-        and all(isinstance(ins, MoveExpression) for ins in instructions[1:])
+        and all(
+            isinstance(ins, MoveExpression) or _is_const_reg_assign(ins)
+            for ins in instructions[1:]
+        )
     )
 
 
@@ -261,7 +296,7 @@ def _handler_chain(graph, handler):
 
 
 def _stub_moves(stub):
-    """(held register -> Variable, non-exception MoveExpressions) of a _stub."""
+    """(held register -> Variable, non-exception register writes) of a _stub."""
     ins_list = stub.get_ins()
     caught = ins_list[0]
     held = {caught.ref: caught.var_map.get(caught.ref)}
@@ -273,6 +308,9 @@ def _stub_moves(stub):
             else:
                 held.pop(ins.lhs, None)
                 moved.append(ins)
+        elif _is_const_reg_assign(ins):
+            held.pop(ins.lhs, None)
+            moved.append(ins)
     return held, moved
 
 
@@ -332,6 +370,7 @@ def _monitor_handler(graph, handler):
     # from another
     held = {caught.ref}
     moved = []  # the other registers written on the way
+    has_const_write = False
     for ins in instructions[1:-1]:
         if isinstance(ins, MoveExpression):
             if ins.rhs in held:
@@ -339,10 +378,15 @@ def _monitor_handler(graph, handler):
             else:
                 held.discard(ins.lhs)
                 moved.append(ins)
+        elif _is_const_reg_assign(ins):
+            held.discard(ins.lhs)
+            moved.append(ins)
+            has_const_write = True
     copies = [
         ins
         for ins in instructions[1:-1]
-        if isinstance(ins, MoveExpression) and ins not in moved
+        if (isinstance(ins, MoveExpression) and ins not in moved)
+        or _is_kotlin_inline_marker(ins)
     ]
     before = [
         ins for ins in instructions[1 : unlocks[0]] if ins not in copies
@@ -350,9 +394,10 @@ def _monitor_handler(graph, handler):
     after = [
         ins for ins in instructions[unlocks[0] + 1 : -1] if ins not in copies
     ]
-    if others:
-        # Registers moved about on the way to a throw are nothing, unless
-        # a handler further out, which the throw goes to, reads them.
+    if others or has_const_write:
+        # Registers moved or set to constants on the way to a throw are
+        # nothing, unless a handler further out, which the throw goes to,
+        # reads them.
         read = _outer_read_vars(graph, nodes, others)
         if read is None:
             return None, None, None, ()
@@ -364,7 +409,7 @@ def _monitor_handler(graph, handler):
                 return None, None, None, ()
         before = [ins for ins in before if ins not in moved]
         after = [ins for ins in after if ins not in moved]
-        if before or after:
+        if others and (before or after):
             return None, None, None, ()
     held_at_unlock = {caught.ref}
     for ins in instructions[1 : unlocks[0]]:
@@ -373,6 +418,8 @@ def _monitor_handler(graph, handler):
                 held_at_unlock.add(ins.lhs)
             else:
                 held_at_unlock.discard(ins.lhs)
+        elif _is_const_reg_assign(ins):
+            held_at_unlock.discard(ins.lhs)
     if not (
         rethrow.ref in held
         and unlock.ref not in held_at_unlock
@@ -401,6 +448,8 @@ def _monitor_handler(graph, handler):
                     o_held.add(t_ins.lhs)
                 else:
                     o_held.discard(t_ins.lhs)
+            elif _is_const_reg_assign(t_ins):
+                o_held.discard(t_ins.lhs)
         if o_bad or rethrow.ref not in o_held:
             return None, None, None, ()
         if set(graph.reverse_catch_edges.get(other, ())) <= inside:
@@ -441,15 +490,30 @@ def _monitor_handler_with_live_stubs(graph, handler):
     ):
         return None, None, None, (), ()
     tail_nodes = nodes[1:]
-    tail_ins = [ins for n in tail_nodes for ins in n.get_ins()]
+    pre_unlock_nodes = nodes[1:unlock_node_idx]
+    post_unlock_ins = [
+        ins for n in nodes[unlock_node_idx:] for ins in n.get_ins()
+    ]
     if any(
-        ins is not unlock and not isinstance(ins, MoveExpression)
-        for ins in tail_ins[:-1]
+        not (isinstance(ins, MoveExpression) or _is_const_reg_assign(ins))
+        for n in pre_unlock_nodes
+        for ins in n.get_ins()
+    ) or any(
+        ins is not unlock
+        and not (isinstance(ins, MoveExpression) or _is_const_reg_assign(ins))
+        for ins in post_unlock_ins[:-1]
     ):
         return None, None, None, (), ()
     read = _outer_read_vars(graph, nodes, others)
     if read is None:
         return None, None, None, (), ()
+    # Any register write at or after unlock_node_idx cannot be preserved on a
+    # live stub inside synchronized unless it is dead in outer handlers.
+    for ins in post_unlock_ins[:-1]:
+        if ins is unlock:
+            continue
+        if ins.lhs in read:
+            return None, None, None, (), ()
     inside = set(nodes) | set(others)
     again, dead_beside, live_stubs = [], [], []
     for stub in (nodes[0], *others):
@@ -465,29 +529,44 @@ def _monitor_handler_with_live_stubs(graph, handler):
         caught_ref = stub.get_ins()[0].ref
         if not s_held or unlock.ref == caught_ref or unlock.ref in s_held:
             return None, None, None, (), ()
-        throw_var = s_held.get(rethrow.ref) or next(iter(s_held.values()))
-        if throw_var is None:
-            return None, None, None, (), ()
-        tail_held = set(s_held)
-        for ins in (i for n in nodes[target_idx:] for i in n.get_ins()):
-            if ins is rethrow:
-                break
-            if isinstance(ins, MoveExpression):
-                if ins.rhs in tail_held:
-                    tail_held.add(ins.lhs)
-                else:
-                    tail_held.discard(ins.lhs)
-                    if ins.lhs in read:
+        tail_held = dict(s_held)
+        extra_writes = []
+        for n_idx, t_node in enumerate(nodes[target_idx:], start=target_idx):
+            for ins in t_node.get_ins():
+                if ins is rethrow:
+                    break
+                if isinstance(ins, MoveExpression):
+                    if ins.rhs in tail_held:
+                        tail_held[ins.lhs] = ins.var_map.get(ins.lhs)
+                    else:
+                        tail_held.pop(ins.lhs, None)
+                        if n_idx < unlock_node_idx:
+                            extra_writes.append(ins)
+                        elif ins.lhs in read:
+                            return None, None, None, (), ()
+                elif _is_const_reg_assign(ins):
+                    tail_held.pop(ins.lhs, None)
+                    if n_idx < unlock_node_idx:
+                        extra_writes.append(ins)
+                    elif ins.lhs in read:
                         return None, None, None, (), ()
-        if rethrow.ref not in tail_held or unlock.ref in tail_held:
+        throw_var = tail_held.get(rethrow.ref) or next(
+            iter(s_held.values()), None
+        )
+        if (
+            throw_var is None
+            or rethrow.ref not in tail_held
+            or unlock.ref in tail_held
+        ):
             return None, None, None, (), ()
-        has_live = any(ins.lhs in read for ins in s_moved)
+        all_writes = list(s_moved) + extra_writes
+        has_live = any(ins.lhs in read for ins in all_writes)
         if set(graph.reverse_catch_edges.get(stub, ())) <= inside:
             if has_live:
                 return None, None, None, (), ()
             again.append(stub)
         elif has_live:
-            live_stubs.append((stub, throw_var))
+            live_stubs.append((stub, throw_var, tuple(extra_writes)))
         else:
             dead_beside.append(stub)
     if not live_stubs:
@@ -608,7 +687,7 @@ def _repair_site_npe_into_further(graph, site, region, further):
     if matched_f is None:
         return
     _, sh_moved = _stub_moves(sh)
-    if not sh_moved:
+    if not sh_moved or any(not isinstance(m, MoveExpression) for m in sh_moved):
         return
     to_insert = []
     for m in sh_moved:
@@ -882,7 +961,7 @@ def mark_synchronized(graph):
             )
         if register is None:
             continue
-        live_nodes = [stub for stub, _ in live_stubs]
+        live_nodes = [entry[0] for entry in live_stubs]
         # (the handlers of other try ranges of the same block: they end in
         # the same unlock, and go with it)
         chain = chain + list(beside)
@@ -1149,7 +1228,9 @@ def mark_synchronized(graph):
         ):
             # not the shape of a synchronized block; leave it as it is
             continue
-        for stub, throw_var in live_stubs:
+        for entry in live_stubs:
+            stub, throw_var = entry[0], entry[1]
+            extra_writes = entry[2] if len(entry) > 2 else ()
             for other_live in live_nodes:
                 while other_live in graph.catch_edges.get(stub, ()):
                     graph.catch_edges[stub].remove(other_live)
@@ -1159,6 +1240,8 @@ def mark_synchronized(graph):
                 graph.edges[stub].remove(suc)
                 if stub in graph.reverse_edges.get(suc, ()):
                     graph.reverse_edges[suc].remove(stub)
+            for ew in extra_writes:
+                stub.get_ins().append(_clone_stub_reg_write(ew))
             stub.get_ins().append(ThrowExpression(throw_var))
             stub.type.is_stmt = False
             stub.type.is_throw = True

@@ -13060,6 +13060,114 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true')
 
+    def test_synchronized_handles_const_flag_assigns_and_inline_markers_in_unlock_handlers(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for MT2.26.4 `stateless/d.b`, meituan `BackpressureDrainManager.drain` &
+        # `CronetUrlRequest.c`, and Kotlin `StandardKt__SynchronizedKt.synchronized`:
+        # (1) dead local constant writes (`const/4 v1, 0`) in an unlock-and-rethrow handler or
+        #     live constant-flag stubs read by an outer `catch` (`flag = 0` vs `flag = 1`), and
+        # (2) `kotlin.jvm.internal.InlineMarker.finallyStart`/`finallyEnd` zero-op markers.
+        def fn_work_clean(c):
+            f_lk = c['f'][(b'Lpkg/SyncConstStub;', b'LOCK', b'Ljava/lang/Object;')]
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBh', 0x39, 0x01, 9)                 # 0000 (2u): if-nez v1, +9 -> 0009
+                + struct.pack('<BBH', 0x62, 0x00, f_lk)            # 0002 (2u): sget-object v0, LOCK
+                + struct.pack('<BBHH', 0x71, 0x10, m_hl, 0)        # 0004 (3u): Thread.holdsLock(v0)
+                + b'\x0a\x00'                                      # 0007 (1u): move-result v0
+                + b'\x0f\x00'                                      # 0008 (1u): return v0
+                + struct.pack('<BBH', 0x22, 0x00, t_re)            # 0009 (2u): new-instance v0, RuntimeException
+                + struct.pack('<BBHH', 0x70, 0x10, m_re, 0)        # 000b (3u): RuntimeException.<init>(v0)
+                + b'\x27\x00'                                      # 000e (1u): throw v0
+            )
+
+        def fn_run_const_stub(c):
+            f_lk = c['f'][(b'Lpkg/SyncConstStub;', b'LOCK', b'Ljava/lang/Object;')]
+            m_wk = c['m'][(b'Lpkg/SyncConstStub;', b'work', b'Z', (b'Z',))]
+            # static int run(boolean fail): regs=4, ins=1 -> v3 = fail(Z)
+            # v1 = status flag (set to 2 in live stub H1 before shared unlock, read by outer catch!)
+            insns = (
+                b'\x12\x11'                                        # 0000 (1u): const/4 v1, 1
+                + struct.pack('<BBH', 0x62, 0x02, f_lk)            # 0001 (2u): sget-object v2, LOCK
+                + b'\x1d\x02'                                      # 0003 (1u): monitor-enter v2
+                + struct.pack('<BBHH', 0x71, 0x10, m_wk, 3)        # 0004 (3u): work(v3) [try 0004..0007 -> H1 000c]
+                + b'\x0a\x00'                                      # 0007 (1u): move-result v0
+                + b'\x1e\x02'                                      # 0008 (1u): monitor-exit v2 [try 0008..0009 -> H2 000f]
+                + b'\x0f\x00'                                      # 0009 (1u): return v0 (0 or 1)
+                + b'\x00\x00\x00\x00'                              # 000a..000b (2u): pad
+                + b'\x0d\x00'                                      # 000c (1u): H1: move-exception v0
+                + b'\x12\x21'                                      # 000d (1u): const/4 v1, 2 (live const flag!)
+                + b'\x28\x03'                                      # 000e (1u): goto +3 -> 0011 (U)
+                + b'\x0d\x00'                                      # 000f (1u): H2: move-exception v0
+                + b'\x12\x31'                                      # 0010 (1u): const/4 v1, 3 (fallthrough -> 0011 U)
+                + b'\x1e\x02'                                      # 0011 (1u): U: monitor-exit v2 [try 0011..0012 -> R 0013]
+                + b'\x27\x00'                                      # 0012 (1u): throw v0 [try 0012..0013 -> OUTER 0015]
+                + b'\x0d\x00'                                      # 0013 (1u): R: move-exception v0
+                + b'\x28\xfd'                                      # 0014 (1u): goto -3 -> 0011 (U)
+                + b'\x0d\x00'                                      # 0015 (1u): OUTER: move-exception v0
+                + b'\x0f\x01'                                      # 0016 (1u): return v1
+            )
+            tries = [
+                (0x0004, 0x0003, [], 0x000C),                      # 0004..0007 -> H1 (sets v1=2)
+                (0x0008, 0x0001, [], 0x000F),                      # 0008..0009 -> H2 (sets v1=3)
+                (0x0011, 0x0001, [], 0x0013),                      # 0011..0012 -> R (retry)
+                (0x0012, 0x0001, [], 0x0015),                      # 0012..0013 -> OUTER (returns v1!)
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SyncConstStub;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'LOCK', b'Ljava/lang/Object;', 0x0009)],
+                    'directs': [
+                        (b'work', b'Z', (b'Z',), 0x0009, (2, 1, 1, fn_work_clean)),
+                        (b'run', b'I', (b'Z',), 0x0009, (4, 1, 1, fn_run_const_stub)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/SyncConstStub;')
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('synchronized (', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SyncConstStub.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.SyncConstStub;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        SyncConstStub.LOCK = new Object();\n'
+                    '        System.out.print(SyncConstStub.run(false) + ":" + SyncConstStub.run(true));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SyncConstStub.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '1:2')
+
 
 if __name__ == '__main__':
     unittest.main()
