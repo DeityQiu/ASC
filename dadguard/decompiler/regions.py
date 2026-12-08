@@ -173,6 +173,7 @@ def drop_needless_protection(graph):
             for h in handlers:
                 if hasattr(h, 'sync_enter'):
                     sync_companions.update(getattr(h, 'sync_outside', ()))
+                    sync_companions.update(getattr(h, 'sync_after', ()))
             for handler in list(handlers):
                 if hasattr(handler, 'sync_enter') or handler in sync_companions:
                     # being locked is not about throwing: the node (and any
@@ -994,6 +995,35 @@ def mark_synchronized(graph):
                     graph.catch_edges[node].remove(handler)
                     graph.reverse_catch_edges[handler].remove(node)
             if between == 'locked':
+                chain_set = set(chain)
+                pre_u = set()
+                seen_u = False
+                cur_n = handler
+                while cur_n is not None and cur_n in chain_set:
+                    has_u = _has_monitor(
+                        cur_n, MonitorExitExpression, register
+                    )
+                    if not seen_u:
+                        pre_u.add(cur_n)
+                    if has_u:
+                        seen_u = True
+                    sc = graph.sucs(cur_n)
+                    cur_n = sc[0] if len(sc) == 1 else None
+                post_u = [n for n in chain if n not in pre_u]
+                pre_catchers = {
+                    c for n in pre_u for c in graph.catch_edges.get(n, ())
+                }
+                for n in post_u:
+                    for catcher in list(graph.catch_edges.get(n, ())):
+                        if (
+                            catcher not in chain_set
+                            and catcher not in pre_catchers
+                        ):
+                            if catcher not in further:
+                                further.append(catcher)
+                            graph.catch_edges[n].remove(catcher)
+                            if n in graph.reverse_catch_edges.get(catcher, ()):
+                                graph.reverse_catch_edges[catcher].remove(n)
                 kept, chain = chain, []
             else:
                 chain_set = set(chain)
@@ -1572,6 +1602,13 @@ def split_outer_catch_heads(graph):
             tried[tried.index(handler)] = head
         graph.reverse_catch_edges[head] = protected
         del graph.reverse_catch_edges[handler]
+        for h_node in graph.reverse_catch_edges:
+            if hasattr(h_node, 'sync_enter'):
+                for attr in ('sync_after', 'sync_outside'):
+                    comp = getattr(h_node, attr, None)
+                    if comp and handler in comp:
+                        comp.remove(handler)
+                        comp.add(head)
         for oc in list(graph.catch_edges.get(handler) or ()):
             graph.add_catch_edge(head, oc)
         graph.add_edge(head, handler)

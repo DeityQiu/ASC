@@ -13281,6 +13281,136 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'false', src)
 
+    def test_synchronized_preserves_outer_sync_after_catch_outside_lock(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for meituan `GroupOppositeController.j`, `processor/a.z`, and rednote
+        # `SentryDispatcher` (`f7d/g.a`): an outer `catch` protecting the `throw` after
+        # `monitor-exit` (`sync_after` / `between == 'locked'` post-unlock catcher) must stay
+        # *outside* `synchronized` even when `region` contains harmless `return` / `goto` blocks
+        # or `between == 'locked'` logs inside the lock before `monitor-exit`.
+        def fn_log_locked(c):
+            f_lk = c['f'][(b'Lpkg/SyncAfterCatch;', b'LOCK', b'Ljava/lang/Object;')]
+            f_in = c['f'][(b'Lpkg/SyncAfterCatch;', b'heldInInner', b'Z')]
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBH', 0x62, 0x00, f_lk)              # sget-object v0, LOCK
+                + struct.pack('<BBHH', 0x71, 0x10, m_hl, 0)        # Thread.holdsLock(v0)
+                + b'\x0a\x00'                                      # move-result v0
+                + struct.pack('<BBH', 0x6A, 0x00, f_in)            # sput-boolean v0, heldInInner
+                + b'\x0e\x00'                                      # return-void
+            )
+
+        def fn_log_outer(c):
+            f_lk = c['f'][(b'Lpkg/SyncAfterCatch;', b'LOCK', b'Ljava/lang/Object;')]
+            f_ou = c['f'][(b'Lpkg/SyncAfterCatch;', b'heldInOuter', b'Z')]
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBH', 0x62, 0x00, f_lk)              # sget-object v0, LOCK
+                + struct.pack('<BBHH', 0x71, 0x10, m_hl, 0)        # Thread.holdsLock(v0)
+                + b'\x0a\x00'                                      # move-result v0
+                + struct.pack('<BBH', 0x6A, 0x00, f_ou)            # sput-boolean v0, heldInOuter
+                + b'\x0e\x00'                                      # return-void
+            )
+
+        def fn_boom(c):
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_re)
+                + struct.pack('<BBHH', 0x70, 0x10, m_re, 0)
+                + b'\x27\x00'
+            )
+
+        def fn_run(c):
+            f_lk = c['f'][(b'Lpkg/SyncAfterCatch;', b'LOCK', b'Ljava/lang/Object;')]
+            m_bm = c['m'][(b'Lpkg/SyncAfterCatch;', b'boom', b'V', ())]
+            m_in = c['m'][(b'Lpkg/SyncAfterCatch;', b'logLocked', b'V', ())]
+            m_ou = c['m'][(b'Lpkg/SyncAfterCatch;', b'logOuter', b'V', ())]
+            insns = (
+                struct.pack('<BBH', 0x62, 0x02, f_lk)              # 0000 (2u): sget-object v2, LOCK
+                + b'\x1d\x02'                                      # 0002 (1u): monitor-enter v2 [try -> OUTER 0011]
+                + b'\x12\x11'                                      # 0003 (1u): const/4 v1, 1
+                + b'\x28\x01'                                      # 0004 (1u): goto +1 -> 0005 (harmless interior block!)
+                + struct.pack('<BBHH', 0x71, 0x00, m_bm, 0)        # 0005 (3u): boom() [try -> H 000a]
+                + b'\x1e\x02'                                      # 0008 (1u): monitor-exit v2 [try -> H 000a]
+                + b'\x0e\x00'                                      # 0009 (1u): return-void
+                + b'\x0d\x00'                                      # 000a (1u): H: move-exception v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_in, 0)        # 000b (3u): logLocked() (BEFORE monitor-exit!)
+                + b'\x1e\x02'                                      # 000e (1u): monitor-exit v2 [try 000b..000f -> H 000a]
+                + b'\x27\x00'                                      # 000f (1u): throw v0 [post-unlock! try 000f..0010 -> OUTER 0011]
+                + b'\x00\x00'                                      # 0010 (1u): nop
+                + b'\x0d\x00'                                      # 0011 (1u): OUTER: move-exception v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_ou, 0)        # 0012 (3u): logOuter() (MUST BE UNLOCKED!)
+                + b'\x0e\x00'                                      # 0015 (1u): return-void
+            )
+            tries = [
+                (0x0002, 0x0003, [], 0x0011),                      # 0002..0005 -> OUTER 0011
+                (0x0005, 0x0004, [], 0x000A),                      # 0005..0009 -> H 000a
+                (0x000B, 0x0004, [], 0x000A),                      # 000b..000f -> H 000a
+                (0x000F, 0x0001, [], 0x0011),                      # 000f..0010 (post-unlock throw!) -> OUTER 0011
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SyncAfterCatch;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [
+                        (b'LOCK', b'Ljava/lang/Object;', 0x0009),
+                        (b'heldInInner', b'Z', 0x0009),
+                        (b'heldInOuter', b'Z', 0x0009),
+                    ],
+                    'directs': [
+                        (b'logLocked', b'V', (), 0x0009, (1, 0, 1, fn_log_locked)),
+                        (b'logOuter', b'V', (), 0x0009, (1, 0, 1, fn_log_outer)),
+                        (b'boom', b'V', (), 0x0009, (1, 0, 1, fn_boom)),
+                        (b'run', b'V', (), 0x0009, (3, 0, 0, fn_run)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/SyncAfterCatch;')
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('synchronized (', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SyncAfterCatch.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.SyncAfterCatch;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        SyncAfterCatch.LOCK = new Object();\n'
+                    '        SyncAfterCatch.heldInInner = false;\n'
+                    '        SyncAfterCatch.heldInOuter = true;\n'
+                    '        SyncAfterCatch.run();\n'
+                    '        System.out.print(SyncAfterCatch.heldInInner + ":" + SyncAfterCatch.heldInOuter);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SyncAfterCatch.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true:false', src)
+
 
 if __name__ == '__main__':
     unittest.main()
