@@ -1,0 +1,369 @@
+{
+  "benchmark": "droidasc-phase3b-agent-re-eval-v1",
+  "description": "18 ground-truth Android reverse-engineering tasks across open-source Clash Meta for Android (Clash.apk) and KernelSU Manager (KernelSU_v0.9.5_11872-release.apk) covering entry_point, string_xref, validation_condition, and call_chain.",
+  "apks": {
+    "clash": {
+      "filename": "Clash.apk",
+      "package": "com.github.metacubex.clash.meta",
+      "version_name": "2.11.8.Meta"
+    },
+    "kernelsu": {
+      "filename": "KernelSU_v0.9.5_11872-release.apk",
+      "package": "me.weishu.kernelsu",
+      "version_name": "0.9.5"
+    }
+  },
+  "tasks": [
+    {
+      "id": "C1",
+      "apk_tag": "clash",
+      "category": "entry_point",
+      "prompt": "In Clash.apk, inspect AndroidManifest.xml and identify: (1) the APK application package name, (2) the full Java class name of the sole exported ContentProvider, (3) the android:permission string protecting that exported provider, and (4) the intent-filter action string declared on that exported provider.",
+      "answer_schema": {
+        "package": "string",
+        "exported_provider_class": "string",
+        "permission": "string",
+        "intent_action": "string"
+      },
+      "ground_truth": {
+        "package": {"type": "exact_str", "value": "com.github.metacubex.clash.meta"},
+        "exported_provider_class": {"type": "java_class", "value": "com.github.kr328.clash.service.FilesProvider"},
+        "permission": {"type": "exact_str", "value": "android.permission.MANAGE_DOCUMENTS"},
+        "intent_action": {"type": "exact_str", "value": "android.content.action.DOCUMENTS_PROVIDER"}
+      }
+    },
+    {
+      "id": "C2",
+      "apk_tag": "clash",
+      "category": "entry_point",
+      "prompt": "In Clash.apk, find the JNI bridge class that calls System.loadLibrary(...) in its static initializer (<clinit>). Report: (1) the full Java class name, (2) the exact library name string passed to System.loadLibrary, (3) the subdirectory name resolved under getFilesDir() as the Clash home directory, and (4) the name of the native initialization method invoked at the end of <clinit>.",
+      "answer_schema": {
+        "class_name": "string",
+        "library_name": "string",
+        "home_subdir": "string",
+        "native_init_method": "string"
+      },
+      "ground_truth": {
+        "class_name": {"type": "java_class", "value": "com.github.kr328.clash.core.bridge.Bridge"},
+        "library_name": {"type": "exact_str", "value": "bridge"},
+        "home_subdir": {"type": "exact_str", "value": "clash"},
+        "native_init_method": {"type": "java_member", "value": "nativeInit"}
+      }
+    },
+    {
+      "id": "C3",
+      "apk_tag": "clash",
+      "category": "string_xref",
+      "prompt": "In Clash.apk, find all classes and methods that reference the notification channel ID string literal \"clash_status_channel\". Report: (1) the sorted list of full Java class names where \"clash_status_channel\" is used, (2) the lifecycle method name in which the channel is created in those classes, and (3) the minimum Build.VERSION.SDK_INT integer threshold guarding NotificationChannel creation.",
+      "answer_schema": {
+        "classes": ["string"],
+        "method_name": "string",
+        "min_sdk_int": "integer"
+      },
+      "ground_truth": {
+        "classes": {
+          "type": "class_list_sorted",
+          "value": [
+            "androidx.tracing.Trace",
+            "com.github.kr328.clash.service.ClashService",
+            "com.github.kr328.clash.service.TunService",
+            "com.github.kr328.clash.service.clash.module.ConfigurationModule",
+            "com.github.kr328.clash.service.clash.module.StaticNotificationModule"
+          ]
+        },
+        "method_name": {"type": "java_member", "value": "onCreate"},
+        "min_sdk_int": {"type": "int", "value": 26}
+      }
+    },
+    {
+      "id": "C4",
+      "apk_tag": "clash",
+      "category": "string_xref",
+      "prompt": "In Clash.apk, find the ContentProvider that handles the call(...) method string \"currentProfile\". Report: (1) the full Java class name of that ContentProvider, (2) the static boolean field name that must be true for call(\"currentProfile\", ...) to return a non-null Bundle, and (3) the Bundle string key used to store the active profile name.",
+      "answer_schema": {
+        "provider_class": "string",
+        "guard_boolean_field": "string",
+        "bundle_key": "string"
+      },
+      "ground_truth": {
+        "provider_class": {"type": "java_class", "value": "com.github.kr328.clash.service.StatusProvider"},
+        "guard_boolean_field": {"type": "java_member", "value": "serviceRunning"},
+        "bundle_key": {"type": "exact_str", "value": "name"}
+      }
+    },
+    {
+      "id": "C5",
+      "apk_tag": "clash",
+      "category": "validation_condition",
+      "prompt": "In Clash.apk, examine com.github.kr328.clash.MainActivity.access$startClash. Report: (1) whether the active Profile object must be non-null (boolean true/false), (2) the boolean field name on Profile that must also be true before starting the Clash service, (3) the string resource name (e.g. from R.string.<name>, without the 'R.string.' prefix) displayed in a toast when no imported profile is active, and (4) the exact integer ActivityResult code (mResultCode) required after launching the VPN permission consent Intent before retrying service startup.",
+      "answer_schema": {
+        "requires_non_null_profile": "boolean",
+        "required_profile_boolean_field": "string",
+        "missing_profile_string_res_name": "string",
+        "required_activity_result_code": "integer"
+      },
+      "ground_truth": {
+        "requires_non_null_profile": {"type": "bool", "value": true},
+        "required_profile_boolean_field": {"type": "java_member", "value": "imported"},
+        "missing_profile_string_res_name": {"type": "res_name", "value": "no_profile_selected"},
+        "required_activity_result_code": {"type": "int", "value": -1}
+      }
+    },
+    {
+      "id": "C6",
+      "apk_tag": "clash",
+      "category": "validation_condition",
+      "prompt": "In Clash.apk, examine com.github.kr328.clash.service.TunService.access$open where VpnService.Builder is configured. Report: (1) the IPv4 tunnel address string passed to addAddress, (2) its integer IPv4 prefix length, (3) the integer MTU passed to setMtu, (4) the IPv4 DNS server address string passed to addDnsServer, and (5) the minimum Build.VERSION.SDK_INT integer threshold required to start the local HTTP system proxy (127.x.y.z:0).",
+      "answer_schema": {
+        "ipv4_address": "string",
+        "ipv4_prefix_length": "integer",
+        "mtu": "integer",
+        "ipv4_dns": "string",
+        "http_proxy_min_sdk_int": "integer"
+      },
+      "ground_truth": {
+        "ipv4_address": {"type": "exact_str", "value": "172.19.0.1"},
+        "ipv4_prefix_length": {"type": "int", "value": 30},
+        "mtu": {"type": "int", "value": 9000},
+        "ipv4_dns": {"type": "exact_str", "value": "172.19.0.2"},
+        "http_proxy_min_sdk_int": {"type": "int", "value": 29}
+      }
+    },
+    {
+      "id": "C7",
+      "apk_tag": "clash",
+      "category": "validation_condition",
+      "prompt": "In Clash.apk, examine com.github.kr328.clash.ExternalControlActivity when handling intent action \"android.intent.action.VIEW\". Report: (1) the mandatory URI query parameter name whose absence causes onCreate to finish() immediately without launching a coroutine, (2) the two optional URI query parameter names read inside the profile-creation coroutine to determine profile type and display name, and (3) the full Java class name of the Activity started with the newly created profile UUID.",
+      "answer_schema": {
+        "required_query_param": "string",
+        "optional_query_params": ["string"],
+        "launched_activity_class": "string"
+      },
+      "ground_truth": {
+        "required_query_param": {"type": "exact_str", "value": "url"},
+        "optional_query_params": {"type": "str_list_sorted", "value": ["name", "type"]},
+        "launched_activity_class": {"type": "java_class", "value": "com.github.kr328.clash.PropertiesActivity"}
+      }
+    },
+    {
+      "id": "C8",
+      "apk_tag": "clash",
+      "category": "call_chain",
+      "prompt": "In Clash.apk, trace the Quick Settings tile start call chain starting from com.github.kr328.clash.TileService.onClick() when the tile state equals 1 (STATE_INACTIVE). Report: (1) the full Java class name of the static utility class whose startClashService(Context) method is invoked by onClick(), (2) the exact method name called on UiStore to check whether VPN mode is enabled, (3) the full Java Service class started when VPN mode is false, and (4) the full Java Service class started when VPN mode is true and VpnService.prepare(context) returns null.",
+      "answer_schema": {
+        "helper_class": "string",
+        "uistore_vpn_getter": "string",
+        "non_vpn_service_class": "string",
+        "vpn_service_class": "string"
+      },
+      "ground_truth": {
+        "helper_class": {"type": "java_class", "value": "androidx.tracing.Trace"},
+        "uistore_vpn_getter": {"type": "java_member", "value": "getEnableVpn"},
+        "non_vpn_service_class": {"type": "java_class", "value": "com.github.kr328.clash.service.ClashService"},
+        "vpn_service_class": {"type": "java_class", "value": "com.github.kr328.clash.service.TunService"}
+      }
+    },
+    {
+      "id": "C9",
+      "apk_tag": "clash",
+      "category": "call_chain",
+      "prompt": "In Clash.apk, find the two Service classes in package com.github.kr328.clash.service that override onTrimMemory(int) and trace what JNI method they invoke. Report: (1) the sorted list of the two Service full Java class names, (2) the full Java class name of the JNI singleton invoked, and (3) the exact native method name called to force garbage collection.",
+      "answer_schema": {
+        "service_classes": ["string"],
+        "jni_class": "string",
+        "native_gc_method": "string"
+      },
+      "ground_truth": {
+        "service_classes": {
+          "type": "class_list_sorted",
+          "value": [
+            "com.github.kr328.clash.service.ClashService",
+            "com.github.kr328.clash.service.TunService"
+          ]
+        },
+        "jni_class": {"type": "java_class", "value": "com.github.kr328.clash.core.bridge.Bridge"},
+        "native_gc_method": {"type": "java_member", "value": "nativeForceGc"}
+      }
+    },
+    {
+      "id": "K1",
+      "apk_tag": "kernelsu",
+      "category": "entry_point",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, find the class that loads KernelSU's native JNI library via System.loadLibrary(...). Report: (1) the full Java class name, (2) the exact library name string passed to System.loadLibrary, (3) the integer count of native methods declared on that class, and (4) the sorted list of all native method names declared on that class.",
+      "answer_schema": {
+        "class_name": "string",
+        "library_name": "string",
+        "native_method_count": "integer",
+        "native_methods": ["string"]
+      },
+      "ground_truth": {
+        "class_name": {"type": "java_class", "value": "me.weishu.kernelsu.Natives"},
+        "library_name": {"type": "exact_str", "value": "kernelsu"},
+        "native_method_count": {"type": "int", "value": 8},
+        "native_methods": {
+          "type": "str_list_sorted",
+          "value": [
+            "becomeManager",
+            "getAllowList",
+            "getAppProfile",
+            "getVersion",
+            "isLkmMode",
+            "isSafeMode",
+            "setAppProfile",
+            "uidShouldUmount"
+          ]
+        }
+      }
+    },
+    {
+      "id": "K2",
+      "apk_tag": "kernelsu",
+      "category": "entry_point",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, inspect me.weishu.kernelsu.ui.webui.WebUIActivity.onCreate. Report: (1) the virtual domain hostname registered to serve module webroot files, (2) the JavaScript interface name string passed to WebView.addJavascriptInterface, (3) the obfuscated Java class name of the bridge object passed to addJavascriptInterface (e.g. 'pkg.cls'), and (4) the exact initial URL string passed to WebView.loadUrl.",
+      "answer_schema": {
+        "virtual_host": "string",
+        "js_interface_name": "string",
+        "js_bridge_class": "string",
+        "initial_url": "string"
+      },
+      "ground_truth": {
+        "virtual_host": {"type": "exact_str", "value": "mui.kernelsu.org"},
+        "js_interface_name": {"type": "exact_str", "value": "ksu"},
+        "js_bridge_class": {"type": "java_class", "value": "p3.i"},
+        "initial_url": {"type": "exact_str", "value": "https://mui.kernelsu.org/index.html"}
+      }
+    },
+    {
+      "id": "K3",
+      "apk_tag": "kernelsu",
+      "category": "string_xref",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, inspect the WebView @JavascriptInterface bridge class registered as \"ksu\". Report: (1) the sorted list of the 4 distinct method names annotated with @JavascriptInterface on that class, and (2) the sorted list of the 2 JSON option keys read by its static helper method a(String, StringBuilder) to prepend working-directory ('cd ...;') and environment ('export ...=...;') shell commands.",
+      "answer_schema": {
+        "javascript_interface_methods": ["string"],
+        "json_option_keys": ["string"]
+      },
+      "ground_truth": {
+        "javascript_interface_methods": {
+          "type": "str_list_sorted",
+          "value": ["exec", "fullScreen", "spawn", "toast"]
+        },
+        "json_option_keys": {"type": "str_list_sorted", "value": ["cwd", "env"]}
+      }
+    },
+    {
+      "id": "K4",
+      "apk_tag": "kernelsu",
+      "category": "string_xref",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, find where the default SELinux context string literal \"u:r:su:s0\" is assigned. Report: (1) the full Java class name (including outer$inner or outer.inner) containing \"u:r:su:s0\", and (2) the exact integer bitmask constant tested on the synthetic Kotlin default-arguments mask parameter ((mask & BIT) != 0) that selects \"u:r:su:s0\".",
+      "answer_schema": {
+        "class_name": "string",
+        "default_mask_bit": "integer"
+      },
+      "ground_truth": {
+        "class_name": {"type": "java_class", "value": "me.weishu.kernelsu.Natives$Profile"},
+        "default_mask_bit": {"type": "int", "value": 512}
+      }
+    },
+    {
+      "id": "K5",
+      "apk_tag": "kernelsu",
+      "category": "validation_condition",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, find the method that checks KernelSU kernel version compatibility against integer threshold 11071. Report: (1) the obfuscated class name (e.g. 'pkg.cls'), (2) the obfuscated method name, (3) the Natives method name that must return true before getVersion() is checked, and (4) the minimum acceptable integer version returned by getVersion().",
+      "answer_schema": {
+        "class_name": "string",
+        "method_name": "string",
+        "required_natives_bool_method": "string",
+        "min_kernel_version": "integer"
+      },
+      "ground_truth": {
+        "class_name": {"type": "java_class", "value": "T2.a"},
+        "method_name": {"type": "java_member", "value": "b"},
+        "required_natives_bool_method": {"type": "java_member", "value": "becomeManager"},
+        "min_kernel_version": {"type": "int", "value": 11071}
+      },
+      "valid_alternatives": [
+        {
+          "class_name": {"type": "java_class", "value": "f3.c"},
+          "method_name": {"type": "java_member", "value": "k"},
+          "required_natives_bool_method": {"type": "java_member", "value": "becomeManager"},
+          "min_kernel_version": {"type": "int", "value": 11071}
+        }
+      ],
+      "ground_truth_note": "KernelSU v0.9.5 gates kernel version 11071 alongside becomeManager(...) in two methods: LT2/a;->b (BottomBar visibility gate: getVersion() >= 11071) and Lf3/c;->k (HomeScreen R.string.require_kernel_version warning card: getVersion() < 11071, which jadx 1.5.5 drops with Method not decompiled)."
+    },
+    {
+      "id": "K6",
+      "apk_tag": "kernelsu",
+      "category": "validation_condition",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, inspect the root WebView asset handler classes in package p3 (p3.a and p3.b) used by WebUIActivity. Report: (1) the sorted list of two forbidden canonical directory prefix strings rejected by p3.a's constructor, (2) the temporary filename prefix string passed to File.createTempFile before Os.mkfifo in p3.b, (3) the integer POSIX mode argument (in decimal, as passed to Os.mkfifo) for the FIFO, and (4) the integer timeout in milliseconds passed to Future.get(..., TimeUnit.MILLISECONDS) when opening the FIFO InputStream.",
+      "answer_schema": {
+        "forbidden_dir_prefixes": ["string"],
+        "fifo_temp_prefix": "string",
+        "fifo_mode_decimal": "integer",
+        "fifo_open_timeout_ms": "integer"
+      },
+      "ground_truth": {
+        "forbidden_dir_prefixes": {"type": "str_list_sorted", "value": ["/data/data", "/data/system"]},
+        "fifo_temp_prefix": {"type": "exact_str", "value": "libsu-fifo-"},
+        "fifo_mode_decimal": {"type": "int", "value": 420},
+        "fifo_open_timeout_ms": {"type": "int", "value": 250}
+      }
+    },
+    {
+      "id": "K7",
+      "apk_tag": "kernelsu",
+      "category": "call_chain",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, trace the Settings 'Umount modules by default' toggle callback that constructs a Natives.Profile and calls Natives.setAppProfile(...). Report: (1) the obfuscated listener class name (e.g. 'pkg.cls') that checks '$umountChecked$delegate' and calls setAppProfile, (2) the sentinel profile name string passed as the first constructor argument of Natives.Profile, and (3) the integer uid passed as the second constructor argument of Natives.Profile.",
+      "answer_schema": {
+        "listener_class": "string",
+        "sentinel_profile_name": "string",
+        "sentinel_uid": "integer"
+      },
+      "ground_truth": {
+        "listener_class": {"type": "java_class", "value": "g3.Y"},
+        "sentinel_profile_name": {"type": "exact_str", "value": "$"},
+        "sentinel_uid": {"type": "int", "value": 9999}
+      }
+    },
+    {
+      "id": "K8",
+      "apk_tag": "kernelsu",
+      "category": "call_chain",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, trace the root shell creation helper invoked by WebUIActivity.onCreate and p3.i.exec. Report: (1) the obfuscated helper class name (e.g. 'pkg.cls'), (2) the obfuscated static method name accepting (boolean) that creates the shell, (3) the exact native binary filename (ending in '.so') returned by its sibling path helper method, (4) the ordered list of 3 string arguments following that '.so' path when the boolean parameter is true, and (5) the ordered list of 2 fallback shell executable names ('su' / 'sh') tried in nested catch blocks when ksud and su fail.",
+      "answer_schema": {
+        "helper_class": "string",
+        "helper_method": "string",
+        "ksud_so_filename": "string",
+        "global_mnt_args_after_binary": ["string"],
+        "fallback_executables": ["string"]
+      },
+      "ground_truth": {
+        "helper_class": {"type": "java_class", "value": "U0.b"},
+        "helper_method": {"type": "java_member", "value": "s"},
+        "ksud_so_filename": {"type": "exact_str", "value": "libksud.so"},
+        "global_mnt_args_after_binary": {"type": "str_list_ordered", "value": ["debug", "su", "-g"]},
+        "fallback_executables": {"type": "str_list_ordered", "value": ["su", "sh"]}
+      }
+    },
+    {
+      "id": "K9",
+      "apk_tag": "kernelsu",
+      "category": "call_chain",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, locate the bugreport generator method that creates new File(context.getCacheDir(), \"bugreport\"). Report: (1) the obfuscated class name (e.g. 'pkg.cls'), (2) the obfuscated static method name, (3) the exact source file path copied to allowlist.bin, (4) the sorted list of two boolean status methods called on Natives when writing basic.txt, and (5) the obfuscated class and method ('pkg.cls.method') invoked to populate modules.json.",
+      "answer_schema": {
+        "class_name": "string",
+        "method_name": "string",
+        "allowlist_source_path": "string",
+        "natives_boolean_methods": ["string"],
+        "module_list_helper": "string"
+      },
+      "ground_truth": {
+        "class_name": {"type": "java_class", "value": "T1.d"},
+        "method_name": {"type": "java_member", "value": "K"},
+        "allowlist_source_path": {"type": "exact_str", "value": "/data/adb/ksu/.allowlist"},
+        "natives_boolean_methods": {"type": "str_list_sorted", "value": ["isLkmMode", "isSafeMode"]},
+        "module_list_helper": {"type": "java_class_method", "value": "U0.b.M"}
+      }
+    }
+  ]
+}
