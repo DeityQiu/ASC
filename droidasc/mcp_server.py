@@ -432,7 +432,7 @@ def _run_class_gates(
     model: dict = None,
     base_cache: dict = None,
 ) -> dict:
-    """Run all 15 bytecode, provenance, CFG, and expression/scope equivalence gates against `out_dir` for `class_desc`."""
+    """Run all 16 bytecode, provenance, CFG, expression/scope, and branch-polarity equivalence gates against `out_dir` for `class_desc`."""
     try:
         from droidasc.gates import (
             _load_targeted_dex_model,
@@ -460,11 +460,11 @@ def _run_class_gates(
             if d == class_desc or d.startswith(prefix)
         }
         sub_model = dict(model, cls_records=sub_records)
-        inv = compare_invokes(sub_model, out_dir, classpath=full_cp)
+        inv = compare_invokes(model, out_dir, classpath=full_cp)
         cst = compare_consts(sub_model, out_dir, classpath=full_cp)
-        ftc = compare_fields_and_types(sub_model, out_dir, classpath=full_cp)
+        ftc = compare_fields_and_types(model, out_dir, classpath=full_cp)
         cfg = compare_cfg(sub_model, out_dir, classpath=full_cp)
-        exp = compare_expr_and_scopes(sub_model, out_dir, classpath=full_cp)
+        exp = compare_expr_and_scopes(model, out_dir, classpath=full_cp)
     finally:
         _reset_util_hooks()
 
@@ -485,16 +485,28 @@ def _run_class_gates(
         "return": exp["return_shifts"],
         "monitor": exp["monitor_shifts"],
         "try": exp["try_shifts"],
+        "polarity": exp["polarity_shifts"],
     }
     counts = {k: len(v) for k, v in buckets.items()}
+    dex_desc_of_bin = model.get("dex_desc_of_bin", {})
     per_method = {}
+    per_class = {}
     for k, items in buckets.items():
-        if k == "field_const":
-            continue
         for entry in items:
-            if isinstance(entry, (tuple, list)) and len(entry) >= 3:
+            if not isinstance(entry, (tuple, list)) or not entry:
+                continue
+            b0 = entry[0]
+            edesc = b0 if (isinstance(b0, str) and b0.startswith("L") and b0.endswith(";")) else dex_desc_of_bin.get(b0)
+            if edesc:
+                per_class.setdefault(edesc, Counter())[k] += 1
+            if k == "field_const":
+                continue
+            if len(entry) >= 3:
                 mkey = f"{entry[1]}{entry[2]}"
-                per_method.setdefault(mkey, Counter())[k] += 1
+                if edesc:
+                    per_method.setdefault(f"{edesc}->{mkey}", Counter())[k] += 1
+                if edesc is None or edesc == class_desc:
+                    per_method.setdefault(mkey, Counter())[k] += 1
 
     has_shifts = any(c > 0 for c in counts.values())
     return {
@@ -503,6 +515,7 @@ def _run_class_gates(
         "gate_compared_methods": inv["stats"]["compared_methods"],
         "gate_shifts": counts,
         "per_method_shifts": {mk: dict(cnt) for mk, cnt in per_method.items()},
+        "per_class_shifts": {ck: dict(cnt) for ck, cnt in per_class.items()},
     }
 
 
@@ -514,7 +527,7 @@ def _verify_java_compile(
     class_desc: str = None,
     stubs_cache: dict = None,
 ) -> dict:
-    """Run `javac` on `full_source` (generating targeted `.class` stubs + running all 15 equivalence gates)."""
+    """Run `javac` on `full_source` (generating targeted `.class` stubs + running all 16 equivalence gates)."""
     compiler = _find_javac()
     if not compiler:
         return {
@@ -1581,6 +1594,35 @@ class AgentSession:
         self._cached_apk_verify_digest = digest
         return digest
 
+    def _top_verifiable_info(self, info: dict) -> dict:
+        cid = info["class_id"]
+        if "$" not in cid:
+            return info
+        from dadguard.decompiler import util
+
+        cls_set = self.__dict__.get("_class_desc_set")
+        if cls_set is None:
+            cls_set = set(self._ensure_classes())
+            self._class_desc_set = cls_set
+        top_cid = cid
+        cur = cid
+        while "$" in cur:
+            np = util.nested_parent(cur)
+            if not np:
+                break
+            parent_d = np[0]
+            if parent_d in cls_set:
+                top_cid = parent_d
+            cur = parent_d
+        if top_cid != cid:
+            try:
+                top_info = self._resolve_and_load_class(top_cid)
+                if top_info.get("dex_name") == info.get("dex_name"):
+                    return top_info
+            except Exception:
+                pass
+        return info
+
     def _verify_cache_key(self, info: dict) -> str:
         from droidasc.asc_client import disk_cache
 
@@ -1588,31 +1630,33 @@ class AgentSession:
         if not src_sha:
             src_sha = hashlib.sha256(info["source"].encode("utf-8")).hexdigest()[:32]
             info["_source_sha256"] = src_sha
-        return disk_cache.make_key("verify", [self._apk_verify_digest(), info["class_id"], src_sha])
+        return disk_cache.make_key("verify", ["g16", self._apk_verify_digest(), info["class_id"], src_sha])
 
     def _lookup_cached_verify(self, info: dict):
-        mem = info.get("_cached_verify")
+        v_info = self._top_verifiable_info(info)
+        mem = v_info.get("_cached_verify")
         if isinstance(mem, dict):
             return mem
         from droidasc.asc_client import disk_cache
 
-        raw = disk_cache.read_json("verify", self._verify_cache_key(info))
+        raw = disk_cache.read_json("verify", self._verify_cache_key(v_info))
         if isinstance(raw, dict) and raw.get("status") == "compiled_ok":
-            info["_cached_verify"] = raw
+            v_info["_cached_verify"] = raw
             return raw
         return None
 
     def _verify_or_load_class(self, info: dict) -> dict:
+        v_info = self._top_verifiable_info(info)
         if _find_javac():
-            cached = self._lookup_cached_verify(info)
+            cached = self._lookup_cached_verify(v_info)
             if cached is not None:
                 return cached
         stubs_cache = self.__dict__.setdefault("_stubs_cache", {})
         cinfo = _verify_java_compile(
-            info["source"],
+            v_info["source"],
             apk_path=self.apk_path,
-            dex_entry=info["dex_name"],
-            class_desc=info["class_id"],
+            dex_entry=v_info["dex_name"],
+            class_desc=v_info["class_id"],
             stubs_cache=stubs_cache,
         )
         self._reload_names()
@@ -1620,58 +1664,97 @@ class AgentSession:
             "verified_zero_shifts",
             "shifts_detected",
         ):
-            info["_cached_verify"] = cinfo
+            v_info["_cached_verify"] = cinfo
             from droidasc.asc_client import disk_cache
 
-            disk_cache.write_json("verify", self._verify_cache_key(info), cinfo)
+            disk_cache.write_json("verify", self._verify_cache_key(v_info), cinfo)
         return cinfo
 
     @staticmethod
-    def _apply_class_verify(conf: dict, cinfo: dict, explicit_verify: bool, verbose: bool) -> None:
+    def _apply_class_verify(conf: dict, cinfo: dict, explicit_verify: bool, verbose: bool, class_id: str = None) -> None:
+        eff_cinfo = cinfo
+        if (
+            class_id
+            and "per_class_shifts" in cinfo
+            and cinfo.get("status") == "compiled_ok"
+            and cinfo.get("gate_status") in ("verified_zero_shifts", "shifts_detected")
+        ):
+            prefix_c = class_id[:-1] + "$"
+            sub_cnt = Counter()
+            for ck, cdict in cinfo["per_class_shifts"].items():
+                if ck == class_id or ck.startswith(prefix_c):
+                    for gk, gv in cdict.items():
+                        sub_cnt[gk] += gv
+            base_gs = {gk: 0 for gk in cinfo.get("gate_shifts", ())}
+            base_gs.update(sub_cnt)
+            has_sub = any(v > 0 for v in base_gs.values())
+            eff_cinfo = dict(
+                cinfo,
+                gate_status="shifts_detected" if has_sub else "verified_zero_shifts",
+                has_gate_shifts=has_sub,
+                gate_shifts=base_gs,
+            )
         if not explicit_verify and not verbose:
             if (
-                cinfo.get("status") == "compiled_ok"
-                and cinfo.get("gate_status") == "verified_zero_shifts"
+                eff_cinfo.get("status") == "compiled_ok"
+                and eff_cinfo.get("gate_status") == "verified_zero_shifts"
             ):
                 tmp = dict(conf, compile_status="compiled_ok", gate_status="verified_zero_shifts", has_gate_shifts=False)
                 conf["fidelity"] = _compute_fidelity(tmp)
             return
-        conf["compile_status"] = cinfo["status"]
-        if cinfo.get("diagnostics"):
-            conf["compile_diagnostics"] = cinfo["diagnostics"]
-        if cinfo.get("syntax_status"):
-            conf["syntax_status"] = cinfo["syntax_status"]
-        if cinfo.get("compile_unavailable_reason"):
-            conf["compile_unavailable_reason"] = cinfo["compile_unavailable_reason"]
-        conf["gate_status"] = cinfo.get("gate_status", "not_checked")
-        conf["has_gate_shifts"] = cinfo.get("has_gate_shifts")
-        if cinfo.get("gate_unavailable_reason"):
-            conf["gate_unavailable_reason"] = cinfo["gate_unavailable_reason"]
-        if "gate_shifts" in cinfo:
-            conf["gate_shifts"] = cinfo["gate_shifts"]
-            conf["gate_compared_methods"] = cinfo.get("gate_compared_methods", 0)
+        conf["compile_status"] = eff_cinfo["status"]
+        if eff_cinfo.get("diagnostics"):
+            conf["compile_diagnostics"] = eff_cinfo["diagnostics"]
+        if eff_cinfo.get("syntax_status"):
+            conf["syntax_status"] = eff_cinfo["syntax_status"]
+        if eff_cinfo.get("compile_unavailable_reason"):
+            conf["compile_unavailable_reason"] = eff_cinfo["compile_unavailable_reason"]
+        conf["gate_status"] = eff_cinfo.get("gate_status", "not_checked")
+        conf["has_gate_shifts"] = eff_cinfo.get("has_gate_shifts")
+        if eff_cinfo.get("gate_unavailable_reason"):
+            conf["gate_unavailable_reason"] = eff_cinfo["gate_unavailable_reason"]
+        if "gate_shifts" in eff_cinfo:
+            conf["gate_shifts"] = eff_cinfo["gate_shifts"]
+            conf["gate_compared_methods"] = eff_cinfo.get("gate_compared_methods", 0)
         conf["fidelity"] = _compute_fidelity(conf)
 
-    @staticmethod
-    def _apply_method_verify(m: dict, m_conf: dict, cls_compile: dict, explicit_verify: bool, verbose: bool) -> None:
-        if m["start_line"] is not None and m["end_line"] is not None:
+    def _apply_method_verify(self, info: dict, m: dict, m_conf: dict, cls_compile: dict, explicit_verify: bool, verbose: bool) -> None:
+        v_info = self._top_verifiable_info(info)
+        s_ln, e_ln = m["start_line"], m["end_line"]
+        if v_info is not info:
+            s_ln, e_ln = None, None
+            for tm in v_info.get("methods", ()):
+                if (
+                    tm["class_id"] == m["class_id"]
+                    and tm["dex_name"] == m["dex_name"]
+                    and tm["descriptor"] == m["descriptor"]
+                ):
+                    s_ln, e_ln = tm["start_line"], tm["end_line"]
+                    break
+        if s_ln is not None and e_ln is not None:
             m_diags = [
                 d
                 for d in cls_compile.get("diagnostics", ())
-                if m["start_line"] <= d["line"] <= m["end_line"]
+                if s_ln <= d["line"] <= e_ln
             ]
         else:
             m_diags = []
         per_m = cls_compile.get("per_method_shifts", {})
+        mcid = m["class_id"]
         d_key = f"{m['dex_name']}{m['descriptor']}"
         j_key = f"{m['java_name']}{m['descriptor']}"
-        m_shifts = (
-            per_m.get(d_key)
-            or per_m.get(j_key)
-            or per_m.get((m["dex_name"], m["descriptor"]))
-            or per_m.get((m["java_name"], m["descriptor"]))
-            or {}
-        )
+        qd_key = f"{mcid}->{d_key}"
+        qj_key = f"{mcid}->{j_key}"
+        if any("->" in str(pk) for pk in per_m):
+            m_shifts = per_m.get(qd_key) or per_m.get(qj_key) or {}
+        else:
+            m_shifts = (
+                per_m.get(d_key)
+                or per_m.get(j_key)
+                or per_m.get((m["dex_name"], m["descriptor"]))
+                or per_m.get((m["java_name"], m["descriptor"]))
+                or {}
+            )
         has_m_shifts = bool(m_shifts)
 
         if not explicit_verify and not verbose:
@@ -1760,7 +1843,7 @@ class AgentSession:
         conf = dict(info["confidence"])
         cinfo = self._verify_or_load_class(info) if verify_compile else self._lookup_cached_verify(info)
         if cinfo is not None:
-            self._apply_class_verify(conf, cinfo, explicit_verify=verify_compile, verbose=verbose)
+            self._apply_class_verify(conf, cinfo, explicit_verify=verify_compile, verbose=verbose, class_id=info["class_id"])
         comp_conf = (
             conf
             if verbose
@@ -1857,7 +1940,7 @@ class AgentSession:
             m_conf = dict(m["confidence"])
             if cls_compile is not None:
                 self._apply_method_verify(
-                    m, m_conf, cls_compile, explicit_verify=verify_compile, verbose=verbose
+                    info, m, m_conf, cls_compile, explicit_verify=verify_compile, verbose=verbose
                 )
 
             comp_m_conf = (
@@ -3261,7 +3344,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": "1 method Java (`target` or `class_name`+`method`). Outlines >120L methods (`match` or `start_line`..`end_line` slice, `full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 15 gates) or `'clean_unverified'`.",
+        "description": "1 method Java (`target` or `class_name`+`method`). Outlines >120L methods (`match` or `start_line`..`end_line` slice, `full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 16 gates) or `'clean_unverified'`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3282,7 +3365,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": "Class Java by `max_bytes` (default 24000B: medium classes in 1 call) or `start_line`+`max_lines`. `verify_compile` runs javac+15 gates (`fidelity:'verified'`).",
+        "description": "Class Java by `max_bytes` (default 24000B: medium classes in 1 call) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`fidelity:'verified'`).",
         "inputSchema": {
             "type": "object",
             "properties": {

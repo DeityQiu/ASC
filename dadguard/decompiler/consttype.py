@@ -309,9 +309,9 @@ class _Typer:
             actual = child.get_type()
         except Exception:
             return
-        if expected in _INTS and actual == 'Z':
+        if not compared and expected in _INTS and actual == 'Z':
             node.var_map[key] = Coerced(child, 'I')
-        elif expected == 'Z' and actual in ('I', 'B', 'S'):
+        elif not compared and expected == 'Z' and actual in ('I', 'B', 'S'):
             # (a number where Java wants a boolean: 0 is false to Dalvik)
             node.var_map[key] = Coerced(child, 'Z')
         elif not compared and _needs_cast(actual, expected):

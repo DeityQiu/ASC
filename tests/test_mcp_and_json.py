@@ -898,10 +898,18 @@ class McpAndJsonTests(unittest.TestCase):
 
         if _find_javac():
             m_ver = s1.get_method_source(
-                class_name="corpus.Basics", method="concat", verify_compile=True
+                class_name="corpus.Basics", method="concat", verify_compile=True, verbose=True
             )["matches"][0]
             self.assertEqual(m_ver["confidence"]["fidelity"], "verified")
             self.assertEqual(m_ver["confidence"]["gate_status"], "verified_zero_shifts")
+
+            # Verify inner member class `verify_compile=True` compiles via enclosing top-level class
+            # and exposes all 16 gates (including Gate 16 `polarity`).
+            c_inner = s1.get_class_source("Lcorpus/Basics$Color;", verify_compile=True, verbose=True)
+            self.assertEqual(c_inner["confidence"]["compile_status"], "compiled_ok")
+            self.assertEqual(c_inner["confidence"]["gate_status"], "verified_zero_shifts")
+            self.assertIn("polarity", c_inner["confidence"]["gate_shifts"])
+            self.assertEqual(len(c_inner["confidence"]["gate_shifts"]), 17)
 
             # Fresh session without verify_compile=True promotes clean method automatically via disk_cache (kind='verify'),
             # while whole-class confidence on Basics truthfully preserves its pre-super synthetic marker!

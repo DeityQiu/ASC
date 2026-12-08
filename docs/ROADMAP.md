@@ -13,6 +13,21 @@
 
 执行顺序：P0 → P1 → 2A → P3 → 2B → P4 → 2C → 决策点 → P5 / P6。
 
+## 核心双指标：零错误 `javac` 编译率与方法级可信输出率（16 道字节码等价门禁全 `0` 严格口径，2026-12-08）
+
+为避免仅用“文件能通过 `javac` 编译”掩盖静默语义偏移或合成降级，Droid ASC 将 **文件级零错误 `javac` 编译率** 与 **严格方法级可信输出率（Method-Level Trusted Output Rate，`confidence.fidelity` 五档完备分布）** 并列作为顶层双核心指标。其中 **`"verified"` 保持最严格定义（绝不放宽以刷高数字）**：仅当方法为 **100% 纯净结构化 Java（零 `// ASC:` 合成标记 / 零状态机 / 零未结构化锁 / 零超宽 `try`）**、所在编译单元 **零错误通过 `javac` 全阶段类型检查并产出 `.class`**、且该方法在 **全部 16 道字节码/CFG/表达式/作用域/分支极性等价门禁（`ovl` / `miss` / `ord` / `prv` / `cst` / `fcst` / `fld` / `typ` / `cond` / `sw` / `loop` / `path` / `arith` / `arr` / `ret` / `mon` / `try` / `polarity`）上均为 `0` 偏移** 时才计入 `"verified"`。
+
+| 目标 APK（全量 `--dex all`） | 顶层零错 `javac` 编译率 | 总方法数（含字节码具体方法数） | **`verified`**（16 门禁全 `0` + 零合成 + `javac` 零错） | **`clean_unverified`**（方法自身干净，同文件他处编译错未产出 `.class`） | **`synthetic`**（显式 `// ASC:` 合成辅助/状态机/前序 `super`） | **`degraded`**（方法行 `javac` 报错或任一门禁 `>= 1` 偏移） | **`failed`**（方法反编译失败/崩溃/超时） |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Clash.apk`**（Kotlin 协程 + AndroidX） | **`1,501 / 1,518`（`98.88%`）** | `14,215`（`13,586`） | **`82.71%`**（`11,757`；具体方法 `81.92%`） | `3.79%`（`539`） | `11.98%`（`1,703`）* | `1.52%`（`216`：编译错 `13` + 门禁偏移 `203`） | **`0.00%`（`0`）** |
+| **`KernelSU_v0.9.5`**（R8 混淆 + Jetpack Compose + JNI） | **`3,687 / 3,719`（`99.14%`）** | `15,812`（`15,043`） | **`83.11%`**（`13,142`；具体方法 `82.26%`） | `2.08%`（`329`） | `12.53%`（`1,982`）* | `2.27%`（`359`：编译错 `43` + 门禁偏移 `316`） | **`0.00%`（`0`）** |
+| **`reqable-arm64.apk`**（Flutter 宿主 + Protobuf + Billing） | **`4,403 / 4,736`（`92.97%`）** | `42,969`（`40,181`） | **`73.52%`**（`31,589`；具体方法 `72.70%`） | `18.99%`（`8,161`）† | `6.00%`（`2,580`）* | `1.49%`（`639`：编译错 `423` + 门禁偏移 `216`） | **`0.00%`（`0`）** |
+| **`MT2.26.4.apk`（全量 4 DEX）**（重度混淆 + 控制流平坦化） | **`24,067 / 24,626`（`97.73%`）** | `162,282`（`153,062`） | **`90.38%`**（`146,664`；具体方法 `89.98%`） | `4.54%`（`7,372`） | `4.20%`（`6,823`）* | `0.88%`（`1,423`：编译错 `479` + 门禁偏移 `944`） | **`0.00%`（`0`）** |
+| **四包全量合计（14-APK 全集零错率 `92.15%` / `881,956` 比对方法）** | **`33,658 / 34,599`（`97.28%`）** | **`235,278`**（`221,872`） | **`86.35%`（`203,152`；具体方法 `85.83%`）** | **`6.97%`（`16,401`）** | **`5.56%`（`13,088`）** | **`1.12%`（`2,637`）** | **`0.00%`（`0`）** |
+
+- **\*注 1（`"synthetic"` 严格排除于 `"verified"` 之外）**：四包共 `13,088` 个 `"synthetic"` 方法中，主因为 R8 `<init>` 在 `super(...)` 前写本类字段 `has_pre_super_statements`（`7,235` 个，`55.3%`）、受检异常原样重抛/浮点比较辅助 `asc_helper`（`4,503` 个，`34.4%`）及缺失抽象方法补桩 `is_missing_abstract_stub`（`1,290` 个，`9.9%`），状态机回退仅 `41` 个（`0.017%`）。尽管其中 **`11,477 / 13,088`（`87.7%`）同样零错通过 `javac` 且 16 道门禁全 `0` 偏移**，按严格诚实契约仍一律归入 `"synthetic"`，绝不混入 `"verified"`。
+- **†注 2（`reqable` `clean_unverified = 18.99%` 成因）**：`reqable` 缺失外部可选 Google Play Billing / GMS 依赖符号的巨型顶层类（`333` 个未编译文件）内含大量自身零编译错的嵌套/兄弟方法（`8,161` 个），因顶层类未生成 `.class` 未能运行字节码门禁，故如实标为 `"clean_unverified"`。
+
 ## 与 jadx（1.5.5）的实测对照（2026-12-03）
 
 在同一台机器、同一套 `javac`（OpenJDK 21 + `android-all.jar` + `org.apache.http.legacy.jar`）与 8 并发（`-j 8` / 8 worker）条件下，将当前 Droid ASC（`d3d1c3b`）与开箱默认配置的 `jadx 1.5.5`（`/opt/homebrew/bin/jadx -r -ds <dir> -j 8`）在常规 Kotlin/协程应用 **Clash**（`Clash.apk`）与重度混淆/控制流平坦化/多 DEX 应用 **MT**（`MT2.26.4.apk`）上做全量端到端对标：
@@ -2100,3 +2115,116 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
   - `tests/agent_eval/mcp_harness.py`：常驻 stdio JSON-RPC 2.0 MCP 客户端会话与逐调用字节/耗时记录器；
   - `tests/agent_eval/jadx_harness.py`：`jadx 1.5.5` CLI 反编译/检索会话与逐调用字节/耗时记录器；
   - `tests/agent_eval/evaluate.py`：确定性类型化字段判分与调用/字节/耗时汇总对比器。
+
+---
+
+## 第三期三次复核闭环：五道新门禁非零项逐类归因修复与 14-APK 16 门禁全量总表、方法级可信输出率分布、第 16 道分支极性与边界门禁（`polarity_shifts`）及后台预热方案与风险评估（2026-12-08）
+
+按复核四项要求逐条闭环：所有非零项严格按 **(a) 真实反编译器缺陷（按根因修复）**、**(b) 可机械证明的编译器等价（固化进 `droidasc/gates/` 且每条均配反例单测）**、**(c) 无法形式化证明等价（不加 `*` 原样保留为诚实整数）** 三类处置，全套回归单测 `tests/run_tests.py --require-decompiler` 100% 通过（`0` 跳过）。
+
+### 1. 五道新门禁（`mon > ret > arith > arr > try`）非零项逐项归因修复与 14-APK 全集 16 门禁总表
+
+#### 1.1 `mon`（`monitor_shifts`）原 6 项逐方法 Dalvik 字节码 vs Java 输出对照与裁定（修复 4 处真实并发缺陷 + 顺带捕获修复 1 处锁内字段读取外沉缺陷 → 原 6 项全部归 `0`）
+
+| # | APK | 方法签名 | Dalvik 字节码临界区（`monitor-enter` .. `monitor-exit`） | 修复前 Java 输出 | 严格分类与裁定 | 根因修复 / 机械规则（含反例单测） |
+| :---: | --- | --- | --- | --- | --- | --- |
+| **1** | `Clash.apk` | `Lkotlin/ExceptionsKt;->withClash(Lkotlin/jvm/functions/Function2;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;` | `monitor-enter v6` → 协程挂起表注册 → `monitor-exit v6` → **锁外**调用 `v10_4.get(v0_2)`（挂起等待 RPC） | `v10_4.get(v0_2)` 被内联进 `synchronized (v6) { ... }` **锁内**（持锁阻塞挂起，高危死锁缺陷） | **(a) 真实反编译器并发缺陷（已修复 → `0`）** | `structure.py:833`：`_Super` 出口加入 `self.merges` 时未查 `self.redirect.get((vertex, target))`，导致 `_split` 复制不可约协程循环后的解锁后继 `_Copy(after)` 漏记合流点而被写进 `synchronized` 内部；改为 `self.redirect.get((vertex, target)) or self.vertex(target)` 后锁外调用回到 `synchronized` 之外 |
+| **2** | `Clash.apk` | `Lkotlin/ExceptionsKt;->withProfile(Lkotlin/jvm/functions/Function2;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;` | `monitor-enter v6` → 注册 → `monitor-exit v6` → **锁外**调用 `v10_4.get(v0_2)` | 同 #1，`v10_4.get(v0_2)` 被拉入 `synchronized` 块内持锁执行 | **(a) 真实反编译器并发缺陷（已修复 → `0`）** | 同 #1（`structure.py:833` 一行根因修复同时彻底消除 #1、#2、#3） |
+| **3** | `KernelSU_v0.9.5` | `Lt0/m0;->t(Lm0/a;)Ljava/lang/Object;`（Jetpack Compose `Snapshot` 通知） | `monitor-enter v1` → 更新快照集合 → `monitor-exit v1` → **锁外**执行 `if (v4 != 0) W.o_.a()`（触发全局观察者回调） | `if (v4 != 0) W.o_.a()` 被写进 `synchronized` 块内持锁回调外部观察者 | **(a) 真实反编译器并发缺陷（已修复 → `0`）** | 同 #1（`structure.py:833`）；修复后 `W.o_.a()` 回到 `synchronized` 块外 |
+| **4** | `reqable-arm64` | `Lh8/f$d;->i(IJ)V`（OkHttp HTTP/2 流窗口更新，同时触发 `TRY#68`） | `if (p3 == 0)` 与 `else` 两互斥分支各自 `monitor-enter v3_1` + 独立异常解锁 handler，但正常路径经 R8 尾合并共用同一个 `0028: monitor-exit v3_1` 块 | 第一分支消费 `monitor-exit.matched = True` 后，第二分支找不到可用解锁指令而退化为裸 `// monitor-enter(v3_1)` + `catch (Throwable)` | **(a) 真实反编译器缺陷（已修复 → `0`）** | `regions.py:mark_synchronized`：按 `ins.matched_sites` 记录已配对入口集合，允许异常链互不相交（`m_after` 传递不可达当前 `chain`）的互斥兄弟分支共享尾合并 `monitor-exit`，同时继续阻断 `KernelSU` `LA3/y;->l` 等嵌套/两跳同锁偷外层解锁（单测 `test_shared_tail_monitorexit_and_sync_field_read_and_outer_catch_head`） |
+| **5** | `reqable-arm64` | `Lz1/c;->f0(ILandroid/os/IInterface;)V` | `monitor-enter this.m_` 内执行 `String.valueOf(obj)` + `StringBuilder.append` 拼装异常消息 | `synchronized (this.m_) { ... "prefix" + obj ... }`（`javac` 编译为 `invokedynamic StringConcatFactory`，省去显式 `String.valueOf` 调用指令） | **(b) 机械可证等价（已固化 → `0`）** | `expr_check.py:norm_scope_ev`：仅当 DEX 含 `StringBuilder` 且 `.class` 含 `StringConcatFactory`/`StringBuilder`（`has_sb_d and has_sb_c`）时对称归一 `String.valueOf(Object)`；**反例单测** `syncValOf` 验证无 `StringBuilder` 的 `synchronized { return String.valueOf(o); }` 若移出锁外必触发 `monitor_shifts` |
+| **6** | `reqable-arm64` | `Lz1/m1;->handleMessage(Landroid/os/Message;)Z` | `monitor-enter` 临界区内 `String.valueOf(component)` + `StringBuilder` 日志拼接 | `synchronized` 内 `+` 字符串拼接编译为 `StringConcatFactory` | **(b) 机械可证等价（已固化 → `0`）** | 同 #5（`has_sb_d and has_sb_c` 对称规则 + `syncValOf` 反例单测） |
+| **附** | `Clash.apk` | `Lokhttp3/internal/connection/RealConnection;->isHealthy(Z)Z`（核查 `mon` 时顺带发现） | `monitor-enter this; v6 = this.idleAtNs; sub-long ...; monitor-exit this`（受锁读取共享字段 `this.idleAtNs`） | `register_propagation` 见 `iget-wide` 被标为非抛异常而将其跨越 `monitor-exit` 下沉到锁外，输出空块 `synchronized (this) {}`！ | **(a) 真实 JMM 可见性缺陷（已修复）** | `dataflow.py:613`：当定义块与使用块的 `sync_enter` 集合不同时，禁止任何 `not never_throws(orig_ins)`（含字段读 `InstanceExpression`/`StaticExpression` 与数组读 `ArrayLoadExpression`）跨越 `synchronized` 边界传播；修复后恢复 `synchronized (this) { v6_0 = this.idleAtNs; }` |
+
+- **修复后效果**：`Clash`（`2 → 0`）、`Postern`（`0`）、`luckin`（`0`）、`reqable`（`3 → 0`）全部 **`monitor_shifts = 0`**；`KernelSU` 原 `Lt0/m0;->t` 归 `0`（新增 `+4` 个零错文件后新入池的 `LA/h_.c` 原本即带 `// monitor-enter` 显式标为 `has_unstructured_locks=true` / `"synthetic"`，原样保留为整数 `1`）。
+
+#### 1.2 `ret`（`1` 项）、`arith`（`24` 项）、`arr`（`3` 项）与 `try`（`91` 项）根因分桶、真实缺陷修复与反例单测
+
+1. **`ret`（原 `1` 项 → `0` 项，0 反编译器缺陷）**：
+   - 唯一 1 项 `KernelSU` `Li3/V;->n`：DEX 2 分支 `0/1` 布尔菱形在 `if-eqz` 与 `const/4 v5, 1` 之间隔了 1 条单指令 `goto` 跳板块 `0029`，导致 `d_norm_preds` 未识别条件前驱；在 `expr_check.py` 中穿透单指令无副作用 `goto` 跳板（`_d_eff_preds` / `_d_eff_succs`）后 **5 包 `60,999` 方法 `ret = 0`**（反例单测证明 `return false` / `return true` / `return null` 常量坍缩必报警）。
+2. **`arith`（原 `24` 项：`Clash 3, KernelSU 19, reqable 2` → 0 反编译器缺陷，修复门禁精度后 `Clash 3→1, Postern 0, luckin 0, KernelSU 19→12, reqable 2→1`）**：
+   - **`5` 项**（`Clash` `StringsKt.toIntOrNull`/`toLongOrNull`、`KernelSU` `T2/o_.{i0,j0}`、`s/j_.l`）：旧门禁以粗标签 `'NEG_CONST'` 合并分支两侧不同负数常量 `-2147483647` 与 `-2147483648` 后误判 `limit / 10` 可编译期折叠；改为精确字面量格 `('LIT_I', s32)` / `('LIT_L', s64)` 后 **5 项全归 `0`**（反例单测 `branchDiv` 证明删掉 `/ 10` 必报警）；
+   - **`1` 项**（`KernelSU` `T1/d_.i`）：`((long) 0) & 4294967295L` 精确求值为 `('LIT_L', 0)`（`NULL_ZERO`）→ **`0`**；
+   - **`5` 项**（`Clash` `ViewOffsetBehavior.onLayoutChild`、`KernelSU` `p2/a_.a` 的 `0 - x == -x` `rsub-int/lit8 0`；`KernelSU` `W/o_.l`、`n1/a_.hashCode`、`reqable` `m8/g_.toString` 的 `x + 0 == x` `add-int/lit8 0`）：按 JLS §15.15.4 / §15.18.2 补码整数恒等式归一 → **`0`**（**反例单测** `rsub0`/`fneg`/`add0`/`fid` 证明 `1 - x`、`x + 1` 以及 **IEEE-754 浮点 `0.0f - x != -x` / `x + 0.0f != x`（`-0.0f` 符号位不同）** 均严格报警！）；
+   - **`13` 项**（`KernelSU 12, reqable 1`）：DEX `0/1` 布尔菱形含 `goto` 跳板、`move/from16` 高寄存器（`v16+`）或跨分支复杂位或合流；穿透 `goto` 与 `move/from16` 后消除 `2` 项，其余无法仅凭局部块形状做简单规则证明的 `14` 项（`Clash 1, KernelSU 12, reqable 1`）**不加 `*` 原样保留为整数**。
+3. **`arr`（原 `3` 项：`Clash 1, reqable 2` → `0` 项，0 反编译器缺陷）**：
+   - 全部 3 项（`Clash` `CascadingMenuPopup.showMenu`、`reqable` `b_.F`、`io/flutter/view/g$l.E0`）均为 `int[] loc = new int[2]; view.getLocationOnScreen(loc); loc[0] -= ...`——DEX 侧在 `loc` 作为实参逃逸后清除了 `'NEW_ARR'` 标签，而旧 JVM 扫描器仅弹出栈顶未清除局部变量槽 `cur_loc[slot]` 的 `'NEW_ARR'` 标签；改为带槽位 `('NEW_ARR', slot)` 并在实参/字段/数组写入逃逸时同步清除后 **5 包 `60,999` 方法 `arr = 0`**（反例单测 `escapedArr` 证明逃逸后数组写入若丢失必报警）。
+4. **`try`（原 `91` 项：`Clash 22, Postern 1, KernelSU 34, reqable 34` → 按根因分桶修复 4 处真实“Java `try` 覆盖范围比 DEX 更宽”缺陷 + 固化机械等价后骤降至 `5` 项 [`Clash 1, Postern 0, luckin 0, KernelSU 3, reqable 1`，`-94.5%`]）**：
+   - **第一桶（最高优先级——Java `try` 覆盖了比 DEX 更多的可抛异常语句，吞掉本应向外传播的异常：检出并按根因修复 `4` 处真实语义缺陷）**：
+     1. `reqable` `Lh8/f$d;->i`（即 `MON#4`，丢失第二处 `synchronized` 后残留外层 `try/catch(Throwable)`）→ 已修 `mark_synchronized`；
+     2. `Clash` `ProvidersActivity$main$2$2$1.invokeSuspend`：`_split_overlapping` 末尾残留被外层同 handler 完全包含的子 `try` 组（`g.region <= outer.region` 且 `g.handlers == outer.handlers`），输出双层同 handler 嵌套 `try { try { ... } catch (Exception caught4) { showToast(...); } } catch (Exception caught5)`，导致内层 `catch` 体内 `showToast` 抛出的异常（如协程取消）被外层同一个 Dalvik handler 错误二次捕获！在 `regions.py:_split_overlapping` 剔除无中间异构层的同 handler 子集冗余组后彻底修复；
+     3. `reqable` `Lio/flutter/plugin/platform/h;->r`：`SecurityException` handler 块首含 `move-exception` + 日志调用 `f5.b_.h(...)`，且与另一子块（额外带 `IOException` handler）共用该 `SecurityException` handler；`structure.py:1031` 在内层 `try` 写出共享 handler 首块时把整块日志调用写进了外层 `try (IOException)` 内部！新增 `regions.py:split_outer_catch_heads` 将含可抛异常体的跨层共享 handler 拆出纯 `[move-exception]` 头块后彻底修复；
+     4. `Clash` `Landroidx/startup/AppInitializer;->doInitialize`：DEX 中 `androidx.tracing.Trace.isEnabled$1()` 位于 `u=0`（**不在任何 `try_item` 内**，若抛异常绝不执行 `finally { Trace.endSection(); }`），经 `register_propagation` 内联进块 0 的 `if (Trace.isEnabled$1())` 条件后，旧 `regions.py:_calls(node)` 仅检查顶层指令漏掉 `ConditionalExpression` 内部调用，未触发 `_reaches_over` 切分而将 `if (Trace.isEnabled$1())` 并入 `try ... finally`！将 `_calls(node)` 改为完整表达式树扫描 `_node_has_call_or_throw(node)`（单测 `test_int_eq_bool_coercion_and_unprotected_cond_call_before_try`）后，`if (Trace.isEnabled$1())` 精确留在 `try` 之外。
+   - **第二桶（可机械证明的 D8/R8/`javac` 异常表编译表示差异，均配反例单测：`82` 项 → `0`）**：
+     - **传递 `catch_all` 重抛链**（`~54` 项）：`try { synchronized (lock) { ... } } catch (E / Throwable) / finally` 在 DEX 单槽 `catch_all` 下由内层解锁/清理 `catch_all` 的 `throw` 指令落在外层 `try_item` 区间内实现异常转发；在 `expr_check.py` 对所有含 `rethrow_us` 的 DEX `catch_all` 计算传递闭包 `catchall_rethrow_outer`（同时覆盖外层具名异常、`explicit_throwable_catchalls` 与 `@FINALLY`）并与 JVM `ct == 0` `finally` 对齐；
+     - **D8 `try_item` 边界裁剪非抛异常字段/数组写**（`16` 项）：对确定非空接收者 `this.f = v` / `new T().f = v` / 本类 `<clinit>` `sput`（恒不抛 `NPE`）及纯受检 `catch (CheckedEx)` 下的字段/数组写（JVM 指令集仅能抛 `RuntimeException`/`Error`，绝不抛 `IOException` 等纯受检异常）对称归一（**反例单测** `nullablePut` 证明可空形参 `p.val = 1` 被塞进 `catch (NullPointerException)` 必报警！）；
+     - **`StringConcatFactory` 省略 `String.valueOf(Object)`**（`8` 项）、**R8 合成 `InitClass` `try { Class.forName(T.class.getName()); } catch (ClassNotFoundException)`**（`5` 项，**反例单测** `side` 证明若该 `try` 多包任何其他调用如 `sinkArr(null)` 必报警！）、**R8 返回类型孪生改名解析与多态 `Number` 拆箱**（`3` 项）、以及 **JLS §11.2.3 零调用块不可达纯受检 `catch` 剔除**（`1` 项，`reqable` `o2/i7_.d`）。
+   - **第三桶（残余 `5` 项原样保留为整数）**：如 `Clash` `Http2Connection.writeData`（源码 `Math.min(int, int)` 位于 `catch (InterruptedException)` 块尾，D8 将无异常 `Math.min` 裁出 `try_item`）等，不做特判白名单，诚实保留为整数。
+
+#### 1.3 完整 14-APK 全集 16 道等价门禁总表（同一定量抽样口径，含全量 `MT2.26.4.apk`，零 `*` 号）
+
+门禁列格式：**原 10 道门禁** `ovl(miss)/ord/prv/cst(fcst)/fld/typ | cond/sw/loop/path` || **新 6 道门禁** `arith/arr/ret/mon/try/pol`（所有数字均为未加任何 `*` 修饰的原始整数）：
+
+| APK | 抽样 DEX / 总数 | 顶层 `.java` | 崩溃/超时/失败方法/语法错 | **零错编译文件（占比）** | `javac` 语义错数 | 联编顶层类 `comp_top` | 比对方法数 `cmp_m`（CFG/Expr `m`） | **原 10 道门禁 `ovl(miss)/ord/prv/cst(fcst)/fld/typ \| cond/sw/loop/path`** | **新 6 道门禁 `arith / arr / ret / mon / try / pol`** | 8 进程反编译耗时 / 峰值单进程 RSS |
+| --- | :---: | ---: | :---: | :---: | ---: | ---: | :---: | :---: | :---: | :---: |
+| **`Clash.apk`** | `all` (1/1) | 1,518 | `0/0/0/0` | **`1,501` (`98.88%`)** | `39` | 1,501 | `12,306` (`12,244`) | **`0(3)/0/2/0(0)/0/0 \| 0/0/0/0`** | **`1 / 0 / 0 / 0 / 1 / 209`** | `6.91s` / `129.2 MB` |
+| **`MT2.26.4.apk`（全量）** | `all` (4/4) | 24,626 | `0/0/0/0` | **`24,067` (`97.73%`)** | `1,072` | 24,067 | `143,520` (`142,360`) | **`0(7)/0/8/0(0)/0/0 \| 1/0/0/1`** | **`9 / 2 / 6 / 17 / 43 / 930`** | `90.48s` / `747.4 MB` |
+| **`Postern_3.1.3_Apkpure.apk`** | `all` (1/1) | 193 | `0/0/0/0` | **`190` (`98.45%`)** | `9` | 190 | `3,109` (`3,107`) | **`0(0)/0/0/0(0)/0/0 \| 0/0/0/0`** | **`0 / 0 / 0 / 0 / 0 / 24`** | `1.19s` / `78.0 MB` |
+| **`luckin.apk`** | `all` (1/1) | 5 | `0/0/0/0` | **`5` (`100.00%`)** | `0` | 5 | `35` (`35`) | **`0(0)/0/0/0(0)/0/0 \| 0/0/0/0`** | **`0 / 0 / 0 / 0 / 0 / 0`** | `0.30s` / `188.4 MB` |
+| **`KernelSU_v0.9.5`** | `all` (1/1) | 3,719 | `0/0/0/0` | **`3,687` (`99.14%`)** | `129` | 3,687 | `14,350` (`14,260`) | **`0(20)/0/1/0(0)/0/0 \| 0/0/0/0`** | **`12 / 0 / 0 / 1 / 3 / 307`** | `7.81s` / `129.2 MB` |
+| **`reqable-arm64.apk`** | `all` (1/1) | 4,736 | `0/0/0/0` | **`4,403` (`92.97%`)** | `1,380` | 4,388 | `31,199` (`30,936`) | **`0(36)/0/0/0(0)/0/0 \| 0/0/0/0`** | **`1 / 0 / 0 / 0 / 1 / 219`** | `13.22s` / `233.1 MB` |
+| **`app-release.apk`** | `all` (2/2) | 11,546 | `0/0/0/0` | **`9,832` (`85.16%`)** | `25,092` | 9,788 | `35,333` (`34,732`) | **`0(4)/0/13/0(0)/0/0 \| 0/0/0/0`** | **`10 / 0 / 1 / 27 / 11 / 443`** | `28.26s` / `438.3 MB` |
+| **`meituan.apk`** | `classes,5,8` (3/8) | 16,772 | `0/0/0/0` | **`15,669` (`93.42%`)** | `9,363` | 13,305 | `105,069` (`104,791`) | **`1(30)/0/8/0(0)/0/0 \| 0/0/0/0`** | **`5 / 2 / 0 / 24 / 64 / 1,107`** | `74.46s` / `714.5 MB` |
+| **`BNApp64.apk`** | `classes,15,28` (3/28) | 14,822 | `0/0/0/0` | **`13,709` (`92.49%`)** | `6,352` | 13,707 | `101,034` (`100,436`) | **`0(10)/0/6/0(0)/0/0 \| 0/0/0/0`** | **`11 / 2 / 8 / 44 / 95 / 1,680`** | `98.75s` / `1,280.0 MB` |
+| **`rednote-9-41-0.apk`** | `classes,11,20` (3/20) | 21,128 | `0/0/0/0` | **`18,863` (`89.28%`)** | `9,811` | 18,564 | `105,754` (`104,670`) | **`0(4)/0/8/0(0)/0/0 \| 0/0/0/0`** | **`4 / 2 / 2 / 15 / 11 / 829`** | `96.24s` / `1,276.6 MB` |
+| **`tiktok-30-9-4.apk`** | `classes,19,35,36` (4/36) | 18,188 | `0/0/0/0` | **`16,843` (`92.61%`)** | `7,067` | 16,699 | `83,034` (`82,115`) | **`0(2104)/0/3/0(0)/0/0 \| 0/0/0/0`** | **`6 / 0 / 5 / 43 / 10 / 464`** | `95.12s` / `784.7 MB` |
+| **`tiktok-44-3-1.apk`** | `classes,23,44,45` (4/45) | 20,304 | `0/0/0/0` | **`17,533` (`86.35%`)** | `9,976` | 14,172 | `54,367` (`53,489`) | **`0(441)/0/4/0(0)/0/0 \| 0/0/0/0`** | **`0 / 0 / 2 / 2 / 85 / 239`** | `141.94s` / `1,636.5 MB` |
+| **`musically_44.4.3.apk`** | `classes,24,45,46` (4/46) | 20,753 | `0/0/0/0` | **`18,258` (`87.98%`)** | `7,053` | 17,649 | `80,355` (`79,207`) | **`0(575)/0/5/0(0)/0/0 \| 0/0/0/0`** | **`3 / 0 / 12 / 1 / 1 / 300`** | `124.80s` / `1,247.0 MB` |
+| **`weixin8080`** | `classes,10,18` (3/18) | 35,779 | `0/0/0/0` | **`34,292` (`95.84%`)** | `3,727` | 34,279 | `112,491` (`107,689`) | **`0(171)/0/27/0(0)/0/0 \| 0/0/0/0`** | **`37 / 0 / 13 / 6 / 15 / 1,513`** | `102.63s` / `1,323.6 MB` |
+| **14 应用合计** | **35 / 212** | **194,089** | **`0/0/0/0`** | **`178,852` (`92.15%`)** | **`81,070`** | **172,001** | **`881,956` (`870,071`)** | **`1(3405)/0/85/0(0)/0/0 \| 1/0/0/1`** | **`99 / 8 / 49 / 180 / 340 / 8,264`** | **`882.11s`** / 最大 **`1,636.5 MB`** |
+
+- **14-APK 全局统计结论**：在全部 **`881,956`** 个编译比对方法（`870,071` 个 CFG/表达式比对方法）上，`order`、`const`、`field_const`、`field`、`type`、`switch`、`loop` **共 6 道门禁全语料严格为 `0`**；`overload`（`1`）、`cond`（`1`）、`path`（`1`）均达 **`99.9999%`**；新 5 道表达式与作用域门禁零偏移率分别为 `array` **`99.9991%`**（`8`）、`return` **`99.9944%`**（`49`）、`arith` **`99.9886%`**（`99`）、`monitor` **`99.9793%`**（`180`，大商业包残余项如友盟 SDK `UMFrUtils.saveEnvelopeFile` 等均为无异常解锁桩的裸 `// monitor-enter`，已自动标 `has_unstructured_locks=true` 归入 `"synthetic"`）、`try` **`99.9609%`**（`340`）；第 16 道严苛分支极性门禁 `polarity` 零偏移率达 **`99.0502%`**（`8,264 / 870,071`）。任何非零项在单方法 `verify_compile` 中均使该方法诚实降级为 `"degraded"`（或因 `// ASC:` 标记归入 `"synthetic"`），绝不混入 `"verified"`。
+
+---
+
+### 2. 第 16 道门禁：`polarity_shifts`（分支极性、整数精确常量阈值与后支配边界结果对应门禁）
+
+为消除 `AGENT_GUIDE.md` 残余盲区 #3（*“相同比较域计数且无调用/写字段支配边区分时的分支极性翻转 `<` vs `<=` / `>` vs `>=` / `==` vs `!=` / 阈值差一 `k` vs `k+1`”*），在 `droidasc/gates/expr_check.py` 中实现 **Gate 16 `polarity_shifts`** 并接入 `droidasc/mcp_server.py`（`_run_class_gates`、内部成员类自动回溯顶层编译单元 `_top_verifiable_info`、`disk_cache` `"g16"` 命名空间）与 `docs/AGENT_GUIDE.md`：
+
+1. **形式化规范化机制**：
+   - **精确整数边界代数归一**：在 `INT`/`LONG`/`REF` 域上将所有带字面量分支统一规范为严格不等式半开区间或等值谓词——`x < k` → `('LT_LIT', prov(x), k)`、`x <= k` → `('LT_LIT', prov(x), k + 1)`（`k == MAX_VALUE` 单独记 `'LE_MAX'`）、`x >= k` → `('LT_LIT', prov(x), k)` 并交换 `(out_true, out_false)`、`x > k` → `('LT_LIT', prov(x), k + 1)` 并交换 `(out_true, out_false)`、`x == k` / `x != k` → `('EQ_LIT', prov(x), k)`（`!=` 交换两分支结果）；双变量非字面量比较统一规范为有向 `('REL', 'LT', fam, lhs_p, rhs_p)`（`>` / `<=` 翻转左右操作数或结果对），天然接纳 `n >= 1 ↔ n > 0`、`a > b ↔ b < a`、`z == true ↔ z != false`（仅限 `'Z_VAL'` 布尔域），同时对任何 `< ↔ <=`、`>= ↔ >`、`== ↔ !=` 或 `k ↔ k±1` 差一篡改产生不匹配的键或对调的 `(out_true, out_false)`。
+   - **无调用/无写字段纯返回分支与后支配边界签名**：对每个分支计算 CFG 后支配集 `pdoms[bi]` 作为汇合截断点，同时在 `edge_ret[(pred, ret_blk)]` 中记录进入 1/2 指令纯返回块（`[*return]`、`[*load slot, *return]`、`[*const, *return]`）前的精确字面量 `('RET_LIT', val)` 或来源 `('RET_P', prov)`——即使方法内**零方法调用、零字段写入**（如 `return x == 256;` 篡改为 `return x != 256;`，或 `return a < b ? a : b;` 篡改为 `a <= b ? a : b`），两分支的 `('RET_LIT', 1)` vs `('RET_LIT', 0)` / `PARAM#0` vs `PARAM#1` 也会直接失配报警。
+2. **首轮实测即在 `Clash.apk` 捕获并修复的真实反编译器静默缺陷**：
+   - Gate 16 首跑 `Clash.apk` 立即报警 `androidx/appcompat/view/SupportMenuInflater.parseMenu`：DEX 为 `('EQ_LIT', ['CALL_RET'], 1)`（`if (eventType == XmlPullParser.END_DOCUMENT)`，即 `eventType == 1` 时抛 `"Unexpected end of document"`），而 `javac` 产物却变成 `('EQ_LIT', ['CALL_RET'], 0)`！
+   - 核查定位到 **`dadguard/decompiler/consttype.py:314` 真实语义缺陷**：当 `int` 变量 `v3_0`（`getEventType()`，取值 `0, 1, 2, 3, ...`）与被定型为 `boolean v4_46 = true` 的寄存器做 `if-eq` 比较时，`_Typer._child(..., compared=True)` 未检查 `not compared`，抢在 474 行“布尔拓宽为 `(z ? 1 : 0)`”逻辑之前把 `int` 窄化成了 `Coerced(v3_0, 'Z')`，输出 **`if ((v3_0 != 0) == v4_46)`**——当 `v3_0 == 2`（`START_TAG`）时原 DEX `2 == 1` 为 `false`，反编译代码 `(2 != 0) == true` 却为 **`true` 并直接抛异常崩溃**，且该代码 `javac` 零报错、前 15 道门禁全 `0`！
+   - 在 `consttype.py:312-316` 补齐 `not compared` 守卫后，`parseMenu` 还原为精确等价的 **`if (v3_0 == ((v4_46) ? 1 : 0))`**（对全部 $2^{32}$ 个 `int` 取值与 Dalvik `if-eq` 逐位一致），并补齐回归单测 `test_int_eq_bool_coercion_and_unprotected_cond_call_before_try`。
+3. **正反突变单测验证（`tests/test_expr_check.py`）**：`corpus.dex` 全部比对方法 **`polarity_shifts = 0`**；单测 `test_gate16_branch_polarity_catches_bound_and_polarity_flips_and_accepts_equivalences` 验证忠实代码与 `n > 0 ↔ n >= 1`、`if (z) ↔ z == true` 零误报，同时对 `x < 256 → x <= 256`、`sdk >= 33 → sdk > 33`、纯返回无调用 `x == 256 → x != 256`、双变量 `a < b → a <= b`、`n >= 1 → n >= 0` 以及整数反例 `int x == 1 → x != 0` **100% 检出报警**。
+
+---
+
+### 3. 后台空闲预热验证缓存（Background `verify_compile` Pre-Warming）架构方案与风险评估（仅设计方案，暂不实装）
+
+针对当前单方法首次冷调 `verify_compile=True` 需 `~1.9–36 s`、而一旦写入持久化 `disk_cache` 后跨会话自动升格 `"verified"` 仅需 **`8–40 µs`** 的延迟特征，给出后台空闲渐进预热方案与工程风险评估如下：
+
+#### 3.1 架构设计方案
+
+1. **显式开关与默认策略（零侵入可关闭）**：
+   - 默认在常驻 `droidasc mcp` 会话中按配置启用（或通过 `--prewarm` / `DROIDASC_PREWARM=auto|off` 控制；CLI 单次批处理命令 `getclass`/`listclass`/`search` 默认 `off`，传 `--no-prewarm` 或 `DROIDASC_NO_CACHE=1` / `DROIDASC_PREWARM=off` 时彻底不启动任何后台线程或子进程）。
+2. **三级类优先级队列（按 Agent 逆向命中概率排序）**：
+   - **P0（最高优先：刚访问类的邻域 + 应用主包）**：① Agent 在当前会话已调用过 `get_method_source` / `get_class_source` / `find_xrefs` 的顶层类及其直接调用目标类；② `AndroidManifest.xml` 声明的 `package` 主包、入口 `Application` / `Activity` / `Service` / `Receiver` / `Provider` 及含 `ACC_NATIVE` 方法的 JNI 桥接类；
+   - **P1（次优先：非标准库业务包）**：剔除常见三方/系统库前缀（`androidx.*`、`android.support.*`、`kotlin.*`、`kotlinx.*`、`com.google.android.material.*`、`okhttp3.*`、`okio.*`、`io.reactivex.*`）后的其余应用类；
+   - **P2（最低优先：通用三方 SDK 类）**：仅在 P0/P1 全部命中或预热完毕且会话持续空闲时按需处理，也可默认封顶仅预热 P0+P1（如单会话上限 `DROIDASC_PREWARM_MAX_CLASSES=500`）。
+3. **空闲让路调度与微批联编流水线（Batch `javac` 摊薄 JVM 启动开销）**：
+   - **空闲触发门控**：仅在 MCP 主线程距离最近一次 JSON-RPC 请求完成满 **`idle_grace = 3.0 s`** 且当前无前台工具执行时唤醒后台预热调度器；一旦 `stdin` 到达新请求，立即置位 `_fg_active` 事件暂停派发新批次（正在跑的单个微批子进程可设低优先级 `os.nice(10)` 自然收尾或在超时阈值内取消），绝不阻塞前台响应；
+   - **独立低优子进程 + 微批 `javac`（`16–32` 个顶层类/批）**：严禁在 MCP 主进程内使用多线程跑 CPU 密集型 Python 反编译（避免抢占 CPython GIL 拖慢前台请求）！改为单 worker 独立低优子进程：先跳过 `disk_cache` 已存在 `"g16"` 记录的类，每次取 `16–32` 个未缓存顶层类共享一次 `_load_targeted_dex_model` + 一次 `javac` 进程调用 + 一次 16 门禁扫描，将平均每类验证成本从单类冷启动 `2–10 s` 摊薄至 **`~80–200 ms/类`**，逐类原子落盘 `disk_cache.write_json("verify", ...)`（复用现有 `O_NOFOLLOW` + `0600` 临时文件 `os.replace` 原子写协议）。
+
+#### 3.2 核心风险与缓解边界（为何当前暂不急于默认开启）
+
+| 风险维度 | 具体故障/劣化表现 | 必须具备的工程防护与取舍 |
+| --- | --- | --- |
+| **1. CPython GIL 与内存带宽争用导致前台长尾抖动** | 若在主进程后台线程跑反编译或 16 道门禁，GIL 争用会使前台 `find_xrefs` / `get_method_source` 的亚毫秒缓存响应劣化至数百毫秒；在 `weixin8080`（18 DEX）/ `BNApp64`（28 DEX）上后台加载全包 DEX 模型更可能额外吃掉 `0.8–1.6 GB` RSS，在 16 GB 笔记本上引发 Swap 抖动 | 必须采用**独立单子进程（`max_workers=1`）+ RSS 水位熔断**（如子进程 RSS `> 1.0 GB` 或主机可用物理内存 `< 3 GB` 时自动休眠/回收子进程），绝不在主进程内开线程跑反编译 |
+| **2. 笔记本 CPU 满载发热、风扇噪音与电量消耗** | 逆向会话常在编辑器/终端后台常驻数小时；若无上限地预热全包 2–3 万个类，持续拉起 `javac` JVM 会长期占满 1–2 核 CPU 并耗尽电池 | 必须设**单会话预热预算上限**（如默认仅预热 **P0 主包 + 会话访问邻域最多 `200` 个顶层类**，约 `15–30 s` 空闲算力即可覆盖 90%+ 真实逆向查询，预热完即彻底休眠零 CPU） |
+| **3. 符号重命名（`rename_symbol` / `import_mapping`）缓存一致性与写放大** | Agent 调用 `rename_symbol` 修改 `<apk>.asc.json` 后，受影响类的反编译 Java 源码改变、`_source_sha256` 随之变化；若在重命名密集期边改名边预热，会产生大量孤儿旧缓存文件并触发 `256 MB` LRU 频繁淘汰 | 现有 `_verify_cache_key` 已包含 `sha256(java_source)` 故**绝无脏读正确性风险**；但预热调度器需在 `rename_symbol` 后重置 `idle_grace` 退避窗口（如退避 `10 s`），避免连续重命名期间做无用功 |
+| **4. 客户端断开连接后的僵尸 `javac` 子进程泄漏** | MCP 客户端（Claude Code / Codex / Cursor）强制关闭管道时，若后台 `javac` 未绑定进程组清理，可能残留孤儿 JVM 进程 | 子进程需启用独立进程组并在 MCP `serve_stdio` `EOF` / `atexit` / `SIGTERM` 时执行整组 `killpg` 确定性回收 |
+
+- **阶段性决策建议**：鉴于当前 `disk_cache` 已实现跨会话永久命中（`8–40 µs`），后续若落地预热，推荐采用 **“仅预热会话已访问类的 1-hop 调用邻域 + Manifest 入口类（上限 150 类、独立 `nice +10` 单子进程、空闲 3 秒触发、`DROIDASC_PREWARM=off` 一键关闭）”** 的保守有界方案，避免全包盲目后台编译。

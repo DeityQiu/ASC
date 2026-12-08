@@ -830,7 +830,7 @@ class _Level:
                 # handler the region also jumps to.)
                 for target in self.exits(vertex):
                     if target in self.nodes:
-                        after = self.vertex(target)
+                        after = self.redirect.get((vertex, target)) or self.vertex(target)
                         self.merges.add(self.knots.get(after, after))
             if isinstance(vertex, _Knot):
                 # nor is what comes after a state machine written in it

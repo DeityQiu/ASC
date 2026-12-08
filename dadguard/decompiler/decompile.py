@@ -82,6 +82,7 @@ from dadguard.decompiler import enums, inline, structure
 from dadguard.decompiler.regions import (
     drop_self_protection,
     drop_unreachable_catches,
+    split_outer_catch_heads,
 )
 from dadguard.decompiler.writer import Writer, _MADE_UP, string as java_string
 from dadguard.decompiler.treewriter import TreeWriter
@@ -753,6 +754,7 @@ class DvMethod:
         idoms = graph.immediate_dominators()
         drop_self_protection(graph, idoms)
         drop_unreachable_catches(graph)
+        split_outer_catch_heads(graph)
         try:
             if (
                 os.environ.get('ASC_STRUCTURE') == 'dispatch'

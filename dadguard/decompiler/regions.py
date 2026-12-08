@@ -601,21 +601,41 @@ def _has_monitor(node, kind, register):
     )
 
 
-def _has_unmatched_exit(node, register):
+def _is_usable_exit_ins(
+    ins, register, node, graph=None, blocked_sites=(), base_protected=()
+):
+    if not (isinstance(ins, MonitorExitExpression) and ins.ref == register):
+        return False
+    if not getattr(ins, 'matched', False):
+        return True
+    if graph is None or node in base_protected:
+        return False
+    if any(
+        hasattr(h, 'sync_enter') and h.sync_enter.ref == register
+        for h in graph.catch_edges.get(node, ())
+    ):
+        return False
+    msites = getattr(ins, 'matched_sites', None)
+    return bool(msites) and msites.isdisjoint(blocked_sites)
+
+
+def _has_unmatched_exit(
+    node, register, graph=None, blocked_sites=(), base_protected=()
+):
     return any(
-        isinstance(ins, MonitorExitExpression)
-        and ins.ref == register
-        and not getattr(ins, 'matched', False)
+        _is_usable_exit_ins(
+            ins, register, node, graph, blocked_sites, base_protected
+        )
         for ins in node.get_ins()
     )
 
 
-def _node_may_throw_before_unlock(node, register):
+def _node_may_throw_before_unlock(
+    node, register, graph=None, blocked_sites=(), base_protected=()
+):
     for ins in node.get_ins():
-        if (
-            isinstance(ins, MonitorExitExpression)
-            and ins.ref == register
-            and not getattr(ins, 'matched', False)
+        if _is_usable_exit_ins(
+            ins, register, node, graph, blocked_sites, base_protected
         ):
             return False
         try:
@@ -766,6 +786,23 @@ def mark_synchronized(graph):
             ):
                 continue
             sites.append(node)
+        target_chain_set = set(chain) | {handler}
+        inner_sync_sites = set()
+        for m in graph.reverse_catch_edges:
+            if not (hasattr(m, 'sync_enter') and m.sync_enter.ref == register):
+                continue
+            prev_s = getattr(m, 'sync_site', None)
+            if prev_s is None:
+                continue
+            m_after = getattr(m, 'sync_after', ())
+            if (
+                handler in m_after
+                or (m_after and bool(_reached_from(graph, m_after) & target_chain_set))
+                or bool(
+                    set(graph.reverse_catch_edges.get(m, ())) & base_protected
+                )
+            ):
+                inner_sync_sites.add(prev_s)
         locked_reach = set()
         lr_todo = [s for site in sites for s in graph.sucs(site)]
         for site in sites:
@@ -776,11 +813,15 @@ def mark_synchronized(graph):
             if u in locked_reach or u in chain:
                 continue
             locked_reach.add(u)
-            now_u_exits = _has_unmatched_exit(u, register)
+            now_u_exits = _has_unmatched_exit(
+                u, register, graph, inner_sync_sites, base_protected
+            )
             if (
                 u in base_protected
                 or not now_u_exits
-                or _node_may_throw_before_unlock(u, register)
+                or _node_may_throw_before_unlock(
+                    u, register, graph, inner_sync_sites, base_protected
+                )
             ):
                 for c in graph.catch_edges.get(u, ()):
                     if not hasattr(c, 'sync_enter') and c not in chain:
@@ -801,7 +842,9 @@ def mark_synchronized(graph):
                 if (
                     cand.in_catch
                     and not _node_may_throw(cand)
-                    and not _has_unmatched_exit(cand, register)
+                    and not _has_unmatched_exit(
+                        cand, register, graph, inner_sync_sites, base_protected
+                    )
                     and graph.sucs(cand)
                     and all(s in protected_set for s in graph.sucs(cand))
                 ) or _has_catchall_into(graph, cand, covered_now):
@@ -811,10 +854,13 @@ def mark_synchronized(graph):
         released = set()
         markers = []
         again = []
-        matched_exit_nodes = set(kept) if between == 'locked' else set()
+        matched_exits_by_site = (
+            [(None, set(kept))] if between == 'locked' else []
+        )
         for site in sites:
             # the nodes locked by this enter: forward until the unlock
             # (through the handlers of the try blocks inside it as well)
+            site_blocked = inner_sync_sites | {site}
             site_ins = site.get_ins()
             enter_idxs = [
                 i
@@ -825,10 +871,8 @@ def mark_synchronized(graph):
             if site not in protected_set and enter_idxs:
                 tail_ins = site_ins[enter_idxs[-1] + 1 :]
                 if any(
-                    (
-                        isinstance(ins, MonitorExitExpression)
-                        and ins.ref == register
-                        and not getattr(ins, 'matched', False)
+                    _is_usable_exit_ins(
+                        ins, register, site, graph, site_blocked, base_protected
                     )
                     or may_throw(ins)
                     for ins in tail_ins
@@ -848,9 +892,13 @@ def mark_synchronized(graph):
                 if unlocked and node not in protected_set:
                     continue
                 seen.add(node)
-                now_exits = _has_unmatched_exit(node, register)
+                now_exits = _has_unmatched_exit(
+                    node, register, graph, site_blocked, base_protected
+                )
                 if not unlocked and node not in protected_set and node not in kept:
-                    if _node_may_throw_before_unlock(node, register):
+                    if _node_may_throw_before_unlock(
+                        node, register, graph, site_blocked, base_protected
+                    ):
                         bad_site = True
                         break
                 if node in kept:
@@ -896,7 +944,7 @@ def mark_synchronized(graph):
                     again.append(site)
                 continue
             claimed.update(region)
-            matched_exit_nodes.update(site_exits)
+            matched_exits_by_site.append((site, site_exits))
             markers.append((site, region))
         if (
             not markers
@@ -963,15 +1011,22 @@ def mark_synchronized(graph):
                         tried.insert(at, catcher)
                         graph.reverse_catch_edges[catcher].append(node)
                         at += 1
-        for node in matched_exit_nodes:
-            if node in chain:
-                continue
-            for ins in node.get_ins():
-                if (
-                    isinstance(ins, MonitorExitExpression)
-                    and ins.ref == register
-                ):
-                    ins.matched = True
+        for m_site, exit_nodes in matched_exits_by_site:
+            for node in exit_nodes:
+                if node in chain:
+                    continue
+                for ins in node.get_ins():
+                    if (
+                        isinstance(ins, MonitorExitExpression)
+                        and ins.ref == register
+                    ):
+                        ins.matched = True
+                        if m_site is not None:
+                            msites = getattr(ins, 'matched_sites', None)
+                            if msites is None:
+                                msites = set()
+                                ins.matched_sites = msites
+                            msites.add(m_site)
         for node in chain:
             graph.remove_node(node)
 
@@ -1153,6 +1208,58 @@ def drop_unreachable_catches(graph):
             changed = True
     if changed:
         _remove_unreachable(graph)
+
+
+def split_outer_catch_heads(graph):
+    """Split `[move-exception]` into a dedicated head block when a catch
+    handler contains throwing body statements and is reached from a block
+    that also carries another handler not protecting this handler, so
+    `structure.region_code` binds the caught exception without writing the
+    handler body inside an enclosing `try` that did not protect it."""
+    changed = False
+    for handler in list(graph.reverse_catch_edges):
+        if hasattr(handler, 'sync_enter'):
+            continue
+        protected = list(graph.reverse_catch_edges.get(handler, ()))
+        if not protected:
+            continue
+        instructions = handler.get_ins()
+        if not (
+            instructions
+            and len(instructions) > 1
+            and isinstance(instructions[0], MoveExceptionExpression)
+        ):
+            continue
+        if not any(may_throw(ins) for ins in instructions[1:]):
+            continue
+        own_catches = set(graph.catch_edges.get(handler) or ())
+        needs_split = any(
+            h2 is not handler
+            and not hasattr(h2, 'sync_enter')
+            and h2 not in own_catches
+            for p in protected
+            for h2 in (graph.catch_edges.get(p) or ())
+        )
+        if not needs_split:
+            continue
+        move_exc = instructions.pop(0)
+        head = StatementBlock('%s-catchhead' % handler.name, [move_exc])
+        head.in_catch = True
+        head.catch_type = handler.catch_type
+        head.catch_types = list(handler.catch_types)
+        handler.catch_types = []
+        graph.add_node(head)
+        for p in protected:
+            tried = graph.catch_edges[p]
+            tried[tried.index(handler)] = head
+        graph.reverse_catch_edges[head] = protected
+        del graph.reverse_catch_edges[handler]
+        for oc in list(graph.catch_edges.get(handler) or ()):
+            graph.add_catch_edge(head, oc)
+        graph.add_edge(head, handler)
+        changed = True
+    if changed:
+        graph.compute_rpo()
 
 
 class _Group:
@@ -1364,16 +1471,10 @@ def _entry_pieces(graph, protected):
 
 
 def _calls(node):
-    """Whether a node has a call or a throw of its own: something that was
-    not protected in the bytecode either. (What an expression has inside
-    it may have been moved here from a node that was; and of a field read
-    or a cast the optimiser may know that it cannot fail.)"""
-    for ins in node.get_ins():
-        if isinstance(ins, AssignExpression):
-            ins = ins.rhs
-        if isinstance(ins, (InvokeInstruction, ThrowExpression)):
-            return True
-    return False
+    """Whether `node` has any invoke or throw expression of its own (including
+    calls propagated into `node`'s condition/switch/expression trees from blocks
+    sharing `node`'s exact catch handlers)."""
+    return _node_has_call_or_throw(node)
 
 
 def _reaches_over(graph, group):
@@ -1589,7 +1690,34 @@ def _split_overlapping(graph, idoms, groups):
         groups.remove(group)
         groups.extend(_split_group(graph, idoms, group, pieces))
         _separate(graph, idoms, groups)
-    return groups
+    kept = []
+    for idx_g, g in enumerate(groups):
+        if any(hasattr(h, 'sync_enter') for h in g.handlers):
+            kept.append(g)
+            continue
+        subsumed = False
+        for idx_o, outer in enumerate(groups):
+            if outer is g or any(hasattr(h, 'sync_enter') for h in outer.handlers):
+                continue
+            if g.handlers != outer.handlers:
+                continue
+            if not (
+                g.region < outer.region
+                or (g.region == outer.region and idx_o < idx_g)
+            ):
+                continue
+            if any(
+                mid is not g
+                and mid is not outer
+                and g.region <= mid.region <= outer.region
+                for mid in groups
+            ):
+                continue
+            subsumed = True
+            break
+        if not subsumed:
+            kept.append(g)
+    return kept
 
 
 def _separate(graph, idoms, groups):

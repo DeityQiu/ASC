@@ -42,6 +42,7 @@ class ExprCheckTests(unittest.TestCase):
         self.assertEqual(res['return_shifts'], [])
         self.assertEqual(res['monitor_shifts'], [])
         self.assertEqual(res['try_shifts'], [])
+        self.assertEqual(res['polarity_shifts'], [])
 
     def test_post_monitorexit_field_write_is_not_pulled_inside_synchronized(self):
         # Regression test for real JMM bug caught by monitor_shifts:
@@ -384,6 +385,506 @@ class ExprCheckTests(unittest.TestCase):
             finally:
                 _reset_util_hooks()
             self.assertEqual(len(bad_res['arith_shifts']), 1)
+
+    def test_gate16_branch_polarity_catches_bound_and_polarity_flips_and_accepts_equivalences(self):
+        def fn_lt256(_c):
+            # if (p0 >= 256) goto false_arm; return 1; false_arm: return 0
+            return (
+                b'\x13\x00\x00\x01'  # const/16 v0, 256
+                + b'\x35\x01\x04\x00'  # if-ge v1(p0), v0 -> +4
+                + b'\x12\x10\x0f\x00'  # const/4 v0, 1; return v0
+                + b'\x12\x00\x0f\x00'  # const/4 v0, 0; return v0
+            )
+
+        def fn_sdk33(c):
+            m_hi = c['m'][(b'Lp/ExprProbe;', b'onApi33', b'V', ())]
+            m_lo = c['m'][(b'Lp/ExprProbe;', b'onLegacy', b'V', ())]
+            return (
+                b'\x13\x00\x21\x00'  # const/16 v0, 33
+                + b'\x34\x01\x06\x00'  # if-lt v1(p0), v0 -> +6 (onLegacy)
+                + struct.pack('<BBHH', 0x71, 0x00, m_hi, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_lo, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_eq256(_c):
+            # Pure return x == 256 with ZERO calls and ZERO field writes
+            return (
+                b'\x13\x00\x00\x01'  # const/16 v0, 256
+                + b'\x33\x01\x04\x00'  # if-ne v1(p0), v0 -> +4
+                + b'\x12\x10\x0f\x00'  # const/4 v0, 1; return v0
+                + b'\x12\x00\x0f\x00'  # const/4 v0, 0; return v0
+            )
+
+        def fn_min2(_c):
+            # if (p0 >= p1) return p1; return p0;
+            return (
+                b'\x35\x10\x03\x00'  # if-ge v0(p0), v1(p1) -> +3
+                + b'\x0f\x00'        # return v0(p0)
+                + b'\x0f\x01'        # return v1(p1)
+            )
+
+        def fn_pos_equiv(c):
+            # p0 >= 1 -> onApi33 else onLegacy (equivalent to p0 > 0)
+            m_hi = c['m'][(b'Lp/ExprProbe;', b'onApi33', b'V', ())]
+            m_lo = c['m'][(b'Lp/ExprProbe;', b'onLegacy', b'V', ())]
+            return (
+                b'\x12\x10'          # const/4 v0, 1
+                + b'\x34\x01\x06\x00'  # if-lt v1(p0), v0 -> +6
+                + struct.pack('<BBHH', 0x71, 0x00, m_hi, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_lo, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_bool_eq_true(c):
+            # boolean z: if (z != 1) onLegacy else onApi33
+            m_hi = c['m'][(b'Lp/ExprProbe;', b'onApi33', b'V', ())]
+            m_lo = c['m'][(b'Lp/ExprProbe;', b'onLegacy', b'V', ())]
+            return (
+                b'\x12\x10'          # const/4 v0, 1
+                + b'\x33\x01\x06\x00'  # if-ne v1(p0:Z), v0 -> +6
+                + struct.pack('<BBHH', 0x71, 0x00, m_hi, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_lo, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_int_eq_one(c):
+            # int x: if (x != 1) onLegacy else onApi33 (NOT equivalent to x != 0!)
+            m_hi = c['m'][(b'Lp/ExprProbe;', b'onApi33', b'V', ())]
+            m_lo = c['m'][(b'Lp/ExprProbe;', b'onLegacy', b'V', ())]
+            return (
+                b'\x12\x10'          # const/4 v0, 1
+                + b'\x33\x01\x06\x00'  # if-ne v1(p0:I), v0 -> +6
+                + struct.pack('<BBHH', 0x71, 0x00, m_hi, 0)
+                + b'\x0e\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_lo, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'onApi33', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'onLegacy', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'lt256', b'Z', (b'I',), 0x0009, (2, 1, 0, fn_lt256)),
+                        (b'sdk33', b'V', (b'I',), 0x0009, (2, 1, 0, fn_sdk33)),
+                        (b'eq256', b'Z', (b'I',), 0x0009, (2, 1, 0, fn_eq256)),
+                        (b'min2', b'I', (b'I', b'I'), 0x0009, (2, 2, 0, fn_min2)),
+                        (b'posEquiv', b'V', (b'I',), 0x0009, (2, 1, 0, fn_pos_equiv)),
+                        (b'boolEqTrue', b'V', (b'Z',), 0x0009, (2, 1, 0, fn_bool_eq_true)),
+                        (b'intEqOne', b'V', (b'I',), 0x0009, (2, 1, 0, fn_int_eq_one)),
+                    ],
+                }
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'pol.dex'
+            dp.write_bytes(dex_bytes)
+
+            # Faithful + provably equivalent forms (`n > 0` for `n >= 1`, `if (z)` for `z == true`) -> 0 polarity_shifts
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onApi33() {}\n'
+                    '    public static void onLegacy() {}\n'
+                    '    public static boolean lt256(int x) { return x < 256; }\n'
+                    '    public static void sdk33(int sdk) { if (sdk >= 33) onApi33(); else onLegacy(); }\n'
+                    '    public static boolean eq256(int x) { return x == 256; }\n'
+                    '    public static int min2(int a, int b) { return a < b ? a : b; }\n'
+                    '    public static void posEquiv(int n) { if (n > 0) onApi33(); else onLegacy(); }\n'
+                    '    public static void boolEqTrue(boolean z) { if (z) onApi33(); else onLegacy(); }\n'
+                    '    public static void intEqOne(int x) { if (x == 1) onApi33(); else onLegacy(); }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            # Mutated polarity & bounds:
+            # - lt256: `x <= 256` (< -> <=)
+            # - sdk33: `sdk > 33` (>= -> >)
+            # - eq256: `x != 256` (== -> != with no calls/field writes!)
+            # - min2:  `a <= b ? a : b` (< -> <= on non-literals!)
+            # - posEquiv: `n >= 0` (>= 1 -> >= 0 off-by-one!)
+            # - intEqOne: `x != 0` (negative counterexample for boolean `== 1 <-> != 0` rule on int!)
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onApi33() {}\n'
+                    '    public static void onLegacy() {}\n'
+                    '    public static boolean lt256(int x) { return x <= 256; }\n'
+                    '    public static void sdk33(int sdk) { if (sdk > 33) onApi33(); else onLegacy(); }\n'
+                    '    public static boolean eq256(int x) { return x != 256; }\n'
+                    '    public static int min2(int a, int b) { return a <= b ? a : b; }\n'
+                    '    public static void posEquiv(int n) { if (n >= 0) onApi33(); else onLegacy(); }\n'
+                    '    public static void boolEqTrue(boolean z) { if (z) onApi33(); else onLegacy(); }\n'
+                    '    public static void intEqOne(int x) { if (x != 0) onApi33(); else onLegacy(); }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['polarity_shifts']}
+            self.assertEqual(flagged, {'lt256', 'sdk33', 'eq256', 'min2', 'posEquiv', 'intEqOne'})
+
+    def test_mechanical_rules_have_negative_counterexamples(self):
+        # 1) `0 - x == -x` (int) vs counterexamples `1 - x != -x` and `0.0f - fx != -fx` (IEEE-754 -0.0f!)
+        # 2) `x + 0 == x` (int) vs counterexamples `x + 1 != x` and `fx + 0.0f != fx`
+        # 3) Distinct branch constants (-2147483648 vs -2147483647) must NOT constant-fold `/ 10`
+        # 4) Escaped local array `sink(arr); arr[0] = 7` must fire if `arr[0] = 7` is dropped
+        # 5) `String.valueOf(obj)` inside synchronized WITHOUT StringBuilder must fire if moved out
+        # 6) Nullable `p.f = 1` wrapped in `catch (NullPointerException)` must fire
+        # 7) Synthetic `ClassNotFoundException` covering an extra call besides `Class.forName` must fire
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_rsub0(_c):
+            return b'\xd9\x00\x01\x00\x0f\x00'  # rsub-int/lit8 v0, v1(p0), 0; return v0
+
+        def fn_fneg(_c):
+            return b'\x7f\x10\x0f\x00'  # neg-float v0, v1(p0); return v0
+
+        def fn_add0(_c):
+            return b'\xd8\x00\x01\x00\x0f\x00'  # add-int/lit8 v0, v1(p0), 0; return v0
+
+        def fn_fid(_c):
+            return b'\x0f\x00'  # return v0(p0:F)
+
+        def fn_branch_div(_c):
+            # v0 = p0 != 0 ? -2147483648 : -2147483647; return v0 / 10;
+            return (
+                b'\x38\x02\x05\x00'              # if-eqz v2(p0) -> +5
+                + b'\x15\x00\x00\x80'            # const/high16 v0, 0x80000000 (-2147483648)
+                + b'\x28\x04'                    # goto +4
+                + b'\x14\x00\x01\x00\x00\x80'    # const v0, -2147483647
+                + b'\xdb\x00\x00\x0a'            # div-int/lit8 v0, v0, 10
+                + b'\x0f\x00'                    # return v0
+            )
+
+        def fn_escaped_arr(c):
+            t_ia = c['t'][b'[I']
+            m_sink = c['m'][(b'Lp/ExprProbe;', b'sinkArr', b'V', (b'[I',))]
+            return (
+                b'\x12\x20'                              # const/4 v0, 2
+                + struct.pack('<BBH', 0x23, 0x00, t_ia)  # new-array v0, v0, [I
+                + struct.pack('<BBHH', 0x71, 0x10, m_sink, 0x0000)  # sinkArr(v0) -- ESCAPES!
+                + b'\x12\x01\x12\x72'                    # const/4 v1, 0; const/4 v2, 7
+                + b'\x4b\x02\x00\x01'                    # aput v2, v0, v1
+                + b'\x11\x00'                            # return-object v0
+            )
+
+        def fn_sync_valof(c):
+            m_vo = c['m'][(b'Ljava/lang/String;', b'valueOf', b'Ljava/lang/String;', (b'Ljava/lang/Object;',))]
+            return (
+                b'\x1d\x01'                              # monitor-enter v1(p0)
+                + struct.pack('<BBHH', 0x71, 0x10, m_vo, 0x0001)  # String.valueOf(v1)
+                + b'\x0c\x00'                            # move-result-object v0
+                + b'\x1e\x01'                            # monitor-exit v1
+                + b'\x11\x00'                            # return-object v0
+            )
+
+        def fn_nullable_put(c):
+            f_x = c['f'][(b'Lp/ExprProbe;', b'val', b'I')]
+            return (
+                b'\x12\x10'
+                + struct.pack('<BBH', 0x59, 0x10, f_x)   # iput v0, v1(p0: nullable param!), val (UNPROTECTED)
+                + b'\x0e\x00'
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'val', b'I', 0x0001)],
+                    'directs': [
+                        (b'sinkArr', b'V', (b'[I',), 0x0009, (1, 1, 0, fn_nop)),
+                        (b'side', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'rsub0', b'I', (b'I',), 0x0009, (2, 1, 0, fn_rsub0)),
+                        (b'fneg', b'F', (b'F',), 0x0009, (2, 1, 0, fn_fneg)),
+                        (b'add0', b'I', (b'I',), 0x0009, (2, 1, 0, fn_add0)),
+                        (b'fid', b'F', (b'F',), 0x0009, (1, 1, 0, fn_fid)),
+                        (b'branchDiv', b'I', (b'I',), 0x0009, (3, 1, 0, fn_branch_div)),
+                        (b'escapedArr', b'[I', (), 0x0009, (3, 0, 0, fn_escaped_arr)),
+                        (b'syncValOf', b'Ljava/lang/String;', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 0, fn_sync_valof)),
+                        (b'nullablePut', b'V', (b'Lp/ExprProbe;',), 0x0009, (2, 1, 0, fn_nullable_put)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/String;', b'valueOf', b'Ljava/lang/String;', (b'Ljava/lang/Object;',))],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dp = t / 'mech.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                t / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public int val;\n'
+                    '    public static void sinkArr(int[] a) {}\n'
+                    '    public static void side() {\n'
+                    '        try { Class.forName(ExprProbe.class.getName()); } catch (ClassNotFoundException e) {}\n'
+                    '    }\n'
+                    '    public static int rsub0(int x) { return 0 - x; }\n'
+                    '    public static float fneg(float x) { return -x; }\n'
+                    '    public static int add0(int x) { return x + 0; }\n'
+                    '    public static float fid(float x) { return x; }\n'
+                    '    public static int branchDiv(int p) {\n'
+                    '        int lim = (p != 0) ? -2147483648 : -2147483647;\n'
+                    '        return lim / 10;\n'
+                    '    }\n'
+                    '    public static int[] escapedArr() {\n'
+                    '        int[] a = new int[2];\n'
+                    '        sinkArr(a);\n'
+                    '        a[0] = 7;\n'
+                    '        return a;\n'
+                    '    }\n'
+                    '    public static String syncValOf(Object o) {\n'
+                    '        synchronized (o) { return String.valueOf(o); }\n'
+                    '    }\n'
+                    '    public static void nullablePut(ExprProbe p) { p.val = 1; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            for gk in ('arith_shifts', 'array_shifts', 'return_shifts', 'monitor_shifts', 'try_shifts', 'polarity_shifts'):
+                self.assertEqual(ok_res[gk], [], gk)
+
+            # Negative counterexamples: every single invalid variant MUST fire!
+            bad_cls = _compile_java(
+                t / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public int val;\n'
+                    '    public static void sinkArr(int[] a) {}\n'
+                    '    public static void side() {\n'
+                    '        try { Class.forName(ExprProbe.class.getName()); sinkArr(null); } catch (ClassNotFoundException e) {}\n'
+                    '    }\n'
+                    '    public static int rsub0(int x) { return 1 - x; }\n'
+                    '    public static float fneg(float x) { return 0.0f - x; }\n'
+                    '    public static int add0(int x) { return x + 1; }\n'
+                    '    public static float fid(float x) { return x + 0.0f; }\n'
+                    '    public static int branchDiv(int p) {\n'
+                    '        int lim = (p != 0) ? -2147483648 : -2147483647;\n'
+                    '        return lim;\n'
+                    '    }\n'
+                    '    public static int[] escapedArr() {\n'
+                    '        int[] a = new int[2];\n'
+                    '        sinkArr(a);\n'
+                    '        return a;\n'
+                    '    }\n'
+                    '    public static String syncValOf(Object o) {\n'
+                    '        synchronized (o) {}\n'
+                    '        return String.valueOf(o);\n'
+                    '    }\n'
+                    '    public static void nullablePut(ExprProbe p) {\n'
+                    '        try { p.val = 1; } catch (NullPointerException ignored) {}\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad_res['arith_shifts']}, {'rsub0', 'fneg', 'add0', 'fid', 'branchDiv'})
+            self.assertEqual({m for _, m, _, _ in bad_res['array_shifts']}, {'escapedArr'})
+            self.assertEqual({m for _, m, _, _ in bad_res['monitor_shifts']}, {'syncValOf'})
+            self.assertEqual({m for _, m, _, _ in bad_res['try_shifts']}, {'side', 'nullablePut'})
+
+    def test_shared_tail_monitorexit_and_sync_field_read_and_outer_catch_head(self):
+        # Regression tests for 3 real decompiler bugs fixed in this round:
+        # 1) R8 tail-merged `monitor-exit` shared by two disjoint sibling `synchronized` branches (`reqable` Lh8/f$d;->i)
+        # 2) `this.field` read inside `synchronized (this)` must NOT be sunk across `monitor-exit` (`Clash` RealConnection.isHealthy)
+        # 3) Throwing catch handler shared across an inner sub-try must NOT inline its body inside the sub-try (`reqable` io/flutter/plugin/platform/h.r)
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_shared_exit_sync(c):
+            m_a = c['m'][(b'Lp/DecompFixes;', b'branchA', b'V', ())]
+            m_b = c['m'][(b'Lp/DecompFixes;', b'branchB', b'V', ())]
+            insns = (
+                b'\x39\x01\x0a\x00'                              # u=0..1: if-nez v1(p0:I) -> u=10
+                + b'\x1d\x02'                                    # u=2: monitor-enter v2(p1)
+                + struct.pack('<BBHH', 0x71, 0x00, m_a, 0)       # u=3..5: branchA()
+                + b'\x28\x08'                                    # u=6: goto u=14 (shared exit!)
+                + b'\x0d\x00'                                    # u=7: move-exception v0
+                + b'\x1e\x02'                                    # u=8: monitor-exit v2
+                + b'\x27\x00'                                    # u=9: throw v0
+                + b'\x1d\x02'                                    # u=10: monitor-enter v2(p1)
+                + struct.pack('<BBHH', 0x71, 0x00, m_b, 0)       # u=11..13: branchB()
+                + b'\x1e\x02'                                    # u=14: SHARED monitor-exit v2
+                + b'\x0e\x00'                                    # u=15: return-void
+                + b'\x0d\x00'                                    # u=16: move-exception v0
+                + b'\x1e\x02'                                    # u=17: monitor-exit v2
+                + b'\x27\x00'                                    # u=18: throw v0
+            )
+            tries = [
+                (3, 3, [], 7),
+                (8, 2, [], 7),
+                (11, 3, [], 16),
+                (17, 2, [], 16),
+            ]
+            return (insns, tries)
+
+        def fn_sync_read_this(c):
+            f_ts = c['f'][(b'Lp/DecompFixes;', b'idleNs', b'J')]
+            insns = (
+                b'\x1d\x04'                              # u=0: monitor-enter v4(this)
+                + struct.pack('<BBH', 0x53, 0x40, f_ts)  # u=1..2: iget-wide v0, v4(this), idleNs
+                + b'\x9c\x02\x05\x00'                    # u=3..4: sub-long v2, v5(p1:J), v0 (OUTSIDE try range, before unlock!)
+                + b'\x1e\x04'                            # u=5: monitor-exit v4(this)
+                + b'\x16\x00\x0a\x00'                    # u=6..7: const-wide/16 v0, 10
+                + b'\x31\x00\x02\x00'                    # u=8..9: cmp-long v0, v2, v0
+                + b'\x3a\x00\x04\x00'                    # u=10..11: if-ltz v0 -> u=14
+                + b'\x12\x10\x0f\x00'                    # u=12..13: const/4 v0, 1; return v0
+                + b'\x12\x00\x0f\x00'                    # u=14..15: const/4 v0, 0; return v0
+                + b'\x0d\x00'                            # u=16: move-exception v0
+                + b'\x1e\x04'                            # u=17: monitor-exit v4
+                + b'\x27\x00'                            # u=18: throw v0
+            )
+            tries = [(1, 2, [], 16)]
+            return (insns, tries)
+
+        def fn_init(c):
+            return (
+                struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000)
+                + b'\x0e\x00'
+            )
+
+        dex_fixes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/DecompFixes;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'idleNs', b'J', 0x0001)],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (2, 1, 0, fn_init)),
+                        (b'branchA', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'branchB', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'sharedExitSync', b'V', (b'I', b'Ljava/lang/Object;'), 0x0009, (3, 2, 0, fn_shared_exit_sync)),
+                    ],
+                    'virtuals': [
+                        (b'isIdle', b'Z', (b'J',), 0x0001, (7, 3, 0, fn_sync_read_this)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        src = AscHandler().getclass(dex_fixes, 'Lp/DecompFixes;')
+        self.assertNotIn('// monitor-enter', src)
+        self.assertNotIn('synchronized (this) {\n        }', src)
+        self.assertEqual(src.count('synchronized (p2)'), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            dp = Path(tmp) / 'fixes.dex'
+            dp.write_bytes(dex_fixes)
+            res = run_expr_check(str(dp), jobs=1)
+            for gk in ('arith_shifts', 'array_shifts', 'return_shifts', 'monitor_shifts', 'try_shifts', 'polarity_shifts'):
+                self.assertEqual(res[gk], [], gk)
+
+    def test_int_eq_bool_coercion_and_unprotected_cond_call_before_try(self):
+        # Regression tests for 2 real decompiler defects caught by Gates 15 & 16 on Clash.apk:
+        # 1) `if-eq vInt, vBool` must widen `vBool` to `((vBool) ? 1 : 0)`, NEVER narrow `vInt` to `(vInt != 0)`
+        #    (SupportMenuInflater.parseMenu bug where `eventType == 1` became `(eventType != 0) == true`!)
+        # 2) Unprotected `if (isEnabled())` before `try { beginSection(); } finally { endSection(); }`
+        #    must NOT be pulled inside `try` (AppInitializer.doInitialize bug!)
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_int_vs_bool(c):
+            m_on1 = c['m'][(b'Lp/ClashFixes;', b'onEndDoc', b'V', ())]
+            return (
+                b'\x33\x21\x05\x00'                        # if-ne v1(p0:I), v2(p1:Z) -> +5
+                + struct.pack('<BBHH', 0x71, 0x00, m_on1, 0)
+                + b'\x0e\x00'
+            )
+
+        def fn_cond_before_try(c):
+            m_en = c['m'][(b'Lp/ClashFixes;', b'isEnabled', b'Z', ())]
+            m_beg = c['m'][(b'Lp/ClashFixes;', b'beginSec', b'V', ())]
+            m_work = c['m'][(b'Lp/ClashFixes;', b'doWork', b'V', ())]
+            m_end = c['m'][(b'Lp/ClashFixes;', b'endSec', b'V', ())]
+            insns = (
+                struct.pack('<BBHH', 0x71, 0x00, m_en, 0)      # u=0..2: isEnabled() -- UNPROTECTED!
+                + b'\x0a\x00'                                  # u=3: move-result v0
+                + b'\x38\x00\x05\x00'                          # u=4..5: if-eqz v0 -> u=9 (doWork)
+                + struct.pack('<BBHH', 0x71, 0x00, m_beg, 0)   # u=6..8: beginSec() -- PROTECTED!
+                + struct.pack('<BBHH', 0x71, 0x00, m_work, 0)  # u=9..11: doWork() -- PROTECTED!
+                + struct.pack('<BBHH', 0x71, 0x00, m_end, 0)   # u=12..14: endSec()
+                + b'\x0e\x00'                                  # u=15: return-void
+                + b'\x0d\x00'                                  # u=16: move-exception v0
+                + struct.pack('<BBHH', 0x71, 0x00, m_end, 0)   # u=17..19: endSec()
+                + b'\x27\x00'                                  # u=20: throw v0
+            )
+            tries = [(6, 6, [], 16)]
+            return (insns, tries)
+
+        dex_cf = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ClashFixes;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'onEndDoc', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'isEnabled', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'beginSec', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'doWork', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'endSec', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                        (b'checkIntEqBool', b'V', (b'I', b'Z'), 0x0009, (3, 2, 0, fn_int_vs_bool)),
+                        (b'traceInit', b'V', (), 0x0009, (1, 0, 0, fn_cond_before_try)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex_cf, 'Lp/ClashFixes;')
+        self.assertNotIn('!= 0) ==', src)
+        self.assertIn('((p2) ? 1 : 0)', src)
+        self.assertLess(src.index('ClashFixes.isEnabled()'), src.index('try {'))
+        with tempfile.TemporaryDirectory() as tmp:
+            dp = Path(tmp) / 'cf.dex'
+            dp.write_bytes(dex_cf)
+            res = run_expr_check(str(dp), jobs=1)
+            for gk in ('arith_shifts', 'array_shifts', 'return_shifts', 'monitor_shifts', 'try_shifts', 'polarity_shifts'):
+                self.assertEqual(res[gk], [], gk)
 
 
 if __name__ == '__main__':

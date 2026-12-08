@@ -601,14 +601,23 @@ def register_propagation(graph, du, ud):
                     # Something that can throw has to stay under the
                     # handlers it was compiled with: moved past the end
                     # of its try block it would no longer be caught.
+                    # Likewise, heap/field/array reads must not cross a
+                    # synchronized region boundary.
                     def_node = graph.get_node_from_loc(loc)
-                    if (
-                        def_node is not node
-                        and list(graph.catch_edges.get(def_node, ()))
-                        != list(graph.catch_edges.get(node, ()))
-                        and may_throw(orig_ins)
-                    ):
-                        continue
+                    if def_node is not node:
+                        def_catches = list(graph.catch_edges.get(def_node, ()))
+                        use_catches = list(graph.catch_edges.get(node, ()))
+                        if def_catches != use_catches:
+                            if may_throw(orig_ins):
+                                continue
+                            def_syncs = [
+                                h for h in def_catches if hasattr(h, 'sync_enter')
+                            ]
+                            use_syncs = [
+                                h for h in use_catches if hasattr(h, 'sync_enter')
+                            ]
+                            if def_syncs != use_syncs and not never_throws(orig_ins):
+                                continue
 
                     if not orig_ins.get_rhs().is_const():
                         # We only try to propagate constants and definition
