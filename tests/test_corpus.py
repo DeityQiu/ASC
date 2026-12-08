@@ -12697,6 +12697,62 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '105:7')
 
+    def test_register_propagation_preserves_multiset_uses_within_same_instruction(self):
+        # Regression for 4849b87: when two distinct instructions using `v0` fold
+        # into the same parent instruction `i`, `du[v0, def_v0]` must preserve
+        # multiset multiplicity `[i, i]` (`len == 2`) instead of deduplicating to
+        # `[i]` (`len == 1`), which previously duplicated multi-use expressions
+        # (including side-effecting or throwing expressions) at every use site.
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        def fn_double_div(_c):
+            # public static int doubleDiv(int a, int b) {
+            #   int q = a / b;          // loc0: q = a / b (non-const, 2 uses)
+            #   int x = q >>> 1;        // loc1: uses q once -> folds into add
+            #   int y = q << 1;         // loc2: uses q once -> folds into add
+            #   return x + y;           // parent instruction ends with 2 uses of q
+            # }
+            # regs=5, ins=2 -> v3=a(I), v4=b(I)
+            return (
+                struct.pack('<BBBB', 0x93, 0x00, 0x03, 0x04)    # 0000 (2u): div-int v0, v3, v4
+                + struct.pack('<BBBB', 0xE2, 0x01, 0x00, 1)     # 0002 (2u): ushr-int/lit8 v1, v0, 1
+                + struct.pack('<BBBB', 0xE0, 0x02, 0x00, 1)     # 0004 (2u): shl-int/lit8 v2, v0, 1
+                + struct.pack('<BBBB', 0x90, 0x00, 0x01, 0x02)  # 0006 (2u): add-int v0, v1, v2
+                + b'\x0f\x00'                                   # 0008 (1u): return v0
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/MultiUseSameIns;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'doubleDiv', b'I', (b'I', b'I'), 0x0009, (5, 2, 0, fn_double_div)),
+                    ],
+                }
+            ]
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/MultiUseSameIns;')
+        # `p0 / p1` must be evaluated once into a local variable, never duplicated twice in `return`!
+        self.assertEqual(src.count('/'), 1, src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'MultiUseSameIns.java').write_text(src, encoding='utf-8')
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'MultiUseSameIns.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+
 
 if __name__ == '__main__':
     unittest.main()

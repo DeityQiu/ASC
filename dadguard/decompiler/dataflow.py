@@ -678,8 +678,7 @@ def register_propagation(graph, du, ud):
                         for def_loc in old_ud:
                             if def_loc not in ud[var2, i]:
                                 ud[var2, i].append(def_loc)
-                            if i not in du[var2, def_loc]:
-                                du[var2, def_loc].append(i)
+                            du[var2, def_loc].append(i)
                             if is_last_use and loc in du[var2, def_loc]:
                                 du[var2, def_loc].remove(loc)
                         if is_last_use:
