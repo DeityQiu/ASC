@@ -1634,3 +1634,28 @@ class TernaryExpression(IRForm):
 
     def visit(self, visitor):
         return visitor.visit_ternary(self.cond, self.if_true, self.if_false)
+
+
+class StringConcatExpression(IRForm):
+    def __init__(self, parts):
+        super().__init__()
+        self.v = ('concat', id(self))
+        self.parts = tuple(parts)
+        self.type = 'Ljava/lang/String;'
+        for idx, part in enumerate(self.parts):
+            self.var_map[('part', idx)] = part
+
+    def get_type(self):
+        return self.type
+
+    def has_side_effect(self):
+        return any(p.has_side_effect() for p in self.parts)
+
+    def get_used_vars(self):
+        used = []
+        for p in self.parts:
+            used.extend(p.get_used_vars())
+        return list(dict.fromkeys(used))
+
+    def visit(self, visitor):
+        return visitor.visit_string_concat(self.parts)

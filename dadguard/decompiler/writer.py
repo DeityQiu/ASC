@@ -31,6 +31,7 @@ from dadguard.decompiler.instruction import (
     CastExpression,
     CheckCastExpression,
     ConditionalExpression,
+    ConditionalZExpression,
     Constant,
     FilledArrayExpression,
     IRForm,
@@ -46,6 +47,7 @@ from dadguard.decompiler.instruction import (
     NewInstance,
     Param,
     ReturnInstruction,
+    StringConcatExpression,
     TernaryExpression,
     ThisParam,
     ThrowExpression,
@@ -93,41 +95,46 @@ def _expr_has_effect(node) -> bool:
 def _ordered_children(node):
     vmap = getattr(node, 'var_map', None) or {}
     if isinstance(node, AssignExpression):
-        return [node.rhs]
+        return [node.rhs] if node.rhs is not None else []
     if isinstance(node, MoveExpression):
         return [vmap.get(node.rhs)]
+    if isinstance(node, (ThrowExpression, MonitorEnterExpression, MonitorExitExpression)):
+        return [vmap.get(node.ref)]
     if isinstance(
         node,
         (
             ReturnInstruction,
-            ThrowExpression,
-            MonitorEnterExpression,
-            MonitorExitExpression,
             CheckCastExpression,
             UnaryExpression,
             CastExpression,
-            ArrayLengthExpression,
+            ConditionalZExpression,
             InstanceExpression,
         ),
     ):
-        return [vmap.get(node.arg)]
+        return [vmap.get(node.arg)] if getattr(node, 'arg', None) is not None else []
+    if isinstance(node, ArrayLengthExpression):
+        return [vmap.get(node.array)]
     if isinstance(node, InstanceInstruction):
         return [vmap.get(node.lhs), vmap.get(node.rhs)]
     if isinstance(node, ArrayLoadExpression):
-        return [vmap.get(node.array), vmap.get(node.index)]
+        return [vmap.get(node.array), vmap.get(node.idx)]
     if isinstance(node, ArrayStoreInstruction):
         return [vmap.get(node.array), vmap.get(node.index), vmap.get(node.rhs)]
     if isinstance(node, (BinaryExpression, ConditionalExpression)):
         return [vmap.get(node.arg1), vmap.get(node.arg2)]
     if isinstance(node, TernaryExpression):
         return [node.cond, node.if_true, node.if_false]
+    if isinstance(node, StringConcatExpression):
+        return list(node.parts)
     if isinstance(node, NewArrayExpression):
         return [vmap.get(node.size)]
-    if isinstance(node, (FilledArrayExpression, InvokeCustomExpression)):
+    if isinstance(node, (FilledArrayExpression, InvokeCustomExpression, InvokeStaticInstruction)):
         return [vmap.get(a) for a in node.args]
     if isinstance(node, InvokeInstruction):
         return [vmap.get(node.base)] + [vmap.get(a) for a in node.args]
-    return list(vmap.values())
+    if hasattr(node, 'rhs') and not isinstance(node, (AssignExpression, MoveExpression)):
+        return [vmap.get(node.rhs)]
+    return []
 
 
 def _find_target_and_prior_effect(node, target):
@@ -453,6 +460,8 @@ class Writer:
             if s == ' = ' and isinstance(lhs, Param) and not isinstance(lhs, ThisParam):
                 self._init_tvar_context()
                 self._visit_with_tvar_cast(rhs, self._param_tvar_map.get(lhs.v))
+            elif s == ' = ' and isinstance(rhs, StringConcatExpression):
+                self.visit_string_concat(rhs.parts, bare=True)
             else:
                 rhs.visit(self)
         self.end_ins()
@@ -1531,7 +1540,10 @@ class Writer:
             arg.visit(self)
             self.write(')', data="CHECKCAST_END")
         else:
-            arg.visit(self)
+            if isinstance(arg, StringConcatExpression):
+                self.visit_string_concat(arg.parts, bare=True)
+            else:
+                arg.visit(self)
         self.end_ins()
 
     def visit_nop(self):
@@ -1714,6 +1726,24 @@ class Writer:
         self.write(' %s ' % op, data="TODO58")
         arg2.visit(self)
         self.write(')', data="BINARY_EXPRESSION_END")
+
+    def visit_string_concat(self, parts, bare=False):
+        if not bare:
+            self.write('(', data="BINARY_EXPRESSION_START")
+        for idx, part in enumerate(parts):
+            if idx:
+                self.write(' + ', data="TODO58")
+            need_parens = isinstance(
+                part,
+                (BinaryCompExpression, ConditionalExpression, ConditionalZExpression),
+            )
+            if need_parens:
+                self.write('(', data="BINARY_EXPRESSION_START")
+            part.visit(self)
+            if need_parens:
+                self.write(')', data="BINARY_EXPRESSION_END")
+        if not bare:
+            self.write(')', data="BINARY_EXPRESSION_END")
 
     def visit_unary_expression(self, op, arg):
         self.write('(%s ' % op, data="UNARY_EXPRESSION_START")

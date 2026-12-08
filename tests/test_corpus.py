@@ -11246,6 +11246,135 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '12')
 
+    def test_stringbuilder_chain_and_box_unbox_sugar_collapse_cleanly(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # 1) format(long id, boolean ok): new StringBuilder("id="); sb.append(Long.valueOf(id).longValue()); sb.append(",ok="); sb.append(ok); return sb.toString();
+        def fmt_fn(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_app_j = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'J',))]
+            m_app_s = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            m_app_z = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Z',))]
+            m_tostr = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            m_lbox = c['m'][(b'Ljava/lang/Long;', b'valueOf', b'Ljava/lang/Long;', (b'J',))]
+            m_lunb = c['m'][(b'Ljava/lang/Long;', b'longValue', b'J', ())]
+            # regs=6, ins=3 -> v0=sb, v1..v2=tmp_long/str, v3..v4=id(J), v5=ok(Z)
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'id='])
+                + struct.pack('<BBHH', 0x70, 0x20, m_init, 0x0010)
+                + struct.pack('<BBHH', 0x71, 0x20, m_lbox, 0x0043)  # Long.valueOf(p3..v4)
+                + b'\x0c\x01'  # move-result-object v1
+                + struct.pack('<BBHH', 0x6E, 0x10, m_lunb, 0x0001)  # v1.longValue()
+                + b'\x0b\x01'  # move-result-wide v1..v2
+                + struct.pack('<BBHH', 0x6E, 0x30, m_app_j, 0x0210)  # v0.append(v1..v2)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b',ok='])
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_s, 0x0010)  # v0.append(",ok=")
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_z, 0x0050)  # v0.append(v5)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_tostr, 0x0000)
+                + b'\x0c\x01'
+                + b'\x11\x01'
+            )
+
+        # 2) charArr([C): append([C) MUST NOT collapse to `+ char[]`!
+        def chars_fn(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_init0 = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            m_app_ca = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'[C',))]
+            m_tostr = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBHH', 0x70, 0x10, m_init0, 0x0000)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_ca, 0x0010)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_tostr, 0x0000)
+                + b'\x0c\x00'
+                + b'\x11\x00'
+            )
+
+        # 3) throwMsg(String s): throw new IllegalArgumentException(new StringBuilder("bad:").append(s).toString())
+        def throw_fn(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            t_iae = c['t'][b'Ljava/lang/IllegalArgumentException;']
+            m_init = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            m_app_s = c['m'][(b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',))]
+            m_tostr = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            m_iae = c['m'][(b'Ljava/lang/IllegalArgumentException;', b'<init>', b'V', (b'Ljava/lang/String;',))]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_sb)
+                + struct.pack('<BBH', 0x1A, 0x01, c['s'][b'id='])
+                + struct.pack('<BBHH', 0x70, 0x20, m_init, 0x0010)
+                + struct.pack('<BBHH', 0x6E, 0x20, m_app_s, 0x0020)
+                + struct.pack('<BBH', 0x22, 0x01, t_iae)
+                + struct.pack('<BBHH', 0x6E, 0x10, m_tostr, 0x0000)
+                + b'\x0c\x00'
+                + struct.pack('<BBHH', 0x70, 0x20, m_iae, 0x0001)
+                + b'\x27\x01'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SbSugar;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_strings': [b'id=', b',ok='],
+                    'directs': [
+                        (b'fmt', b'Ljava/lang/String;', (b'J', b'Z'), 0x0009, (6, 3, 3, fmt_fn)),
+                        (b'chars', b'Ljava/lang/String;', (b'[C',), 0x0009, (2, 1, 2, chars_fn)),
+                        (b'fail', b'V', (b'Ljava/lang/String;',), 0x0009, (3, 1, 2, throw_fn)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', ()),
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', (b'Ljava/lang/String;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'J',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Ljava/lang/String;',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'Z',)),
+                (b'Ljava/lang/StringBuilder;', b'append', b'Ljava/lang/StringBuilder;', (b'[C',)),
+                (b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ()),
+                (b'Ljava/lang/Long;', b'valueOf', b'Ljava/lang/Long;', (b'J',)),
+                (b'Ljava/lang/Long;', b'longValue', b'J', ()),
+                (b'Ljava/lang/IllegalArgumentException;', b'<init>', b'V', (b'Ljava/lang/String;',)),
+            ],
+        )
+
+        src = AscHandler().getclass(dex, 'Lpkg/SbSugar;')
+        self.assertIn('return "id=" + p3 + ",ok=" + p5;', src)
+        self.assertIn('throw new IllegalArgumentException(("id=" + p2));', src)
+        self.assertNotIn('Long.valueOf', src)
+        self.assertNotIn('longValue()', src)
+        self.assertIn('.append(p1)', src)  # char[] append preserved!
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SbSugar.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(pkg.SbSugar.fmt(99L, true) + "|" + pkg.SbSugar.chars(new char[]{\'a\', \'b\'}));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SbSugar.java'), str(p / 'Run.java')],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n---\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'id=99,ok=true|ab')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -46,6 +46,7 @@ from dadguard.decompiler.instruction import (
     MoveResultExpression,
     NewArrayExpression,
     NewInstance,
+    StringConcatExpression,
     Param,
     RefExpression,
     ReturnInstruction,
@@ -379,6 +380,8 @@ def _eval_children(expr):
         return [v_m[expr.arg1], v_m[expr.arg2]]
     if isinstance(expr, (UnaryExpression, ConditionalZExpression, InstanceExpression)):
         return [v_m[expr.arg]]
+    if isinstance(expr, StringConcatExpression):
+        return list(expr.parts)
     return []
 
 

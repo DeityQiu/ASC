@@ -34,9 +34,11 @@ from dadguard.decompiler.instruction import (
     IRForm,
     MoveExceptionExpression,
     MoveExpression,
+    NewInstance,
     Param,
     ReturnInstruction,
     StaticExpression,
+    StringConcatExpression,
     SwitchExpression,
     TernaryExpression,
     ThrowExpression,
@@ -122,7 +124,7 @@ def _counts(forms):
 
 # -- equality of code up to the names of its own variables --------------------
 
-_SKIPPED = frozenset(('var_map',))
+_SKIPPED = frozenset(('var_map', 'dex_end_pc'))
 
 
 def _value_shape(value, var_map, local):
@@ -2182,11 +2184,453 @@ def _ternaries(root, caught=(), return_type=None, generic_return=False):
     return True
 
 
+_BOX_UNBOX_PAIRS = {
+    ('java/lang/Boolean', 'booleanValue', '()Z'): ('Z', '(Z)Ljava/lang/Boolean;'),
+    ('java/lang/Byte', 'byteValue', '()B'): ('B', '(B)Ljava/lang/Byte;'),
+    ('java/lang/Short', 'shortValue', '()S'): ('S', '(S)Ljava/lang/Short;'),
+    ('java/lang/Character', 'charValue', '()C'): ('C', '(C)Ljava/lang/Character;'),
+    ('java/lang/Integer', 'intValue', '()I'): ('I', '(I)Ljava/lang/Integer;'),
+    ('java/lang/Long', 'longValue', '()J'): ('J', '(J)Ljava/lang/Long;'),
+    ('java/lang/Float', 'floatValue', '()F'): ('F', '(F)Ljava/lang/Float;'),
+    ('java/lang/Double', 'doubleValue', '()D'): ('D', '(D)Ljava/lang/Double;'),
+}
+
+_SAFE_SB_APPEND_DESCS = frozenset((
+    '(Ljava/lang/String;)Ljava/lang/StringBuilder;',
+    '(Ljava/lang/Object;)Ljava/lang/StringBuilder;',
+    '(Ljava/lang/CharSequence;)Ljava/lang/StringBuilder;',
+    '(Ljava/lang/StringBuffer;)Ljava/lang/StringBuilder;',
+    '(I)Ljava/lang/StringBuilder;',
+    '(J)Ljava/lang/StringBuilder;',
+    '(F)Ljava/lang/StringBuilder;',
+    '(D)Ljava/lang/StringBuilder;',
+    '(Z)Ljava/lang/StringBuilder;',
+    '(C)Ljava/lang/StringBuilder;',
+))
+
+
+def _unwrap_box_roundtrip(node):
+    if (
+        not isinstance(node, InvokeInstruction)
+        or isinstance(node, InvokeStaticInstruction)
+        or node.args
+        or getattr(node, 'followers', None)
+    ):
+        return None
+    triple = getattr(node, 'triple', None)
+    if not triple or len(triple) != 3:
+        return None
+    spec = _BOX_UNBOX_PAIRS.get((triple[0], node.name, triple[2].replace(' ', '')))
+    if spec is None:
+        return None
+    prim_t, box_desc = spec
+    inner = (getattr(node, 'var_map', None) or {}).get(node.base)
+    if (
+        not isinstance(inner, InvokeStaticInstruction)
+        or len(inner.args) != 1
+        or getattr(inner, 'followers', None)
+    ):
+        return None
+    itriple = getattr(inner, 'triple', None)
+    if (
+        not itriple
+        or len(itriple) != 3
+        or (itriple[0], inner.name, itriple[2].replace(' ', '')) != (triple[0], 'valueOf', box_desc)
+    ):
+        return None
+    arg = (getattr(inner, 'var_map', None) or {}).get(inner.args[0])
+    if not isinstance(arg, IRForm) or getattr(arg, 'followers', None):
+        return None
+    if _expr_type(arg) != prim_t:
+        return None
+    return arg
+
+
+def _redundant_box_unbox(root) -> bool:
+    changed = False
+    seen = set()
+
+    def rewrite_expr(node):
+        nonlocal changed
+        if not isinstance(node, IRForm) or id(node) in seen:
+            return node
+        seen.add(id(node))
+        vmap = getattr(node, 'var_map', None)
+        if vmap:
+            for k in list(vmap.keys()):
+                sub = vmap[k]
+                if sub is not node and isinstance(sub, IRForm):
+                    rep = rewrite_expr(sub)
+                    if rep is not sub:
+                        vmap[k] = rep
+        if isinstance(node, AssignExpression) and isinstance(node.rhs, IRForm):
+            if node.lhs is not None:
+                rep = rewrite_expr(node.rhs)
+                if rep is not node.rhs:
+                    node.rhs = rep
+            else:
+                # Top-level void statement: recurse into children of rhs without turning rhs into bare value
+                vmap_r = getattr(node.rhs, 'var_map', None)
+                if vmap_r:
+                    for k in list(vmap_r.keys()):
+                        sub = vmap_r[k]
+                        if sub is not node.rhs and isinstance(sub, IRForm):
+                            rep = rewrite_expr(sub)
+                            if rep is not sub:
+                                vmap_r[k] = rep
+            return node
+        if isinstance(node, TernaryExpression):
+            node.if_true = rewrite_expr(node.if_true)
+            node.var_map['true'] = node.if_true
+            node.if_false = rewrite_expr(node.if_false)
+            node.var_map['false'] = node.if_false
+        folded = _unwrap_box_roundtrip(node)
+        if folded is not None:
+            changed = True
+            return folded
+        return node
+
+    def walk(body):
+        for stmt in body:
+            if isinstance(stmt, Basic):
+                for ins in stmt.instructions:
+                    rewrite_expr(ins)
+            else:
+                if isinstance(stmt, (If, Loop)):
+                    for t_ins in _cond_tests(stmt.cond):
+                        rewrite_expr(t_ins)
+                elif isinstance(stmt, Switch):
+                    if stmt.subject is not None:
+                        stmt.subject = rewrite_expr(stmt.subject)
+                    else:
+                        for t_ins in stmt.node.get_ins()[-1:]:
+                            rewrite_expr(t_ins)
+                elif isinstance(stmt, Try):
+                    for r_ins in stmt.resources or ():
+                        rewrite_expr(r_ins)
+                elif isinstance(stmt, Sync):
+                    rewrite_expr(stmt.enter)
+                for inner in _bodies(stmt):
+                    walk(inner)
+
+    walk(root)
+    return changed
+
+
+def _sb_ordered_children(node):
+    from dadguard.decompiler.writer import _ordered_children, _unwrap_coerced
+
+    node = _unwrap_coerced(node)
+    if node is None:
+        return ()
+    return _ordered_children(node)
+
+
+def _find_unique_sb_tostring(root_ins, sb_key):
+    """Return `(tostr_call, has_prior_effect)` if `root_ins` contains a single `sb.toString()` call and no other use of `sb_key`."""
+    from dadguard.decompiler.writer import _expr_has_effect, _unwrap_coerced
+
+    matches = []
+
+    def scan(node, prior_eff):
+        node = _unwrap_coerced(node)
+        if not isinstance(node, IRForm):
+            return prior_eff
+        if (
+            isinstance(node, InvokeInstruction)
+            and not isinstance(node, InvokeStaticInstruction)
+            and node.base == sb_key
+            and not node.args
+            and not getattr(node, 'followers', None)
+            and getattr(node, 'triple', None)
+            and (node.triple[0], node.name, node.triple[2].replace(' ', ''))
+            == ('java/lang/StringBuilder', 'toString', '()Ljava/lang/String;')
+        ):
+            matches.append((node, prior_eff))
+            return True
+        cur_eff = prior_eff
+        for ch in _sb_ordered_children(node):
+            if isinstance(ch, tuple):
+                for t_ins in _cond_tests(ch):
+                    cur_eff = scan(t_ins, cur_eff)
+            else:
+                cur_eff = scan(ch, cur_eff)
+        return cur_eff or _expr_has_effect(node)
+
+    scan(root_ins, False)
+    if len(matches) != 1:
+        return None, False
+    tostr_call, prior_eff = matches[0]
+    # Verify `sb_key` does not occur anywhere else in `root_ins` outside `tostr_call.base`
+    def count_sb(node):
+        node = _unwrap_coerced(node)
+        if not isinstance(node, IRForm):
+            return 0
+        if node is tostr_call:
+            return 1
+        if isinstance(node, Variable) and node.v == sb_key:
+            return 1
+        total = 0
+        for ch in _sb_ordered_children(node):
+            if isinstance(ch, tuple):
+                for t_ins in _cond_tests(ch):
+                    total += count_sb(t_ins)
+            else:
+                total += count_sb(ch)
+        return total
+
+    if count_sb(root_ins) != 1:
+        return None, False
+    return tostr_call, prior_eff
+
+
+def _replace_subexpr(root_ins, target, replacement) -> bool:
+    if isinstance(root_ins, AssignExpression) and root_ins.rhs is target:
+        if root_ins.lhs is None:
+            return False
+        root_ins.rhs = replacement
+        return True
+
+    seen = set()
+
+    def walk(node):
+        if not isinstance(node, IRForm) or id(node) in seen:
+            return False
+        seen.add(id(node))
+        if isinstance(node, TernaryExpression):
+            if node.if_true is target:
+                node.if_true = replacement
+                node.var_map['true'] = replacement
+                return True
+            if node.if_false is target:
+                node.if_false = replacement
+                node.var_map['false'] = replacement
+                return True
+        if isinstance(node, StringConcatExpression):
+            for idx, p in enumerate(node.parts):
+                if p is target:
+                    new_parts = list(node.parts)
+                    new_parts[idx] = replacement
+                    node.parts = tuple(new_parts)
+                    node.var_map[('part', idx)] = replacement
+                    return True
+        vmap = getattr(node, 'var_map', None)
+        if vmap:
+            for k in list(vmap.keys()):
+                sub = vmap[k]
+                if sub is target:
+                    if isinstance(replacement, Variable):
+                        node.replace_var(k, replacement)
+                    else:
+                        vmap[k] = replacement
+                    return True
+                if sub is not node and isinstance(sub, IRForm):
+                    if walk(sub):
+                        return True
+        if isinstance(node, AssignExpression) and isinstance(node.rhs, IRForm):
+            return walk(node.rhs)
+        return False
+
+    return walk(root_ins)
+
+
+def _is_compile_time_non_string_const(node) -> bool:
+    if isinstance(node, Constant):
+        return node.get_type() != 'Ljava/lang/String;'
+    if isinstance(node, StaticExpression):
+        return getattr(node, 'ftype', None) != 'Ljava/lang/String;'
+    if hasattr(node, 'arg') and hasattr(node, 'op'):
+        sub = (getattr(node, 'var_map', None) or {}).get(node.arg)
+        return _is_compile_time_non_string_const(sub)
+    return False
+
+
+def _stringbuilder_chains(root, caught=()) -> bool:
+    """Collapse straight-line local `new StringBuilder(...)` + `.append(...)` + `.toString()` into `+`."""
+    uses, defs = _counts(_forms(root))
+    changed = False
+    removed_vars = []
+
+    def process_basic(stmt: Basic):
+        nonlocal changed
+        ins_list = stmt.instructions
+        i = 0
+        while i + 2 <= len(ins_list):
+            ins_init = ins_list[i]
+            if (
+                ins_init in caught
+                or getattr(ins_init, 'silent', False)
+                or getattr(ins_init, 'followers', None)
+                or not isinstance(ins_init, AssignExpression)
+                or ins_init.lhs is None
+            ):
+                i += 1
+                continue
+            sb_key = ins_init.lhs
+            sb_var = ins_init.var_map.get(sb_key)
+            init_call = ins_init.rhs
+            if (
+                type(sb_var) is not Variable
+                or getattr(sb_var, 'param_init', None) is not None
+                or getattr(sb_var, 'default_init', False)
+                or defs[sb_key] != 1
+                or not isinstance(init_call, InvokeInstruction)
+                or isinstance(init_call, InvokeStaticInstruction)
+                or init_call.name != '<init>'
+                or getattr(init_call, 'late_new', None) is not None
+                or getattr(init_call, 'followers', None)
+                or not getattr(init_call, 'triple', None)
+                or init_call.triple[0] != 'java/lang/StringBuilder'
+                or not isinstance(init_call.var_map.get(init_call.base), NewInstance)
+            ):
+                i += 1
+                continue
+
+            init_desc = init_call.triple[2].replace(' ', '')
+            parts = []
+            if init_desc == '()V' and len(init_call.args) == 0:
+                pass
+            elif init_desc == '(Ljava/lang/String;)V' and len(init_call.args) == 1:
+                a0 = init_call.var_map.get(init_call.args[0])
+                if (
+                    isinstance(a0, Constant)
+                    and a0.get_type() == 'Ljava/lang/String;'
+                    and isinstance(getattr(a0, 'cst', None), str)
+                ):
+                    parts.append(a0)
+                else:
+                    i += 1
+                    continue
+            else:
+                i += 1
+                continue
+
+            j = i + 1
+            ok_chain = True
+            while j < len(ins_list):
+                ins_app = ins_list[j]
+                if (
+                    ins_app not in caught
+                    and not getattr(ins_app, 'silent', False)
+                    and not getattr(ins_app, 'followers', None)
+                    and isinstance(ins_app, AssignExpression)
+                    and ins_app.lhs is None
+                    and isinstance(ins_app.rhs, InvokeInstruction)
+                    and not isinstance(ins_app.rhs, InvokeStaticInstruction)
+                    and ins_app.rhs.base == sb_key
+                    and ins_app.rhs.name == 'append'
+                    and len(ins_app.rhs.args) == 1
+                    and not getattr(ins_app.rhs, 'followers', None)
+                    and getattr(ins_app.rhs, 'triple', None)
+                    and ins_app.rhs.triple[0] == 'java/lang/StringBuilder'
+                ):
+                    app_desc = ins_app.rhs.triple[2].replace(' ', '')
+                    part = ins_app.rhs.var_map.get(ins_app.rhs.args[0])
+                    if (
+                        app_desc not in _SAFE_SB_APPEND_DESCS
+                        or not isinstance(part, IRForm)
+                        or sb_key in part.get_used_vars()
+                        or not _ok_ternary_expr(part)
+                    ):
+                        ok_chain = False
+                        break
+                    pt = _expr_type(part)
+                    if pt == '[C' and not isinstance(part, CheckCastExpression):
+                        ok_chain = False
+                        break
+                    if _is_compile_time_non_string_const(part):
+                        ok_chain = False
+                        break
+                    parts.append(part)
+                    j += 1
+                else:
+                    break
+
+            num_appends = j - (i + 1)
+            if not ok_chain or num_appends < 1 or j >= len(ins_list):
+                i += 1
+                continue
+
+            if uses[sb_key] != num_appends + 1:
+                i += 1
+                continue
+
+            ins_end = ins_list[j]
+            if (
+                ins_end in caught
+                or getattr(ins_end, 'silent', False)
+                or getattr(ins_end, 'followers', None)
+            ):
+                i += 1
+                continue
+
+            tostr_call, has_prior_eff = _find_unique_sb_tostring(ins_end, sb_key)
+            if tostr_call is None:
+                i += 1
+                continue
+
+            if len(parts) == 1:
+                if not (
+                    isinstance(parts[0], Constant)
+                    and parts[0].get_type() == 'Ljava/lang/String;'
+                    and isinstance(getattr(parts[0], 'cst', None), str)
+                ):
+                    parts = [Constant('', 'Ljava/lang/String;'), parts[0]]
+            else:
+                t0, t1 = _expr_type(parts[0]), _expr_type(parts[1])
+                if t0 != 'Ljava/lang/String;' and t1 != 'Ljava/lang/String;':
+                    parts = [Constant('', 'Ljava/lang/String;')] + parts
+
+            concat_expr = parts[0] if len(parts) == 1 else StringConcatExpression(parts)
+
+            if not has_prior_eff:
+                if _replace_subexpr(ins_end, tostr_call, concat_expr):
+                    del ins_list[i:j]
+                    removed_vars.append(sb_var)
+                    uses[sb_key] = 0
+                    defs[sb_key] = 0
+                    changed = True
+                    continue
+            else:
+                # Preserve exact call evaluation order before side-effecting prefix of `ins_end`
+                if _replace_subexpr(ins_end, tostr_call, sb_var):
+                    sb_var.set_type('Ljava/lang/String;')
+                    assign_str = AssignExpression.__new__(AssignExpression)
+                    IRForm.__init__(assign_str)
+                    assign_str.lhs = sb_key
+                    assign_str.var_map[sb_key] = sb_var
+                    assign_str.rhs = concat_expr
+                    if hasattr(ins_list[j - 1], 'dex_end_pc'):
+                        assign_str.dex_end_pc = ins_list[j - 1].dex_end_pc
+                    ins_list[i:j] = [assign_str]
+                    uses[sb_key] = 1
+                    defs[sb_key] = 1
+                    changed = True
+                    i += 1
+                    continue
+            i += 1
+
+    def walk(body):
+        for stmt in body:
+            if isinstance(stmt, Basic):
+                process_basic(stmt)
+            else:
+                for inner in _bodies(stmt):
+                    walk(inner)
+
+    walk(root)
+    for sv in removed_vars:
+        _undeclare(root, sv)
+    return changed
+
+
 def restore(tree, caught=(), return_type=None, generic_return=False):
     """Rewrite tree in place; whether anything changed."""
     changed = _Finally(tree).run()
     changed = _string_switches(tree) or changed
     if enums.load_class is not None:
         changed = _enum_switches(tree) or changed
+    changed = _redundant_box_unbox(tree) or changed
     changed = _ternaries(tree, caught, return_type, generic_return) or changed
+    changed = _stringbuilder_chains(tree, caught) or changed
     return changed
