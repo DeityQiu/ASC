@@ -4159,6 +4159,105 @@ class ExprCheckTests(unittest.TestCase):
                 {'sbToStringFlip', 'nonSbObjToString'},
             )
 
+    def test_gate16_checkcast_return_slot_null_refinement_and_flip_counterexample(self):
+        # BouncyCastle / SpongyCastle `ASN1*.getInstance(Object p0)` pattern:
+        # DEX returns `const/4 0` on `p0 == null` and `(String) p0` on `p0 instanceof String`;
+        # Java folds both into `if (p0 != null && !(p0 instanceof String)) throw ...; return (String) p0;`
+        # (`aload_0; checkcast String; areturn`), which evaluates to `null` (`RET_NULL`) under `p0 == null` (JVMS §6.5).
+        def fn_get_inst(c):
+            t_st = c['t'][b'Ljava/lang/String;']
+            t_iae = c['t'][b'Ljava/lang/IllegalArgumentException;']
+            m_iae = c['m'][(b'Ljava/lang/IllegalArgumentException;', b'<init>', b'V', ())]
+            # regs=2, ins=1 -> v1=p0(Object)
+            return (
+                b'\x39\x01\x04\x00'                            # u=0..1: if-nez v1(p0), +4 -> u=4
+                + b'\x12\x00\x11\x00'                          # u=2..3: return null
+                + struct.pack('<BBH', 0x20, 0x10, t_st)        # u=4..5: instance-of v0, v1, String
+                + b'\x38\x00\x05\x00'                          # u=6..7: if-eqz v0, +5 -> u=11 (throw)
+                + struct.pack('<BBH', 0x1F, 0x01, t_st)        # u=8..9: check-cast v1, String
+                + b'\x11\x01'                                  # u=10: return-object v1
+                + struct.pack('<BBH', 0x22, 0x00, t_iae)       # u=11..12: new-instance v0, IAE
+                + struct.pack('<BBHH', 0x70, 0x10, m_iae, 0)   # u=13..15: IAE.<init>(v0)
+                + b'\x27\x00'                                  # u=16: throw v0
+            )
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'getInstOk', b'Ljava/lang/String;', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 0, fn_get_inst)),
+                        (b'getInstFlip', b'Ljava/lang/String;', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 0, fn_get_inst)),
+                    ],
+                }
+            ],
+            extra_methods=[(b'Ljava/lang/IllegalArgumentException;', b'<init>', b'V', ())],
+        )
+
+        with tempfile.TemporaryDirectory(prefix='asc_test_cc_ret_') as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static String getInstOk(Object p) {\n'
+                    '        if (p != null && !(p instanceof String)) {\n'
+                    '            throw new IllegalArgumentException();\n'
+                    '        }\n'
+                    '        return (String) p;\n'
+                    '    }\n'
+                    '    public static String getInstFlip(Object p) {\n'
+                    '        if (p != null && !(p instanceof String)) {\n'
+                    '            throw new IllegalArgumentException();\n'
+                    '        }\n'
+                    '        return (String) p;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['polarity_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static String getInstOk(Object p) {\n'
+                    '        if (p != null && !(p instanceof String)) {\n'
+                    '            throw new IllegalArgumentException();\n'
+                    '        }\n'
+                    '        return (String) p;\n'
+                    '    }\n'
+                    '    public static String getInstFlip(Object p) {\n'
+                    '        if (p != null && (p instanceof String)) {\n'
+                    '            throw new IllegalArgumentException();\n'
+                    '        }\n'
+                    '        return (String) p;\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(
+                {m for _, m, _, _ in bad_res['polarity_shifts']},
+                {'getInstFlip'},
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

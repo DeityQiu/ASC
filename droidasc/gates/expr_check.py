@@ -1591,6 +1591,8 @@ def _scan_jvm_method(
                     record_out['blk_ret'][bi] = (rcat, rv[0], r_tag)
                     if idx_in_b >= 1:
                         ld_rv_j = _jvm_load_slot_of(b_ins[idx_in_b - 1])
+                        if ld_rv_j is None and op == 0xB0 and b_ins[idx_in_b - 1][2] == 0xC0 and idx_in_b >= 2:
+                            ld_rv_j = _jvm_load_slot_of(b_ins[idx_in_b - 2])
                         if ld_rv_j is not None:
                             record_out['blk_ret_var'][bi] = ld_rv_j
             elif op in (0xAD, 0xAF):
