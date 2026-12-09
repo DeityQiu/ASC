@@ -13728,6 +13728,105 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true:true')
 
+    def test_pre_throw_kill_and_shadowed_catch_isolate_primitive_return(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for MT2.26.4 `stateless/d.b` and `l/_֫ۙۘ._ۘܿ`:
+        # an inner catch-all handler that overwrites an object parameter register
+        # with `0` (`false`) before rethrowing to an outer `catch (RuntimeException)`
+        # must kill pre-handler object definitions on its exception edge, ignore
+        # shadowed direct catch edges behind the catch-all, and split the boolean
+        # `return` web cleanly using `graph.return_type`.
+        def fn_boom(c):
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_re)
+                + struct.pack('<BBHH', 0x70, 0x10, m_re, 0)
+                + b'\x27\x00'
+            )
+
+        def fn_run(c):
+            m_str = c['m'][(b'Ljava/lang/Object;', b'toString', b'Ljava/lang/String;', ())]
+            m_boom = c['m'][(b'Lpkg/PreThrowKill;', b'boom', b'V', ())]
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            t_thr = c['t'][b'Ljava/lang/Throwable;']
+            # static boolean run(Object obj, boolean fail): regs=4, ins=2 -> v2=obj(Object), v3=fail(Z)
+            insns = (
+                struct.pack('<BBHH', 0x6E, 0x10, m_str, 2)          # 0000 (3u): obj.toString() [try 0000..0009 -> H_ALL 000b, H_RE 000e]
+                + struct.pack('<BBh', 0x38, 0x03, 5)                # 0003 (2u): if-eqz v3(fail), +5 -> 0008 (OK)
+                + struct.pack('<BBHH', 0x71, 0x00, m_boom, 0)       # 0005 (3u): boom() (throws)
+                + b'\x12\x12'                                       # 0008 (1u): OK: const/4 v2, 1
+                + b'\x0f\x02'                                       # 0009 (1u): return v2
+                + b'\x00\x00'                                       # 000a (1u): nop
+                + b'\x0d\x00'                                       # 000b (1u): H_ALL: move-exception v0
+                + b'\x12\x02'                                       # 000c (1u): const/4 v2, 0 (kills Object v2 before rethrow)
+                + b'\x27\x00'                                       # 000d (1u): throw v0 [try 000d..000e -> H_RE 000e]
+                + b'\x0d\x00'                                       # 000e (1u): H_RE: move-exception v0
+                + b'\x0f\x02'                                       # 000f (1u): return v2 (must be boolean false, not Object)
+            )
+            tries = [
+                (0x0000, 0x0008, [(t_thr, 0x000B), (t_re, 0x000E)], None),
+                (0x000D, 0x0001, [(t_re, 0x000E)], None),
+            ]
+            return insns, tries
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/PreThrowKill;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'boom', b'V', (), 0x0009, (1, 0, 1, fn_boom)),
+                        (b'run', b'Z', (b'Ljava/lang/Object;', b'Z'), 0x0009, (4, 2, 1, fn_run)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Object;', b'toString', b'Ljava/lang/String;', ()),
+                (b'Ljava/lang/Throwable;', b'<init>', b'V', ()),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/PreThrowKill;')
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'PreThrowKill.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.PreThrowKill;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(\n'
+                    '            PreThrowKill.run("x", false) + ":" +\n'
+                    '            PreThrowKill.run("x", true)\n'
+                    '        );\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'PreThrowKill.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true:false')
+
 
 if __name__ == '__main__':
     unittest.main()

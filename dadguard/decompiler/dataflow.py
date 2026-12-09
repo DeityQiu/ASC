@@ -73,6 +73,9 @@ class BasicReachDef:
         # throw (an assignment has not happened when its own instruction
         # throws, and after the last throwing one the node is left normally)
         self.DE = defaultdict(set)
+        self.KE = defaultdict(set)
+        self.may_throw_nodes = set()
+        self.shadowed_catches = defaultdict(set)
         self.defs = defaultdict(lambda: defaultdict(set))
         self.def_to_loc = defaultdict(set)
         # Deal with special entry node
@@ -81,23 +84,54 @@ class BasicReachDef:
         for loc, param in enumerate(params, 1):
             self.defs[entry][param].add(-loc)
             self.def_to_loc[param].add(-loc)
+        pre_throw_by_node = {}
         # Deal with the other nodes
         for node in graph.rpo:
             loc_ins = node.get_loc_with_ins()
+            first = None
             last = None
             if node in graph.catch_edges:
                 for i, ins in loc_ins:
                     if not never_throws(ins):
+                        if first is None:
+                            first = i
                         last = i
+                if first is not None:
+                    self.may_throw_nodes.add(node)
+                seen_catchall = False
+                for catcher in graph.catch_edges.get(node, ()):
+                    if hasattr(catcher, 'sync_enter'):
+                        continue
+                    if seen_catchall:
+                        self.shadowed_catches[node].add(catcher)
+                        continue
+                    htypes = getattr(catcher, 'catch_types', None) or [
+                        getattr(catcher, 'catch_type', None)
+                    ]
+                    if htypes and any(
+                        t in (None, 'Ljava/lang/Throwable;') for t in htypes
+                    ):
+                        seen_catchall = True
+            pre_throw_last = {}
             for i, ins in loc_ins:
                 kill = ins.get_lhs()
                 if kill is not None:
                     self.defs[node][kill].add(i)
                     self.def_to_loc[kill].add(i)
-                    if last is not None and i < last:
+                    if first is not None and i < first:
+                        pre_throw_last[kill] = i
+                    elif last is not None and i < last:
                         self.DE[node].add(i)
+            for loc_kept in pre_throw_last.values():
+                if last is not None and loc_kept < last:
+                    self.DE[node].add(loc_kept)
             for defs, values in self.defs[node].items():
                 self.DB[node].add(max(values))
+            if pre_throw_last:
+                pre_throw_by_node[node] = set(pre_throw_last)
+        for node, regs in pre_throw_by_node.items():
+            for reg in regs:
+                self.KE[node].update(self.def_to_loc[reg])
 
     def run(self):
         nodes = list(self.g.rpo)
@@ -112,7 +146,15 @@ class BasicReachDef:
             # `r = 0; try { r = f(); } catch (E e) { use(r); }`: the first
             # assignment looked dead and was removed.)
             for pred in self.g.reverse_catch_edges.get(node, ()):
-                newR.update(self.R[pred])
+                if (
+                    pred not in self.may_throw_nodes
+                    or node in self.shadowed_catches.get(pred, ())
+                ):
+                    continue
+                if self.KE[pred]:
+                    newR.update(self.R[pred] - self.KE[pred])
+                else:
+                    newR.update(self.R[pred])
                 newR.update(self.DE[pred])
             if newR and newR != self.R[node]:
                 self.R[node] = newR
@@ -943,7 +985,7 @@ def _param_write_incompatible(graph, param_var, loc):
     return consttype._needs_cast(dtype, ptype)
 
 
-def _use_expects_category(ins, reg, want_ref):
+def _use_expects_category(ins, reg, want_ref, return_type=None):
     from dadguard.decompiler.instruction import (
         ArrayLengthExpression,
         ArrayLoadExpression,
@@ -1024,7 +1066,15 @@ def _use_expects_category(ins, reg, want_ref):
             ot = other.get_type()
             if isinstance(ot, str) and ot:
                 return (ot[:1] in 'L[') == want_ref
-    if isinstance(inner, (ConditionalZExpression, ReturnInstruction)):
+    if isinstance(inner, ReturnInstruction):
+        if (
+            isinstance(return_type, str)
+            and return_type
+            and return_type != 'V'
+        ):
+            return (return_type[:1] in 'L[') == want_ref
+        return None
+    if isinstance(inner, ConditionalZExpression):
         return None
     return None
 
@@ -1059,13 +1109,15 @@ def _split_incompatible_params(
         p_ref = True if param_var.this else (isinstance(ptype, str) and ptype[:1] in 'L[')
         body_types = [_defined_type(graph, d) for d in body_defs]
 
+        ret_t = getattr(graph, 'return_type', None)
+
         def _is_cross_def(d, dt):
             if not (isinstance(dt, str) and dt and ((dt[:1] in 'L[') != p_ref)):
                 return False
             if p_ref and _is_polymorphic_zero_def(graph, d):
                 du_d = [u for u in DU.get((orig_key, d), ()) if graph.get_ins_from_loc(u) is not None]
                 if not du_d or not all(
-                    _use_expects_category(graph.get_ins_from_loc(u), orig_key, False) is True
+                    _use_expects_category(graph.get_ins_from_loc(u), orig_key, False, ret_t) is True
                     for u in du_d
                 ):
                     return False
@@ -1095,7 +1147,7 @@ def _split_incompatible_params(
                 if ins is None:
                     continue
                 ud_locs = UD.get((orig_key, u), [])
-                cat = _use_expects_category(ins, orig_key, want_ref)
+                cat = _use_expects_category(ins, orig_key, want_ref, ret_t)
                 if cat is True or (cat is None and ud_locs and all(d in cross_set for d in ud_locs)):
                     local_uses.append(u)
             local_uses_set = set(local_uses)
