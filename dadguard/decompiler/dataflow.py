@@ -1623,7 +1623,13 @@ def _defined_type(graph, loc):
         if isinstance(rhs, InvokeInstruction) and rhs.name == '<init>':
             base = rhs.var_map.get(rhs.base)
             btype = base.get_type() if base is not None else None
-            return btype if (isinstance(btype, str) and btype[:1] in 'L[') else rhs.cls
+            t0 = getattr(rhs, 'triple', (None,))[0]
+            tdesc = (
+                (t0 if t0[:1] in 'L[' else f'L{t0};')
+                if isinstance(t0, str) and t0
+                else rhs.cls
+            )
+            return btype if (isinstance(btype, str) and btype[:1] in 'L[') else tdesc
         return rhs.get_type()
     except Exception:
         return None

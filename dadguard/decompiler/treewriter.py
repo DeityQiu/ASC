@@ -844,9 +844,21 @@ class TreeWriter(Writer):
             descriptor = var.get_type() or 'Ljava/lang/Object;'
             p_init = var.param_init
             pname = 'this' if p_init.this else self.param_name(p_init.v)
+            p_desc = getattr(p_init, 'type', None)
+            if p_desc == 'Z' and descriptor in ('I', 'B', 'S', 'C', 'J', 'F', 'D'):
+                init_expr = '((%s) ? 1 : 0)' % pname
+                if descriptor in ('B', 'S', 'C'):
+                    init_expr = '((%s) %s)' % (
+                        self._shown_type(descriptor),
+                        init_expr,
+                    )
+            elif p_desc in ('I', 'B', 'S', 'C') and descriptor == 'Z':
+                init_expr = '(%s != 0)' % pname
+            else:
+                init_expr = pname
             self.line(
                 '%s %s = %s; // ASC: parameter register reused for another type'
-                % (self._shown_type(descriptor), self.var_name(var), pname),
+                % (self._shown_type(descriptor), self.var_name(var), init_expr),
                 "DECLARATION",
             )
             var.declared = True

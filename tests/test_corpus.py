@@ -13827,6 +13827,88 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true:false')
 
+    def test_reused_boolean_param_for_new_instance_and_int_coerces_param_init(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for MT2.26.4 `l/_۫ۤᩳ._ܿ(ZZ)Z`:
+        # reusing a `boolean` parameter register for `new StringBuilder()` AND
+        # `int` bitwise operations must normalize `<init>` receiver descriptor to
+        # `L...;` during cross-category parameter splitting and emit `((p) ? 1 : 0)`
+        # on the integer-promoted parameter initializer.
+        def fn_reused_bool_param(c):
+            t_sb = c['t'][b'Ljava/lang/StringBuilder;']
+            m_sb_init = c['m'][(b'Ljava/lang/StringBuilder;', b'<init>', b'V', ())]
+            m_sb_str = c['m'][(b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ())]
+            # static boolean run(boolean flag, int mask, boolean useObj): regs=5, ins=3 -> v2=flag(Z), v3=mask(I), v4=useObj(Z)
+            insns = (
+                struct.pack('<BBh', 0x38, 0x04, 11)                 # 0000 (2u): if-eqz v4(useObj), +11 -> 000b (PRIM)
+                + struct.pack('<BBH', 0x22, 0x02, t_sb)             # 0002 (2u): new-instance v2, StringBuilder
+                + struct.pack('<BBHH', 0x70, 0x10, m_sb_init, 2)    # 0004 (3u): v2.<init>()
+                + struct.pack('<BBHH', 0x6E, 0x10, m_sb_str, 2)     # 0007 (3u): v2.toString()
+                + b'\x12\x02'                                       # 000a (1u): const/4 v2, 0
+                + b'\xb6\x32'                                       # 000b (1u): PRIM: or-int/2addr v2, v3 (forces int + boolean merge)
+                + struct.pack('<BBh', 0x38, 0x02, 3)                # 000c (2u): if-eqz v2, +3 -> 000f (RET)
+                + b'\x12\x12'                                       # 000e (1u): const/4 v2, 1
+                + b'\x0f\x02'                                       # 000f (1u): RET: return v2
+            )
+            return insns
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/ReusedBoolParam;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'run', b'Z', (b'Z', b'I', b'Z'), 0x0009, (5, 3, 1, fn_reused_bool_param)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/StringBuilder;', b'<init>', b'V', ()),
+                (b'Ljava/lang/StringBuilder;', b'toString', b'Ljava/lang/String;', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/ReusedBoolParam;')
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'ReusedBoolParam.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.ReusedBoolParam;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(\n'
+                    '            ReusedBoolParam.run(false, 0, false) + ":" +\n'
+                    '            ReusedBoolParam.run(true, 0, false) + ":" +\n'
+                    '            ReusedBoolParam.run(false, 4, false) + ":" +\n'
+                    '            ReusedBoolParam.run(true, 0, true)\n'
+                    '        );\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'ReusedBoolParam.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'false:true:true:false')
+
 
 if __name__ == '__main__':
     unittest.main()
