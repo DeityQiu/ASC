@@ -1223,7 +1223,12 @@ def mark_synchronized(graph):
                     and all(
                         s in protected_set
                         or (
-                            _has_unmatched_exit(
+                            s not in in_catch_nodes
+                            and not any(
+                                isinstance(ins, ThrowExpression)
+                                for ins in (s.get_ins() or ())
+                            )
+                            and _has_unmatched_exit(
                                 s,
                                 register,
                                 graph,

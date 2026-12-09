@@ -14113,6 +14113,103 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'ok:null')
 
+    def test_nested_reentrant_synchronized_does_not_absorb_outer_unlock_handler(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for KernelSU `Y0/b_.r`, `A3/x_.a`, and `M/z_.g`:
+        # when an inner or sequential `synchronized` block on the same monitor
+        # shares reachability to an outer `synchronized` block's split
+        # `[move-exception] -> [monitor-exit; throw]` handler, the inner block's
+        # `in_catch_nodes -> normal unlock` closure must NOT treat the outer
+        # exception-unlock-and-rethrow tail as a normal `monitor-exit` block.
+        def fn_step(_c):
+            return b'\x0e\x00'
+
+        def fn_seq_sync(c):
+            m_step = c['m'][(b'Lpkg/SeqSync;', b'step', b'V', (b'I',))]
+            # static void run(Object lock): regs=3, ins=1 -> v2=lock
+            # Block 1: synchronized(lock) { step(1); } -> H1 (000a move-exc -> 000b monitor-exit; throw)
+            # Block 2: synchronized(lock) { step(2); } -> H2 (0015 move-exc; monitor-exit; throw)
+            # Note: H1 is split across two blocks (000a -> goto 000c) so 000a is a pure `[move-exception]` block!
+            insns = (
+                b'\x1d\x02'                                         # 0000 (1u): monitor-enter v2
+                + b'\x12\x10'                                       # 0001 (1u): const/4 v0, 1 [try 0001..0006 -> H1 000f]
+                + struct.pack('<BBHH', 0x71, 0x10, m_step, 0)       # 0002 (3u): step(1)
+                + b'\x1e\x02'                                       # 0005 (1u): monitor-exit v2
+                + b'\x1d\x02'                                       # 0006 (1u): monitor-enter v2
+                + b'\x12\x20'                                       # 0007 (1u): const/4 v0, 2 [try 0007..000c -> H2 0013]
+                + struct.pack('<BBHH', 0x71, 0x10, m_step, 0)       # 0008 (3u): step(2)
+                + b'\x1e\x02'                                       # 000b (1u): monitor-exit v2
+                + b'\x0e\x00'                                       # 000c (1u): return-void
+                + b'\x1e\x02'                                       # 000d (1u): H1_TAIL: monitor-exit v2
+                + b'\x27\x01'                                       # 000e (1u): throw v1
+                + b'\x0d\x01'                                       # 000f (1u): H1_HEAD: move-exception v1
+                + b'\x28\xfd'                                       # 0010 (1u): goto -3 -> 000d (H1_TAIL)
+                + b'\x00\x00'                                       # 0011 (1u): nop
+                + b'\x00\x00'                                       # 0012 (1u): nop
+                + b'\x0d\x01'                                       # 0013 (1u): H2: move-exception v1
+                + b'\x1e\x02'                                       # 0014 (1u): monitor-exit v2
+                + b'\x27\x01'                                       # 0015 (1u): throw v1
+            )
+            tries = [
+                (0x0001, 0x0005, [], 0x000F),
+                (0x0007, 0x0005, [], 0x0013),
+            ]
+            return insns, tries
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SeqSync;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'step', b'V', (b'I',), 0x0009, (1, 1, 0, fn_step)),
+                        (b'run', b'V', (b'Ljava/lang/Object;',), 0x0009, (3, 1, 1, fn_seq_sync)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/SeqSync;')
+        self.assertNotIn('// monitor-', src)
+        self.assertEqual(src.count('synchronized ('), 2, src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SeqSync.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.SeqSync;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        SeqSync.run(new Object());\n'
+                    '        System.out.print("ok");\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SeqSync.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'ok')
+
 
 if __name__ == '__main__':
     unittest.main()
