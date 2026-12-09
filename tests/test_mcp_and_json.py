@@ -1039,6 +1039,55 @@ class McpAndJsonTests(unittest.TestCase):
             m_full["source"].splitlines()[:10],
         )
 
+    def test_mutation_disclosure_synced_with_baseline_summary_and_monitor_breakdown(self):
+        from droidasc import mcp_server as ms
+
+        root = Path(__file__).resolve().parents[1]
+        summary_p = root / "droidasc" / "gates" / "mutation_baseline_summary.json"
+        self.assertTrue(summary_p.is_file(), f"Missing {summary_p}")
+        s = json.loads(summary_p.read_text(encoding="utf-8"))
+
+        ne_2dp = f"{s['non_equiv_pct']:.2f}%"
+        raw_2dp = f"{s['raw_pct']:.2f}%"
+        ne_1dp = f"~{s['non_equiv_pct']:.1f}%"
+
+        # 1) MCP tool descriptions read directly from mutation_baseline_summary.json
+        by_name = {t["name"]: t["description"] for t in ms.MCP_TOOLS}
+        self.assertIn(ne_1dp, by_name["get_method_source"])
+        self.assertIn(ne_1dp, by_name["get_class_source"])
+
+        # 2) docs/AGENT_GUIDE.md has zero drifted figures across all disclosure occurrences
+        guide_txt = (root / "docs" / "AGENT_GUIDE.md").read_text(encoding="utf-8")
+        self.assertGreaterEqual(guide_txt.count(ne_2dp), 4, f"Expected >=4 occurrences of {ne_2dp} in AGENT_GUIDE.md")
+        self.assertGreaterEqual(guide_txt.count(raw_2dp), 3, f"Expected >=3 occurrences of {raw_2dp} in AGENT_GUIDE.md")
+        self.assertIn(f"`{s['non_equiv_detected']:,} / {s['non_equiv_total']:,}`", guide_txt)
+        self.assertIn(f"`{s['raw_detected']:,} / {s['raw_total']:,}`", guide_txt)
+        for apk_k in ("Clash", "KernelSU", "Postern", "MT2_subset"):
+            pa = s["per_apk"][apk_k]
+            self.assertIn(f"`{pa['non_equiv_pct']:.2f}%` (`{pa['non_equiv_detected']:,} / {pa['non_equiv_total']:,}`", guide_txt)
+            self.assertIn(f"`{pa['raw_pct']:.2f}%` (`{pa['raw_detected']:,} / {pa['raw_total']:,}`)", guide_txt)
+        for kind_k, kd in s["by_kind"].items():
+            rd, rt, rp = kd["raw"]
+            nd, nt, np = kd["non_equiv"]
+            self.assertIn(f"(`{kind_k}`): **`{rp:.2f}%`** (`{rd} / {rt}`) raw / **`{np:.2f}%`** (`{nd} / {nt}`", guide_txt)
+
+        # 3) _confidence_of / _compact_confidence preserves monitor_breakdown split (structured_shift vs degraded_presence)
+        conf_deg = ms._confidence_of(
+            "public void f() { // monitor-enter(v0)\n}",
+            compile_info={
+                "status": "compiled_ok",
+                "gate_status": "shifts_detected",
+                "has_gate_shifts": True,
+                "gate_shifts": {"monitor": 1},
+                "monitor_breakdown": {"structured_shift": 0, "degraded_presence": 1},
+            },
+        )
+        compact_deg = ms._compact_confidence(conf_deg, include_positive=True)
+        self.assertEqual(
+            compact_deg.get("monitor_breakdown"),
+            {"structured_shift": 0, "degraded_presence": 1},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

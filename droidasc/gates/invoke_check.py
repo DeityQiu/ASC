@@ -40,6 +40,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from dadguard.decompiler import util  # noqa: E402
 from droidasc.gates.semantic_stats import (  # noqa: E402
     ATTRIBUTED,
     BATCH,
@@ -1117,11 +1118,332 @@ def parse_class_file(data: bytes):
     }
 
 
+_PROV_FINE_CATS = frozenset({'IFIELD', 'SFIELD', 'CALL_RET', 'ARRAY_ELEM', 'COMPUTED'})
+_PROV_NON_COMM_OPS = frozenset({
+    'I_SUB', 'L_SUB', 'F_SUB', 'D_SUB',
+    'I_DIV', 'L_DIV', 'F_DIV', 'D_DIV',
+    'I_REM', 'L_REM', 'F_REM', 'D_REM',
+    'I_SHL', 'L_SHL', 'I_SHR', 'L_SHR', 'I_USHR', 'L_USHR',
+})
+_PROV_UNARY_OPS = frozenset({'I_NEG', 'L_NEG', 'F_NEG', 'D_NEG', 'I_NOT', 'L_NOT', 'ARR_LEN', 'INSTANCEOF'})
+_PROV_JVM_BIN_INT = {
+    0x60: 'I_ADD', 0x64: 'I_SUB', 0x68: 'I_MUL', 0x6C: 'I_DIV', 0x70: 'I_REM',
+    0x78: 'I_SHL', 0x7A: 'I_SHR', 0x7C: 'I_USHR',
+    0x7E: 'I_AND', 0x80: 'I_OR', 0x82: 'I_XOR',
+    0x62: 'F_ADD', 0x66: 'F_SUB', 0x6A: 'F_MUL', 0x6E: 'F_DIV', 0x72: 'F_REM',
+}
+_PROV_JVM_BIN_WIDE = {
+    0x61: 'L_ADD', 0x65: 'L_SUB', 0x69: 'L_MUL', 0x6D: 'L_DIV', 0x71: 'L_REM',
+    0x7F: 'L_AND', 0x81: 'L_OR', 0x83: 'L_XOR',
+    0x63: 'D_ADD', 0x67: 'D_SUB', 0x6B: 'D_MUL', 0x6F: 'D_DIV', 0x73: 'D_REM',
+}
+_PROV_JVM_SHIFT_WIDE = {0x79: 'L_SHL', 0x7B: 'L_SHR', 0x7D: 'L_USHR'}
+_PROV_JVM_UNARY = {0x74: 'I_NEG', 0x75: 'L_NEG', 0x76: 'F_NEG', 0x77: 'D_NEG', 0xBE: 'ARR_LEN', 0xC1: 'INSTANCEOF'}
+_PROV_DEX_BIN_TABLE = (
+    'I_ADD', 'I_SUB', 'I_MUL', 'I_DIV', 'I_REM', 'I_AND', 'I_OR', 'I_XOR', 'I_SHL', 'I_SHR', 'I_USHR',
+    'L_ADD', 'L_SUB', 'L_MUL', 'L_DIV', 'L_REM', 'L_AND', 'L_OR', 'L_XOR', 'L_SHL', 'L_SHR', 'L_USHR',
+    'F_ADD', 'F_SUB', 'F_MUL', 'F_DIV', 'F_REM',
+    'D_ADD', 'D_SUB', 'D_MUL', 'D_DIV', 'D_REM',
+)
+_PROV_DEX_LIT16 = {
+    0xD0: 'I_ADD', 0xD1: 'I_RSUB', 0xD2: 'I_MUL', 0xD3: 'I_DIV',
+    0xD4: 'I_REM', 0xD5: 'I_AND', 0xD6: 'I_OR', 0xD7: 'I_XOR',
+}
+_PROV_DEX_LIT8 = {
+    0xD8: 'I_ADD', 0xD9: 'I_RSUB', 0xDA: 'I_MUL', 0xDB: 'I_DIV',
+    0xDC: 'I_REM', 0xDD: 'I_AND', 0xDE: 'I_OR', 0xDF: 'I_XOR',
+    0xE0: 'I_SHL', 0xE1: 'I_SHR', 0xE2: 'I_USHR',
+}
+
+
+def _atom_cat(a):
+    if isinstance(a, tuple) and a:
+        if a[0] in _PROV_FINE_CATS:
+            return a[0]
+        if a[0] in ('COMPUTED_CONST', 'COMPUTED_CEX'):
+            return 'COMPUTED'
+    return a
+
+
+def _prov_has_cat(pset, cat: str) -> bool:
+    return bool(pset) and any(_atom_cat(a) == cat for a in pset)
+
+
+def _widen_prov_set(u):
+    if len(u) <= 4 and not (u & _PROV_FINE_CATS):
+        return u
+    by_cat = collections.defaultdict(list)
+    keep = set()
+    for a in u:
+        if isinstance(a, tuple) and a and a[0] in _PROV_FINE_CATS:
+            by_cat[a[0]].append(a)
+        else:
+            keep.add(a)
+    for cat, items in by_cat.items():
+        if cat in keep or len(items) > 4:
+            keep.add(cat)
+        else:
+            keep.update(items)
+    if len(keep) > 16:
+        keep = {_atom_cat(a) for a in keep}
+    return None if len(keep) > 64 else frozenset(keep)
+
+
+_CONST_SUBHEAD_CATS = frozenset({'CONST', 'NULL_ZERO', 'SFIELD', 'CONST_EXPR'})
+
+
+def _is_const_head_tuple(h: tuple) -> bool:
+    return bool(h) and all(
+        (isinstance(x, tuple) and x and x[0] in ('COMPUTED_CONST', 'COMPUTED_CEX'))
+        or _atom_cat(x) in _CONST_SUBHEAD_CATS
+        for x in h
+    )
+
+
+def _prov_head(pset) -> tuple:
+    """Extract canonical depth-1 summary tuple from `pset` (capping nested recursion at depth 2)."""
+    if not pset:
+        return ()
+    has_cex = 'CONST_EXPR' in pset
+    out = set()
+    for a in pset:
+        if a in ('CONST_PHI', 'CONST_EXPR', '_ONE'):
+            continue
+        if isinstance(a, tuple) and a:
+            k = a[0]
+            if k == 'COMPUTED':
+                if (
+                    len(a) == 4
+                    and _is_const_head_tuple(a[2])
+                    and (a[1] in _PROV_UNARY_OPS or _is_const_head_tuple(a[3]))
+                ):
+                    out.add(('COMPUTED_CEX' if has_cex else 'COMPUTED_CONST', a[1]))
+                else:
+                    out.add(('COMPUTED', a[1]) if len(a) >= 2 else 'COMPUTED')
+            elif k in ('COMPUTED_CONST', 'COMPUTED_CEX'):
+                out.add(a)
+            elif k == 'ARRAY_ELEM':
+                out.add('ARRAY_ELEM')
+            elif k == 'CALL_RET' and len(a) == 6:
+                out.add(('CALL_RET', a[1], a[2], a[3], a[4], None))
+            else:
+                out.add(a)
+        else:
+            out.add(a)
+    if not out or len(out) > 6:
+        return ()
+    return tuple(sorted(out, key=repr))
+
+
+def _make_computed_atom(
+    op_nm: str,
+    lp,
+    rp=None,
+    l_zero: bool = False,
+    r_zero: bool = False,
+    l_neg1: bool = False,
+    r_neg1: bool = False,
+    l_neg: bool = False,
+    r_neg: bool = False,
+):
+    if op_nm in _PROV_UNARY_OPS:
+        return ('COMPUTED', op_nm, _prov_head(lp), ())
+    if op_nm == 'I_RSUB':
+        op_nm, lp, rp = 'I_SUB', rp, lp
+        l_zero, r_zero = r_zero, l_zero
+        l_neg1, r_neg1 = r_neg1, l_neg1
+        l_neg, r_neg = r_neg, l_neg
+    if op_nm in ('I_SUB', 'L_SUB') and l_zero:
+        neg_op = 'I_NEG' if op_nm == 'I_SUB' else 'L_NEG'
+        return ('COMPUTED', neg_op, _prov_head(rp), ())
+    if op_nm in ('I_XOR', 'L_XOR'):
+        not_op = 'I_NOT' if op_nm == 'I_XOR' else 'L_NOT'
+        if r_neg1:
+            return ('COMPUTED', not_op, _prov_head(lp), ())
+        if l_neg1:
+            return ('COMPUTED', not_op, _prov_head(rp), ())
+    if op_nm in ('I_ADD', 'L_ADD'):
+        sub_op = 'I_SUB' if op_nm == 'I_ADD' else 'L_SUB'
+        if r_neg:
+            return ('COMPUTED', sub_op, _prov_head(lp), ('CONST',))
+        if l_neg:
+            return ('COMPUTED', sub_op, _prov_head(rp), ('CONST',))
+    lh = _prov_head(lp)
+    rh = _prov_head(rp)
+    if op_nm in _PROV_NON_COMM_OPS:
+        return ('COMPUTED', op_nm, lh, rh)
+    if repr(rh) < repr(lh):
+        lh, rh = rh, lh
+    return ('COMPUTED', op_nm, lh, rh)
+
+
+def _is_cexpr_prov(pset) -> bool:
+    if not pset:
+        return False
+    for a in pset:
+        c = _atom_cat(a)
+        if c not in ('CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR', '_ONE'):
+            return False
+    return True
+
+
+def _next_call_ord(cur_ords: dict, key):
+    prev = cur_ords.get(key, 0)
+    if prev is None:
+        return None
+    cur_ords[key] = prev + 1
+    return min(prev, 4)
+
+
+def _merge_call_ords(old_ords, new_ords: dict):
+    if old_ords is None:
+        return dict(new_ords), True
+    changed = False
+    merged = dict(old_ords)
+    for k in set(old_ords) | set(new_ords):
+        ov = old_ords.get(k, 0)
+        nv = new_ords.get(k, 0)
+        mv = ov if ov == nv else None
+        if k not in old_ords or mv != old_ords[k]:
+            merged[k] = mv
+            changed = True
+    return merged, changed
+
+
+def _fmt_prov_atom(a) -> str:
+    if isinstance(a, tuple) and a:
+        k = a[0]
+        if k == 'PARAM' and len(a) == 2:
+            return f'PARAM#{a[1]}'
+        if k in ('IFIELD', 'SFIELD') and len(a) >= 3:
+            return f'{k}({a[1]}->{a[2]})'
+        if k == 'CALL_RET' and len(a) == 5:
+            ord_s = f'#{a[4]}' if a[4] is not None else ''
+            return f'CALL_RET({a[2]}/{a[3]}{ord_s})'
+        if k == 'ARRAY_ELEM' and len(a) == 3:
+            return f'ARRAY_ELEM({_fmt_head(a[1])}[{_fmt_head(a[2])}])'
+        if k in ('COMPUTED', 'COMPUTED_CONST', 'COMPUTED_CEX'):
+            if len(a) == 2:
+                tag_c = 'COMPUTED' if k == 'COMPUTED' else 'COMPUTED_CONST'
+                return f'{tag_c}({a[1]})'
+            if len(a) == 4:
+                return f'COMPUTED({a[1]},{_fmt_head(a[2])},{_fmt_head(a[3])})'
+    return str(a)
+
+
+def _fmt_head(h) -> str:
+    if not h:
+        return '*'
+    return '|'.join(_fmt_prov_atom(x) for x in h)
+
+
+def _depth1_atom_match(ad, ac, is_inner_ctor: bool = False, has_sb: bool = False) -> bool:
+    if ad == ac:
+        return True
+    cd = _atom_cat(ad)
+    cc = _atom_cat(ac)
+    if ad in _PROV_FINE_CATS and cc == ad:
+        return True
+    if ac in _PROV_FINE_CATS and cd == ac:
+        return True
+    if ad in ('CONST_EXPR', 'CONST', 'NULL_ZERO') and ac in ('CONST_EXPR', 'CONST', 'NULL_ZERO'):
+        return True
+    if isinstance(ad, tuple) and ad and ad[0] == 'COMPUTED_CEX' and ac in ('CONST', 'NULL_ZERO'):
+        return True
+    if cd == 'SFIELD' and ac in ('CONST', 'NULL_ZERO', 'COMPUTED'):
+        return True
+    if is_inner_ctor and (
+        (ad == ('PARAM', 0) and cc == 'IFIELD') or (ac == ('PARAM', 0) and cd == 'IFIELD')
+    ):
+        return True
+    if has_sb and cd == 'CALL_RET' and ac == 'CONST':
+        return True
+    if isinstance(ad, tuple) and isinstance(ac, tuple) and cd == cc:
+        if cd in ('IFIELD', 'SFIELD') and len(ad) == 3 and len(ac) == 3:
+            return ad[1] == ac[1] and ad[2] == ac[2]
+        if cd == 'CALL_RET' and len(ad) == 5 and len(ac) == 5:
+            if has_sb and ad[2] in ('toString', 'concat', 'valueOf') and ac[2] in ('toString', 'concat', 'valueOf'):
+                return True
+            return ad[1] == ac[1] and ad[2] == ac[2] and ad[3] == ac[3] and (
+                ad[4] is None or ac[4] is None or ad[4] == ac[4]
+            )
+        if cd == 'COMPUTED':
+            op_d = ad[1] if len(ad) >= 2 else None
+            op_c = ac[1] if len(ac) >= 2 else None
+            return op_d == op_c and (ad[0] == 'COMPUTED') == (ac[0] == 'COMPUTED')
+    return False
+
+
+def _heads_match(hd: tuple, hc: tuple, is_inner_ctor: bool = False, has_sb: bool = False) -> bool:
+    if not hd or not hc:
+        return True
+    if 'NULL_ZERO' in hd and 'CONST' in hd and any(
+        _atom_cat(x) in _PROV_FINE_CATS or (isinstance(x, tuple) and x[0] == 'PARAM') for x in hc
+    ):
+        return True
+    if 'NULL_ZERO' in hc and 'CONST' in hc and any(
+        _atom_cat(x) in _PROV_FINE_CATS or (isinstance(x, tuple) and x[0] == 'PARAM') for x in hd
+    ):
+        return True
+    return any(_depth1_atom_match(ad, ac, is_inner_ctor=is_inner_ctor, has_sb=has_sb) for ad in hd for ac in hc)
+
+
+def _atoms_match_norm(ad, ac, is_inner_ctor: bool = False, has_sb: bool = False) -> bool:
+    if ad == ac:
+        return True
+    cd = _atom_cat(ad)
+    cc = _atom_cat(ac)
+    if ad in _PROV_FINE_CATS and cc == ad:
+        return True
+    if ac in _PROV_FINE_CATS and cd == ac:
+        return True
+    if is_inner_ctor and (
+        (ad == ('PARAM', 0) and cc == 'IFIELD') or (ac == ('PARAM', 0) and cd == 'IFIELD')
+    ):
+        return True
+    if not (isinstance(ad, tuple) and isinstance(ac, tuple) and cd == cc):
+        return False
+    if cd in ('IFIELD', 'SFIELD') and len(ad) == 3 and len(ac) == 3:
+        return ad[1] == ac[1] and ad[2] == ac[2]
+    if cd == 'CALL_RET' and len(ad) == 5 and len(ac) == 5:
+        if has_sb and ad[2] in ('toString', 'concat', 'valueOf') and ac[2] in ('toString', 'concat', 'valueOf'):
+            return True
+        return ad[1] == ac[1] and ad[2] == ac[2] and ad[3] == ac[3] and (
+            ad[4] is None or ac[4] is None or ad[4] == ac[4]
+        )
+    if cd == 'ARRAY_ELEM' and len(ad) == 3 and len(ac) == 3:
+        return _heads_match(ad[1], ac[1], is_inner_ctor=is_inner_ctor, has_sb=has_sb) and _heads_match(
+            ad[2], ac[2], is_inner_ctor=is_inner_ctor, has_sb=has_sb
+        )
+    if cd == 'COMPUTED':
+        if len(ad) == 2 or len(ac) == 2:
+            return ad[1] == ac[1]
+        if len(ad) == 4 and len(ac) == 4:
+            if ad[1] != ac[1]:
+                return False
+            opn = ad[1]
+            if opn in _PROV_UNARY_OPS:
+                return _heads_match(ad[2], ac[2], is_inner_ctor=is_inner_ctor, has_sb=has_sb)
+            if opn in _PROV_NON_COMM_OPS:
+                return _heads_match(ad[2], ac[2], is_inner_ctor=is_inner_ctor, has_sb=has_sb) and _heads_match(
+                    ad[3], ac[3], is_inner_ctor=is_inner_ctor, has_sb=has_sb
+                )
+            return (
+                _heads_match(ad[2], ac[2], is_inner_ctor=is_inner_ctor, has_sb=has_sb)
+                and _heads_match(ad[3], ac[3], is_inner_ctor=is_inner_ctor, has_sb=has_sb)
+            ) or (
+                _heads_match(ad[2], ac[3], is_inner_ctor=is_inner_ctor, has_sb=has_sb)
+                and _heads_match(ad[3], ac[2], is_inner_ctor=is_inner_ctor, has_sb=has_sb)
+            )
+    return False
+
+
 def _prov_join(a, b):
     if a is None or b is None:
         return None
-    u = a | b
-    return None if len(u) > 8 else u
+    if a == b:
+        return a
+    return _widen_prov_set((a | b) - {'_ONE'})
 
 
 def _prov_union(items):
@@ -1129,8 +1451,8 @@ def _prov_union(items):
     for it in items:
         if it is None:
             return None
-        acc = acc | it
-        if len(acc) > 8:
+        acc = _widen_prov_set(acc | it)
+        if acc is None:
             return None
     return acc
 
@@ -1161,14 +1483,18 @@ def _compute_jvm_call_provenance(
         block_insns[bi_cur].append(item)
 
     in_states = {0: (loc0, ())}
+    in_ords = {0: {}}
     work = collections.deque([0])
     in_work = {0}
     call_sites_at_pc = {}
 
-    def merge_into(target_bi, new_loc, new_stk):
+    def merge_into(target_bi, new_loc, new_stk, new_ords):
         if target_bi is None:
             return
         prev = in_states.get(target_bi)
+        m_ords, ord_chg = _merge_call_ords(in_ords.get(target_bi), new_ords)
+        if ord_chg:
+            in_ords[target_bi] = m_ords
         if prev is None:
             in_states[target_bi] = (dict(new_loc), tuple(new_stk))
             if target_bi not in in_work:
@@ -1176,7 +1502,7 @@ def _compute_jvm_call_provenance(
                 work.append(target_bi)
             return
         old_loc, old_stk = prev
-        changed = False
+        changed = ord_chg
         merged_loc = dict(old_loc)
         for k in set(old_loc) | set(new_loc):
             oa = old_loc.get(k, frozenset())
@@ -1292,6 +1618,7 @@ def _compute_jvm_call_provenance(
         in_work.discard(bi)
         in_loc, in_stk = in_states[bi]
         cur_loc = dict(in_loc)
+        cur_ords = dict(in_ords.get(bi, ()))
         stk = list(in_stk)
 
         def pop1():
@@ -1325,7 +1652,7 @@ def _compute_jvm_call_provenance(
             if exc_table and not no_throw:
                 for sp, ep, hp, ct in exc_table:
                     if sp <= pc < ep:
-                        merge_into(find_block(hp), cur_loc, (frozenset({'CAUGHT_EXC'}),))
+                        merge_into(find_block(hp), cur_loc, (frozenset({'CAUGHT_EXC'}),), cur_ords)
                         ct_cls = cp[cp[ct][1]][1] if ct and cp[ct] else None
                         if ct == 0 or ct_cls == 'java/lang/Throwable':
                             break
@@ -1338,7 +1665,7 @@ def _compute_jvm_call_provenance(
                 if op == 0x03 and idx_in_b == 0 and bi in bool_arm_conds:
                     u_cp = frozenset().union(*(cond_prov_of_blk.get(cb, frozenset()) for cb in bool_arm_conds[bi]))
                     non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    stk.append(frozenset(non_lit or u_cp or {'NULL_ZERO'}))
+                    stk.append(_widen_prov_set(frozenset(non_lit or u_cp or {'NULL_ZERO'})))
                 else:
                     stk.append(frozenset({'NULL_ZERO'}))
             elif op in (0x09, 0x0E):
@@ -1348,7 +1675,9 @@ def _compute_jvm_call_provenance(
                 if op == 0x04 and idx_in_b == 0 and bi in bool_arm_conds:
                     u_cp = frozenset().union(*(cond_prov_of_blk.get(cb, frozenset()) for cb in bool_arm_conds[bi]))
                     non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    stk.append(frozenset(non_lit or u_cp or {'CONST'}))
+                    stk.append(_widen_prov_set(frozenset(non_lit or u_cp or {'CONST'})))
+                elif op == 0x04:
+                    stk.append(frozenset({'CONST', '_ONE'}))
                 else:
                     stk.append(frozenset({'CONST'}))
             elif op in (0x0A, 0x0F):
@@ -1356,10 +1685,10 @@ def _compute_jvm_call_provenance(
                 stk.extend((c, c))
             elif op == 0x10:
                 v = _b(code_bytes, pc + 1)[0]
-                stk.append(frozenset({'NULL_ZERO' if v == 0 else 'CONST'}))
+                stk.append(frozenset({'CONST', '_ONE'}) if v == 1 else frozenset({'NULL_ZERO' if v == 0 else 'CONST'}))
             elif op == 0x11:
                 v = struct.unpack_from('>h', code_bytes, pc + 1)[0]
-                stk.append(frozenset({'NULL_ZERO' if v == 0 else 'CONST'}))
+                stk.append(frozenset({'CONST', '_ONE'}) if v == 1 else frozenset({'NULL_ZERO' if v == 0 else 'CONST'}))
             elif op == 0x12:
                 ci = cp[code_bytes[pc + 1]]
                 is_z = bool(ci and ci[0] in (3, 4) and len(ci) > 1 and ci[1])
@@ -1391,13 +1720,13 @@ def _compute_jvm_call_provenance(
             elif 0x2A <= op <= 0x2D:
                 stk.append(cur_loc.get(op - 0x2A))
             elif op in (0x2E, 0x30, 0x32, 0x33, 0x34, 0x35):
-                pop1()
-                pop1()
-                stk.append(frozenset({'ARRAY_ELEM'}))
+                idx_p = pop1()
+                arr_p = pop1()
+                stk.append(frozenset({('ARRAY_ELEM', _prov_head(arr_p), _prov_head(idx_p))}))
             elif op in (0x2F, 0x31):
-                pop1()
-                pop1()
-                a = frozenset({'ARRAY_ELEM'})
+                idx_p = pop1()
+                arr_p = pop1()
+                a = frozenset({('ARRAY_ELEM', _prov_head(arr_p), _prov_head(idx_p))})
                 stk.extend((a, a))
             elif op in (0x36, 0x38, 0x3A):
                 cur_loc[code_bytes[pc + 1]] = pop1()
@@ -1446,53 +1775,103 @@ def _compute_jvm_call_provenance(
             elif op == 0x5F:
                 if len(stk) >= 2:
                     stk[-1], stk[-2] = stk[-2], stk[-1]
-            elif op in (
-                0x60, 0x62, 0x64, 0x66, 0x68, 0x6A, 0x6C, 0x6E, 0x70, 0x72,
-                0x78, 0x7A, 0x7C, 0x7E, 0x80,
-            ):
-                pop1()
-                pop1()
-                stk.append(frozenset({'COMPUTED'}))
-            elif op == 0x82:
+            elif op in _PROV_JVM_BIN_INT:
                 r_p = pop1()
                 l_p = pop1()
-                if idx_in_b >= 1 and b_ins[idx_in_b - 1][2] == 0x04 and l_p:
+                op_nm_j = _PROV_JVM_BIN_INT[op]
+                prev_op = b_ins[idx_in_b - 1][2] if idx_in_b >= 1 else -1
+                prev_pc = b_ins[idx_in_b - 1][0] if idx_in_b >= 1 else -1
+                r_is_z = r_p == frozenset({'NULL_ZERO'})
+                l_is_z = l_p == frozenset({'NULL_ZERO'})
+                r_neg1 = prev_op == 0x02 or (prev_op == 0x10 and _b(code_bytes, prev_pc + 1)[0] == -1)
+                r_neg = r_neg1 or (prev_op == 0x10 and _b(code_bytes, prev_pc + 1)[0] < 0) or (
+                    prev_op == 0x11 and struct.unpack_from('>h', code_bytes, prev_pc + 1)[0] < 0
+                )
+                if prev_op in (0x12, 0x13):
+                    ci_i = cp[code_bytes[prev_pc + 1] if prev_op == 0x12 else struct.unpack_from('>H', code_bytes, prev_pc + 1)[0]]
+                    if ci_i and ci_i[0] == 3 and len(ci_i) > 2 and isinstance(ci_i[2], int):
+                        r_neg1 = r_neg1 or (ci_i[2] == -1)
+                        r_neg = r_neg or (ci_i[2] < 0)
+                _c_only_j = frozenset({'CONST', 'NULL_ZERO', '_ONE'})
+                if op == 0x82 and '_ONE' in (r_p or ()) and l_p and not (l_p <= _c_only_j):
                     stk.append(l_p)
+                elif op == 0x82 and '_ONE' in (l_p or ()) and r_p and not (r_p <= _c_only_j):
+                    stk.append(r_p)
                 else:
-                    stk.append(frozenset({'COMPUTED'}))
+                    stk.append(
+                        frozenset(
+                            {
+                                _make_computed_atom(
+                                    op_nm_j,
+                                    l_p,
+                                    r_p,
+                                    l_zero=l_is_z,
+                                    r_zero=r_is_z,
+                                    r_neg1=r_neg1,
+                                    r_neg=r_neg,
+                                )
+                            }
+                        )
+                    )
             elif op in (0x95, 0x96):
                 p1, p2 = pop1(), pop1()
                 last_cmp_prov = (p1 or frozenset()) | (p2 or frozenset())
                 stk.append(frozenset({'COMPUTED'}))
-            elif op in (
-                0x61, 0x63, 0x65, 0x67, 0x69, 0x6B, 0x6D, 0x6F, 0x71, 0x73,
-                0x7F, 0x81, 0x83,
-            ):
-                pop2_wide()
-                pop2_wide()
-                a = frozenset({'COMPUTED'})
+            elif op in _PROV_JVM_BIN_WIDE:
+                r_p = pop2_wide()
+                l_p = pop2_wide()
+                op_nm_w = _PROV_JVM_BIN_WIDE[op]
+                r_is_z = r_p == frozenset({'NULL_ZERO'})
+                l_is_z = l_p == frozenset({'NULL_ZERO'})
+                prev_op = b_ins[idx_in_b - 1][2] if idx_in_b >= 1 else -1
+                prev_pc = b_ins[idx_in_b - 1][0] if idx_in_b >= 1 else -1
+                r_neg1 = False
+                r_neg = False
+                if prev_op == 0x14:
+                    ci_w = cp[struct.unpack_from('>H', code_bytes, prev_pc + 1)[0]]
+                    if ci_w and ci_w[0] == 5 and len(ci_w) > 2 and isinstance(ci_w[2], int):
+                        r_neg1 = ci_w[2] == -1
+                        r_neg = ci_w[2] < 0
+                a = frozenset(
+                    {
+                        _make_computed_atom(
+                            op_nm_w,
+                            l_p,
+                            r_p,
+                            l_zero=l_is_z,
+                            r_zero=r_is_z,
+                            r_neg1=r_neg1,
+                            r_neg=r_neg,
+                        )
+                    }
+                )
                 stk.extend((a, a))
             elif op in (0x74, 0x76, 0xBE, 0xC1):
-                pop1()
-                stk.append(frozenset({'COMPUTED'}))
+                src_u = pop1()
+                stk.append(frozenset({_make_computed_atom(_PROV_JVM_UNARY[op], src_u)}))
             elif op in (0x86, 0x8B, 0x91, 0x92, 0x93):
                 src_p = pop1()
                 stk.append(src_p if src_p else frozenset({'COMPUTED'}))
             elif op in (0x75, 0x77):
-                pop2_wide()
-                a = frozenset({'COMPUTED'})
+                src_uw = pop2_wide()
+                a = frozenset({_make_computed_atom(_PROV_JVM_UNARY[op], src_uw)})
                 stk.extend((a, a))
             elif op in (0x8A, 0x8F):
                 src_p = pop2_wide()
                 a = src_p if src_p else frozenset({'COMPUTED'})
                 stk.extend((a, a))
-            elif op in (0x79, 0x7B, 0x7D):
-                pop1()
-                pop2_wide()
-                a = frozenset({'COMPUTED'})
+            elif op in _PROV_JVM_SHIFT_WIDE:
+                r_sh = pop1()
+                l_sh = pop2_wide()
+                a = frozenset({_make_computed_atom(_PROV_JVM_SHIFT_WIDE[op], l_sh, r_sh)})
                 stk.extend((a, a))
             elif op == 0x84:
-                cur_loc[code_bytes[pc + 1]] = frozenset({'COMPUTED'})
+                sl_i = code_bytes[pc + 1]
+                d_i = _b(code_bytes, pc + 2)[0]
+                if d_i != 0:
+                    cur_loc[sl_i] = frozenset(
+                        {_make_computed_atom('I_ADD' if d_i > 0 else 'I_SUB', cur_loc.get(sl_i), frozenset({'CONST'}))}
+                    )
             elif op in (0x85, 0x87, 0x8C, 0x8D):
                 src_p = pop1()
                 a = src_p if src_p else frozenset({'COMPUTED'})
@@ -1509,7 +1888,7 @@ def _compute_jvm_call_provenance(
                 cp_u = last_cmp_prov if (0x99 <= op <= 0x9E and last_cmp_prov is not None) else (p1 or frozenset())
                 last_cmp_prov = None
                 old_cp = cond_prov_of_blk.get(bi, frozenset())
-                new_cp = old_cp | cp_u
+                new_cp = _widen_prov_set(old_cp | cp_u)
                 if new_cp != old_cp:
                     cond_prov_of_blk[bi] = new_cp
                     for arm_bi in cond_feeds_arms.get(bi, ()):
@@ -1521,9 +1900,9 @@ def _compute_jvm_call_provenance(
             elif 0x9F <= op <= 0xA6:
                 p1, p2 = pop1(), pop1()
                 last_cmp_prov = None
-                cp_u = (p1 or frozenset()) | (p2 or frozenset())
+                cp_u = _widen_prov_set((p1 or frozenset()) | (p2 or frozenset()))
                 old_cp = cond_prov_of_blk.get(bi, frozenset())
-                new_cp = old_cp | cp_u
+                new_cp = _widen_prov_set(old_cp | cp_u)
                 if new_cp != old_cp:
                     cond_prov_of_blk[bi] = new_cp
                     for arm_bi in cond_feeds_arms.get(bi, ()):
@@ -1552,7 +1931,11 @@ def _compute_jvm_call_provenance(
                 elif sub in (0x37, 0x39):
                     cur_loc[widx] = pop2_wide()
                 elif sub == 0x84:
-                    cur_loc[widx] = frozenset({'COMPUTED'})
+                    d_w = struct.unpack_from('>h', code_bytes, pc + 4)[0]
+                    if d_w != 0:
+                        cur_loc[widx] = frozenset(
+                            {_make_computed_atom('I_ADD' if d_w > 0 else 'I_SUB', cur_loc.get(widx), frozenset({'CONST'}))}
+                        )
             elif op == 0xC5:
                 for _ in range(info[1]):
                     pop1()
@@ -1564,11 +1947,11 @@ def _compute_jvm_call_provenance(
                     if (f_own in BOX_TYPES or f_own == 'java/lang/Void') and f_nm == 'TYPE' and fdesc == 'Ljava/lang/Class;':
                         a = frozenset({'CONST'})
                     else:
-                        a = frozenset({'SFIELD'})
+                        a = frozenset({('SFIELD', f_own, f_nm, fdesc)})
                     stk.extend([a] * w)
                 elif fk == 'iget':
                     f_recv = pop1()
-                    a = frozenset({'IFIELD'})
+                    a = frozenset({('IFIELD', f_own, f_nm, fdesc)})
                     stk.extend([a] * w)
                     call_sites_at_pc[pc] = ('ifield', 'iget', f_own, f_nm, fdesc, f_recv)
                 elif fk == 'sput':
@@ -1584,7 +1967,12 @@ def _compute_jvm_call_provenance(
                 a_s, r_s = _desc_slots(dyn_desc)
                 for _ in range(a_s):
                     pop1()
-                rp = frozenset({'NEW' if bsm_own == 'java/lang/invoke/LambdaMetafactory' else 'CALL_RET'})
+                if bsm_own == 'java/lang/invoke/LambdaMetafactory':
+                    rp = frozenset({'NEW'})
+                elif bsm_own == 'java/lang/invoke/StringConcatFactory':
+                    rp = frozenset({('CALL_RET', False, 'java/lang/StringBuilder', 'toString', '()Ljava/lang/String;', None)})
+                else:
+                    rp = frozenset({'CALL_RET'})
                 stk.extend([rp] * r_s)
             elif info is not None and info[0] == 'call':
                 _, kind, c_own, c_nm, desc = info
@@ -1619,14 +2007,29 @@ def _compute_jvm_call_provenance(
                         and desc == '(Ljava/lang/String;)Ljava/lang/Class;'
                     ):
                         rp = frozenset({'CONST'})
-                    elif (c_own.endswith('$AscCmp') and c_nm in ('cmpl', 'cmpg')) or (
+                    elif c_own.endswith('$AscCmp') and c_nm in ('cmpl', 'cmpg'):
+                        rp = frozenset({'COMPUTED'})
+                    elif (
                         c_own,
                         c_nm,
                         desc,
                     ) == ('java/lang/reflect/Array', 'getLength', '(Ljava/lang/Object;)I'):
-                        rp = frozenset({'COMPUTED'})
+                        rp = frozenset({_make_computed_atom('ARR_LEN', arg_ps[0] if arg_ps else None)})
+                    elif c_nm.startswith('access$'):
+                        rp = frozenset({'CALL_RET', 'IFIELD', 'SFIELD'})
                     else:
-                        rp = frozenset({'CALL_RET'})
+                        rcat_j = 'REF' if c_ret.startswith(('L', '[')) else c_ret
+                        ord_key_j = (
+                            (True, c_own, c_nm, len(c_params), rcat_j)
+                            if kind == 'static'
+                            else (False, c_nm, len(c_params), rcat_j)
+                        )
+                        ord_j = (
+                            None
+                            if (is_string_builder(c_own, c_nm) or c_own.endswith(('$AscThrows', '$AscClass', '$AscCmp')))
+                            else _next_call_ord(cur_ords, ord_key_j)
+                        )
+                        rp = frozenset({('CALL_RET', kind == 'static', c_own, c_nm, desc, ord_j)})
                     stk.extend([rp] * r_s)
                 if (
                     mname == '<init>'
@@ -1643,9 +2046,9 @@ def _compute_jvm_call_provenance(
             if idx_in_b == len(b_ins) - 1:
                 out_stk = tuple(stk)
                 for jt in jtargets:
-                    merge_into(find_block(jt), cur_loc, out_stk)
+                    merge_into(find_block(jt), cur_loc, out_stk, cur_ords)
                 if falls and npc < n:
-                    merge_into(find_block(npc), cur_loc, out_stk)
+                    merge_into(find_block(npc), cur_loc, out_stk, cur_ords)
 
     return tuple(call_sites_at_pc[pc] for pc in sorted(call_sites_at_pc))
 
@@ -1962,14 +2365,18 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
         block_insns[bi_cur].append(item)
 
     in_states = {0: (reg0, None)}
+    in_ords = {0: {}}
     work = collections.deque([0])
     in_work = {0}
     call_sites_at_u = {}
 
-    def merge_into(target_bi, new_regs, new_res):
+    def merge_into(target_bi, new_regs, new_res, new_ords):
         if target_bi is None:
             return
         prev = in_states.get(target_bi)
+        m_ords, ord_chg = _merge_call_ords(in_ords.get(target_bi), new_ords)
+        if ord_chg:
+            in_ords[target_bi] = m_ords
         if prev is None:
             in_states[target_bi] = (dict(new_regs), new_res)
             if target_bi not in in_work:
@@ -1977,7 +2384,7 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                 work.append(target_bi)
             return
         old_regs, old_res = prev
-        changed = False
+        changed = ord_chg
         merged_regs = dict(old_regs)
         for k in set(old_regs) | set(new_regs):
             oa = old_regs.get(k, frozenset())
@@ -2082,31 +2489,69 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
 
     d_cond_prov_of_blk = {}
     in_ones = {0: frozenset()}
+    in_neg1 = {0: frozenset()}
+    in_negs = {0: frozenset()}
 
-    def _merge_ones(target_bi, new_ones_s):
+    def _merge_reg_set(store_dict, target_bi, new_s):
         if target_bi is None:
             return
-        fo = frozenset(new_ones_s)
-        prev_o = in_ones.get(target_bi)
+        fo = frozenset(new_s)
+        prev_o = store_dict.get(target_bi)
         if prev_o is None:
-            in_ones[target_bi] = fo
+            store_dict[target_bi] = fo
             return
         mo = prev_o & fo
         if mo != prev_o:
-            in_ones[target_bi] = mo
+            store_dict[target_bi] = mo
             if target_bi in in_states and target_bi not in in_work:
                 in_work.add(target_bi)
                 work.append(target_bi)
+
+    def _merge_const_flags(target_bi, c_ones, c_neg1, c_negs):
+        _merge_reg_set(in_ones, target_bi, c_ones)
+        _merge_reg_set(in_neg1, target_bi, c_neg1)
+        _merge_reg_set(in_negs, target_bi, c_negs)
 
     while work:
         bi = work.popleft()
         in_work.discard(bi)
         in_regs, in_res = in_states[bi]
         cur_regs = dict(in_regs)
+        cur_ords = dict(in_ords.get(bi, ()))
         cur_ones = set(in_ones.get(bi, ()))
+        cur_neg1 = set(in_neg1.get(bi, ()))
+        cur_negs = set(in_negs.get(bi, ()))
         last_res = in_res
         b_ins = block_insns[bi]
         d_cmp_regs = {}
+
+        def _clear_flags(reg_idx):
+            cur_ones.discard(reg_idx)
+            cur_neg1.discard(reg_idx)
+            cur_negs.discard(reg_idx)
+
+        def _set_int_flags(reg_idx, val: int, wide: bool = False):
+            _clear_flags(reg_idx)
+            if val == 1:
+                cur_ones.add(reg_idx)
+            elif val == -1:
+                cur_neg1.add(reg_idx)
+                cur_negs.add(reg_idx)
+            elif val < 0:
+                cur_negs.add(reg_idx)
+            if wide:
+                _clear_flags(reg_idx + 1)
+
+        def _copy_flags(dst_r, src_r, wide: bool = False):
+            _clear_flags(dst_r)
+            if src_r in cur_ones:
+                cur_ones.add(dst_r)
+            if src_r in cur_neg1:
+                cur_neg1.add(dst_r)
+            if src_r in cur_negs:
+                cur_negs.add(dst_r)
+            if wide:
+                _clear_flags(dst_r + 1)
 
         for idx_in_b, (u, nu, ipos, op, jtargets, falls) in enumerate(b_ins):
             no_throw = (
@@ -2124,8 +2569,8 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                     if ts <= u < te:
                         for tdesc, h_addr in h_pairs:
                             hb_t = find_block(h_addr)
-                            merge_into(hb_t, cur_regs, None)
-                            _merge_ones(hb_t, cur_ones)
+                            merge_into(hb_t, cur_regs, None, cur_ords)
+                            _merge_const_flags(hb_t, cur_ones, cur_neg1, cur_negs)
                             if tdesc in (None, 'Ljava/lang/Throwable;'):
                                 break
 
@@ -2135,12 +2580,12 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                 if op <= 0x37:
                     r1 = buf[ipos + 1] & 0xF
                     r2 = (buf[ipos + 1] >> 4) & 0xF
-                    cp_d = (cur_regs.get(r1) or frozenset()) | (cur_regs.get(r2) or frozenset())
+                    cp_d = _widen_prov_set((cur_regs.get(r1) or frozenset()) | (cur_regs.get(r2) or frozenset()))
                 else:
                     r1 = buf[ipos + 1]
                     cp_d = d_cmp_regs.get(r1) or cur_regs.get(r1) or frozenset()
                 old_dcp = d_cond_prov_of_blk.get(bi, frozenset())
-                new_dcp = old_dcp | cp_d
+                new_dcp = _widen_prov_set(old_dcp | cp_d)
                 if new_dcp != old_dcp:
                     d_cond_prov_of_blk[bi] = new_dcp
                     for arm_bi in d_cond_feeds_arms.get(bi, ()):
@@ -2152,48 +2597,45 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                 b = (buf[ipos + 1] >> 4) & 0xF
                 p = cur_regs.get(b)
                 cur_regs[a] = p
-                if op == 0x01 and b in cur_ones:
-                    cur_ones.add(a)
+                if op in (0x01, 0x04):
+                    _copy_flags(a, b, wide=(op == 0x04))
                 else:
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                 if op == 0x04:
                     cur_regs[a + 1] = cur_regs.get(b + 1, p)
-                    cur_ones.discard(a + 1)
             elif op in (0x02, 0x05, 0x08):
                 a = buf[ipos + 1]
                 b = _H(buf, ipos + 2)[0]
                 p = cur_regs.get(b)
                 cur_regs[a] = p
-                if op == 0x02 and b in cur_ones:
-                    cur_ones.add(a)
+                if op in (0x02, 0x05):
+                    _copy_flags(a, b, wide=(op == 0x05))
                 else:
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                 if op == 0x05:
                     cur_regs[a + 1] = cur_regs.get(b + 1, p)
-                    cur_ones.discard(a + 1)
             elif op in (0x03, 0x06, 0x09):
                 a = _H(buf, ipos + 2)[0]
                 b = _H(buf, ipos + 4)[0]
                 p = cur_regs.get(b)
                 cur_regs[a] = p
-                if op == 0x03 and b in cur_ones:
-                    cur_ones.add(a)
+                if op in (0x03, 0x06):
+                    _copy_flags(a, b, wide=(op == 0x06))
                 else:
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                 if op == 0x06:
                     cur_regs[a + 1] = cur_regs.get(b + 1, p)
-                    cur_ones.discard(a + 1)
             elif op in (0x0A, 0x0B, 0x0C):
                 a = buf[ipos + 1]
                 cur_regs[a] = last_res
-                cur_ones.discard(a)
+                _clear_flags(a)
                 if op == 0x0B:
                     cur_regs[a + 1] = last_res
-                    cur_ones.discard(a + 1)
+                    _clear_flags(a + 1)
             elif op == 0x0D:
                 a = buf[ipos + 1]
                 cur_regs[a] = frozenset({'CAUGHT_EXC'})
-                cur_ones.discard(a)
+                _clear_flags(a)
             elif op == 0x12:
                 a = buf[ipos + 1] & 0xF
                 lit = (buf[ipos + 1] >> 4) & 0xF
@@ -2201,84 +2643,82 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                 if idx_in_b == 0 and lit in (0, 1) and bi in d_bool_arm_conds:
                     u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
                     non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    cur_regs[a] = frozenset(non_lit or u_cp or ({'NULL_ZERO'} if lit == 0 else {'CONST'}))
-                    cur_ones.discard(a)
+                    cur_regs[a] = _widen_prov_set(frozenset(non_lit or u_cp or ({'NULL_ZERO'} if lit == 0 else {'CONST'})))
+                    _clear_flags(a)
                 else:
                     cur_regs[a] = frozenset({'NULL_ZERO' if lit == 0 else 'CONST'})
-                    if s_lit == 1:
-                        cur_ones.add(a)
-                    else:
-                        cur_ones.discard(a)
+                    _set_int_flags(a, s_lit)
             elif op in (0x13, 0x15):
                 a = buf[ipos + 1]
                 v = _h(buf, ipos + 2)[0]
                 if op == 0x13 and idx_in_b == 0 and v in (0, 1) and bi in d_bool_arm_conds:
                     u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
                     non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    cur_regs[a] = frozenset(non_lit or u_cp or ({'NULL_ZERO'} if v == 0 else {'CONST'}))
-                    cur_ones.discard(a)
+                    cur_regs[a] = _widen_prov_set(frozenset(non_lit or u_cp or ({'NULL_ZERO'} if v == 0 else {'CONST'})))
+                    _clear_flags(a)
                 else:
                     cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
-                    if op == 0x13 and v == 1:
-                        cur_ones.add(a)
+                    if op == 0x13:
+                        _set_int_flags(a, v)
                     else:
-                        cur_ones.discard(a)
+                        _clear_flags(a)
             elif op == 0x14:
                 a = buf[ipos + 1]
                 v = _i(buf, ipos + 2)[0]
                 cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
-                if v == 1:
-                    cur_ones.add(a)
-                else:
-                    cur_ones.discard(a)
+                _set_int_flags(a, v)
             elif 0x16 <= op <= 0x25 or 0x44 <= op <= 0x66:
                 if op in (0x16, 0x19):
                     a = buf[ipos + 1]
                     v = _h(buf, ipos + 2)[0]
                     p = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
                     cur_regs[a] = cur_regs[a + 1] = p
-                    cur_ones.discard(a)
-                    cur_ones.discard(a + 1)
+                    if op == 0x16:
+                        _set_int_flags(a, v, wide=True)
+                    else:
+                        _clear_flags(a)
+                        _clear_flags(a + 1)
                 elif op == 0x17:
                     a = buf[ipos + 1]
                     v = _i(buf, ipos + 2)[0]
                     p = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
                     cur_regs[a] = cur_regs[a + 1] = p
-                    cur_ones.discard(a)
-                    cur_ones.discard(a + 1)
+                    _set_int_flags(a, v, wide=True)
                 elif op == 0x18:
                     a = buf[ipos + 1]
                     v = struct.unpack_from('<q', buf, ipos + 2)[0]
                     p = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
                     cur_regs[a] = cur_regs[a + 1] = p
-                    cur_ones.discard(a)
-                    cur_ones.discard(a + 1)
+                    _set_int_flags(a, v, wide=True)
                 elif op in (0x1A, 0x1B, 0x1C, 0xFE, 0xFF):
                     a = buf[ipos + 1]
                     cur_regs[a] = frozenset({'CONST'})
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                 elif op in (0x20, 0x21):
                     a = buf[ipos + 1] & 0xF
-                    cur_regs[a] = frozenset({'COMPUTED'})
-                    cur_ones.discard(a)
+                    src_u = cur_regs.get((buf[ipos + 1] >> 4) & 0xF)
+                    cur_regs[a] = frozenset({_make_computed_atom('INSTANCEOF' if op == 0x20 else 'ARR_LEN', src_u)})
+                    _clear_flags(a)
                 elif op == 0x22:
                     a = buf[ipos + 1]
                     cur_regs[a] = frozenset({'NEW'})
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                 elif op == 0x23:
                     a = buf[ipos + 1] & 0xF
                     cur_regs[a] = frozenset({'NEW'})
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                 elif op in (0x24, 0x25):
                     last_res = frozenset({'NEW'})
                 elif 0x44 <= op <= 0x4A:
                     a = buf[ipos + 1]
-                    p = frozenset({'ARRAY_ELEM'})
+                    arr_p = cur_regs.get(buf[ipos + 2])
+                    idx_p = cur_regs.get(buf[ipos + 3])
+                    p = frozenset({('ARRAY_ELEM', _prov_head(arr_p), _prov_head(idx_p))})
                     cur_regs[a] = p
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                     if op == 0x45:
                         cur_regs[a + 1] = p
-                        cur_ones.discard(a + 1)
+                        _clear_flags(a + 1)
                 elif (0x4B <= op <= 0x51):
                     pass
                 elif 0x52 <= op <= 0x5F:
@@ -2291,32 +2731,34 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                     f_recv = cur_regs.get(b_obj)
                     if op <= 0x58:
                         call_sites_at_u[u] = ('ifield', 'iget', fo_i, df_p.name, df_p.type.descriptor, f_recv)
-                        p = frozenset({'IFIELD'})
+                        p = frozenset({('IFIELD', fo_i, df_p.name, df_p.type.descriptor)})
                         cur_regs[a] = p
-                        cur_ones.discard(a)
+                        _clear_flags(a)
                         if op == 0x53:
                             cur_regs[a + 1] = p
-                            cur_ones.discard(a + 1)
+                            _clear_flags(a + 1)
                     else:
                         call_sites_at_u[u] = ('ifield', 'iput', fo_i, df_p.name, df_p.type.descriptor, f_recv)
                 elif 0x60 <= op <= 0x66:
                     a = buf[ipos + 1]
-                    p = frozenset({'SFIELD'})
-                    if op == 0x62:
-                        df_s = dex.get_field(_H(buf, ipos + 2)[0])
-                        fo_sd = df_s.cls.fullname
-                        fo_si = fo_sd[1:-1] if fo_sd.startswith('L') else fo_sd
-                        if (
-                            (fo_si in BOX_TYPES or fo_si == 'java/lang/Void')
-                            and df_s.name == 'TYPE'
-                            and df_s.type.descriptor == 'Ljava/lang/Class;'
-                        ):
-                            p = frozenset({'CONST'})
+                    df_s = dex.get_field(_H(buf, ipos + 2)[0])
+                    fo_sd = df_s.cls.fullname
+                    fo_si = fo_sd[1:-1] if fo_sd.startswith('L') else fo_sd
+                    fd_s = df_s.type.descriptor
+                    if (
+                        op == 0x62
+                        and (fo_si in BOX_TYPES or fo_si == 'java/lang/Void')
+                        and df_s.name == 'TYPE'
+                        and fd_s == 'Ljava/lang/Class;'
+                    ):
+                        p = frozenset({'CONST'})
+                    else:
+                        p = frozenset({('SFIELD', fo_si, df_s.name, fd_s)})
                     cur_regs[a] = p
-                    cur_ones.discard(a)
+                    _clear_flags(a)
                     if op == 0x61:
                         cur_regs[a + 1] = p
-                        cur_ones.discard(a + 1)
+                        _clear_flags(a + 1)
             elif 0x67 <= op <= 0x6D:
                 pass
             elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
@@ -2376,11 +2818,25 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                     'getLength',
                     '(Ljava/lang/Object;)I',
                 ):
-                    last_res = frozenset({'COMPUTED'})
+                    last_res = frozenset({_make_computed_atom('ARR_LEN', arg_ps[0] if arg_ps else None)})
                 elif dm_c.name.startswith('access$') or (owner_int, dm_c.name, call_desc) in synth_methods:
                     last_res = frozenset({'CALL_RET', 'IFIELD', 'SFIELD'})
+                elif r_str == 'V':
+                    last_res = None
                 else:
-                    last_res = frozenset({'CALL_RET'})
+                    jn_d = dm_c.name if dm_c.name in ('<init>', '<clinit>') else util.java_name(dm_c.name)
+                    rcat_d = 'REF' if r_str.startswith(('L', '[')) else r_str
+                    ord_key_d = (
+                        (True, owner_int, jn_d, len(p_types), rcat_d)
+                        if ikind == 'static'
+                        else (False, jn_d, len(p_types), rcat_d)
+                    )
+                    ord_d = (
+                        None
+                        if is_string_builder(owner_int, dm_c.name)
+                        else _next_call_ord(cur_ords, ord_key_d)
+                    )
+                    last_res = frozenset({('CALL_RET', ikind == 'static', owner_int, dm_c.name, call_desc, ord_d)})
                 if (
                     this_reg >= 0
                     and op in (0x70, 0x76)
@@ -2397,87 +2853,133 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
             elif (0x7B <= op <= 0x8F) or (0xB0 <= op <= 0xCF):
                 a = buf[ipos + 1] & 0xF
                 b = (buf[ipos + 1] >> 4) & 0xF
-                _cexpr_atoms = frozenset({'CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR'})
                 if 0x81 <= op <= 0x8F:
                     src_p = cur_regs.get(b)
                     p = src_p if src_p else frozenset({'COMPUTED'})
                 elif 0x7B <= op <= 0x80:
                     src_p = cur_regs.get(b)
-                    p = frozenset({'CONST_EXPR'}) if (src_p and src_p <= _cexpr_atoms) else frozenset({'COMPUTED'})
-                elif op == 0xB7 and b in cur_ones and cur_regs.get(a):
+                    uop_d = {0x7B: 'I_NEG', 0x7C: 'I_NOT', 0x7D: 'L_NEG', 0x7E: 'L_NOT', 0x7F: 'F_NEG', 0x80: 'D_NEG'}[op]
+                    ca_u = _make_computed_atom(uop_d, src_p)
+                    p = frozenset({ca_u, 'CONST_EXPR'}) if _is_cexpr_prov(src_p) else frozenset({ca_u})
+                elif op == 0xB7 and b in cur_ones and cur_regs.get(a) and not (cur_regs.get(a) <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
                     p = cur_regs.get(a)
-                elif op == 0xB7 and a in cur_ones and cur_regs.get(b):
+                elif op == 0xB7 and a in cur_ones and cur_regs.get(b) and not (cur_regs.get(b) <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
                     p = cur_regs.get(b)
                 else:
                     pa, pb = cur_regs.get(a), cur_regs.get(b)
-                    p = (
-                        frozenset({'CONST_EXPR'})
-                        if (pa and pb and pa <= _cexpr_atoms and pb <= _cexpr_atoms)
-                        else frozenset({'COMPUTED'})
+                    op_nm_2a = _PROV_DEX_BIN_TABLE[op - 0xB0]
+                    a_z = pa == frozenset({'NULL_ZERO'})
+                    b_z = pb == frozenset({'NULL_ZERO'})
+                    ca_2a = _make_computed_atom(
+                        op_nm_2a,
+                        pa,
+                        pb,
+                        l_zero=a_z,
+                        r_zero=b_z,
+                        l_neg1=(a in cur_neg1),
+                        r_neg1=(b in cur_neg1),
+                        l_neg=(a in cur_negs),
+                        r_neg=(b in cur_negs),
                     )
+                    p = frozenset({ca_2a, 'CONST_EXPR'}) if (_is_cexpr_prov(pa) and _is_cexpr_prov(pb)) else frozenset({ca_2a})
                 cur_regs[a] = p
-                cur_ones.discard(a)
+                _clear_flags(a)
                 if (
                     op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B)
                     or (0xBB <= op <= 0xC5)
                     or (0xCB <= op <= 0xCF)
                 ):
                     cur_regs[a + 1] = p
-                    cur_ones.discard(a + 1)
+                    _clear_flags(a + 1)
             elif (0x90 <= op <= 0xAF) or (0xD8 <= op <= 0xE2) or (0x2D <= op <= 0x31):
                 a = buf[ipos + 1]
-                _cexpr_atoms = frozenset({'CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR'})
                 if 0xD8 <= op <= 0xE2:
                     pb = cur_regs.get(buf[ipos + 2])
-                    if op == 0xDF and _b(buf, ipos + 3)[0] == 1 and pb:
+                    lit_b = _b(buf, ipos + 3)[0]
+                    op_nm_l8 = _PROV_DEX_LIT8[op]
+                    if op == 0xDF and lit_b == 1 and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                        p = pb
+                    elif op == 0xD8 and lit_b == 0 and pb:
                         p = pb
                     else:
-                        p = frozenset({'CONST_EXPR'}) if (pb and pb <= _cexpr_atoms) else frozenset({'COMPUTED'})
+                        lit_p8 = frozenset({'NULL_ZERO' if lit_b == 0 else 'CONST'})
+                        ca_l8 = _make_computed_atom(
+                            op_nm_l8,
+                            pb,
+                            lit_p8,
+                            l_zero=(pb == frozenset({'NULL_ZERO'})),
+                            r_zero=(lit_b == 0),
+                            r_neg1=(lit_b == -1),
+                            r_neg=(lit_b < 0),
+                        )
+                        p = frozenset({ca_l8, 'CONST_EXPR'}) if _is_cexpr_prov(pb) else frozenset({ca_l8})
                 else:
                     rb_i, rc_i = buf[ipos + 2], buf[ipos + 3]
                     pb, pc_r = cur_regs.get(rb_i), cur_regs.get(rc_i)
                     if 0x2D <= op <= 0x31:
                         d_cmp_regs[a] = (pb or frozenset()) | (pc_r or frozenset())
+                        p = frozenset({'COMPUTED'})
                     else:
                         d_cmp_regs.pop(a, None)
-                    if op == 0x97 and rc_i in cur_ones and pb:
-                        p = pb
-                    elif op == 0x97 and rb_i in cur_ones and pc_r:
-                        p = pc_r
-                    else:
-                        p = (
-                            frozenset({'CONST_EXPR'})
-                            if (pb and pc_r and pb <= _cexpr_atoms and pc_r <= _cexpr_atoms)
-                            else frozenset({'COMPUTED'})
-                        )
+                        op_nm_3r = _PROV_DEX_BIN_TABLE[op - 0x90]
+                        b_z = pb == frozenset({'NULL_ZERO'})
+                        c_z = pc_r == frozenset({'NULL_ZERO'})
+                        if op == 0x97 and rc_i in cur_ones and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                            p = pb
+                        elif op == 0x97 and rb_i in cur_ones and pc_r and not (pc_r <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                            p = pc_r
+                        else:
+                            ca_3r = _make_computed_atom(
+                                op_nm_3r,
+                                pb,
+                                pc_r,
+                                l_zero=b_z,
+                                r_zero=c_z,
+                                l_neg1=(rb_i in cur_neg1),
+                                r_neg1=(rc_i in cur_neg1),
+                                l_neg=(rb_i in cur_negs),
+                                r_neg=(rc_i in cur_negs),
+                            )
+                            p = frozenset({ca_3r, 'CONST_EXPR'}) if (_is_cexpr_prov(pb) and _is_cexpr_prov(pc_r)) else frozenset({ca_3r})
                 cur_regs[a] = p
-                cur_ones.discard(a)
+                _clear_flags(a)
                 if (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF):
                     cur_regs[a + 1] = p
-                    cur_ones.discard(a + 1)
+                    _clear_flags(a + 1)
             elif 0xD0 <= op <= 0xD7:
-                _cexpr_atoms = frozenset({'CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR'})
                 dst_a = buf[ipos + 1] & 0xF
                 pb = cur_regs.get((buf[ipos + 1] >> 4) & 0xF)
-                if op == 0xD7 and _h(buf, ipos + 2)[0] == 1 and pb:
+                lit_h = _h(buf, ipos + 2)[0]
+                op_nm_l16 = _PROV_DEX_LIT16[op]
+                if op == 0xD7 and lit_h == 1 and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                    cur_regs[dst_a] = pb
+                elif op == 0xD0 and lit_h == 0 and pb:
                     cur_regs[dst_a] = pb
                 else:
-                    cur_regs[dst_a] = (
-                        frozenset({'CONST_EXPR'}) if (pb and pb <= _cexpr_atoms) else frozenset({'COMPUTED'})
+                    lit_p16 = frozenset({'NULL_ZERO' if lit_h == 0 else 'CONST'})
+                    ca_l16 = _make_computed_atom(
+                        op_nm_l16,
+                        pb,
+                        lit_p16,
+                        l_zero=(pb == frozenset({'NULL_ZERO'})),
+                        r_zero=(lit_h == 0),
+                        r_neg1=(lit_h == -1),
+                        r_neg=(lit_h < 0),
                     )
-                cur_ones.discard(dst_a)
+                    cur_regs[dst_a] = frozenset({ca_l16, 'CONST_EXPR'}) if _is_cexpr_prov(pb) else frozenset({ca_l16})
+                _clear_flags(dst_a)
             else:
                 last_res = None
 
             if idx_in_b == len(b_ins) - 1:
                 for jt in jtargets:
                     tb_j = find_block(jt)
-                    merge_into(tb_j, cur_regs, last_res)
-                    _merge_ones(tb_j, cur_ones)
+                    merge_into(tb_j, cur_regs, last_res, cur_ords)
+                    _merge_const_flags(tb_j, cur_ones, cur_neg1, cur_negs)
                 if falls and nu < insns_size:
                     fb_j = find_block(nu)
-                    merge_into(fb_j, cur_regs, last_res)
-                    _merge_ones(fb_j, cur_ones)
+                    merge_into(fb_j, cur_regs, last_res, cur_ords)
+                    _merge_const_flags(fb_j, cur_ones, cur_neg1, cur_negs)
 
     return tuple(call_sites_at_u[u] for u in sorted(call_sites_at_u))
 
@@ -5957,15 +6459,79 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         model['owners'].get(desc) is not None or '$' in desc
                     )
 
-                    def _shift_d_prov(pset):
-                        if pset is None or not enum_param_map:
-                            return pset
-                        return frozenset(
-                            ('PARAM', enum_param_map.get(a[1], a[1]))
-                            if (isinstance(a, tuple) and a[0] == 'PARAM')
-                            else a
-                            for a in pset
-                        )
+                    def _norm_prov_atom(a, is_cls_side: bool):
+                        if not isinstance(a, tuple) or not a:
+                            return a
+                        k = a[0]
+                        if k == 'PARAM':
+                            if not is_cls_side and enum_param_map:
+                                return ('PARAM', enum_param_map.get(a[1], a[1]))
+                            return a
+                        if k in ('IFIELD', 'SFIELD') and len(a) == 4:
+                            _, fo, fn, fd = a
+                            if is_cls_side:
+                                uo = unmap_bin(fo)
+                                if uo == f'@anon:{bin_name}$AscStatic':
+                                    uo = desc[1:-1]
+                                elif uo.startswith('@anon:'):
+                                    return k
+                                ufd = unmap_desc(fd)
+                                decl_d, shown_fn, _, rfl = resolve_field(uo, fn, ufd, True)
+                            else:
+                                if _is_inlined_dex_anon_cls(
+                                    fo, top_dex_prefix, dex, cls_records, bin_name_of, compiled_classes, model['owners']
+                                ):
+                                    return k
+                                decl_d, shown_fn, _, rfl = resolve_field(fo, fn, fd, False)
+                            if rfl & 0x1000:
+                                return k
+                            return (k, decl_d, shown_fn)
+                        if k == 'CALL_RET' and len(a) == 6:
+                            _, st, co, mn, cd, ord_v = a
+                            if is_cls_side:
+                                uo = unmap_bin(co)
+                                ud = unmap_desc(cd)
+                                if uo.startswith('@anon:'):
+                                    return 'CALL_RET'
+                                nn = norm_cname(uo, mn, ud)
+                                ar = len(split_params(ud)[0])
+                            else:
+                                if _is_inlined_dex_anon_cls(
+                                    co, top_dex_prefix, dex, cls_records, bin_name_of, compiled_classes, model['owners']
+                                ):
+                                    return 'CALL_RET'
+                                nn = mn if mn in ('<init>', '<clinit>') else util.java_name(mn)
+                                ar = len(split_params(cd)[0])
+                            if o_has_sb_d and nn in ('toString', 'valueOf', 'concat'):
+                                ord_v = None
+                            if (
+                                not st
+                                and nn == 'equals'
+                                and ar == 1
+                                and any(
+                                    co_x == 'java/lang/String' and cn_x == 'hashCode' and cd_x == '()I'
+                                    for _, co_x, cn_x, cd_x in cinvs
+                                )
+                            ):
+                                ord_v = None
+                            return ('CALL_RET', st, nn, ar, ord_v)
+                        if k == 'ARRAY_ELEM' and len(a) == 3:
+                            nh1 = tuple(sorted((_norm_prov_atom(x, is_cls_side) for x in a[1]), key=repr))
+                            nh2 = tuple(sorted((_norm_prov_atom(x, is_cls_side) for x in a[2]), key=repr))
+                            return ('ARRAY_ELEM', nh1, nh2)
+                        if k == 'COMPUTED' and len(a) == 4:
+                            opn_c = a[1]
+                            nh1 = tuple(sorted((_norm_prov_atom(x, is_cls_side) for x in a[2]), key=repr))
+                            nh2 = tuple(sorted((_norm_prov_atom(x, is_cls_side) for x in a[3]), key=repr))
+                            if opn_c not in _PROV_UNARY_OPS and opn_c not in _PROV_NON_COMM_OPS and repr(nh2) < repr(nh1):
+                                nh1, nh2 = nh2, nh1
+                            return ('COMPUTED', opn_c, nh1, nh2)
+                        return a
+
+                    def _norm_prov_set(pset, is_cls_side: bool):
+                        if pset is None:
+                            return None
+                        return frozenset(_norm_prov_atom(a, is_cls_side) for a in pset if a != '_ONE')
 
                     d_p_by_sig = collections.defaultdict(list)
                     d_ifield_by_sig = collections.defaultdict(list)
@@ -5984,7 +6550,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 continue
                             decl_d, shown_fn, _, rfl = resolve_field(fo_i, fn_p, fd_p, False)
                             if not (rfl & 0x1000):
-                                d_ifield_by_sig[('ifield', fk_p, decl_d, shown_fn)].append(_shift_d_prov(fr_p))
+                                d_ifield_by_sig[('ifield', fk_p, decl_d, shown_fn)].append(_norm_prov_set(fr_p, False))
                             continue
                         if item[0] == 'this_obj_init':
                             nev = _norm_d_ev(('this_obj_init',))
@@ -5994,7 +6560,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             rp, aps = item[5], item[6]
                         if nev is not None and nev[0] == 'call':
                             d_p_by_sig[_sig(nev)].append(
-                                (nev, _shift_d_prov(rp), tuple(_shift_d_prov(x) for x in aps))
+                                (nev, _norm_prov_set(rp, False), tuple(_norm_prov_set(x, False) for x in aps))
                             )
 
                     c_p_by_sig = collections.defaultdict(list)
@@ -6007,7 +6573,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 continue
                             decl_d, shown_fn, _, rfl = resolve_field(uo_p, fn_p, unmap_desc(fd_p), True)
                             if not (rfl & 0x1000):
-                                c_ifield_by_sig[('ifield', fk_p, decl_d, shown_fn)].append(fr_p)
+                                c_ifield_by_sig[('ifield', fk_p, decl_d, shown_fn)].append(_norm_prov_set(fr_p, True))
                             continue
                         if item[0] == 'this_obj_init':
                             nev = _norm_c_ev(('this_obj_init',))
@@ -6016,25 +6582,31 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             nev = _norm_c_ev(item[:5])
                             rp, aps = item[5], item[6]
                         if nev is not None and nev[0] == 'call':
-                            c_p_by_sig[_sig(nev)].append((nev, rp, aps))
+                            c_p_by_sig[_sig(nev)].append((nev, _norm_prov_set(rp, True), tuple(_norm_prov_set(x, True) for x in aps)))
 
                     def _expand_prov(pset, is_ref_slot: bool, p_d: str, side: str):
                         e = set(pset)
+                        had_01_phi = 'NULL_ZERO' in pset and 'CONST' in pset
+                        had_orig_const = 'CONST' in pset
+                        had_orig_comp = _prov_has_cat(pset, 'COMPUTED')
                         if side == 'dex' and 'CONST_EXPR' in e:
-                            # JLS 15.28: arithmetic on literals/fields is COMPUTED (or folded CONST), even when autoboxed to Object
-                            e.update(('COMPUTED', 'CONST', 'NULL_ZERO'))
+                            # JLS 15.28: folded arithmetic on literals/constant fields can become CONST / NULL_ZERO in javac
+                            e.update(('CONST', 'NULL_ZERO'))
                         if not is_ref_slot:
-                            if 'NULL_ZERO' in e and 'CONST' in e:
+                            if had_01_phi:
                                 e.add('COMPUTED')
-                            if p_d in ('F', 'D') and ('CONST' in e or 'COMPUTED' in e):
-                                e.update(('CONST', 'COMPUTED'))
-                            if side == 'dex' and 'SFIELD' in e:
-                                # JLS 4.12.4: javac inlines static final primitive constants (e.g. R.id.*)
-                                e.update(('CONST', 'NULL_ZERO'))
+                            if p_d in ('F', 'D'):
+                                if had_orig_const:
+                                    e.add('COMPUTED')
+                                if had_orig_comp:
+                                    e.add('CONST')
+                            if side == 'dex' and _prov_has_cat(pset, 'SFIELD'):
+                                # JLS 4.12.4: javac inlines static final primitive constants (e.g. R.id.*, Double.NaN)
+                                e.update(('CONST', 'NULL_ZERO', 'COMPUTED'))
                         else:
                             if (
                                 side == 'dex'
-                                and 'SFIELD' in e
+                                and _prov_has_cat(e, 'SFIELD')
                                 and p_d in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;', 'Ljava/lang/Object;')
                             ):
                                 # JLS 4.12.4: javac inlines static final String constant variables
@@ -6042,19 +6614,14 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             if (
                                 side == 'dex'
                                 and o_has_sb_d
-                                and 'CALL_RET' in e
+                                and _prov_has_cat(e, 'CALL_RET')
                                 and p_d in ('Ljava/lang/String;', 'Ljava/lang/CharSequence;', 'Ljava/lang/Object;')
                             ):
                                 e.add('CONST')
-                            if is_inner_ctor and (('PARAM', 0) in e or 'IFIELD' in e):
-                                e.update((('PARAM', 0), 'IFIELD'))
                         return e
 
                     def _fmt_prov(pset):
-                        return sorted(
-                            f'PARAM#{a[1]}' if isinstance(a, tuple) else str(a)
-                            for a in pset
-                        )
+                        return sorted(_fmt_prov_atom(a) for a in pset)
 
                     def _slot_prov_shift(slot_lbl: str, is_ref_slot: bool, p_d: str, pd_set, pc_set):
                         if not pd_set or not pc_set:
@@ -6064,7 +6631,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 'NULL_ZERO' in pc_set
                                 and 'CONST' in pc_set
                                 and any(
-                                    a in ('IFIELD', 'SFIELD', 'CALL_RET', 'ARRAY_ELEM', 'COMPUTED')
+                                    _atom_cat(a) in _PROV_FINE_CATS
                                     or (isinstance(a, tuple) and a[0] == 'PARAM')
                                     for a in pd_set
                                 )
@@ -6073,7 +6640,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 'NULL_ZERO' in pd_set
                                 and 'CONST' in pd_set
                                 and any(
-                                    a in ('IFIELD', 'SFIELD', 'CALL_RET', 'ARRAY_ELEM', 'COMPUTED')
+                                    _atom_cat(a) in _PROV_FINE_CATS
                                     or (isinstance(a, tuple) and a[0] == 'PARAM')
                                     for a in pc_set
                                 )
@@ -6083,7 +6650,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             return None
                         ed = _expand_prov(pd_set, is_ref_slot, p_d, 'dex')
                         ec = _expand_prov(pc_set, is_ref_slot, p_d, 'javac')
-                        if not (ed & ec):
+                        use_ic = is_inner_ctor and is_ref_slot
+                        use_sb = o_has_sb_d and is_ref_slot
+                        if not any(_atoms_match_norm(ad, ac, is_inner_ctor=use_ic, has_sb=use_sb) for ad in ed for ac in ec):
                             return ('disjoint', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
                         if is_ref_slot:
                             if pc_set == frozenset({'NULL_ZERO'}) and pd_set != frozenset({'NULL_ZERO'}):
@@ -6096,61 +6665,123 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 return ('spurious_null', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
                         return None
 
+                    def _call_site_shift(d_site, c_site):
+                        de_s, d_rp_s, d_aps_s = d_site
+                        ce_s, c_rp_s, c_aps_s = c_site
+                        if not _ev_match(de_s, ce_s):
+                            return ('ev_mismatch',)
+                        cp_ds, _ = split_params(de_s[5])
+                        if len(d_aps_s) != len(cp_ds) or len(c_aps_s) != len(cp_ds):
+                            return None
+                        if not de_s[2]:
+                            r_sh = _slot_prov_shift('receiver', True, f'L{de_s[3]};', d_rp_s, c_rp_s)
+                            if r_sh is not None:
+                                return r_sh
+                        for aj_s, ap_d_s in enumerate(cp_ds):
+                            a_sh = _slot_prov_shift(
+                                f'arg#{aj_s}',
+                                ap_d_s.startswith(('L', '[')),
+                                ap_d_s,
+                                d_aps_s[aj_s],
+                                c_aps_s[aj_s],
+                            )
+                            if a_sh is not None:
+                                return a_sh
+                        return None
+
+                    def _bipartite_sites(left_sites, right_sites, ok_pred):
+                        n_l, n_r = len(left_sites), len(right_sites)
+                        adj = [[j for j in range(n_r) if ok_pred(left_sites[i], right_sites[j])] for i in range(n_l)]
+                        match_r = [-1] * n_r
+
+                        def _aug_s(u, vis):
+                            for v in adj[u]:
+                                if vis[v]:
+                                    continue
+                                vis[v] = True
+                                if match_r[v] == -1 or _aug_s(match_r[v], vis):
+                                    match_r[v] = u
+                                    return True
+                            return False
+
+                        for u in range(n_l):
+                            if not _aug_s(u, [False] * n_r):
+                                ur_idx = next((k for k in range(n_r) if match_r[k] == -1), 0)
+                                return (left_sites[u], right_sites[ur_idx])
+                        return None
+
                     stats['prov_compared_methods'] += 1
                     for sig_k, d_items in d_p_by_sig.items():
                         c_items = c_p_by_sig.get(sig_k)
                         if not c_items:
                             continue
                         if len(d_items) == 1 and len(c_items) == 1:
-                            (de, d_rp, d_aps), (ce, c_rp, c_aps) = d_items[0], c_items[0]
-                            if not _ev_match(de, ce):
+                            if not _ev_match(d_items[0][0], c_items[0][0]):
                                 continue
-                        else:
-                            de = d_items[0][0]
-                            if not all(_ev_match(de, ce) for ce, _, _ in c_items):
-                                continue
-                            d_rp = _prov_union([x[1] for x in d_items])
-                            c_rp = _prov_union([x[1] for x in c_items])
-                            arity = len(d_items[0][2])
-                            if any(len(x[2]) != arity for x in d_items) or any(len(x[2]) != arity for x in c_items):
-                                continue
-                            d_aps = tuple(_prov_union([x[2][j] for x in d_items]) for j in range(arity))
-                            c_aps = tuple(_prov_union([x[2][j] for x in c_items]) for j in range(arity))
-                        call_p_descs, _ = split_params(de[5])
-                        if len(d_aps) != len(call_p_descs) or len(c_aps) != len(call_p_descs):
-                            continue
-                        stats['prov_compared_calls'] += 1
-                        if not de[2]:
-                            sh = _slot_prov_shift('receiver', True, f'L{de[3]};', d_rp, c_rp)
-                            if sh is not None:
+                            stats['prov_compared_calls'] += 1
+                            sh = _call_site_shift(d_items[0], c_items[0])
+                            if sh is not None and sh != ('ev_mismatch',):
                                 provenance_shifts.append((bin_name, cmname, cmdesc, sig_k, sh))
                                 break
-                        arg_shift = None
-                        for aj, ap_d in enumerate(call_p_descs):
-                            sh = _slot_prov_shift(
-                                f'arg#{aj}',
-                                ap_d.startswith(('L', '[')),
-                                ap_d,
-                                d_aps[aj],
-                                c_aps[aj],
-                            )
-                            if sh is not None:
-                                arg_shift = sh
-                                break
-                        if arg_shift is not None:
-                            provenance_shifts.append((bin_name, cmname, cmdesc, sig_k, arg_shift))
-                            break
+                        else:
+                            if not any(_ev_match(d_it[0], c_it[0]) for d_it in d_items for c_it in c_items):
+                                continue
+                            stats['prov_compared_calls'] += min(len(d_items), len(c_items))
+                            ok_cs = lambda ds, cs: _call_site_shift(ds, cs) is None
+                            if len(d_items) <= len(c_items):
+                                mis_cs = _bipartite_sites(d_items, c_items, ok_cs)
+                                if mis_cs is not None:
+                                    sh = _call_site_shift(mis_cs[0], mis_cs[1])
+                                    if sh is not None and sh != ('ev_mismatch',):
+                                        provenance_shifts.append((bin_name, cmname, cmdesc, sig_k, sh))
+                                        break
+                                if len(c_items) > len(d_items):
+                                    bad_extra = next(
+                                        (c_it for c_it in c_items if not any(ok_cs(d_it, c_it) for d_it in d_items)),
+                                        None,
+                                    )
+                                    if bad_extra is not None:
+                                        sh = _call_site_shift(d_items[0], bad_extra)
+                                        if sh is not None and sh != ('ev_mismatch',):
+                                            provenance_shifts.append((bin_name, cmname, cmdesc, sig_k, sh))
+                                            break
+                            else:
+                                mis_rev = _bipartite_sites(c_items, d_items, lambda cs, ds: ok_cs(ds, cs))
+                                if mis_rev is not None:
+                                    sh = _call_site_shift(mis_rev[1], mis_rev[0])
+                                    if sh is not None and sh != ('ev_mismatch',):
+                                        provenance_shifts.append((bin_name, cmname, cmdesc, sig_k, sh))
+                                        break
                     else:
                         for fsig_k, d_fr_list in d_ifield_by_sig.items():
                             c_fr_list = c_ifield_by_sig.get(fsig_k)
                             if not c_fr_list:
                                 continue
-                            d_fr_u = _prov_union(d_fr_list)
-                            c_fr_u = _prov_union(c_fr_list)
-                            sh = _slot_prov_shift('field_receiver', True, fsig_k[2], d_fr_u, c_fr_u)
-                            if sh is not None:
-                                provenance_shifts.append((bin_name, cmname, cmdesc, fsig_k, sh))
-                                break
+                            ok_fr = lambda d_fr, c_fr: _slot_prov_shift('field_receiver', True, fsig_k[2], d_fr, c_fr) is None
+                            if len(d_fr_list) <= len(c_fr_list):
+                                mis_fr = _bipartite_sites(d_fr_list, c_fr_list, ok_fr)
+                                if mis_fr is not None:
+                                    sh = _slot_prov_shift('field_receiver', True, fsig_k[2], mis_fr[0], mis_fr[1])
+                                    if sh is not None:
+                                        provenance_shifts.append((bin_name, cmname, cmdesc, fsig_k, sh))
+                                        break
+                                if len(c_fr_list) > len(d_fr_list):
+                                    bad_fr = next(
+                                        (c_fr for c_fr in c_fr_list if not any(ok_fr(d_fr, c_fr) for d_fr in d_fr_list)),
+                                        None,
+                                    )
+                                    if bad_fr is not None:
+                                        sh = _slot_prov_shift('field_receiver', True, fsig_k[2], d_fr_list[0], bad_fr)
+                                        if sh is not None:
+                                            provenance_shifts.append((bin_name, cmname, cmdesc, fsig_k, sh))
+                                            break
+                            else:
+                                mis_fr_r = _bipartite_sites(c_fr_list, d_fr_list, lambda c_fr, d_fr: ok_fr(d_fr, c_fr))
+                                if mis_fr_r is not None:
+                                    sh = _slot_prov_shift('field_receiver', True, fsig_k[2], mis_fr_r[1], mis_fr_r[0])
+                                    if sh is not None:
+                                        provenance_shifts.append((bin_name, cmname, cmdesc, fsig_k, sh))
+                                        break
 
                 if d_counter == c_counter:
                     _check_method_order()

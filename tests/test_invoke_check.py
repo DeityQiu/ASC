@@ -2286,6 +2286,242 @@ class InvokeCheckTests(unittest.TestCase):
                 self.assertEqual(c_res['provenance_shifts'][0][4][0], 'disjoint')
                 self.assertEqual(c_res['provenance_shifts'][0][4][3], expected_rhs)
 
+    def test_definition_site_provenance_and_bipartite_multi_call_arg_matching(self):
+        import struct
+        from tests.test_corpus import _build_custom_dex
+
+        # Item 1: fine-grained IFIELD, CALL_RET (including same-callee ordinal #0 vs #1),
+        # depth-2 COMPUTED, and 1-to-1 bipartite call-site argument tuple matching.
+        def fn_src_a(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_src_b(_c):
+            return b'\x12\x20\x0f\x00'
+
+        def fn_read_next(_c):
+            return b'\x12\x30\x0f\x00'
+
+        def fn_sink_pair(_c):
+            return b'\x0e\x00'
+
+        def fn_log_val(_c):
+            return b'\x0e\x00'
+
+        def fn_fields(c):
+            f_fx = c['f'][(b'Lp/FineProv;', b'fx', b'I')]
+            f_fy = c['f'][(b'Lp/FineProv;', b'fy', b'I')]
+            m_sink = c['m'][(b'Lp/FineProv;', b'sinkPair', b'V', (b'I', b'I'))]
+            return (
+                struct.pack('<BBH', 0x52, 0x20, f_fx)               # iget v0, v2(this), fx
+                + struct.pack('<BBH', 0x52, 0x21, f_fy)             # iget v1, v2(this), fy
+                + struct.pack('<BBHH', 0x71, 0x20, m_sink, 0x0010)  # sinkPair(v0, v1)
+                + b'\x0e\x00'
+            )
+
+        def fn_calls(c):
+            m_a = c['m'][(b'Lp/FineProv;', b'srcA', b'I', ())]
+            m_b = c['m'][(b'Lp/FineProv;', b'srcB', b'I', ())]
+            m_sink = c['m'][(b'Lp/FineProv;', b'sinkPair', b'V', (b'I', b'I'))]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_a, 0)
+                + b'\x0a\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_b, 0)
+                + b'\x0a\x01'
+                + struct.pack('<BBHH', 0x71, 0x20, m_sink, 0x0010)
+                + b'\x0e\x00'
+            )
+
+        def fn_same_callee_ord(c):
+            m_rn = c['m'][(b'Lp/FineProv;', b'readNext', b'I', ())]
+            m_sink = c['m'][(b'Lp/FineProv;', b'sinkPair', b'V', (b'I', b'I'))]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_rn, 0)
+                + b'\x0a\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_rn, 0)
+                + b'\x0a\x01'
+                + struct.pack('<BBHH', 0x71, 0x20, m_sink, 0x0010)
+                + b'\x0e\x00'
+            )
+
+        def fn_two_logs(c):
+            f_fx = c['f'][(b'Lp/FineProv;', b'fx', b'I')]
+            f_fy = c['f'][(b'Lp/FineProv;', b'fy', b'I')]
+            m_log = c['m'][(b'Lp/FineProv;', b'logVal', b'V', (b'I',))]
+            return (
+                struct.pack('<BBH', 0x52, 0x10, f_fx)
+                + struct.pack('<BBHH', 0x71, 0x10, m_log, 0x0000)
+                + struct.pack('<BBH', 0x52, 0x10, f_fy)
+                + struct.pack('<BBHH', 0x71, 0x10, m_log, 0x0000)
+                + b'\x0e\x00'
+            )
+
+        def fn_computed(c):
+            m_sink = c['m'][(b'Lp/FineProv;', b'sinkPair', b'V', (b'I', b'I'))]
+            # p0=v2(a), p1=v3(b), p2=v4(c): v0 = a + b, v1 = a * c, sinkPair(v0, v1)
+            return (
+                struct.pack('<BBBB', 0x90, 0, 2, 3)
+                + struct.pack('<BBBB', 0x92, 1, 2, 4)
+                + struct.pack('<BBHH', 0x71, 0x20, m_sink, 0x0010)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/FineProv;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [
+                        (b'fx', b'I', 0x0001),
+                        (b'fy', b'I', 0x0001),
+                    ],
+                    'directs': [
+                        (b'srcA', b'I', (), 0x0009, (1, 0, 0, fn_src_a)),
+                        (b'srcB', b'I', (), 0x0009, (1, 0, 0, fn_src_b)),
+                        (b'readNext', b'I', (), 0x0009, (1, 0, 0, fn_read_next)),
+                        (b'sinkPair', b'V', (b'I', b'I'), 0x0009, (2, 2, 0, fn_sink_pair)),
+                        (b'logVal', b'V', (b'I',), 0x0009, (1, 1, 0, fn_log_val)),
+                        (b'mComputed', b'V', (b'I', b'I', b'I'), 0x0009, (5, 3, 2, fn_computed)),
+                    ],
+                    'virtuals': [
+                        (b'mFields', b'V', (), 0x0001, (3, 1, 2, fn_fields)),
+                        (b'mCalls', b'V', (), 0x0001, (3, 1, 2, fn_calls)),
+                        (b'mSameOrd', b'V', (), 0x0001, (3, 1, 2, fn_same_callee_ord)),
+                        (b'mTwoLogs', b'V', (), 0x0001, (2, 1, 1, fn_two_logs)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+
+            src_ok = t / 'ok_src'
+            out_ok = t / 'ok_out'
+            src_ok.mkdir()
+            out_ok.mkdir()
+            (src_ok / 'FineProv.java').write_text(
+                'package p;\n'
+                'public class FineProv {\n'
+                '    public int fx;\n'
+                '    public int fy;\n'
+                '    public static int srcA() { return 1; }\n'
+                '    public static int srcB() { return 2; }\n'
+                '    public static int readNext() { return 3; }\n'
+                '    public static void sinkPair(int x, int y) {}\n'
+                '    public static void logVal(int x) {}\n'
+                '    public static void mComputed(int a, int b, int c) { sinkPair(a + b, a * c); }\n'
+                '    public void mFields() { sinkPair(this.fx, this.fy); }\n'
+                '    public void mCalls() { sinkPair(srcA(), srcB()); }\n'
+                '    public void mSameOrd() { int x = readNext(); int y = readNext(); sinkPair(x, y); }\n'
+                '    public void mTwoLogs() { logVal(this.fx); logVal(this.fy); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_ok), str(src_ok / 'FineProv.java')], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                ok_res = compare_invokes(model, out_ok)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['provenance_shifts'], [])
+
+            src_bad = t / 'bad_src'
+            out_bad = t / 'bad_out'
+            src_bad.mkdir()
+            out_bad.mkdir()
+            (src_bad / 'FineProv.java').write_text(
+                'package p;\n'
+                'public class FineProv {\n'
+                '    public int fx;\n'
+                '    public int fy;\n'
+                '    public static int srcA() { return 1; }\n'
+                '    public static int srcB() { return 2; }\n'
+                '    public static int readNext() { return 3; }\n'
+                '    public static void sinkPair(int x, int y) {}\n'
+                '    public static void logVal(int x) {}\n'
+                '    public static void mComputed(int a, int b, int c) { sinkPair(a * c, a + b); }\n'
+                '    public void mFields() { sinkPair(this.fy, this.fx); }\n'
+                '    public void mCalls() { sinkPair(srcB(), srcA()); }\n'
+                '    public void mSameOrd() { int x = readNext(); int y = readNext(); sinkPair(y, x); }\n'
+                '    public void mTwoLogs() { logVal(this.fx); logVal(this.fx); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(out_bad), str(src_bad / 'FineProv.java')], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                bad_res = compare_invokes(model, out_bad)
+            finally:
+                _reset_util_hooks()
+            flagged = {m_n for _, m_n, _, _, _ in bad_res['provenance_shifts']}
+            self.assertEqual(flagged, {'mComputed', 'mFields', 'mCalls', 'mSameOrd', 'mTwoLogs'})
+
+    def test_long_bitwise_not_and_const_expr_subhead_with_counterexamples(self):
+        """Gate 3 matches DEX `not-long` (`~x`) against javac `ldc2_w -1L; lxor` and DEX un-folded `(0 + 1)` index against `buf[1]`, while rejecting `x ^ 2L` and `buf[dynIdx]`."""
+        import struct
+        from test_corpus import _build_custom_dex
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def fn_long_not_and_const_idx(c):
+            m_sink = c['m'][(b'Lp/NotProbe;', b'sink', b'V', (b'J', b'B'))]
+            # regs=6, ins=4 -> v2..v3 = x(J), v4 = buf([B), v5 = dynIdx(I)
+            # v0..v1 = ~x (`not-long v0, v2`); v2 = 0 + 1 (`const/4 v2, 0; add-int/lit8 v2, v2, 1`); v2 = buf[v2]
+            return (
+                b'\x7e\x20'                                  # not-long v0, v2
+                + b'\x12\x02'                                # const/4 v2, 0
+                + struct.pack('<BBBB', 0xD8, 2, 2, 1)        # add-int/lit8 v2, v2, 1
+                + struct.pack('<BBBB', 0x48, 2, 4, 2)        # aget-byte v2, v4(buf), v2
+                + struct.pack('<BBHH', 0x71, 0x30, m_sink, 0x0210)  # invoke-static sink(v0,v1,v2)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/NotProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'sink', b'V', (b'J', b'B'), 0x0009, (1, 3, 0, fn_nop)),
+                        (b'probe', b'V', (b'J', b'[B', b'I'), 0x0009, (6, 4, 3, fn_long_not_and_const_idx)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex)
+
+            for sub_nm, expr_s, expected in (
+                ('ok', 'sink(~x, buf[0 + 1]);', set()),
+                ('bad_xor', 'sink(x ^ 2L, buf[1]);', {'probe'}),
+                ('bad_idx', 'sink(~x, buf[dynIdx + 1]);', {'probe'}),
+            ):
+                sdir = t / f'{sub_nm}_src'
+                odir = t / f'{sub_nm}_out'
+                sdir.mkdir()
+                odir.mkdir()
+                (sdir / 'NotProbe.java').write_text(
+                    'package p;\n'
+                    'public class NotProbe {\n'
+                    '    public static void sink(long a, byte b) {}\n'
+                    f'    public static void probe(long x, byte[] buf, int dynIdx) {{ {expr_s} }}\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                subprocess.run([JAVAC, '-d', str(odir), str(sdir / 'NotProbe.java')], check=True)
+                model = _load_dex_model(str(dex_p), 'classes.dex')
+                try:
+                    res = compare_invokes(model, odir)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({m_n for _, m_n, _, _, _ in res['provenance_shifts']}, expected, sub_nm)
+
 
 if __name__ == '__main__':
     unittest.main()

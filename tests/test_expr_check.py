@@ -231,7 +231,14 @@ class ExprCheckTests(unittest.TestCase):
             self.assertEqual({m for _, m, _, _ in bad2['array_shifts']}, {'mArray'})
             self.assertEqual(bad2['array_shifts'][0][3][0], 'array_op_cat_shift')
             ret_by_m = {m: d[0] for _, m, _, d in bad2['return_shifts']}
-            self.assertEqual(ret_by_m, {'mRetRef': 'collapsed_return_to_null', 'mRetBool': 'disjoint_return'})
+            self.assertEqual(
+                ret_by_m,
+                {
+                    'mRetRef': 'collapsed_return_to_null',
+                    'mRetBool': 'disjoint_return',
+                    'mSubShift': 'disjoint_return',
+                },
+            )
             self.assertEqual({m for _, m, _, _ in bad2['monitor_shifts']}, {'mSync'})
             self.assertEqual(bad2['monitor_shifts'][0][3][0], 'monitor_lock_prov_shift')
 
@@ -4633,6 +4640,221 @@ class ExprCheckTests(unittest.TestCase):
             self.assertEqual(by_m['sameSet'][0], 'op_multiset_shift')
             self.assertEqual(by_m['sumThree'][0], 'op_multiset_shift')
             self.assertEqual(by_m['extraUnmatched'][0], 'op_multiset_shift')
+
+    def test_definition_site_provenance_in_return_array_and_arith(self):
+        # Item 1: per-return-site bidirectional fine-grained provenance coverage (Gate 13),
+        # array store multiset + fine provenance (Gate 12), and field-level arith provenance (Gate 11).
+        def fn_next_int(_c):
+            return b'\x12\x50\x0f\x00'
+
+        def fn_branch_ret(c):
+            # if (p1 != 0) return this.fx; else return this.fy;
+            f_fx = c['f'][(b'Lp/ExprProbe;', b'fx', b'I')]
+            f_fy = c['f'][(b'Lp/ExprProbe;', b'fy', b'I')]
+            return (
+                struct.pack('<BBh', 0x38, 2, 5)          # 0000 (2u): if-eqz v2(p1), +5 -> 0005
+                + struct.pack('<BBH', 0x52, 0x10, f_fx)  # 0002 (2u): iget v0, v1(this), fx
+                + b'\x0f\x00'                            # 0004 (1u): return v0
+                + struct.pack('<BBH', 0x52, 0x10, f_fy)  # 0005 (2u): iget v0, v1(this), fy
+                + b'\x0f\x00'                            # 0007 (1u): return v0
+            )
+
+        def fn_second_call_ret(c):
+            m_ni = c['m'][(b'Lp/ExprProbe;', b'nextInt', b'I', ())]
+            return (
+                struct.pack('<BBHH', 0x71, 0x00, m_ni, 0)
+                + b'\x0a\x00'
+                + struct.pack('<BBHH', 0x71, 0x00, m_ni, 0)
+                + b'\x0a\x01'
+                + b'\x0f\x01'
+            )
+
+        def fn_two_aputs(c):
+            # this.arrA[p1] = this.fx; this.arrB[p1] = this.fy;
+            f_aa = c['f'][(b'Lp/ExprProbe;', b'arrA', b'[I')]
+            f_ab = c['f'][(b'Lp/ExprProbe;', b'arrB', b'[I')]
+            f_fx = c['f'][(b'Lp/ExprProbe;', b'fx', b'I')]
+            f_fy = c['f'][(b'Lp/ExprProbe;', b'fy', b'I')]
+            return (
+                struct.pack('<BBH', 0x54, 0x20, f_aa)    # iget-object v0, v2(this), arrA
+                + struct.pack('<BBH', 0x52, 0x21, f_fx)  # iget v1, v2(this), fx
+                + struct.pack('<BBBB', 0x4B, 1, 0, 3)    # aput v1, v0, v3(p1)
+                + struct.pack('<BBH', 0x54, 0x20, f_ab)  # iget-object v0, v2(this), arrB
+                + struct.pack('<BBH', 0x52, 0x21, f_fy)  # iget v1, v2(this), fy
+                + struct.pack('<BBBB', 0x4B, 1, 0, 3)    # aput v1, v0, v3(p1)
+                + b'\x0e\x00'
+            )
+
+        def fn_field_sub(c):
+            f_fx = c['f'][(b'Lp/ExprProbe;', b'fx', b'I')]
+            f_fy = c['f'][(b'Lp/ExprProbe;', b'fy', b'I')]
+            return (
+                struct.pack('<BBH', 0x52, 0x20, f_fx)
+                + struct.pack('<BBH', 0x52, 0x21, f_fy)
+                + struct.pack('<BBBB', 0x91, 0, 0, 1)
+                + b'\x0f\x00'
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [
+                        (b'fx', b'I', 0x0001),
+                        (b'fy', b'I', 0x0001),
+                        (b'arrA', b'[I', 0x0001),
+                        (b'arrB', b'[I', 0x0001),
+                    ],
+                    'directs': [
+                        (b'nextInt', b'I', (), 0x0009, (1, 0, 0, fn_next_int)),
+                        (b'secondCallRet', b'I', (), 0x0009, (2, 0, 0, fn_second_call_ret)),
+                    ],
+                    'virtuals': [
+                        (b'branchRet', b'I', (b'Z',), 0x0001, (3, 2, 0, fn_branch_ret)),
+                        (b'twoAputs', b'V', (b'I',), 0x0001, (4, 2, 0, fn_two_aputs)),
+                        (b'fieldSub', b'I', (), 0x0001, (3, 1, 0, fn_field_sub)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public int fx;\n'
+                    '    public int fy;\n'
+                    '    public int[] arrA;\n'
+                    '    public int[] arrB;\n'
+                    '    public static int nextInt() { return 5; }\n'
+                    '    public static int secondCallRet() { int a = nextInt(); int b = nextInt(); return b; }\n'
+                    '    public int branchRet(boolean flag) { return flag ? this.fx : this.fy; }\n'
+                    '    public void twoAputs(int i) { this.arrA[i] = this.fx; this.arrB[i] = this.fy; }\n'
+                    '    public int fieldSub() { return this.fx - this.fy; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            for gk in ('arith_shifts', 'array_shifts', 'return_shifts', 'polarity_shifts'):
+                self.assertEqual(ok_res[gk], [], f'{gk}: {ok_res[gk]}')
+
+            bad1_cls = _compile_java(
+                work / 'bad1',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public int fx;\n'
+                    '    public int fy;\n'
+                    '    public int[] arrA;\n'
+                    '    public int[] arrB;\n'
+                    '    public static int nextInt() { return 5; }\n'
+                    '    public static int secondCallRet() { int a = nextInt(); int b = nextInt(); return a; }\n'
+                    '    public int branchRet(boolean flag) { if (flag) return this.fx; return this.fx; }\n'
+                    '    public void twoAputs(int i) { this.arrA[i] = this.fy; this.arrB[i] = this.fx; }\n'
+                    '    public int fieldSub() { return this.fy - this.fx; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad1 = compare_expr_and_scopes(model, bad1_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad1['return_shifts']}, {'secondCallRet', 'branchRet', 'fieldSub'})
+            self.assertEqual({m for _, m, _, _ in bad1['array_shifts']}, {'twoAputs'})
+            self.assertEqual(bad1['array_shifts'][0][3][0], 'array_prov_shift')
+            self.assertEqual({m for _, m, _, _ in bad1['arith_shifts']}, {'fieldSub'})
+
+            # Deleting one of two `aput`s of the same element category triggers `array_multiset_shift`:
+            bad2_cls = _compile_java(
+                work / 'bad2',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public int fx;\n'
+                    '    public int fy;\n'
+                    '    public int[] arrA;\n'
+                    '    public int[] arrB;\n'
+                    '    public static int nextInt() { return 5; }\n'
+                    '    public static int secondCallRet() { int a = nextInt(); int b = nextInt(); return b; }\n'
+                    '    public int branchRet(boolean flag) { return flag ? this.fx : this.fy; }\n'
+                    '    public void twoAputs(int i) { this.arrA[i] = this.fx; }\n'
+                    '    public int fieldSub() { return this.fx - this.fy; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad2 = compare_expr_and_scopes(model, bad2_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in bad2['array_shifts']}, {'twoAputs'})
+            self.assertEqual(bad2['array_shifts'][0][3][0], 'array_multiset_shift')
+
+    def test_boolean_to_int01_return_and_negative_counterexamples(self):
+        """Gate 13 matches Dalvik `return boolCall()` in an `int` method against Java `return boolCall() ? 1 : 0;`, while catching predicate swaps and `int` parameter substitution."""
+
+        def fn_true(_c):
+            return b'\x12\x10\x0f\x00'
+
+        def fn_z_as_int(c):
+            m_ca = c['m'][(b'Lp/ExprProbe;', b'checkA', b'Z', ())]
+            # invoke-static checkA()Z; move-result v0; return v0 (in an `I`-returning DEX method!)
+            return struct.pack('<BBHH', 0x71, 0x00, m_ca, 0) + b'\x0a\x00\x0f\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'checkA', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'checkB', b'Z', (), 0x0009, (1, 0, 0, fn_true)),
+                        (b'deleteCount', b'I', (b'I',), 0x0009, (2, 1, 0, fn_z_as_int)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+
+            for tag, body_s, expected in (
+                ('ok', 'return checkA() ? 1 : 0;', set()),
+                ('bad_pred', 'return checkB() ? 1 : 0;', {'deleteCount'}),
+                ('bad_param', 'return fallback;', {'deleteCount'}),
+                ('bad_const', 'return 0;', {'deleteCount'}),
+            ):
+                cls_d = _compile_java(
+                    work / tag,
+                    (
+                        'package p;\n'
+                        'public class ExprProbe {\n'
+                        '    public static boolean checkA() { return true; }\n'
+                        '    public static boolean checkB() { return true; }\n'
+                        f'    public static int deleteCount(int fallback) {{ {body_s} }}\n'
+                        '}\n'
+                    ),
+                )
+                model = _load_dex_model(str(dp), 'classes.dex')
+                try:
+                    res = compare_expr_and_scopes(model, cls_d)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({m for _, m, _, _ in res['return_shifts']}, expected, tag)
 
 
 if __name__ == '__main__':

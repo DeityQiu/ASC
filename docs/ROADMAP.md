@@ -2272,3 +2272,19 @@ rednote（174,599）全部类导出，清理前后逐文件一致，没有导出
 | **3** | 解锁异常处理器不重抛（`monitor-exit; return;`）或处理器内条件分支（Java `synchronized` 语法不可表达，保持诚实 `degraded`） | **`2 / 27`** | 保持 `degraded` |
 | **4** | `monitor-enter` 同块尾紧跟无解锁 `tries` 保护的可抛转型/多出口指令 | **`2 / 27`** | 保持 `degraded` |
 | **5** | 不可约异常边切入受保护区中部或循环多出口 `finally` 解锁退化 | **`2 / 27`** | 保持 `degraded` |
+
+### 4. 门禁变异检出率升级主线与单 JSON 披露口径同步
+
+1. **单 JSON 披露基线自动同步与 `monitor_breakdown` 双列披露**：
+   - 新增随包发布基线文件 `droidasc/gates/mutation_baseline_summary.json`（纳入 `pyproject.toml` `package-data`），由 `droidasc/mcp_server.py` 直接动态读取生成 MCP 工具描述中的变异检出率数字，同时在 MCP 验证输出中新增 `monitor_breakdown: {"structured_shift": ..., "degraded_presence": ...}`；在 `tests/test_mcp_and_json.py` 新增 `test_mutation_disclosure_synced_with_baseline_summary_and_monitor_breakdown`，强制校验 `MCP_TOOLS`（保持完整 `tools/list` JSON-RPC 报文 `<= 6,000` 字节预算）、`docs/AGENT_GUIDE.md` 全文数字与 `mutation_baseline_summary.json` 严格一致。
+2. **Item 1（定值点细粒度值源 + 多调用点 1-to-1 二分图匹配 + 逐返回点双向覆盖 + 数组多重集/二分图覆盖）**：
+   - **升级内容**：将 `Gate 3 provenance`（`invoke_check.py`）与 `Gates 11–14, 16`（`expr_check.py`）的粗粒度类别值源升级为定值点签名原子——`CALL_RET(is_static, norm_mname, arity, path_ord)`（静态调用按宿主类隔离序号、仅统计非 `void` 返回）、`IFIELD(decl_d, shown_fn)`、`SFIELD(decl_d, shown_fn)`、`ARRAY_ELEM(arr_head, idx_head)`、深度 2 `COMPUTED(op, lhs_head, rhs_head)`（区分纯常量操作数子头 `COMPUTED_CEX / COMPUTED_CONST` 与动态 `COMPUTED`）；将同签名多调用点/多字段接收者从并集比对升级为 1-to-1 二分图匹配；将 `Gate 13 return` 从方法级并集升级为逐返回点双向覆盖（含 Dalvik `Z` 寄存器直返整数 `0/1` 三元机械对齐及反例单测）；将 `Gate 12 array` 从去重集合升级为多重集 + 二分图双向覆盖。
+   - **4-APK 编译变异基准（`4,822` 原始 / `4,758` 非等价，`64` 可证等价）**：**`regressed = 0`**，净增检出 **`+301`** 个变异，非等价总检出率 **`67.91%`（`3,231 / 4,758`）→ `74.19%`（`3,530 / 4,758`，`+6.28 pp`）**，原始总检出率 **`67.81%` → `74.04%`（`3,570 / 4,822`）**：
+     - 各 APK 非等价 / 原始检出率：`Clash` **`71.38%`（`928/1,300`）** / `70.85%`（`+75`）、`KernelSU` **`78.96%`（`1,002/1,269`）** / `78.90%`（`+104`）、`Postern` **`77.40%`（`726/938`）** / `77.48%`（`+43`）、`MT2.26.4` 子集 **`69.86%`（`874/1,251`）** / `69.82%`（`+79`）。
+     - 12 算子非等价检出率：`arith_bit_op` **`90.93%`**（`391/430`）、`cmp_bound` **`85.68%`**（`389/454`）、`replace_return_val` **`69.90% → 84.47%`**（`348/412`）、`swap_operands` **`72.70% → 81.39%`**（`328/403`）、`replace_call_arg` **`45.96% → 79.60%`**（`355/446`，`+33.64 pp`）、`delete_assign` **`78.74%`**（`237/301`）、`cmp_eq` **`77.97%`**（`361/463`）、`cond_negate` **`77.14%`**（`361/468`）、`move_sync` **`73.68%`**（`182/247`）、`move_try` **`62.45%`**（`158/253`）、`swap_side_effects` **`57.55%`**（`240/417`）、`int_literal_delta` **`38.79%`**（`180/464`，待下一项 Item 2 位置整数常量与范围豁免收紧专项拉升）。
+   - **5-APK 真实包 16 门禁扫描与增量完整归因（`204,699` 比对方法，`mon` 均为 `structured_shift / degraded_presence`）**：
+     - `Clash.apk`：`0(3)/0/2/0(0)/0/0 | 0/0/0/0 || 1 / 0 / 0 / 0/0 / 1 / 3`（**16 门禁零新增偏移**）；
+     - `Postern_3.1.3`：`0(0)/0/0/0(0)/0/0 | 0/0/0/0 || 1 / 0 / 0 / 0/0 / 0 / 0`（**16 门禁零新增偏移**）；
+     - `KernelSU_v0.9.5`：`0(20)/0/3/0(0)/0/0 | 0/0/0/0 || 10 / 2 / 2 / 0/0 / 3 / 3`（`prv 1→3`、`ret 0→2` 中 `o/G.Q`、`u/B_.f`、`p/a_.n` 为双布尔菱形 `(cond ? 0 : 1) ^ 1 != 0` 残差，`I/z_.a` 为按位或汇合返回残差；`arr 0→2` 为 `s/E.c` 尾块复制多重集与 `s0/T_.f` 索引源点残差；不做特判豁免）；
+     - `reqable-arm64`：`0(36)/0/11/0(0)/0/0 | 0/0/0/0 || 0 / 0 / 0 / 0/0 / 1 / 0`（`arith 1→0` 消除 `0L` 长整型恒等加残差；**`prv 0→11` 全数 `11/11` 为 1-to-1 二分图匹配新检出的真实多调用点 `collapsed_to_null` / `NULL_ZERO` 缺陷**，原被同方法多调用并集掩盖，如 `u/m_.c`、`NativeOnCompleteListener.a`、`PostReceiptResponseKt.buildPostReceiptResponse` 等）；
+     - `MT2.26.4.apk`：`0(7)/0/54/0(0)/0/0 | 1/0/0/1 || 9 / 4 / 8 / 2/19 / 37 / 68`（`prv 9→54` 中 **`37` 项为新检出的真实多调用点 `collapsed_to_null` / `NULL_ZERO` 缺陷**、`5` 项为接收者/实参源点真实失配、`12` 项为双布尔菱形及循环常量操作数子头残差，且原 `8e891d6` 唯一 `(a)` 项 `l/_᩷ܽܿ._ܳ` 随 `(true ^ expr)` 左操作数归约一并消除；`ret 6→8` 仅新增 `l/_ܽܶ۫._ܿ` 两处装箱布尔常量返回；`arith 8→9` 净 `+1`；`pol 64→68` 净 `+4`；`mon` 保持 `2 / 19` 不变）。

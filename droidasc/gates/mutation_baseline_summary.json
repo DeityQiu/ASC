@@ -1,0 +1,193 @@
+{
+  "raw_detected": 3570,
+  "raw_total": 4822,
+  "raw_pct": 74.04,
+  "non_equiv_detected": 3530,
+  "non_equiv_total": 4758,
+  "non_equiv_pct": 74.19,
+  "equivalent_total": 64,
+  "per_apk": {
+    "Clash": {
+      "raw_detected": 943,
+      "raw_total": 1331,
+      "raw_pct": 70.85,
+      "non_equiv_detected": 928,
+      "non_equiv_total": 1300,
+      "non_equiv_pct": 71.38,
+      "equiv": 31
+    },
+    "KernelSU": {
+      "raw_detected": 1017,
+      "raw_total": 1289,
+      "raw_pct": 78.9,
+      "non_equiv_detected": 1002,
+      "non_equiv_total": 1269,
+      "non_equiv_pct": 78.96,
+      "equiv": 20
+    },
+    "Postern": {
+      "raw_detected": 733,
+      "raw_total": 946,
+      "raw_pct": 77.48,
+      "non_equiv_detected": 726,
+      "non_equiv_total": 938,
+      "non_equiv_pct": 77.4,
+      "equiv": 8
+    },
+    "MT2_subset": {
+      "raw_detected": 877,
+      "raw_total": 1256,
+      "raw_pct": 69.82,
+      "non_equiv_detected": 874,
+      "non_equiv_total": 1251,
+      "non_equiv_pct": 69.86,
+      "equiv": 5
+    }
+  },
+  "by_kind": {
+    "arith_bit_op": {
+      "raw": [
+        391,
+        438,
+        89.27
+      ],
+      "non_equiv": [
+        391,
+        430,
+        90.93
+      ]
+    },
+    "cmp_bound": {
+      "raw": [
+        396,
+        464,
+        85.34
+      ],
+      "non_equiv": [
+        389,
+        454,
+        85.68
+      ]
+    },
+    "cmp_eq": {
+      "raw": [
+        361,
+        463,
+        77.97
+      ],
+      "non_equiv": [
+        361,
+        463,
+        77.97
+      ]
+    },
+    "cond_negate": {
+      "raw": [
+        361,
+        468,
+        77.14
+      ],
+      "non_equiv": [
+        361,
+        468,
+        77.14
+      ]
+    },
+    "delete_assign": {
+      "raw": [
+        237,
+        301,
+        78.74
+      ],
+      "non_equiv": [
+        237,
+        301,
+        78.74
+      ]
+    },
+    "int_literal_delta": {
+      "raw": [
+        180,
+        466,
+        38.63
+      ],
+      "non_equiv": [
+        180,
+        464,
+        38.79
+      ]
+    },
+    "move_sync": {
+      "raw": [
+        182,
+        247,
+        73.68
+      ],
+      "non_equiv": [
+        182,
+        247,
+        73.68
+      ]
+    },
+    "move_try": {
+      "raw": [
+        158,
+        253,
+        62.45
+      ],
+      "non_equiv": [
+        158,
+        253,
+        62.45
+      ]
+    },
+    "replace_call_arg": {
+      "raw": [
+        355,
+        446,
+        79.6
+      ],
+      "non_equiv": [
+        355,
+        446,
+        79.6
+      ]
+    },
+    "replace_return_val": {
+      "raw": [
+        348,
+        412,
+        84.47
+      ],
+      "non_equiv": [
+        348,
+        412,
+        84.47
+      ]
+    },
+    "swap_operands": {
+      "raw": [
+        328,
+        403,
+        81.39
+      ],
+      "non_equiv": [
+        328,
+        403,
+        81.39
+      ]
+    },
+    "swap_side_effects": {
+      "raw": [
+        273,
+        461,
+        59.22
+      ],
+      "non_equiv": [
+        240,
+        417,
+        57.55
+      ]
+    }
+  }
+}

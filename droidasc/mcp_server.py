@@ -88,12 +88,21 @@ _SPECIFIC_SYNTHETIC_FLAGS = (
 )
 
 
+def _load_mutation_baseline_summary() -> dict:
+    p = Path(__file__).resolve().parent / "gates" / "mutation_baseline_summary.json"
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+_MUTATION_BASELINE_SUMMARY = _load_mutation_baseline_summary()
+_MUT_NE_PCT_1DP = f"{_MUTATION_BASELINE_SUMMARY['non_equiv_pct']:.1f}%"
+
+
 def _compute_fidelity(conf: dict) -> str:
     """Compute truthful tiered fidelity: 'verified', 'clean_unverified', 'synthetic', 'degraded', or 'failed'.
 
     Note: 'verified' means clean structuring + javac compilation + 0 shifts across all 16 static
-    equivalence gates (~67.9% non-equivalent single-point mutation detection across 4,822 4-APK
-    compiled mutations; heuristic static check, not a formal equivalence proof).
+    equivalence gates (single-point mutation detection rate tracked in
+    `droidasc/gates/mutation_baseline_summary.json`; heuristic static check, not a formal proof).
     """
     if not conf.get("decompiled_cleanly", True):
         return "failed"
@@ -180,6 +189,8 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
             conf["has_gate_shifts"] = compile_info.get("has_gate_shifts")
             if "gate_shifts" in compile_info:
                 conf["gate_shifts"] = compile_info["gate_shifts"]
+            if "monitor_breakdown" in compile_info:
+                conf["monitor_breakdown"] = compile_info["monitor_breakdown"]
             if compile_info.get("gate_unavailable_reason"):
                 conf["gate_unavailable_reason"] = compile_info["gate_unavailable_reason"]
     conf["fidelity"] = _compute_fidelity(conf)
@@ -223,6 +234,8 @@ def _compact_confidence(
         out["gate_unavailable_reason"] = conf["gate_unavailable_reason"]
     if conf.get("gate_shifts"):
         out["gate_shifts"] = conf["gate_shifts"]
+    if conf.get("monitor_breakdown") and any(conf["monitor_breakdown"].values()):
+        out["monitor_breakdown"] = conf["monitor_breakdown"]
     if "gate_compared_methods" in conf:
         out["gate_compared_methods"] = conf["gate_compared_methods"]
     if include_markers and conf.get("asc_markers"):
@@ -436,6 +449,7 @@ def _run_class_gates(
     full_cp: str,
     model: dict = None,
     base_cache: dict = None,
+    full_source: str = None,
 ) -> dict:
     """Run all 16 bytecode, provenance, CFG, expression/scope, and branch-polarity equivalence gates against `out_dir` for `class_desc`."""
     try:
@@ -513,12 +527,35 @@ def _run_class_gates(
                 if edesc is None or edesc == class_desc:
                     per_method.setdefault(mkey, Counter())[k] += 1
 
+    has_unstructured_src = bool(
+        full_source and ("// monitor-enter(" in full_source or "// monitor-exit(" in full_source)
+    )
+    mon_structured = 0
+    mon_degraded = 0
+    for entry in buckets["monitor"]:
+        det = entry[3] if isinstance(entry, (tuple, list)) and len(entry) >= 4 else None
+        if (
+            has_unstructured_src
+            and isinstance(det, (tuple, list))
+            and len(det) >= 3
+            and det[0] == "monitor_presence_shift"
+            and det[2] < det[1]
+        ):
+            mon_degraded += 1
+        else:
+            mon_structured += 1
+    monitor_breakdown = {
+        "structured_shift": mon_structured,
+        "degraded_presence": mon_degraded,
+    }
+
     has_shifts = any(c > 0 for c in counts.values())
     return {
         "gate_status": "shifts_detected" if has_shifts else "verified_zero_shifts",
         "has_gate_shifts": has_shifts,
         "gate_compared_methods": inv["stats"]["compared_methods"],
         "gate_shifts": counts,
+        "monitor_breakdown": monitor_breakdown,
         "per_method_shifts": {mk: dict(cnt) for mk, cnt in per_method.items()},
         "per_class_shifts": {ck: dict(cnt) for ck, cnt in per_class.items()},
     }
@@ -687,6 +724,7 @@ def _verify_java_compile(
                 effective_cp,
                 model=targeted_model,
                 base_cache=base_cache,
+                full_source=full_source,
             )
             res.update(gate_info)
         return res
@@ -3349,7 +3387,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": "Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 16 gates: ~67.9% 1-pt mut detect, not proof) or `'clean_unverified'`.",
+        "description": f"Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 16 gates: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof) or `'clean_unverified'`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3370,7 +3408,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": "Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`'verified'`: ~67.9% 1-pt mut detect, not proof).",
+        "description": f"Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`'verified'`: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof).",
         "inputSchema": {
             "type": "object",
             "properties": {
