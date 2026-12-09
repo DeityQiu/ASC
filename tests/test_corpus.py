@@ -13512,6 +13512,115 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '1', src)
 
+    def test_synchronized_resolves_disjoint_branch_locks_sharing_unlock_tail(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for reqable `h8/f$d.i(IJ)V`: two disjoint `if/else` arms acquire
+        # distinct lock definitions in the same register `v0`, narrow one via `check-cast`,
+        # and converge onto a single shared normal `monitor-exit v0; return` block.
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        def fn_work(c):
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBHH', 0x71, 0x10, m_hl, 1)
+                + b'\x0a\x00'
+                + b'\x0f\x00'
+            )
+
+        def fn_shared_tail(c):
+            f_a = c['f'][(b'Lpkg/SharedSyncTail;', b'lockA', b'Ljava/lang/Object;')]
+            f_b = c['f'][(b'Lpkg/SharedSyncTail;', b'lockB', b'Ljava/lang/Object;')]
+            t_run = c['t'][b'Ljava/lang/Runnable;']
+            m_wk = c['m'][(b'Lpkg/SharedSyncTail;', b'isHeld', b'Z', (b'Ljava/lang/Object;',))]
+            # static boolean run(int sel): regs=4, ins=1 -> v3 = sel
+            insns = (
+                struct.pack('<BBh', 0x39, 0x03, 10)                # 0000 (2u): if-nez v3, +10 -> 000a
+                + struct.pack('<BBH', 0x62, 0x00, f_a)             # 0002 (2u): sget-object v0, lockA
+                + b'\x1d\x00'                                      # 0004 (1u): monitor-enter v0
+                + struct.pack('<BBHH', 0x71, 0x10, m_wk, 0)        # 0005 (3u): isHeld(v0) [try 0005..0009 -> HA 0015]
+                + b'\x0a\x01'                                      # 0008 (1u): move-result v1
+                + b'\x28\x0a'                                      # 0009 (1u): goto +10 -> 0013 (SHARED_EXIT)
+                + struct.pack('<BBH', 0x62, 0x00, f_b)             # 000a (2u): sget-object v0, lockB
+                + b'\x1d\x00'                                      # 000c (1u): monitor-enter v0
+                + struct.pack('<BBH', 0x1F, 0x00, t_run)           # 000d (2u): check-cast v0, Runnable [try 000d..0013 -> HB 0018]
+                + struct.pack('<BBHH', 0x71, 0x10, m_wk, 0)        # 000f (3u): isHeld(v0)
+                + b'\x0a\x01'                                      # 0012 (1u): move-result v1
+                + b'\x1e\x00'                                      # 0013 (1u): SHARED_EXIT: monitor-exit v0
+                + b'\x0f\x01'                                      # 0014 (1u): return v1
+                + b'\x0d\x02'                                      # 0015 (1u): HA: move-exception v2
+                + b'\x1e\x00'                                      # 0016 (1u): monitor-exit v0
+                + b'\x27\x02'                                      # 0017 (1u): throw v2
+                + b'\x0d\x02'                                      # 0018 (1u): HB: move-exception v2
+                + b'\x1e\x00'                                      # 0019 (1u): monitor-exit v0
+                + b'\x27\x02'                                      # 001a (1u): throw v2
+            )
+            tries = [
+                (0x0005, 0x0004, [], 0x0015),
+                (0x000D, 0x0006, [], 0x0018),
+                (0x0016, 0x0001, [], 0x0015),
+                (0x0019, 0x0001, [], 0x0018),
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/SharedSyncTail;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [
+                        (b'lockA', b'Ljava/lang/Object;', 0x0009),
+                        (b'lockB', b'Ljava/lang/Object;', 0x0009),
+                    ],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'isHeld', b'Z', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 1, fn_work)),
+                        (b'run', b'Z', (b'I',), 0x0009, (4, 1, 1, fn_shared_tail)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Runnable;', b'run', b'V', ()),
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/SharedSyncTail;')
+        self.assertNotIn('// monitor-', src)
+        self.assertEqual(src.count('synchronized ('), 2, src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'SharedSyncTail.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.SharedSyncTail;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        SharedSyncTail.lockA = new Object();\n'
+                    '        SharedSyncTail.lockB = (Runnable) () -> {};\n'
+                    '        System.out.print(SharedSyncTail.run(0) + ":" + SharedSyncTail.run(1));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'SharedSyncTail.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true:true')
+
 
 if __name__ == '__main__':
     unittest.main()
