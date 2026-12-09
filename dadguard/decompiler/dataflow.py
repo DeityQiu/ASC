@@ -623,6 +623,81 @@ def register_propagation(graph, du, ud):
                 for var in ins.get_used_vars():
                     # Get the list of locations this variable is defined at.
                     locs = ud[var, i]
+                    if len(locs) > 1:
+                        # Multi-branch register copies of the exact same unmodified
+                        # parameter (e.g. `move-object/from16 v2, p0` or `p17` on
+                        # multiple branches merging at a shared handler/tail block):
+                        # propagating `var -> Param` avoids hoisting a `= null`
+                        # local declaration whose javac-only exception edge could
+                        # inject spurious `null` provenance.
+                        if all(d_loc >= 0 for d_loc in locs):
+                            p_rhs = None
+                            p_var = None
+                            p_type = None
+                            all_same_param = True
+                            for d_loc in locs:
+                                o_ins = graph.get_ins_from_loc(d_loc)
+                                if type(o_ins) is not MoveExpression or not o_ins.is_propagable():
+                                    all_same_param = False
+                                    break
+                                o_rhs = o_ins.get_rhs()
+                                o_lhs = o_ins.var_map.get(var)
+                                if (
+                                    not isinstance(o_rhs, Param)
+                                    or getattr(o_rhs, 'super', False)
+                                    or o_rhs.v == var
+                                    or o_lhs is None
+                                    or o_lhs.get_type() != o_rhs.get_type()
+                                ):
+                                    all_same_param = False
+                                    break
+                                if p_rhs is None:
+                                    p_rhs = o_rhs
+                                    p_var = o_rhs.v
+                                    p_type = o_rhs.get_type()
+                                elif o_rhs.v != p_var or o_rhs.get_type() != p_type:
+                                    all_same_param = False
+                                    break
+                                p_ud = ud.get((p_var, d_loc))
+                                if not p_ud or any(pd >= 0 for pd in p_ud):
+                                    all_same_param = False
+                                    break
+                                if not clear_path(
+                                    graph,
+                                    p_var,
+                                    d_loc,
+                                    i,
+                                    check_side_effect=False,
+                                    check_throw=False,
+                                ):
+                                    all_same_param = False
+                                    break
+                            if all_same_param and p_rhs is not None:
+                                first_ins = graph.get_ins_from_loc(locs[0])
+                                if _prepare_inline_at_var(ins, var, first_ins, locs[0], src_locs):
+                                    ins.replace(var, p_rhs)
+                                    orig_locs = list(locs)
+                                    ud.pop((var, i), None)
+                                    for d_loc in orig_locs:
+                                        new_du = du.get((var, d_loc))
+                                        is_last_use = new_du is None or len(new_du) <= 1
+                                        old_ud = list(ud.get((p_var, d_loc), ()))
+                                        for def_loc in old_ud:
+                                            if def_loc not in ud[p_var, i]:
+                                                ud[p_var, i].append(def_loc)
+                                            if i not in du[p_var, def_loc]:
+                                                du[p_var, def_loc].append(i)
+                                            if is_last_use and d_loc in du[p_var, def_loc]:
+                                                du[p_var, def_loc].remove(d_loc)
+                                        if is_last_use:
+                                            ud.pop((p_var, d_loc), None)
+                                        if new_du is not None and i in new_du:
+                                            new_du.remove(i)
+                                        if not new_du:
+                                            du.pop((var, d_loc), None)
+                                            graph.remove_ins(d_loc)
+                                            change = True
+                        continue
                     # If the variable is uniquely defined for this instruction
                     # it may be eligible for propagation.
                     if len(locs) != 1:

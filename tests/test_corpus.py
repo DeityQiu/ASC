@@ -14210,6 +14210,104 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'ok')
 
+    def test_multi_branch_param_copy_propagates_without_spurious_null_local(self):
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # High parameter registers (`this` at v16) copied into a low register `v0`
+        # across multiple branches (including inside a `try` block ahead of a
+        # synthetic `AscThrows.<IOException>declared()` guard) that merge at a
+        # shared call site must propagate directly to `this` instead of hoisting
+        # a `= null` local variable that injects spurious `NULL_ZERO` provenance.
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        def fn_work(_c):
+            return b'\x0e\x00'
+
+        def fn_finish(_c):
+            return b'\x12\x70\x0f\x00'
+
+        def fn_handle(c):
+            m_work = c['m'][(b'Lpkg/MultiParamCopy;', b'work', b'V', (b'I',))]
+            m_finish = c['m'][(b'Lpkg/MultiParamCopy;', b'finish', b'I', ())]
+            insns = (
+                struct.pack('<BBH', 0x02, 1, 17)                    # 0000 (2u): move/from16 v1, v17 (p1)
+                + struct.pack('<BBh', 0x38, 1, 8)                   # 0002 (2u): if-eqz v1, +8 -> 000a
+                + struct.pack('<BBH', 0x08, 0, 16)                  # 0004 (2u): move-object/from16 v0, v16 (this) [try 0004..000a]
+                + struct.pack('<BBHH', 0x71, 0x10, m_work, 1)       # 0006 (3u): invoke-static {v1}, work(I)V
+                + b'\x28\x05'                                       # 0009 (1u): goto +5 -> 000e
+                + struct.pack('<BBH', 0x08, 0, 16)                  # 000a (2u): move-object/from16 v0, v16 (this)
+                + b'\x28\x02'                                       # 000c (1u): goto +2 -> 000e
+                + b'\x0d\x02'                                       # 000d (1u): H_IO: move-exception v2
+                + struct.pack('<BBHH', 0x6E, 0x10, m_finish, 0)     # 000e (3u): invoke-virtual {v0}, finish()I
+                + b'\x0a\x00'                                       # 0011 (1u): move-result v0
+                + b'\x0f\x00'                                       # 0012 (1u): return v0
+            )
+            tries = [
+                (0x0004, 0x0006, [(c['t'][b'Ljava/io/IOException;'], 0x000D)], None),
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/MultiParamCopy;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'work', b'V', (b'I',), 0x0009, (1, 1, 0, fn_work)),
+                    ],
+                    'virtuals': [
+                        (b'finish', b'I', (), 0x0001, (2, 1, 0, fn_finish)),
+                        (b'handle', b'I', (b'I',), 0x0001, (18, 2, 1, fn_handle)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/io/IOException;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/MultiParamCopy;')
+        self.assertNotIn('= null;', src, src)
+        self.assertIn('this.finish()', src, src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            from droidasc.gates.invoke_check import _load_dex_model, compare_invokes
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                dex_p = p / 'classes.dex'
+                dex_p.write_bytes(dex)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'MultiParamCopy.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.MultiParamCopy;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        MultiParamCopy m = new MultiParamCopy();\n'
+                    '        System.out.print(m.handle(0) + ":" + m.handle(1));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'MultiParamCopy.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                inv = compare_invokes(_load_dex_model(str(dex_p), 'classes.dex'), cls_d)
+                self.assertEqual(inv['provenance_shifts'], [], f'{inv}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '7:7')
+
 
 if __name__ == '__main__':
     unittest.main()
