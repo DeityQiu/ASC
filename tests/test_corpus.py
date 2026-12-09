@@ -14022,6 +14022,97 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true')
 
+    def test_assigned_proves_null_constant_before_throw_in_try(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for Clash `FilesActivity$main$2$2.invokeSuspend`:
+        # `const/4 v0, 0` retyped by `consttype` to `RawConstant('null', 'Ljava/lang/Object;')`
+        # before a throwing call inside `try` never throws in bytecode, so
+        # `regions.never_throws` and `assigned.cfg_proven_initialized` must
+        # prove `v0` initialized on exception edges and emit `= null` when JLS 16
+        # definite-assignment over `try { v0 = null; boom(); } catch` requires it.
+        def fn_boom(c):
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0x00, t_re)
+                + struct.pack('<BBHH', 0x70, 0x10, m_re, 0)
+                + b'\x27\x00'
+            )
+
+        def fn_null_before_throw(c):
+            m_boom = c['m'][(b'Lpkg/NullBeforeThrow;', b'boom', b'V', ())]
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            # static Object run(boolean flag, Object arg): regs=4, ins=2 -> v2=flag(Z), v3=arg(Object)
+            insns = (
+                struct.pack('<BBh', 0x38, 0x02, 4)                  # 0000 (2u): if-eqz v2(flag), +4 -> 0004 (TRY_BLK)
+                + b'\x07\x30'                                       # 0002 (1u): move-object v0, v3(arg)
+                + b'\x11\x00'                                       # 0003 (1u): return-object v0
+                + b'\x12\x00'                                       # 0004 (1u): TRY_BLK: const/4 v0, 0 (retyped to null Object) [try 0004..0008 -> H_RE 0009]
+                + struct.pack('<BBHH', 0x71, 0x00, m_boom, 0)       # 0005 (3u): boom() (throws)
+                + b'\x11\x00'                                       # 0008 (1u): return-object v0
+                + b'\x0d\x01'                                       # 0009 (1u): H_RE: move-exception v1
+                + b'\x11\x00'                                       # 000a (1u): return-object v0 (reads v0 defined before boom() in try)
+            )
+            tries = [
+                (0x0004, 0x0004, [(t_re, 0x0009)], None),
+            ]
+            return insns, tries
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/NullBeforeThrow;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'boom', b'V', (), 0x0009, (1, 0, 1, fn_boom)),
+                        (b'run', b'Ljava/lang/Object;', (b'Z', b'Ljava/lang/Object;'), 0x0009, (4, 2, 1, fn_null_before_throw)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/NullBeforeThrow;')
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'NullBeforeThrow.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.NullBeforeThrow;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(\n'
+                    '            NullBeforeThrow.run(true, "ok") + ":" +\n'
+                    '            NullBeforeThrow.run(false, "ok")\n'
+                    '        );\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'NullBeforeThrow.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'ok:null')
+
 
 if __name__ == '__main__':
     unittest.main()

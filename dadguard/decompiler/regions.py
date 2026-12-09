@@ -126,7 +126,10 @@ def never_throws(ins):
     if isinstance(ins, Variable):
         return True
     if isinstance(ins, Constant):
-        return ins.type in ('I', 'J', 'F', 'D', 'Z', 'B', 'S', 'C')
+        return (
+            ins.type in ('I', 'J', 'F', 'D', 'Z', 'B', 'S', 'C', 'null')
+            or getattr(ins, 'cst', None) == 'null'
+        )
     if isinstance(ins, AssignExpression):
         return never_throws(ins.rhs)
     if isinstance(ins, BinaryExpression):
