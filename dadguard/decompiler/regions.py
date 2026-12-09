@@ -1255,6 +1255,7 @@ def mark_synchronized(graph):
                     protected_set.add(cand)
                     changed_prot = True
         claimed = set()
+        allowed_locked = set()
         released = set()
         markers = []
         again = []
@@ -1286,15 +1287,27 @@ def mark_synchronized(graph):
                     for ins in tail_ins
                 ):
                     continue
+            split_site_tail = (
+                site not in protected_set
+                and bool(enter_idxs)
+                and bool(site_ins[enter_idxs[-1] + 1 :])
+                and len(graph.sucs(site)) > 1
+                and not graph.reverse_catch_edges.get(site)
+                and not any(may_throw(x) for x in site_ins[: enter_idxs[-1]])
+            )
             region, seen = [], {site}
+            locked_non_prot = []
             site_exits = set()
             bad_site = False
-            todo = [(node, False) for node in graph.sucs(site)]
-            if site in protected_set:
-                # enter and the first protected instruction share a block
+            site_is_prot = site in protected_set
+            todo = [
+                (node, False, not site_is_prot) for node in graph.sucs(site)
+            ]
+            if site_is_prot or split_site_tail:
+                # enter and the first protected/branching locked instruction share a block
                 region.append(site)
             while todo:
-                node, unlocked = todo.pop()
+                node, unlocked, pre_prot = todo.pop()
                 if node in seen or node in chain:
                     continue
                 if unlocked and node not in protected_set:
@@ -1309,6 +1322,7 @@ def mark_synchronized(graph):
                     ):
                         bad_site = True
                         break
+                next_pre_prot = False
                 if node in kept:
                     # (its `throw` comes after the unlock; leaving the
                     # block by it unlocks just the same)
@@ -1320,6 +1334,17 @@ def mark_synchronized(graph):
                     released.add(node)
                 elif node in protected_set:
                     region.append(node)
+                elif (
+                    pre_prot
+                    and not now_exits
+                    and not [
+                        c
+                        for c in graph.catch_edges.get(node, ())
+                        if not hasattr(c, 'sync_enter')
+                    ]
+                ):
+                    locked_non_prot.append(node)
+                    next_pre_prot = True
                 if not unlocked and now_exits:
                     site_exits.add(node)
                 next_unlocked = unlocked or now_exits
@@ -1329,7 +1354,7 @@ def mark_synchronized(graph):
                     or (now_exits and node not in protected_set and node not in kept)
                 )
                 todo.extend(
-                    (suc, catch_unlocked)
+                    (suc, catch_unlocked, False)
                     for suc in graph.catch_edges.get(node, [])
                     if not hasattr(suc, 'sync_enter')
                 )
@@ -1342,22 +1367,62 @@ def mark_synchronized(graph):
                 ):
                     bad_site = True
                     break
-                todo.extend((suc, next_unlocked) for suc in sucs)
+                todo.extend(
+                    (suc, next_unlocked, next_pre_prot and not next_unlocked)
+                    for suc in sucs
+                )
             if bad_site:
                 continue
+            if split_site_tail:
+                cand_reg_set = set(region) | set(locked_non_prot)
+                if any(
+                    p in (cand_reg_set - {site})
+                    for p in graph.reverse_edges.get(site, ())
+                ):
+                    split_site_tail = False
+                    if site in region:
+                        region.remove(site)
+            if locked_non_prot:
+                cand_set = set(region) | set(locked_non_prot)
+                entry_allow = (
+                    cand_set if (site in cand_set) else (cand_set | {site})
+                )
+                chg_lnp = True
+                while chg_lnp:
+                    chg_lnp = False
+                    for lnp in list(locked_non_prot):
+                        if lnp not in cand_set:
+                            continue
+                        preds = list(graph.all_preds(lnp))
+                        if not preds or any(p not in entry_allow for p in preds):
+                            cand_set.remove(lnp)
+                            entry_allow = (
+                                cand_set
+                                if (site in cand_set)
+                                else (cand_set | {site})
+                            )
+                            chg_lnp = True
+                for lnp in locked_non_prot:
+                    if lnp in cand_set and lnp not in region:
+                        region.append(lnp)
             region = [node for node in region if node not in claimed]
             if not region:
                 if site in claimed:
                     # taken again where it is already held: nothing happens
                     again.append(site)
                 continue
+            if split_site_tail and site in region:
+                allowed_locked.add(site)
+            for lnp in locked_non_prot:
+                if lnp in region:
+                    allowed_locked.add(lnp)
             claimed.update(region)
             matched_exits_by_site.append((site, site_exits))
-            markers.append((site, region))
+            markers.append((site, region, split_site_tail))
         if (
             not markers
             or not (base_protected <= (claimed | released))
-            or ((claimed | released) - protected_set)
+            or (((claimed - allowed_locked) | released) - protected_set)
         ):
             # not the shape of a synchronized block; leave it as it is
             continue
@@ -1387,19 +1452,45 @@ def mark_synchronized(graph):
                     and _lock_matches(ins, register)
                 )
             ]
-        for site, region in markers:
-            enter = [
-                ins
-                for ins in site.get_ins()
+        site_to_eff = {}
+        split_any_here = False
+        for site, region, split_site_tail in markers:
+            s_ins = site.get_ins()
+            e_idx = [
+                i
+                for i, ins in enumerate(s_ins)
                 if isinstance(ins, MonitorEnterExpression)
                 and _lock_matches(ins, register)
             ][-1]
-            _repair_site_npe_into_further(graph, site, region, further)
-            site.get_ins().remove(enter)
+            enter = s_ins[e_idx]
+            eff_site = site
+            if split_site_tail and site in region:
+                pre_ins = s_ins[:e_idx]
+                s_ins[:] = s_ins[e_idx + 1 :]
+                pre_blk = StatementBlock('%s-enter' % site.name, pre_ins)
+                pre_blk.in_catch = site.in_catch
+                graph.add_node(pre_blk)
+                for pred in list(graph.reverse_edges.get(site, ())):
+                    edges_p = graph.edges[pred]
+                    while site in edges_p:
+                        edges_p[edges_p.index(site)] = pre_blk
+                    pred.update_attribute_with({site: pre_blk})
+                    if pred not in graph.reverse_edges[pre_blk]:
+                        graph.reverse_edges[pre_blk].append(pred)
+                graph.reverse_edges[site] = []
+                graph.add_edge(pre_blk, site)
+                if graph.entry is site:
+                    graph.entry = pre_blk
+                eff_site = pre_blk
+                split_any_here = True
+            else:
+                _repair_site_npe_into_further(graph, site, region, further)
+                s_ins.remove(enter)
+            site_to_eff[site] = eff_site
             marker = StatementBlock('%s-sync' % site.name, [enter])
             marker.in_catch = True
             marker.sync_enter = enter
-            marker.sync_site = site
+            marker.sync_site = eff_site
             # the catch blocks of the same try are around the block
             if outside:
                 for r_node in released:
@@ -1434,6 +1525,7 @@ def mark_synchronized(graph):
                         graph.reverse_catch_edges[catcher].append(node)
                         at += 1
         for m_site, exit_nodes in matched_exits_by_site:
+            eff_m_site = site_to_eff.get(m_site, m_site)
             for node in exit_nodes:
                 if node in chain:
                     continue
@@ -1443,14 +1535,16 @@ def mark_synchronized(graph):
                         and _lock_matches(ins, register)
                     ):
                         ins.matched = True
-                        if m_site is not None:
+                        if eff_m_site is not None:
                             msites = getattr(ins, 'matched_sites', None)
                             if msites is None:
                                 msites = set()
                                 ins.matched_sites = msites
-                            msites.add(m_site)
+                            msites.add(eff_m_site)
         for node in chain:
             graph.remove_node(node)
+        if split_any_here:
+            graph.compute_rpo()
 
 
 # -- try regions -------------------------------------------------------------

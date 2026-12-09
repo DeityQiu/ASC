@@ -13909,6 +13909,119 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'false:true:true:false')
 
+    def test_synchronized_preserves_early_exit_guard_inside_whole_method_lock(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for KernelSU `F1/h_->c(I)V` and MT2.26.4 `alipay/e/i.a(b)`:
+        # when a whole-method synchronized body enters its monitor and immediately
+        # executes a non-throwing guard (`if (x < 10) { monitor-exit; return; }`)
+        # excluded from the DEX unlock `tries` range, `mark_synchronized` must keep
+        # the locked guard inside the `synchronized` region (preserving JLS 17.4.4
+        # monitor acquisition on early-exit paths and `public synchronized` header).
+        def fn_work(_c):
+            return b'\x0e\x00'
+
+        def fn_early_guard_sync(c):
+            m_work = c['m'][(b'Lpkg/EarlyGuardSync;', b'work', b'V', ())]
+            # void run(int x) [ACC_PUBLIC | ACC_DECLARED_SYNCHRONIZED = 0x20001]: regs=3, ins=2 -> v1=this, v2=x
+            insns = (
+                b'\x1d\x01'                                         # 0000 (1u): monitor-enter v1(this)
+                + struct.pack('<BBh', 0x13, 0x00, 10)               # 0001 (2u): const/16 v0, 10
+                + struct.pack('<BBh', 0x35, 0x02, 4)                # 0003 (2u): if-ge v2(x), v0(10), +4 -> 0007 (DO_WORK)
+                + b'\x1e\x01'                                       # 0005 (1u): monitor-exit v1
+                + b'\x0e\x00'                                       # 0006 (1u): return-void
+                + struct.pack('<BBHH', 0x6E, 0x10, m_work, 1)       # 0007 (3u): DO_WORK: this.work() [try 0007..000a -> H_ALL 000c]
+                + b'\x1e\x01'                                       # 000a (1u): monitor-exit v1
+                + b'\x0e\x00'                                       # 000b (1u): return-void
+                + b'\x0d\x00'                                       # 000c (1u): H_ALL: move-exception v0
+                + b'\x1e\x01'                                       # 000d (1u): monitor-exit v1
+                + b'\x27\x00'                                       # 000e (1u): throw v0
+            )
+            tries = [
+                (0x0007, 0x0003, [], 0x000C),
+            ]
+            return insns, tries
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/EarlyGuardSync;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                    ],
+                    'virtuals': [
+                        (b'work', b'V', (), 0x0001, (1, 1, 0, fn_work)),
+                        (b'run', b'V', (b'I',), 0x20001, (3, 2, 1, fn_early_guard_sync)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/EarlyGuardSync;')
+        self.assertIn('public synchronized void run(', src)
+        self.assertNotIn('// monitor-', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'EarlyGuardSync.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import java.util.concurrent.CountDownLatch;\n'
+                    'import pkg.EarlyGuardSync;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) throws Exception {\n'
+                    '        EarlyGuardSync e = new EarlyGuardSync();\n'
+                    '        CountDownLatch locked = new CountDownLatch(1);\n'
+                    '        CountDownLatch release = new CountDownLatch(1);\n'
+                    '        Thread holder = new Thread(() -> {\n'
+                    '            synchronized (e) {\n'
+                    '                locked.countDown();\n'
+                    '                try { release.await(); } catch (InterruptedException ignored) {}\n'
+                    '            }\n'
+                    '        });\n'
+                    '        holder.start();\n'
+                    '        locked.await();\n'
+                    '        Thread probe = new Thread(() -> e.run(3));\n'
+                    '        probe.start();\n'
+                    '        boolean blockedOnEarlyExit = false;\n'
+                    '        for (int i = 0; i < 200; i++) {\n'
+                    '            if (probe.getState() == Thread.State.BLOCKED) {\n'
+                    '                blockedOnEarlyExit = true;\n'
+                    '                break;\n'
+                    '            }\n'
+                    '            Thread.sleep(5);\n'
+                    '        }\n'
+                    '        release.countDown();\n'
+                    '        holder.join();\n'
+                    '        probe.join();\n'
+                    '        e.run(12);\n'
+                    '        System.out.print(blockedOnEarlyExit);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'EarlyGuardSync.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true')
+
 
 if __name__ == '__main__':
     unittest.main()
