@@ -182,6 +182,145 @@ class TreeWriter(Writer):
         self._precise_catch = {}
         # the label that ends a state machine in a static initialiser
         self.leave = None
+        self._whole_sync_kind, self._whole_sync_target = (
+            self._resolve_whole_method_sync()
+        )
+
+    def _has_whole_method_own_sync(self):
+        return self._whole_sync_kind is not None
+
+    def _is_pure_post_unlock_ins(self, ins, allow_own_exit=False):
+        if getattr(ins, 'silent', False):
+            return True
+        if isinstance(ins, MonitorExitExpression) and (
+            getattr(ins, 'matched', False)
+            or (
+                allow_own_exit
+                and self._is_own_lock_ref(ins.var_map.get(ins.ref))
+            )
+        ):
+            return True
+        if isinstance(ins, ReturnInstruction):
+            arg_key = getattr(ins, 'arg', None)
+            if arg_key is None:
+                return True
+            arg_val = ins.var_map.get(arg_key)
+            return isinstance(arg_val, (Variable, Constant, ThisParam))
+        return False
+
+    def _resolve_whole_method_sync(self):
+        if 'declared_synchronized' not in self.method.access:
+            return None, None
+        meaningful = []
+        for idx_st, st in enumerate(self.tree):
+            if isinstance(st, structure.Basic):
+                real = [
+                    i
+                    for i in st.instructions
+                    if not (
+                        getattr(i, 'silent', False)
+                        or (
+                            isinstance(i, MonitorExitExpression)
+                            and getattr(i, 'matched', False)
+                        )
+                    )
+                ]
+                if not real:
+                    continue
+                if idx_st > 0 and all(
+                    self._is_pure_post_unlock_ins(i) for i in real
+                ):
+                    continue
+            meaningful.append(st)
+        if len(meaningful) == 1 and isinstance(meaningful[0], structure.Sync):
+            st0 = meaningful[0]
+            if self._is_own_lock_ref(st0.enter.var_map.get(st0.enter.ref)):
+                return 'sync', st0
+        if len(meaningful) == 1 and isinstance(
+            meaningful[0], structure.Dispatch
+        ):
+            own_syncs = []
+            outside_bad = False
+
+            def check_disp(stmts, inside_own):
+                nonlocal outside_bad
+                for st in stmts:
+                    if outside_bad:
+                        return
+                    if isinstance(st, structure.Sync):
+                        is_own = self._is_own_lock_ref(
+                            st.enter.var_map.get(st.enter.ref)
+                        )
+                        if is_own and not inside_own:
+                            own_syncs.append(st)
+                            check_disp(st.body, True)
+                        else:
+                            if not inside_own:
+                                outside_bad = True
+                                return
+                            check_disp(st.body, inside_own)
+                    elif isinstance(st, structure.Basic):
+                        if not inside_own and not all(
+                            self._is_pure_post_unlock_ins(
+                                i, allow_own_exit=True
+                            )
+                            for i in st.instructions
+                        ):
+                            outside_bad = True
+                            return
+                    elif isinstance(
+                        st, (structure.Enter, structure.Jump, structure.Leave)
+                    ):
+                        pass
+                    elif isinstance(st, structure.Dispatch):
+                        for _, cbody in st.cases:
+                            check_disp(cbody, inside_own)
+                    else:
+                        if not inside_own:
+                            outside_bad = True
+                            return
+
+            for _, cbody in meaningful[0].cases:
+                check_disp(cbody, False)
+            if not outside_bad and len(own_syncs) == 1:
+                return 'sync', own_syncs[0]
+        if len(meaningful) == 1 and isinstance(meaningful[0], structure.Basic):
+            real = [
+                i
+                for i in meaningful[0].instructions
+                if not getattr(i, 'silent', False)
+            ]
+            if len(real) >= 2 and isinstance(real[0], MonitorEnterExpression):
+                enter0 = real[0]
+                if self._is_own_lock_ref(enter0.var_map.get(enter0.ref)):
+                    end_idx = len(real) - 1
+                    if (
+                        isinstance(real[-1], ReturnInstruction)
+                        and self._is_pure_post_unlock_ins(real[-1])
+                        and end_idx >= 1
+                    ):
+                        end_idx = len(real) - 2
+                    if end_idx >= 1 and isinstance(
+                        real[end_idx], MonitorExitExpression
+                    ):
+                        exit0 = real[end_idx]
+                        lid = getattr(enter0, 'lock_id', enter0.ref)
+                        if getattr(exit0, 'lock_id', exit0.ref) == lid and not getattr(
+                            exit0, 'matched', False
+                        ):
+                            if not any(
+                                isinstance(
+                                    x,
+                                    (
+                                        MonitorEnterExpression,
+                                        MonitorExitExpression,
+                                    ),
+                                )
+                                and getattr(x, 'lock_id', x.ref) == lid
+                                for x in real[1:end_idx]
+                            ):
+                                return 'inline', (enter0, exit0)
+        return None, None
 
     def _escaping_catch_variables(self, every=False):
         """
@@ -1072,6 +1211,11 @@ class TreeWriter(Writer):
                 self.line('}', "MONITOR_EXIT")
                 self._close_compound()
                 continue
+            if (
+                self._whole_sync_kind == 'inline'
+                and ins in self._whole_sync_target
+            ):
+                continue
             if isinstance(ins, MonitorEnterExpression):
                 end = self._unlock_after(statement.instructions, position)
                 if end is not None:
@@ -1095,9 +1239,17 @@ class TreeWriter(Writer):
         """The monitor-exit that ends the block the enter at position
         opens, if both are in this run of statements."""
         enter = instructions[position]
-        if self._own_lock(enter.var_map[enter.ref]):
+        if (
+            self._whole_sync_kind == 'inline'
+            and enter is self._whole_sync_target[0]
+        ):
             return None
         for ins in instructions[position + 1 :]:
+            if (
+                self._whole_sync_kind == 'inline'
+                and ins in self._whole_sync_target
+            ):
+                continue
             if isinstance(ins, MonitorEnterExpression):
                 return None
             if isinstance(ins, MonitorExitExpression):
@@ -1606,7 +1758,10 @@ class TreeWriter(Writer):
 
     def write_Sync(self, statement):
         enter = statement.enter
-        if self._own_lock(enter.var_map[enter.ref]):
+        if (
+            self._whole_sync_kind == 'sync'
+            and statement is self._whole_sync_target
+        ):
             # the block is the method: `synchronized` in its header
             self.body(statement.body)
             return

@@ -685,8 +685,11 @@ class Writer:
             elif modifier == 'varargs':
                 pass  # shown on the last parameter as `T...`
             elif modifier == 'declared_synchronized':
-                if 'synchronized' not in access:
-                    acc.append('synchronized')
+                if self._has_whole_method_own_sync():
+                    if 'synchronized' not in access:
+                        acc.append('synchronized')
+                else:
+                    notes.append(modifier)
             else:
                 acc.append(modifier)
         static_init = self.method.name == '<clinit>'
@@ -1704,13 +1707,7 @@ class Writer:
             ('NAME_CLASS_EXCEPTION', vname, data.type, data)
         )
 
-    def _own_lock(self, ref):
-        """
-        Whether ref is the lock of this method's `synchronized` modifier.
-        A method compiled by dx is marked as declared synchronized and
-        takes its lock with instructions around the whole body; the
-        modifier says all of it.
-        """
+    def _is_own_lock_ref(self, ref):
         access = self.method.access
         if 'declared_synchronized' not in access:
             return False
@@ -1721,6 +1718,17 @@ class Writer:
                 and getattr(ref, 'clsdesc', None) == self.method.cls_name
             )
         return isinstance(ref, ThisParam)
+
+    def _has_whole_method_own_sync(self):
+        return False
+
+    def _own_lock(self, ref):
+        """
+        Whether ref is the lock of this method's `synchronized` modifier.
+        Only True when the method body is genuinely wrapped as a whole-method
+        lock on `this` / `Cls.class` (verified by TreeWriter).
+        """
+        return self._has_whole_method_own_sync() and self._is_own_lock_ref(ref)
 
     def visit_monitor_enter(self, ref):
         if self._own_lock(ref):

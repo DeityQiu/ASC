@@ -13411,6 +13411,107 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true:false', src)
 
+    def test_advisory_declared_synchronized_on_partial_body_lock_does_not_widen_lock_scope(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for app-release `gu.fillInStackTrace()` & `rp.d(int)` and MT2 `᩷ۚܺ.ܿ`:
+        # Dalvik `ACC_DECLARED_SYNCHRONIZED` (`0x20000`) is advisory; when R8 merges/inlines
+        # unlocked prefix/branch code into a `0x20000` method so `monitor-enter this` only
+        # wraps an interior block, ASC must NOT emit Java method-header `synchronized` (which
+        # widens the lock across the unlocked prefix/branch), and must instead keep the inner
+        # `synchronized (this)` block intact.
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        def fn_check_unlocked(c):
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            return (
+                struct.pack('<BBHH', 0x71, 0x10, m_hl, 1)          # Thread.holdsLock(p0=v1)
+                + b'\x0a\x00'                                      # move-result v0
+                + b'\x0f\x00'                                      # return v0
+            )
+
+        def fn_partial_sync(c):
+            m_cu = c['m'][(b'Lpkg/PartialDeclSync;', b'isHeld', b'Z', (b'Ljava/lang/Object;',))]
+            # ACC_PUBLIC | ACC_DECLARED_SYNCHRONIZED = 0x20001
+            # regs=3, ins=1 -> v2 = this
+            # v1 = isHeld(this)  [OUTSIDE lock -> must be false!]
+            # monitor-enter v2; v0 = isHeld(this); monitor-exit v2  [INSIDE lock -> must be true!]
+            # return (v1 ? 10 : 0) + (v0 ? 1 : 0) -> expected 1 (0 + 1), NOT 11!
+            insns = (
+                struct.pack('<BBHH', 0x71, 0x10, m_cu, 2)          # 0000 (3u): isHeld(v2) [UNLOCKED!]
+                + b'\x0a\x01'                                      # 0003 (1u): move-result v1
+                + b'\x1d\x02'                                      # 0004 (1u): monitor-enter v2
+                + struct.pack('<BBHH', 0x71, 0x10, m_cu, 2)        # 0005 (3u): isHeld(v2) [LOCKED!]
+                + b'\x0a\x00'                                      # 0008 (1u): move-result v0
+                + b'\x1e\x02'                                      # 0009 (1u): monitor-exit v2
+                + struct.pack('<BBBB', 0xDA, 0x01, 0x01, 10)       # 000a (2u): mul-int/lit8 v1, v1, 10
+                + struct.pack('<BBBB', 0x90, 0x00, 0x01, 0x00)     # 000c (2u): add-int v0, v1, v0
+                + b'\x0f\x00'                                      # 000e (1u): return v0
+                + b'\x00\x00'                                      # 000f (1u): pad
+                + b'\x0d\x00'                                      # 0010 (1u): H: move-exception v0
+                + b'\x1e\x02'                                      # 0011 (1u): monitor-exit v2
+                + b'\x27\x00'                                      # 0012 (1u): throw v0
+            )
+            tries = [
+                (0x0005, 0x0005, [], 0x0010),
+                (0x0011, 0x0001, [], 0x0010),
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/PartialDeclSync;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'isHeld', b'Z', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 1, fn_check_unlocked)),
+                    ],
+                    'virtuals': [
+                        (b'runPartial', b'I', (), 0x20001, (3, 1, 1, fn_partial_sync)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/PartialDeclSync;')
+        self.assertNotIn('public synchronized int runPartial', src)
+        self.assertIn('/* declared_synchronized */', src)
+        self.assertIn('synchronized (this)', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'PartialDeclSync.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.PartialDeclSync;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(new PartialDeclSync().runPartial());\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'PartialDeclSync.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, '1', src)
+
 
 if __name__ == '__main__':
     unittest.main()
