@@ -1217,7 +1217,26 @@ def mark_synchronized(graph):
                         cand, register, graph, inner_sync_sites, base_protected
                     )
                     and graph.sucs(cand)
-                    and all(s in protected_set for s in graph.sucs(cand))
+                    and all(
+                        s in protected_set
+                        or (
+                            _has_unmatched_exit(
+                                s,
+                                register,
+                                graph,
+                                inner_sync_sites,
+                                base_protected,
+                            )
+                            and not _node_may_throw_before_unlock(
+                                s,
+                                register,
+                                graph,
+                                inner_sync_sites,
+                                base_protected,
+                            )
+                        )
+                        for s in graph.sucs(cand)
+                    )
                 ) or (
                     _node_may_throw_before_unlock(
                         cand, register, graph, inner_sync_sites, base_protected

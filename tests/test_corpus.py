@@ -13621,6 +13621,113 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true:true')
 
+    def test_synchronized_structures_trailing_catchall_into_normal_unlock(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # Regression for MT2.26.4 `com.alipay.apmobilesecuritysdk.d.d.b`: a `static synchronized`
+        # method whose final statement before `monitor-exit(Cls.class)` is an inner
+        # `try { risk(); } catch (Throwable ignored) {}` (so the inner catch-all has no
+        # outer unlock catch edge of its own and flows straight into the normal `monitor-exit`).
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        def fn_risk(c):
+            t_cls = c['t'][b'Lpkg/TrailingCatchSync;']
+            m_hl = c['m'][(b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',))]
+            t_re = c['t'][b'Ljava/lang/RuntimeException;']
+            m_re = c['m'][(b'Ljava/lang/RuntimeException;', b'<init>', b'V', ())]
+            # static boolean risk(boolean boom): regs=3, ins=1 -> v2 = boom
+            return (
+                struct.pack('<BBH', 0x1C, 0x00, t_cls)             # 0000 (2u): const-class v0, TrailingCatchSync
+                + struct.pack('<BBHH', 0x71, 0x10, m_hl, 0)        # 0002 (3u): Thread.holdsLock(v0)
+                + b'\x0a\x01'                                      # 0005 (1u): move-result v1
+                + struct.pack('<BBh', 0x38, 0x02, 8)               # 0006 (2u): if-eqz v2, +8 -> 000e
+                + struct.pack('<BBH', 0x22, 0x00, t_re)            # 0008 (2u): new-instance v0, RuntimeException
+                + struct.pack('<BBHH', 0x70, 0x10, m_re, 0)        # 000a (3u): RuntimeException.<init>(v0)
+                + b'\x27\x00'                                      # 000d (1u): throw v0
+                + b'\x0f\x01'                                      # 000e (1u): return v1
+            )
+
+        def fn_trailing_catch_sync(c):
+            t_cls = c['t'][b'Lpkg/TrailingCatchSync;']
+            t_thr = c['t'][b'Ljava/lang/Throwable;']
+            m_rk = c['m'][(b'Lpkg/TrailingCatchSync;', b'risk', b'Z', (b'Z',))]
+            # static synchronized boolean run(boolean boom): regs=4, ins=1 -> v3 = boom
+            insns = (
+                struct.pack('<BBH', 0x1C, 0x00, t_cls)             # 0000 (2u): const-class v0, TrailingCatchSync
+                + b'\x1d\x00'                                      # 0002 (1u): monitor-enter v0
+                + b'\x12\x02'                                      # 0003 (1u): const/4 v2, 0
+                + struct.pack('<BBHH', 0x71, 0x10, m_rk, 2)        # 0004 (3u): risk(false) [try 0004..0008 -> H_SYNC 0010]
+                + b'\x0a\x01'                                      # 0007 (1u): move-result v1
+                + struct.pack('<BBHH', 0x71, 0x10, m_rk, 3)        # 0008 (3u): risk(boom) [try 0008..000b -> H_INNER 000e]
+                + b'\x0a\x01'                                      # 000b (1u): move-result v1
+                + b'\x1e\x00'                                      # 000c (1u): EXIT: monitor-exit v0
+                + b'\x0f\x01'                                      # 000d (1u): return v1
+                + b'\x0d\x02'                                      # 000e (1u): H_INNER: move-exception v2
+                + b'\x28\xfd'                                      # 000f (1u): goto -3 -> 000c (EXIT)
+                + b'\x0d\x02'                                      # 0010 (1u): H_SYNC: move-exception v2
+                + b'\x1e\x00'                                      # 0011 (1u): monitor-exit v0
+                + b'\x27\x02'                                      # 0012 (1u): throw v2
+            )
+            tries = [
+                (0x0004, 0x0004, [], 0x0010),
+                (0x0008, 0x0004, [(t_thr, 0x000E)], None),
+                (0x0011, 0x0001, [], 0x0010),
+            ]
+            return insns, tries
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/TrailingCatchSync;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'risk', b'Z', (b'Z',), 0x0009, (3, 1, 1, fn_risk)),
+                        (b'run', b'Z', (b'Z',), 0x20009, (4, 1, 1, fn_trailing_catch_sync)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Throwable;', b'<init>', b'V', ()),
+                (b'Ljava/lang/RuntimeException;', b'<init>', b'V', ()),
+                (b'Ljava/lang/Thread;', b'holdsLock', b'Z', (b'Ljava/lang/Object;',)),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/TrailingCatchSync;')
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('public static synchronized boolean run(boolean', src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'TrailingCatchSync.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.TrailingCatchSync;\n'
+                    'public class Run {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        System.out.print(TrailingCatchSync.run(false) + ":" + TrailingCatchSync.run(true));\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'TrailingCatchSync.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true:true')
+
 
 if __name__ == '__main__':
     unittest.main()
