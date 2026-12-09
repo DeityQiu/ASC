@@ -4544,6 +4544,96 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in bad_res['polarity_shifts']}, {'setVisRet'})
 
+    def test_arith_multiset_catches_same_set_op_swap_and_deleted_term(self):
+        # DEX computes:
+        #   sameSet(a, b, c) = (a - b) + (a + c)  -> {'I_SUB': 1, 'I_ADD': 2}
+        #   sumThree(a, b, c) = (a + b) + c       -> {'I_ADD': 2}
+        # Mutating `(a - b) + (a + c)` to `(a - b) - (a + c)` keeps operator set `{'I_SUB', 'I_ADD'}`
+        # identical (`{'I_SUB': 2, 'I_ADD': 1}`), and deleting `+ c` from `(a + b) + c` keeps
+        # operator set `{'I_ADD'}` identical (`{'I_ADD': 1}`); Gate 11 (`arith`) must catch both!
+        def fn_same_set(_c):
+            # static int sameSet(int a, int b, int c): regs=5, ins=3 -> v2=a, v3=b, v4=c
+            return (
+                b'\x91\x00\x02\x03'  # 0000 (2u): sub-int v0, v2(a), v3(b)
+                + b'\x90\x01\x02\x04'  # 0002 (2u): add-int v1, v2(a), v4(c)
+                + b'\x90\x00\x00\x01'  # 0004 (2u): add-int v0, v0, v1
+                + b'\x0f\x00'          # 0006 (1u): return v0
+            )
+
+        def fn_sum_three(_c):
+            # static int sumThree(int a, int b, int c): regs=4, ins=3 -> v1=a, v2=b, v3=c
+            return (
+                b'\x90\x00\x01\x02'  # 0000 (2u): add-int v0, v1(a), v2(b)
+                + b'\xb0\x30'        # 0002 (1u): add-int/2addr v0, v3(c)
+                + b'\x0f\x00'        # 0003 (1u): return v0
+            )
+
+        def fn_extra_unmatched(_c):
+            # static int extraUnmatched(int a, int b, int c): regs=4, ins=3 -> v1=a, v2=b, v3=c; DEX computes ONLY a + b!
+            return (
+                b'\x90\x00\x01\x02'  # 0000 (2u): add-int v0, v1(a), v2(b)
+                + b'\x0f\x00'        # 0002 (1u): return v0
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'sameSet', b'I', (b'I', b'I', b'I'), 0x0009, (5, 3, 0, fn_same_set)),
+                        (b'sumThree', b'I', (b'I', b'I', b'I'), 0x0009, (4, 3, 0, fn_sum_three)),
+                        (b'extraUnmatched', b'I', (b'I', b'I', b'I'), 0x0009, (4, 3, 0, fn_extra_unmatched)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+
+            ok_cls = _compile_java(
+                work / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int sameSet(int a, int b, int c) { return (a - b) + (a + c); }\n'
+                    '    public static int sumThree(int a, int b, int c) { return (a + b) + c; }\n'
+                    '    public static int extraUnmatched(int a, int b, int c) { return (c > 0) ? (a + b) : (a + b); }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['arith_shifts'], [])
+
+            bad_cls = _compile_java(
+                work / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int sameSet(int a, int b, int c) { return (a - b) - (a + c); }\n'
+                    '    public static int sumThree(int a, int b, int c) { return a + b; }\n'
+                    '    public static int extraUnmatched(int a, int b, int c) { return (a + b) + c; }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model, bad_cls)
+            finally:
+                _reset_util_hooks()
+            by_m = {m: reason for _, m, _, reason in bad_res['arith_shifts']}
+            self.assertEqual(set(by_m), {'sameSet', 'sumThree', 'extraUnmatched'})
+            self.assertEqual(by_m['sameSet'][0], 'op_multiset_shift')
+            self.assertEqual(by_m['sumThree'][0], 'op_multiset_shift')
+            self.assertEqual(by_m['extraUnmatched'][0], 'op_multiset_shift')
+
 
 if __name__ == '__main__':
     unittest.main()

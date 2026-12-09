@@ -4224,23 +4224,39 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     stats['arith_compared_methods'] += 1
                     d_arith = [(opn, shift_d_p(lp), shift_d_p(rp)) for opn, lp, rp in dm_scan['arith_ops']]
                     c_arith = list(eff_c['arith_ops'])
-                    # Re-attach DEX `xor-int/lit8 1` when javac also emitted an explicit `I_XOR` (i.e. `int ^ 1` rather than `!bool`)
-                    c_ixor_cnt = sum(1 for opn, _, _ in c_arith if opn == 'I_XOR')
+                    # Re-attach DEX `xor-int/lit8 1` when javac also emitted an explicit `I_XOR` (i.e. `int ^ 1` rather than `!bool`),
+                    # preferring `xor1_ops` entries that provenance-match `.class` `I_XOR` operands.
+                    c_ixors = [(lp, rp) for opn, lp, rp in c_arith if opn == 'I_XOR']
+                    c_ixor_cnt = len(c_ixors)
                     d_ixor_cnt = sum(1 for opn, _, _ in d_arith if opn == 'I_XOR')
                     if c_ixor_cnt > d_ixor_cnt and dm_scan['xor1_ops']:
                         need_x = c_ixor_cnt - d_ixor_cnt
-                        for opn, lp, rp in dm_scan['xor1_ops'][:need_x]:
-                            d_arith.append((opn, shift_d_p(lp), shift_d_p(rp)))
+                        shifted_x1 = [(opn, shift_d_p(lp), shift_d_p(rp)) for opn, lp, rp in dm_scan['xor1_ops']]
+                        matched_x1 = []
+                        unmatched_x1 = []
+                        for item_x in shifted_x1:
+                            _, xlp, xrp = item_x
+                            if any(
+                                (prov_compatible(xlp, clp) and prov_compatible(xrp, crp))
+                                or (prov_compatible(xlp, crp) and prov_compatible(xrp, clp))
+                                for clp, crp in c_ixors
+                            ):
+                                matched_x1.append(item_x)
+                            else:
+                                unmatched_x1.append(item_x)
+                        for item_x in (matched_x1 + unmatched_x1)[:need_x]:
+                            d_arith.append(item_x)
 
                     d_op_counts = collections.Counter(x[0] for x in d_arith)
                     c_op_counts = collections.Counter(x[0] for x in c_arith)
-                    if d_op_counts != c_op_counts:
-                        # Only flag operator shifts (both sides have arithmetic ops that mutated, or non-trivial op disappeared/appeared);
-                        # exclude finally/shared-tail multiplicity when identical operator sets match (`set(d) == set(c)`).
-                        if set(d_op_counts) != set(c_op_counts):
-                            arith_shifts.append(
-                                (bin_name, cmname, cmdesc, ('op_set_shift', dict(d_op_counts), dict(c_op_counts)))
-                            )
+                    if set(d_op_counts) != set(c_op_counts):
+                        arith_shifts.append(
+                            (bin_name, cmname, cmdesc, ('op_set_shift', dict(d_op_counts), dict(c_op_counts)))
+                        )
+                    elif any(c_op_counts[opk] < d_cnt for opk, d_cnt in d_op_counts.items()):
+                        arith_shifts.append(
+                            (bin_name, cmname, cmdesc, ('op_multiset_shift', dict(d_op_counts), dict(c_op_counts)))
+                        )
                     else:
                         def _bipartite_mismatch(d_items, c_items, ok_fn):
                             n_d, n_c = len(d_items), len(c_items)
@@ -4263,7 +4279,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     return (d_items[u], c_items[uc_idx])
                             return None
 
-                        # Verify operand provenance compatibility (directional on SUB, DIV, REM, SHL, SHR, USHR!)
+                        # Verify 1-to-1 DEX->CLASS operand provenance injection (directional on SUB, DIV, REM, SHL, SHR, USHR)
+                        # AND reverse CLASS->DEX provenance coverage whenever shared-tail/finally duplication increases len(c_list) > len(d_list).
                         by_op_d = collections.defaultdict(list)
                         by_op_c = collections.defaultdict(list)
                         for opn, lp, rp in d_arith:
@@ -4273,18 +4290,15 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         for opn, d_list in by_op_d.items():
                             c_list = by_op_c[opn]
                             if opn in _UNARY_OPS:
-                                mis = _bipartite_mismatch(d_list, c_list, lambda d, c: prov_compatible(d[0], c[0]))
+                                ok_fn = lambda d, c: prov_compatible(d[0], c[0])
                             elif opn in _NON_COMM_OPS:
-                                mis = _bipartite_mismatch(
-                                    d_list, c_list, lambda d, c: prov_compatible(d[0], c[0]) and prov_compatible(d[1], c[1])
-                                )
+                                ok_fn = lambda d, c: prov_compatible(d[0], c[0]) and prov_compatible(d[1], c[1])
                             else:
-                                mis = _bipartite_mismatch(
-                                    d_list,
-                                    c_list,
-                                    lambda d, c: (prov_compatible(d[0], c[0]) and prov_compatible(d[1], c[1]))
-                                    or (prov_compatible(d[0], c[1]) and prov_compatible(d[1], c[0])),
+                                ok_fn = lambda d, c: (
+                                    (prov_compatible(d[0], c[0]) and prov_compatible(d[1], c[1]))
+                                    or (prov_compatible(d[0], c[1]) and prov_compatible(d[1], c[0]))
                                 )
+                            mis = _bipartite_mismatch(d_list, c_list, ok_fn)
                             if mis is not None:
                                 unmatched_d, uc_first = mis
                                 arith_shifts.append(
@@ -4299,6 +4313,13 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                             [_fmt_prov(uc_first[0]), _fmt_prov(uc_first[1])],
                                         ),
                                     )
+                                )
+                                break
+                            if len(c_list) > len(d_list) and not all(
+                                any(ok_fn(d_it, c_it) for d_it in d_list) for c_it in c_list
+                            ):
+                                arith_shifts.append(
+                                    (bin_name, cmname, cmdesc, ('op_multiset_shift', dict(d_op_counts), dict(c_op_counts)))
                                 )
                                 break
 

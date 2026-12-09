@@ -92,7 +92,7 @@ def _compute_fidelity(conf: dict) -> str:
     """Compute truthful tiered fidelity: 'verified', 'clean_unverified', 'synthetic', 'degraded', or 'failed'.
 
     Note: 'verified' means clean structuring + javac compilation + 0 shifts across all 16 static
-    equivalence gates (~65.2% non-equivalent single-point mutation detection across 4,822 4-APK
+    equivalence gates (~67.9% non-equivalent single-point mutation detection across 4,822 4-APK
     compiled mutations; heuristic static check, not a formal equivalence proof).
     """
     if not conf.get("decompiled_cleanly", True):
@@ -3349,7 +3349,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": "Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 16 gates: ~65.2% 1-pt mut detect, not proof) or `'clean_unverified'`.",
+        "description": "Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 16 gates: ~67.9% 1-pt mut detect, not proof) or `'clean_unverified'`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3370,7 +3370,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": "Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`'verified'`: ~65.2% 1-pt mut detect, not proof).",
+        "description": "Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`'verified'`: ~67.9% 1-pt mut detect, not proof).",
         "inputSchema": {
             "type": "object",
             "properties": {
