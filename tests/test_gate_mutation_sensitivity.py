@@ -24,6 +24,7 @@ from droidasc.gates.mutation_audit import (
     MUTATION_KINDS,
     _find_javac,
     apply_mutation,
+    classify_equivalent_mutation,
     generate_mutations_for_source,
     group_shifts_by_top_bin,
     run_16_gates_on_dir,
@@ -275,6 +276,142 @@ class GateMutationSensitivityTests(unittest.TestCase):
         self.assertGreaterEqual(len(active_locked), 30)
         missing = sorted(active_locked - res['detected_keys'])
         self.assertEqual(missing, [], f'Gate sensitivity regressed on locked mutations: {missing}')
+
+    def test_classify_equivalent_mutation_is_conservative(self):
+        # Positive provably-equivalent mutations
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'int_literal_delta',
+                'line': 2,
+                'orig_source': 'class A {\n  Object f() { return new java.util.ArrayList<>(16); }\n}\n',
+                'mut_source': 'class A {\n  Object f() { return new java.util.ArrayList<>(17); }\n}\n',
+            }),
+            'equiv_initial_capacity_hint',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'arith_bit_op',
+                'before': '-',
+                'after': '+',
+                'line': 2,
+                'orig_source': 'class A {\n  int f(int x) { return x - -2147483648; }\n}\n',
+                'mut_source': 'class A {\n  int f(int x) { return x + -2147483648; }\n}\n',
+            }),
+            'equiv_twos_complement_min_value',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'arith_bit_op',
+                'before': '+',
+                'after': '-',
+                'line': 2,
+                'orig_source': 'class A {\n  int f(int x) { return x + 0; }\n}\n',
+                'mut_source': 'class A {\n  int f(int x) { return x - 0; }\n}\n',
+            }),
+            'equiv_add_sub_zero',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'arith_bit_op',
+                'before': '<<',
+                'after': '>>',
+                'line': 2,
+                'orig_source': 'class A {\n  int f(int x) { return x << 0; }\n}\n',
+                'mut_source': 'class A {\n  int f(int x) { return x >> 0; }\n}\n',
+            }),
+            'equiv_shift_by_zero',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'arith_bit_op',
+                'before': '&',
+                'after': '|',
+                'line': 2,
+                'orig_source': 'class A {\n  int f(int x) { return x & x; }\n}\n',
+                'mut_source': 'class A {\n  int f(int x) { return x | x; }\n}\n',
+            }),
+            'equiv_idempotent_bit_op',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'cmp_bound',
+                'line': 2,
+                'orig_source': 'class A {\n  int f(int a, int b) { if (a < b) { a = b; } return a; }\n}\n',
+                'mut_source': 'class A {\n  int f(int a, int b) { if (a <= b) { a = b; } return a; }\n}\n',
+            }),
+            'equiv_idempotent_minmax_bound',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'swap_side_effects',
+                'method_name': '<init>',
+                'line': 3,
+                'orig_source': 'class A { int x, y;\n  A(int p1, int p2) {\n    this.x = p1;\n    this.y = p2;\n  }\n}\n',
+                'mut_source': 'class A { int x, y;\n  A(int p1, int p2) {\n    this.y = p2; this.x = p1;\n  }\n}\n',
+            }),
+            'equiv_independent_ctor_field_inits',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'swap_side_effects',
+                'method_name': 'f',
+                'line': 3,
+                'orig_source': 'class A {\n  Object[] f(Object a, Object b) {\n    Object[] v = new Object[3];\n    v[0] = a;\n    v[1] = b;\n    return v;\n  }\n}\n',
+                'mut_source': 'class A {\n  Object[] f(Object a, Object b) {\n    Object[] v = new Object[3];\n    v[1] = b; v[0] = a;\n    return v;\n  }\n}\n',
+            }),
+            'equiv_distinct_const_array_inits',
+        )
+
+        # Negative counterexamples: MUST return None (not equivalent!)
+        # 1. Custom constructor integer arg is NOT a collection initial-capacity hint
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'int_literal_delta',
+                'line': 2,
+                'orig_source': 'class A {\n  Object f() { return new CustomRingBuffer(16); }\n}\n',
+                'mut_source': 'class A {\n  Object f() { return new CustomRingBuffer(17); }\n}\n',
+            })
+        )
+        # 2. Floating-point `-0.0f + 0.0f` (+0.0f) vs `-0.0f - 0.0f` (-0.0f) is NOT equivalent in IEEE-754
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'arith_bit_op',
+                'before': '+',
+                'after': '-',
+                'line': 3,
+                'orig_source': 'class A {\n  float f() {\n    float x = -0.0f;\n    return x + 0;\n  }\n}\n',
+                'mut_source': 'class A {\n  float f() {\n    float x = -0.0f;\n    return x - 0;\n  }\n}\n',
+            })
+        )
+        # 3. Floating-point min/max clamp `<` vs `<=` differs on `-0.0f` vs `+0.0f`
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'cmp_bound',
+                'line': 3,
+                'orig_source': 'class A {\n  float f() {\n    float a = -0.0f; float b = 0.0f;\n    if (a < b) { a = b; }\n    return a;\n  }\n}\n',
+                'mut_source': 'class A {\n  float f() {\n    float a = -0.0f; float b = 0.0f;\n    if (a <= b) { a = b; }\n    return a;\n  }\n}\n',
+            })
+        )
+        # 4. Constructor field writes involving a method call or same-field overwrite are NOT equivalent
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'swap_side_effects',
+                'method_name': '<init>',
+                'line': 3,
+                'orig_source': 'class A { int x;\n  A(int p1, int p2) {\n    this.x = p1;\n    this.x = p2;\n  }\n}\n',
+                'mut_source': 'class A { int x;\n  A(int p1, int p2) {\n    this.x = p2; this.x = p1;\n  }\n}\n',
+            })
+        )
+        # 5. Array element stores without provable local allocation & in-bounds indices may differ on AIOOBE/NPE
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'swap_side_effects',
+                'method_name': 'f',
+                'line': 2,
+                'orig_source': 'class A {\n  void f(int[] v) { v[5] = 1;\n    v[6] = 2; }\n}\n',
+                'mut_source': 'class A {\n  void f(int[] v) { v[6] = 2; v[5] = 1; }\n}\n',
+            })
+        )
 
 
 if __name__ == '__main__':

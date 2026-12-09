@@ -1288,6 +1288,187 @@ def apply_mutation(src: str, mut: CandidateMutation) -> str:
     return src[: mut.start] + mut.replacement + src[mut.end :]
 
 
+_CAPACITY_CTOR_RE = re.compile(
+    r'\bnew\s+(?:java\.(?:util(?:\.concurrent)?|lang|io)\.)?'
+    r'(?:ArrayList|HashMap|HashSet|LinkedHashMap|LinkedHashSet|ConcurrentHashMap|'
+    r'ArrayDeque|PriorityQueue|Vector|Hashtable|StringBuilder|StringBuffer|'
+    r'ByteArrayOutputStream|CharArrayWriter)\s*(?:<[^>]*>)?\s*\(\s*(\d+)\s*\)'
+)
+_PURE_ATOM_RE = re.compile(r'^(?:this\.[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?)$')
+_LOCAL_OR_LIT_ATOM_RE = re.compile(r'^(?:[A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?|true|false|null)$')
+_CTOR_FIELD_INIT_RE = re.compile(r'^this\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^;()\[\]+-]+);$')
+_CONST_ARR_INIT_RE = re.compile(r'^([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\s*=\s*([^;()\[\]+-]+);$')
+
+
+def classify_equivalent_mutation(mut_rec: dict) -> Optional[str]:
+    """Conservatively classify mathematically / JLS observationally equivalent single-point mutations.
+
+    Returns a short equivalence category tag when provably equivalent, else None.
+    Never classifies heuristic or context-dependent mutations as equivalent.
+    Accepts either on-disk paths (`orig_java`, `mut_java`) or inline strings (`orig_source`, `mut_source`).
+    """
+    kind = mut_rec.get('kind', '')
+    if 'orig_source' in mut_rec and 'mut_source' in mut_rec:
+        orig_txt = mut_rec['orig_source']
+        mut_txt = mut_rec['mut_source']
+    else:
+        orig_p = Path(mut_rec.get('orig_java', ''))
+        mut_p = Path(mut_rec.get('mut_java', ''))
+        if not (orig_p.is_file() and mut_p.is_file()):
+            return None
+        orig_txt = orig_p.read_text(encoding='utf-8', errors='replace')
+        mut_txt = mut_p.read_text(encoding='utf-8', errors='replace')
+    if orig_txt == mut_txt:
+        return 'equiv_identical_source'
+
+    # Locate exact single-point diff window `[lo .. hi_o]` vs `[lo .. hi_m]`
+    n_o, n_m = len(orig_txt), len(mut_txt)
+    lo = 0
+    lim = min(n_o, n_m)
+    while lo < lim and orig_txt[lo] == mut_txt[lo]:
+        lo += 1
+    ro, rm = n_o - 1, n_m - 1
+    while ro >= lo and rm >= lo and orig_txt[ro] == mut_txt[rm]:
+        ro -= 1
+        rm -= 1
+
+    orig_lines = orig_txt.splitlines()
+    ln = int(mut_rec.get('line') or 1)
+    line_txt = orig_lines[ln - 1].strip() if 1 <= ln <= len(orig_lines) else ''
+
+    if kind == 'int_literal_delta':
+        for cm in _CAPACITY_CTOR_RE.finditer(orig_txt[max(0, lo - 80) : min(n_o, ro + 40)]):
+            base_off = max(0, lo - 80)
+            lit_s = base_off + cm.start(1)
+            lit_e = base_off + cm.end(1)
+            if lit_s <= lo and ro + 1 <= lit_e and int(cm.group(1)) >= 1:
+                return 'equiv_initial_capacity_hint'
+        return None
+
+    if kind == 'arith_bit_op':
+        before_op = mut_rec.get('before', '')
+        after_op = mut_rec.get('after', '')
+        rhs_tail = orig_txt[ro + 1 : min(n_o, ro + 48)].lstrip()
+        if {before_op, after_op} == {'+', '-'}:
+            # Require integer zero (`0` or `0L`, never `0.0` float/double where `-0.0 + 0.0` vs `-0.0 - 0.0` differs!)
+            if re.match(r'^(?:\(\s*(?:int|long|short|byte)\s*\)\s*)?0[lL]?(?![0-9A-Za-z_$.xXbB])', rhs_tail):
+                near = orig_txt[max(0, lo - 240) : min(n_o, ro + 120)]
+                lhs_tok = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)\s*$', orig_txt[max(0, lo - 40) : lo])
+                if not (
+                    lhs_tok
+                    and re.search(rf'\b(?:float|double|Float|Double|String)\s+{re.escape(lhs_tok.group(1))}\b', near)
+                ) and '"' not in orig_txt[max(0, lo - 40) : min(n_o, ro + 20)]:
+                    return 'equiv_add_sub_zero'
+            if re.match(
+                r'^(?:-2147483648(?![0-9lL])|0[xX]80000000(?![0-9a-fA-F_lL])|(?:java\.lang\.)?Integer\.MIN_VALUE\b|'
+                r'-9223372036854775808[lL]|0[xX]8000000000000000[lL]|(?:java\.lang\.)?Long\.MIN_VALUE\b)',
+                rhs_tail,
+            ):
+                return 'equiv_twos_complement_min_value'
+        elif {before_op, after_op} == {'<<', '>>'}:
+            if re.match(r'^0[lL]?(?![0-9A-Za-z_$.xXbB])', rhs_tail):
+                return 'equiv_shift_by_zero'
+        elif {before_op, after_op} == {'&', '|'}:
+            lhs_head = orig_txt[max(0, lo - 40) : lo].rstrip()
+            m_l = re.search(r'([A-Za-z_$][A-Za-z0-9_$]*)$', lhs_head)
+            m_r = re.match(r'^([A-Za-z_$][A-Za-z0-9_$]*)(?![A-Za-z0-9_$\(\[.])', rhs_tail)
+            if m_l and m_r and m_l.group(1) == m_r.group(1):
+                return 'equiv_idempotent_bit_op'
+        return None
+
+    if kind == 'cmp_bound':
+        near_decl = orig_txt[max(0, lo - 800) : min(n_o, ro + 200)]
+
+        def _not_fp(sym: str) -> bool:
+            if sym[0].isdigit() or sym[0] == '-':
+                return '.' not in sym
+            base_sym = sym.split('.')[-1]
+            return not bool(re.search(rf'\b(?:float|double|Float|Double)\s+{re.escape(base_sym)}\b', near_decl))
+
+        win = ' '.join(s.strip() for s in orig_lines[max(0, ln - 1) : min(len(orig_lines), ln + 5)])
+        # Ternary min/max: `(a < b) ? a : b` or `(a < b) ? b : a` on non-FP atoms
+        for tm in re.finditer(
+            r'\(\s*([A-Za-z_$][A-Za-z0-9_$.]*|-?\d+[lL]?)\s*(?:<=|>=|<|>)\s*([A-Za-z_$][A-Za-z0-9_$.]*|-?\d+[lL]?)\s*\)'
+            r'\s*\?\s*([A-Za-z_$][A-Za-z0-9_$.]*|-?\d+[lL]?)\s*:\s*([A-Za-z_$][A-Za-z0-9_$.]*|-?\d+[lL]?)',
+            line_txt,
+        ):
+            a, b, t1, t2 = tm.group(1), tm.group(2), tm.group(3), tm.group(4)
+            if _PURE_ATOM_RE.match(a) and _PURE_ATOM_RE.match(b) and {a, b} == {t1, t2} and _not_fp(a) and _not_fp(b):
+                return 'equiv_idempotent_minmax_bound'
+        # `if (a < b) { a = b; }` (without `else`) or `if (a < b) { return a; } return b;`
+        im = re.search(
+            r'\bif\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<=|>=|<|>)\s*([A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?)\s*\)\s*\{\s*'
+            r'([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?)\s*;\s*\}(?!\s*else\b)',
+            win,
+        )
+        if im and {im.group(1), im.group(2)} == {im.group(3), im.group(4)} and _not_fp(im.group(1)) and _not_fp(im.group(2)):
+            return 'equiv_idempotent_minmax_bound'
+        rm_if = re.search(
+            r'\bif\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?)\s*(?:<=|>=|<|>)\s*([A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?)\s*\)\s*\{\s*'
+            r'return\s+([A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?)\s*;\s*\}\s*return\s+([A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?)\s*;',
+            win,
+        )
+        if (
+            rm_if
+            and {rm_if.group(1), rm_if.group(2)} == {rm_if.group(3), rm_if.group(4)}
+            and _not_fp(rm_if.group(1))
+            and _not_fp(rm_if.group(2))
+        ):
+            return 'equiv_idempotent_minmax_bound'
+        return None
+
+    if kind == 'swap_side_effects':
+        s_start = orig_txt.rfind('\n', 0, lo)
+        s_start = 0 if s_start == -1 else s_start + 1
+        s_end = orig_txt.find(';', ro)
+        if s_end != -1:
+            chunk = ' '.join(orig_txt[s_start : s_end + 1].strip().split())
+            parts = [p.strip() + ';' for p in chunk.split(';') if p.strip()]
+            if len(parts) == 2:
+                if mut_rec.get('method_name') == '<init>':
+                    m1 = _CTOR_FIELD_INIT_RE.match(parts[0])
+                    m2 = _CTOR_FIELD_INIT_RE.match(parts[1])
+                    if m1 and m2 and m1.group(1) != m2.group(1):
+                        r1 = m1.group(2).strip()
+                        r2 = m2.group(2).strip()
+                        if _LOCAL_OR_LIT_ATOM_RE.match(r1) and _LOCAL_OR_LIT_ATOM_RE.match(r2):
+                            return 'equiv_independent_ctor_field_inits'
+                a1 = _CONST_ARR_INIT_RE.match(parts[0])
+                a2 = _CONST_ARR_INIT_RE.match(parts[1])
+                if a1 and a2 and a1.group(1) == a2.group(1) and a1.group(2) != a2.group(2):
+                    arr_var = a1.group(1)
+                    i1, i2 = int(a1.group(2)), int(a2.group(2))
+                    r1, r2 = a1.group(3).strip(), a2.group(3).strip()
+                    if (_LOCAL_OR_LIT_ATOM_RE.match(r1) or r1.startswith('"')) and (
+                        _LOCAL_OR_LIT_ATOM_RE.match(r2) or r2.startswith('"')
+                    ):
+                        # Require provable same-method local allocation `arr_var = new <Type>[N]` with `max(i1, i2) < N`
+                        preceding = orig_txt[max(0, lo - 1600) : lo]
+                        alloc_m = re.search(
+                            rf'\b{re.escape(arr_var)}\s*=\s*new\s+'
+                            r'(int|long|short|byte|char|boolean|float|double|(?:java\.lang\.)?Object|(?:java\.lang\.)?String)'
+                            r'\s*\[\s*(\d+)\s*\]',
+                            preceding,
+                        )
+                        if alloc_m:
+                            elem_t = alloc_m.group(1).split('.')[-1]
+                            alloc_n = int(alloc_m.group(2))
+                            if max(i1, i2) < alloc_n:
+                                if elem_t != 'String' or (
+                                    (r1.startswith('"') or r1 == 'null') and (r2.startswith('"') or r2 == 'null')
+                                ):
+                                    return 'equiv_distinct_const_array_inits'
+        return None
+
+    if kind == 'delete_assign':
+        m_self = re.match(r'^([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\1\s*;$', line_txt)
+        if m_self:
+            return 'equiv_self_assign_deleted'
+        return None
+
+    return None
+
+
 def _find_javac() -> str:
     home = os.environ.get('JAVA_HOME')
     if home and (Path(home) / 'bin' / 'javac').exists():
@@ -1378,6 +1559,8 @@ def build_compiled_mutation_benchmark(
     target_total: int = 1200,
     seed: int = 20261208,
     batch_size: int = 160,
+    max_source_files: Optional[int] = None,
+    max_per_file_kind: int = 3,
 ) -> dict:
     """Sample, compile via batched `javac`, and persist >= `target_total` single-point mutations."""
     compiler = _find_javac()
@@ -1398,6 +1581,8 @@ def build_compiled_mutation_benchmark(
     rng = random.Random(seed)
     files_shuffled = [f for f in clean_files if f not in miss_set]
     rng.shuffle(files_shuffled)
+    if max_source_files is not None and max_source_files > 0:
+        files_shuffled = files_shuffled[:max_source_files]
 
     pool_by_kind: Dict[str, List[Tuple[str, str, CandidateMutation]]] = collections.defaultdict(list)
     t0 = time.perf_counter()
@@ -1420,8 +1605,8 @@ def build_compiled_mutation_benchmark(
             by_k[c.kind].append(c)
         for k, klist in by_k.items():
             rng.shuffle(klist)
-            # Keep up to 3 diverse sites per (file, kind) so mutations spread across the entire APK
-            for c in klist[:3]:
+            # Keep up to `max_per_file_kind` diverse sites per (file, kind) so mutations spread across the APK
+            for c in klist[:max_per_file_kind]:
                 pool_by_kind[k].append((f_str, rel_no_ext, c))
 
     for k in MUTATION_KINDS:
@@ -1435,9 +1620,11 @@ def build_compiled_mutation_benchmark(
 
     shutil.rmtree(bench_out_dir, ignore_errors=True)
     bench_out_dir.mkdir(parents=True, exist_ok=True)
-    # Build baseline unmutated subset dir so baseline shift subtraction is 100% self-contained
+    # Build self-contained baseline unmutated subset dirs (`baseline_classes` + `baseline_src`)
     base_classes_dir = bench_out_dir / 'baseline_classes'
     base_classes_dir.mkdir(parents=True, exist_ok=True)
+    base_src_dir = bench_out_dir / 'baseline_src'
+    base_src_dir.mkdir(parents=True, exist_ok=True)
 
     per_kind_quota = max(1, (target_total + len(MUTATION_KINDS) - 1) // len(MUTATION_KINDS))
     accepted_by_kind: Dict[str, int] = collections.Counter()
@@ -1569,12 +1756,26 @@ def build_compiled_mutation_benchmark(
                 compile_rejected_by_kind[mut.kind] += 1
                 continue
             mut_id = len(compiled_mutations)
+            dst_base_java = base_src_dir / f'{rel_no_ext}.java'
+            if rel_no_ext not in copied_baseline_tops:
+                copied_baseline_tops.add(rel_no_ext)
+                dst_base_java.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f_str, dst_base_java)
+                orig_parent = (orig_classes / rel_no_ext).parent
+                top_stem = Path(rel_no_ext).name
+                if orig_parent.is_dir():
+                    for cf in orig_parent.glob(f'{top_stem}*.class'):
+                        cname_no_ext = cf.stem
+                        if cname_no_ext == top_stem or cname_no_ext.startswith(top_stem + '$'):
+                            dst_cf = base_classes_dir / cf.relative_to(orig_classes)
+                            dst_cf.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(cf, dst_cf)
             compiled_mutations.append(
                 {
                     'id': mut_id,
                     'batch': f'batch_{batch_idx:02d}',
                     'top_bin': rel_no_ext,
-                    'orig_java': f_str,
+                    'orig_java': str(dst_base_java),
                     'mut_java': gj,
                     'kind': mut.kind,
                     'method_name': mut.method_name,
@@ -1585,17 +1786,6 @@ def build_compiled_mutation_benchmark(
             )
             accepted_by_kind[mut.kind] += 1
             kept_in_batch += 1
-            if rel_no_ext not in copied_baseline_tops:
-                copied_baseline_tops.add(rel_no_ext)
-                orig_parent = (orig_classes / rel_no_ext).parent
-                top_stem = Path(rel_no_ext).name
-                if orig_parent.is_dir():
-                    for cf in orig_parent.glob(f'{top_stem}*.class'):
-                        cname_no_ext = cf.stem
-                        if cname_no_ext == top_stem or cname_no_ext.startswith(top_stem + '$'):
-                            dst_cf = base_classes_dir / cf.relative_to(orig_classes)
-                            dst_cf.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(cf, dst_cf)
 
         print(
             f'  [{apk_path.name}] batch_{batch_idx:02d}: compiled {kept_in_batch}/{len(batch_picks)} '
@@ -1687,6 +1877,10 @@ def evaluate_compiled_mutation_benchmark(
     per_mutation_results: List[dict] = []
     by_kind_tot: Dict[str, int] = collections.Counter()
     by_kind_det: Dict[str, int] = collections.Counter()
+    by_kind_equiv: Dict[str, int] = collections.Counter()
+    by_kind_ne_tot: Dict[str, int] = collections.Counter()
+    by_kind_ne_det: Dict[str, int] = collections.Counter()
+    equiv_reason_counts: Dict[str, int] = collections.Counter()
     gate_hit_counts: Dict[str, int] = collections.Counter()
     raw_list_hit_counts: Dict[str, int] = collections.Counter()
 
@@ -1709,7 +1903,15 @@ def evaluate_compiled_mutation_benchmark(
                 triggered_canon.add(CANONICAL_16_GATE_MAP[gk])
 
         detected = bool(triggered_canon)
+        equiv_reason = classify_equivalent_mutation(m)
         by_kind_tot[m['kind']] += 1
+        if equiv_reason is not None:
+            by_kind_equiv[m['kind']] += 1
+            equiv_reason_counts[equiv_reason] += 1
+        else:
+            by_kind_ne_tot[m['kind']] += 1
+            if detected:
+                by_kind_ne_det[m['kind']] += 1
         if detected:
             by_kind_det[m['kind']] += 1
             for cg in sorted(triggered_canon):
@@ -1727,6 +1929,7 @@ def evaluate_compiled_mutation_benchmark(
                 'before': m['before'],
                 'after': m['after'],
                 'detected': detected,
+                'equivalent_reason': equiv_reason,
                 'gates': sorted(triggered_canon),
                 'raw_lists': triggered_raw,
             }
@@ -1734,15 +1937,26 @@ def evaluate_compiled_mutation_benchmark(
 
     tot = len(per_mutation_results)
     det = sum(1 for r in per_mutation_results if r['detected'])
+    equiv_tot = sum(by_kind_equiv.values())
+    ne_tot = sum(by_kind_ne_tot.values())
+    ne_det = sum(by_kind_ne_det.values())
     per_kind_summary = {}
     for k in MUTATION_KINDS:
         kt = by_kind_tot[k]
         kd = by_kind_det[k]
+        ke = by_kind_equiv[k]
+        knt = by_kind_ne_tot[k]
+        knd = by_kind_ne_det[k]
         per_kind_summary[k] = {
             'total': kt,
             'detected': kd,
             'missed': kt - kd,
             'detection_rate_pct': round(100.0 * kd / max(1, kt), 2),
+            'equivalent': ke,
+            'non_equiv_total': knt,
+            'non_equiv_detected': knd,
+            'non_equiv_missed': knt - knd,
+            'non_equiv_detection_rate_pct': round(100.0 * knd / max(1, knt), 2),
         }
 
     return {
@@ -1752,6 +1966,12 @@ def evaluate_compiled_mutation_benchmark(
         'detected_mutations': det,
         'missed_mutations': tot - det,
         'overall_detection_rate_pct': round(100.0 * det / max(1, tot), 2),
+        'equivalent_mutations': equiv_tot,
+        'equivalent_reason_counts': dict(equiv_reason_counts.most_common()),
+        'non_equiv_total_mutations': ne_tot,
+        'non_equiv_detected_mutations': ne_det,
+        'non_equiv_missed_mutations': ne_tot - ne_det,
+        'non_equiv_detection_rate_pct': round(100.0 * ne_det / max(1, ne_tot), 2),
         'per_kind': per_kind_summary,
         'gate_hit_counts': dict(gate_hit_counts.most_common()),
         'raw_list_hit_counts': dict(raw_list_hit_counts.most_common()),
@@ -1857,6 +2077,8 @@ def main():
     p_build.add_argument('--target', type=int, default=1200)
     p_build.add_argument('--seed', type=int, default=20261208)
     p_build.add_argument('--batch-size', type=int, default=160)
+    p_build.add_argument('--max-source-files', type=int, default=None)
+    p_build.add_argument('--max-per-file-kind', type=int, default=3)
 
     p_eval = sub.add_parser('eval', help='Run all 16 gates on a compiled mutation benchmark.')
     p_eval.add_argument('--bench-dir', type=Path, required=True)
@@ -1881,6 +2103,8 @@ def main():
             target_total=args.target,
             seed=args.seed,
             batch_size=args.batch_size,
+            max_source_files=args.max_source_files,
+            max_per_file_kind=args.max_per_file_kind,
         )
     elif args.cmd == 'eval':
         head_res = evaluate_compiled_mutation_benchmark(
@@ -1912,7 +2136,9 @@ def main():
         else:
             print(
                 f"[{head_res['apk']}] HEAD ({head_res['eval_sec']}s): "
-                f"{head_res['detected_mutations']}/{head_res['total_mutations']} ({head_res['overall_detection_rate_pct']}%)",
+                f"raw={head_res['detected_mutations']}/{head_res['total_mutations']} ({head_res['overall_detection_rate_pct']}%) | "
+                f"non_equiv={head_res['non_equiv_detected_mutations']}/{head_res['non_equiv_total_mutations']} "
+                f"({head_res['non_equiv_detection_rate_pct']}%, equiv={head_res['equivalent_mutations']})",
                 flush=True,
             )
         args.out.parent.mkdir(parents=True, exist_ok=True)
