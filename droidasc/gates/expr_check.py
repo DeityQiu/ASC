@@ -218,7 +218,26 @@ def _tag_is_neg_int(tag) -> bool:
 
 
 def _is_new_arr_tag(tag) -> bool:
-    return tag == 'DUP_INIT_ARR' or (isinstance(tag, tuple) and len(tag) == 2 and tag[0] == 'NEW_ARR')
+    return isinstance(tag, tuple) and len(tag) == 2 and tag[0] == 'NEW_ARR'
+
+
+def _escape_array(it, slots, stack=None):
+    """Drop the literal-initializer exemption for every live alias.
+
+    Tags identify allocation instructions, not mutable register/slot numbers.
+    A move, dup or local store preserves identity. Reusing a slot for a
+    different allocation must not transfer escape state between arrays.
+    """
+    if not it or not _is_new_arr_tag(it[1]):
+        return
+    tag = it[1]
+    for key, value in slots.items():
+        if value and value[1] == tag:
+            slots[key] = (value[0], None)
+    if stack:
+        for pos, value in enumerate(stack):
+            if value and value[1] == tag:
+                stack[pos] = (value[0], None)
 
 
 def _is_single_const(p) -> bool:
@@ -1177,19 +1196,7 @@ def _scan_jvm_method(
             return a if a[0] is not None else b
 
         def escape_arr(it):
-            t = it[1] if it else None
-            if isinstance(t, tuple) and len(t) == 2 and t[0] == 'NEW_ARR' and t[1] is not None:
-                sl_k = t[1]
-                old_l = cur_loc.get(sl_k)
-                if old_l and old_l[1] == t:
-                    cur_loc[sl_k] = (old_l[0], None)
-
-        def store_loc(sl_k, it):
-            t = it[1] if it else None
-            if isinstance(t, tuple) and len(t) == 2 and t[0] == 'NEW_ARR':
-                cur_loc[sl_k] = (it[0], ('NEW_ARR', sl_k))
-            else:
-                cur_loc[sl_k] = it
+            _escape_array(it, cur_loc, stk)
 
         for idx_in_b, (pc, npc, op, info, jtargets, falls) in enumerate(b_ins):
             no_throw = (
@@ -1326,19 +1333,19 @@ def _scan_jvm_method(
                 else:
                     stk.append(e)
             elif op in (0x36, 0x38, 0x3A):
-                store_loc(code_bytes[pc + 1], pop1())
+                cur_loc[code_bytes[pc + 1]] = pop1()
             elif op in (0x37, 0x39):
-                store_loc(code_bytes[pc + 1], pop2_wide())
+                cur_loc[code_bytes[pc + 1]] = pop2_wide()
             elif 0x3B <= op <= 0x3E:
-                store_loc(op - 0x3B, pop1())
+                cur_loc[op - 0x3B] = pop1()
             elif 0x3F <= op <= 0x42:
-                store_loc(op - 0x3F, pop2_wide())
+                cur_loc[op - 0x3F] = pop2_wide()
             elif 0x43 <= op <= 0x46:
-                store_loc(op - 0x43, pop1())
+                cur_loc[op - 0x43] = pop1()
             elif 0x47 <= op <= 0x4A:
-                store_loc(op - 0x47, pop2_wide())
+                cur_loc[op - 0x47] = pop2_wide()
             elif 0x4B <= op <= 0x4E:
-                store_loc(op - 0x4B, pop1())
+                cur_loc[op - 0x4B] = pop1()
             elif 0x4F <= op <= 0x56:
                 val_it = pop2_wide() if op in (0x50, 0x52) else pop1()
                 if op == 0x53:
@@ -1360,8 +1367,7 @@ def _scan_jvm_method(
                 pop1()
             elif op == 0x59:
                 top = stk[-1] if stk else (frozenset({'COMPUTED'}), None)
-                dup_tag = 'DUP_INIT_ARR' if _is_new_arr_tag(top[1]) else top[1]
-                stk.append((top[0], dup_tag))
+                stk.append(top)
             elif op == 0x5A:
                 t1, t2 = pop1(), pop1()
                 stk.extend((t1, t2, t1))
@@ -1696,7 +1702,7 @@ def _scan_jvm_method(
                 stk.append((frozenset({'NEW'}), None))
             elif op in (0xBC, 0xBD):
                 pop1()
-                stk.append((frozenset({'NEW'}), ('NEW_ARR', None)))
+                stk.append((frozenset({'NEW'}), ('NEW_ARR', pc)))
             elif op == 0xC4:
                 sub = code_bytes[pc + 1]
                 widx = struct.unpack_from('>H', code_bytes, pc + 2)[0]
@@ -1706,9 +1712,9 @@ def _scan_jvm_method(
                     e = cur_loc.get(widx, (frozenset({'COMPUTED'}), None))
                     stk.extend((e, e))
                 elif sub in (0x36, 0x38, 0x3A):
-                    store_loc(widx, pop1())
+                    cur_loc[widx] = pop1()
                 elif sub in (0x37, 0x39):
-                    store_loc(widx, pop2_wide())
+                    cur_loc[widx] = pop2_wide()
                 elif sub == 0x84:
                     delta = struct.unpack_from('>h', code_bytes, pc + 4)[0]
                     old_it = cur_loc.get(widx, (frozenset({'COMPUTED'}), None))
@@ -1725,7 +1731,7 @@ def _scan_jvm_method(
             elif op == 0xC5:
                 for _ in range(info[1]):
                     pop1()
-                stk.append((frozenset({'NEW'}), ('NEW_ARR', None)))
+                stk.append((frozenset({'NEW'}), ('NEW_ARR', pc)))
             elif info is not None and info[0] in ('sget', 'sput', 'iget', 'iput'):
                 fk, f_own, f_nm, fdesc = info
                 w = 2 if fdesc in ('J', 'D') else 1
@@ -3373,9 +3379,11 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     'SB_INST' if nt_d == 'Ljava/lang/StringBuilder;' else None,
                 )
             elif op == 0x23:
-                cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'NEW'}), 'NEW_ARR')
+                cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'NEW'}), ('NEW_ARR', u))
             elif op in (0x24, 0x25):
-                last_res = (frozenset({'NEW'}), 'NEW_ARR')
+                for reg in _dex_insn_use_def(buf, ipos, op, regs_size)[0]:
+                    _escape_array(cur_regs.get(reg), cur_regs)
+                last_res = (frozenset({'NEW'}), ('NEW_ARR', u))
             elif 0x44 <= op <= 0x4A:
                 a = buf[ipos + 1]
                 arr_it = get_r(buf[ipos + 2])
@@ -3392,18 +3400,15 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     cur_regs[a + 1] = e
             elif 0x4B <= op <= 0x51:
                 val_it = get_r(buf[ipos + 1])
+                if op == 0x4D:
+                    _escape_array(val_it, cur_regs)
                 arr_it = get_r(buf[ipos + 2])
                 idx_it = get_r(buf[ipos + 3])
                 acat = {
                     0x4B: 'I32', 0x4C: 'W64', 0x4D: 'REF',
                     0x4E: 'BZ', 0x4F: 'BZ', 0x50: 'C', 0x51: 'S',
                 }[op]
-                if arr_it[1] != 'NEW_ARR':
-                    ev_for_scope = ('aput', acat)
-                    if record_out is not None:
-                        record_out['array_ops'].append(('aput', acat, arr_it[0], idx_it[0], val_it[0]))
-                elif not (idx_it[0] <= _CONST_ONLY_PROV):
-                    # Non-constant index write onto a local NEW_ARR is a real dynamic array store, not literal init
+                if not (_is_new_arr_tag(arr_it[1]) and idx_it[0] <= _CONST_ONLY_PROV):
                     ev_for_scope = ('aput', acat)
                     if record_out is not None:
                         record_out['array_ops'].append(('aput', acat, arr_it[0], idx_it[0], val_it[0]))
@@ -3421,9 +3426,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         cur_regs[a + 1] = e
                 else:
                     if op == 0x5B:
-                        old_ar = cur_regs.get(a)
-                        if old_ar and old_ar[1] == 'NEW_ARR':
-                            cur_regs[a] = (old_ar[0], None)
+                        _escape_array(cur_regs.get(a), cur_regs)
                     rp_f = get_r(recv_r)[0]
                     is_nn_d = bool(rp_f and rp_f <= frozenset({'THIS', 'NEW'}))
                     ev_for_scope = ('fput', 'iput', fo_i, df_p.name, fd_p, is_nn_d)
@@ -3452,9 +3455,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                         cur_regs[a + 1] = e
                 else:
                     if op == 0x69:
-                        old_ar = cur_regs.get(a)
-                        if old_ar and old_ar[1] == 'NEW_ARR':
-                            cur_regs[a] = (old_ar[0], None)
+                        _escape_array(cur_regs.get(a), cur_regs)
                     ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, mname_dex == '<clinit>' and fo_si == self_cls_int)
             elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
                 dm_c = dex.get_method(_H(buf, ipos + 2)[0])
@@ -3483,9 +3484,7 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
                     arg_regs = list(range(c0, c0 + argc))
                 # Any array register passed to a call escapes and is no longer a local literal init
                 for ar in arg_regs:
-                    old_ar = cur_regs.get(ar)
-                    if old_ar and old_ar[1] == 'NEW_ARR':
-                        cur_regs[ar] = (old_ar[0], None)
+                    _escape_array(cur_regs.get(ar), cur_regs)
                 pos_r = 0
                 if ikind != 'static':
                     recv_it_d = get_r(arg_regs[0]) if arg_regs else (frozenset({'COMPUTED'}), None)

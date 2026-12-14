@@ -4641,6 +4641,65 @@ class ExprCheckTests(unittest.TestCase):
             self.assertEqual(by_m['sumThree'][0], 'op_multiset_shift')
             self.assertEqual(by_m['extraUnmatched'][0], 'op_multiset_shift')
 
+    def test_array_escape_follows_aliases_of_one_allocation(self):
+        """A constant-index store is observable after another alias escapes."""
+        sink = (b'Lp/ExprProbe;', b'sink', b'V', (b'[I',))
+
+        def put(c):
+            new_array = struct.pack('<BBH', 0x23, 0x10, c['t'][b'[I'])
+            return (
+                b'\x12\x11'                                  # v1 = 1
+                + new_array                                  # v0 = new int[1]
+                + b'\x07\x03'                                # v3 = v0
+                + struct.pack('<BBHH', 0x77, 1, c['m'][sink], 3)
+                + struct.pack('<BBH', 0x23, 0x13, c['t'][b'[I'])  # v3 = new int[1]
+                + b'\x12\x01\x12\x72'                        # v1 = 0, v2 = 7
+                + b'\x4b\x02\x03\x01'                        # v3[0] = 7 (local init)
+                + b'\x4b\x02\x00\x01'                        # v0[0] = 7 (published)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex([{
+            'desc': sink[0], 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'sink', b'V', (b'[I',), 0x0009, (1, 1, 0, lambda _: b'\x0e\x00')),
+                (b'put', b'V', (), 0x0009, (4, 0, 1, put)),
+            ],
+        }])
+        template = """
+            package p;
+            public class ExprProbe {
+                static void sink(int[] a) {}
+                static void put() {
+                    int[] a = new int[1];
+                    int[] b = a;
+                    sink(PUBLISHED);
+                    b = new int[1];
+                    b[0] = 7;
+                    STORE
+                }
+            }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'alias.dex'
+            path.write_bytes(dex)
+            model = _load_dex_model(str(path), 'classes.dex')
+            try:
+                for idx, (published, store, mismatch) in enumerate([
+                    ('a', 'a[0] = 7;', False),
+                    ('b', 'a[0] = 7;', False),
+                    ('b', '', True),
+                    ('b', 'b[0] = 7;', True),
+                ]):
+                    with self.subTest(published=published, store=store):
+                        src = template.replace('PUBLISHED', published).replace('STORE', store)
+                        classes = _compile_java(path.parent / str(idx), src)
+                        result = compare_expr_and_scopes(model, classes)
+                        self.assertEqual(result['stats']['array_compared_methods'], 2)
+                        self.assertEqual(bool(result['array_shifts']), mismatch, result['array_shifts'])
+            finally:
+                _reset_util_hooks()
+
     def test_definition_site_provenance_in_return_array_and_arith(self):
         # Item 1: per-return-site bidirectional fine-grained provenance coverage (Gate 13),
         # array store multiset + fine provenance (Gate 12), and field-level arith provenance (Gate 11).
