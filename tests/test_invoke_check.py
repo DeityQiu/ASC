@@ -427,6 +427,52 @@ class InvokeCheckTests(unittest.TestCase):
                 ('p/Lost', 'getAll'), ('p/Lost', 'values'),
             }, result['missing_or_extra'])
 
+    def test_inactive_enum_stubs_expose_the_same_aliases_as_the_source(self):
+        from droidasc.gates.invoke_check import build_stubs
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/Mode;'
+        array = b'[' + owner
+        lookup = (b'Ljava/lang/String;',)
+        specs = [{
+            'desc': owner, 'access': 0x4011, 'super': b'Ljava/lang/Enum;',
+            'directs': [
+                (b'values', array, (), 9, (1, 0, 0, lambda c: b'\x12\x00\x11\x00')),
+                (b'valueOf', owner, lookup, 9, (1, 1, 0, lambda c: b'\x12\x00\x11\x00')),
+                (b'asc_values', b'I', (), 9, (1, 0, 0, lambda c: b'\x12\x10\x0f\x00')),
+            ],
+        }, {
+            'desc': b'Lp/Plain;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'values', array, (), 9, (1, 0, 0, lambda c: b'\x12\x00\x11\x00'))],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(specs))
+            for mode, active in (('sample', set()), ('full', None)):
+                stubs = root / mode
+                model = _load_dex_model(str(dex), 'all', active_entries=active)
+                try:
+                    build_stubs(model, stubs)
+                finally:
+                    _reset_util_hooks()
+                methods = parse_class_file((stubs / 'p/Mode.class').read_bytes())['methods']
+                self.assertIn(('asc_values_2', '()[Lp/Mode;'), methods, mode)
+                self.assertIn(('asc_valueOf', '(Ljava/lang/String;)Lp/Mode;'), methods, mode)
+                self.assertIn(('values', '()[Lp/Mode;'), methods)
+                self.assertIn(('valueOf', '(Ljava/lang/String;)Lp/Mode;'), methods)
+                self.assertIn(('asc_values', '()I'), methods)
+                plain = parse_class_file((stubs / 'p/Plain.class').read_bytes())['methods']
+                self.assertIn(('values', '()[Lp/Mode;'), plain)
+                self.assertNotIn(('asc_values', '()[Lp/Mode;'), plain)
+            source = root / 'User.java'
+            source.write_text(
+                'package p; class User { Mode[] read() { return Mode.asc_values_2(); }'
+                ' Mode get(String s) { return Mode.asc_valueOf(s); } }',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(root), '-cp', str(root / 'sample'), str(source)], check=True)
+
     def test_private_super_bridge_requires_exact_forwarding(self):
         from droidasc.gates.cfg_check import parse_class_cfg
         from droidasc.gates.expr_check import parse_class_expr_and_scopes

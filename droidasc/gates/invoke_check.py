@@ -4896,6 +4896,7 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
         )
 
     prev_dex = None
+    enum_headers = None
     written_bins = set()
     iter_items = (
         ((d, cls_records[d]) for d in only_descs if d in cls_records)
@@ -4909,7 +4910,17 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
         written_bins.add(this_bin)
         if dex is not prev_dex:
             prev_dex = dex
+            enum_headers = None
             enums._tables.clear()
+        if cons is None and cdef_flags & 0x4000:
+            # An active DEX can call a custom values/valueOf implementation
+            # in an unsampled one. Resolve the same alias as its Java source
+            # without constructing a reference graph for the inactive DEX.
+            if enum_headers is None:
+                from droidasc.asc_client.constructions import Constructions
+                enum_headers = Constructions(dex, None)
+            cons = enum_headers
+            enums._tables.pop(('outline', desc), None)
         util.set_constructions(cons)
 
         cp = _ConstantPool()
