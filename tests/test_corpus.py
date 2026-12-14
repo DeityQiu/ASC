@@ -14278,6 +14278,154 @@ class Probe {
                 self.assertEqual(result.returncode, 0, result.stderr + src)
                 subprocess.check_call(['java', 'Probe'], cwd=root)
 
+    def test_synchronized_retries_a_throwing_unlock_hook_before_release(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        error = b'Ljava/lang/Throwable;'
+        visit = (b'LRetryProbe;', b'visit', b'V', (obj,))
+        hook = (b'LRetryProbe;', b'hook', b'V', (error,))
+        report = (b'LRetryProbe;', b'after', b'V', (obj,))
+
+        def render(mode):
+            def body(c):
+                code = (
+                    b'\x12\x00\x1d\x01'                               # 0 null, 1 enter
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][visit], 1)
+                    + b'\x1e\x01\x11\x00'                             # 5 release, return
+                    + b'\x0d\x00'                                     # 7 caught
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][hook], 0)
+                    + (b'\x1e\x02' if mode == 'other' else b'\x1e\x01')
+                    + b'\x27\x00\x0d\x00'                             # 12 rethrow, 13 outer
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][report], 1)
+                    + b'\x11\x00'
+                )
+                tries = [(1, 1, [], 13), (2, 3, [], 7), (5, 1, [], 13)]
+                if mode != 'gap':
+                    tries.append((8, 3, [], 7))
+                tries.append((11, 2, [], 13))
+                return code, tries
+
+            dex = _build_custom_dex([{
+                'desc': b'LRetry;', 'access': 1, 'super': obj,
+                'directs': [(b'go', error, (obj, obj), 9, (3, 2, 1, body))],
+            }], extra_methods=[visit, hook, report])
+            return AscHandler().getclass(dex, 'LRetry;')
+
+        src = render('retry')
+        self.assertIn('synchronized (', src, src)
+        self.assertNotIn('// monitor-', src, src)
+        for mode in ('gap', 'other'):
+            self.assertIn('// monitor-', render(mode), mode)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Retry.java').write_text(src, encoding='utf-8')
+                (root / 'RetryProbe.java').write_text("""
+class RetryProbe {
+    static final Object lock = new Object();
+    static final Error[] failures = {new Error(), new Error(), new Error()};
+    static int runs, calls, outer;
+    static boolean ok = true;
+    static void visit(Object value) {
+        if (value != lock || !Thread.holdsLock(lock)) throw new AssertionError();
+        if (++runs > 1) throw failures[0];
+    }
+    static void hook(Throwable value) {
+        ok &= Thread.holdsLock(lock) && calls < 3 && value == failures[calls];
+        if (++calls < 3) throw failures[calls];
+    }
+    static void after(Object value) {
+        if (Thread.holdsLock(lock)) throw new AssertionError();
+        outer++;
+    }
+    public static void main(String[] args) {
+        if (Retry.go(lock, null) != null || calls != 0 || outer != 0) throw new AssertionError();
+        if (Retry.go(lock, null) != failures[2] || calls != 3 || outer != 1 || !ok)
+            throw new AssertionError();
+        if (!(Retry.go(null, null) instanceof NullPointerException) || outer != 2 || runs != 2)
+            throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Retry.java', 'RetryProbe.java'], cwd=root, check=True)
+                subprocess.run(['java', 'RetryProbe'], cwd=root, timeout=15, check=True)
+
+    def test_synchronized_nested_retry_only_closes_inside_protected_code(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        error = b'Ljava/lang/Throwable;'
+        cls = b'LNestedProbe;'
+        methods = [(cls, name, b'V', (obj if name == b'visit' else error,))
+                   for name in (b'visit', b'inner', b'leave', b'outer')]
+
+        def render(gap):
+            def body(c):
+                def invoke(i):
+                    return struct.pack('<BBHH', 0x71, 0x10, c['m'][methods[i]], int(i == 0))
+
+                code = (
+                    b'\x1d\x01' + invoke(0) + b'\x1e\x01\x0e\x00'  # 0 enter, 4 exit
+                    + b'\x0d\x00' + invoke(1)                      # 6 catch, 7 inner
+                    + invoke(2) + b'\x27\x00'                     # 10 cleanup, 13 throw
+                    + b'\x0d\x00' + invoke(3)                      # 14 catch, 15 outer
+                    + b'\x1e\x01\x27\x00'                          # 18 exit, 19 throw
+                )
+                tries = [(1, 3, [], 6), (7, 3, [], 6)]
+                if not gap:
+                    tries.append((10, 4, [], 14))
+                return code, tries + [(14, 4, [], 14)]
+
+            dex = _build_custom_dex([{
+                'desc': b'LNestedRetry;', 'access': 1, 'super': obj,
+                'directs': [(b'go', b'V', (obj,), 9, (2, 1, 1, body))],
+            }], extra_methods=methods)
+            return AscHandler().getclass(dex, 'LNestedRetry;')
+
+        src = render(False)
+        self.assertIn('synchronized (', src, src)
+        self.assertNotIn('// monitor-', src, src)
+        self.assertIn('// monitor-', render(True))
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'NestedRetry.java').write_text(src, encoding='utf-8')
+                (root / 'NestedProbe.java').write_text("""
+class NestedProbe {
+    static final Object lock = new Object();
+    static final Error a = new Error(), b = new Error(), c = new Error();
+    static int steps;
+    static boolean ok = true;
+    static void visit(Object value) { ok &= Thread.holdsLock(value); throw a; }
+    static void inner(Throwable t) {
+        ok &= Thread.holdsLock(lock);
+        if (++steps == 1) { ok &= t == a; throw b; }
+        ok &= steps == 2 && t == b;
+    }
+    static void leave(Throwable t) { ok &= Thread.holdsLock(lock) && ++steps == 3 && t == b; }
+    static void outer(Throwable t) {
+        ok &= Thread.holdsLock(lock);
+        if (++steps == 4) { ok &= t == b; throw c; }
+        ok &= steps == 5 && t == c;
+    }
+    public static void main(String[] args) {
+        try { NestedRetry.go(lock); throw new AssertionError(); }
+        catch (Error e) {
+            if (e != c || !ok || steps != 5 || Thread.holdsLock(lock)) throw new AssertionError(e);
+        }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'NestedRetry.java', 'NestedProbe.java'], cwd=root, check=True)
+                subprocess.run(['java', 'NestedProbe'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil
         import struct

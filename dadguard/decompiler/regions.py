@@ -1059,6 +1059,56 @@ def _node_may_throw_before_unlock(
     return False
 
 
+def _retry_prefix(graph, handler, chain):
+    """Blocks that can throw before the exceptional release, or no proof."""
+    retry = set()
+    for node in chain:
+        for ins in node.get_ins():
+            if isinstance(ins, MonitorExitExpression):
+                return retry
+            if not may_throw(ins):
+                continue
+            if (
+                (handler.catch_types or [handler.catch_type]) != ['Ljava/lang/Throwable;']
+                or list(graph.catch_edges.get(node, ())) != [handler]
+            ):
+                # A throwing hook with no release on its exceptional edge
+                # cannot be turned into a Java synchronized block.
+                return None
+            retry.add(node)
+    return None
+
+
+def _retrying_catch(graph, handler, locked, covered):
+    """A catch-all retries a single hook, then rejoins the protected body."""
+    head = handler.get_ins()
+    if (
+        not head or not isinstance(head[0], MoveExceptionExpression)
+        or (handler.catch_types or [handler.catch_type]) != ['Ljava/lang/Throwable;']
+        or graph.reverse_edges.get(handler)
+        or any(pred not in locked for pred in graph.all_preds(handler))
+    ):
+        return set()
+    node, body = handler, head[1:]
+    if not body:
+        sucs = graph.sucs(handler)
+        if len(sucs) != 1 or set(graph.all_preds(sucs[0])) != {handler}:
+            return set()
+        node, body = sucs[0], sucs[0].get_ins()
+    if (
+        node in locked and len(body) == 1
+        and isinstance(body[0], AssignExpression) and body[0].lhs is None
+        and type(body[0].rhs) is InvokeStaticInstruction
+        and list(graph.catch_edges.get(node, ())) == [handler]
+        and len(graph.sucs(node)) == 1 and graph.sucs(node)[0] in covered
+    ):
+        # The loop may repeat, but the only successful edge is still
+        # covered and no other exception can escape the lock.
+        handler.sync_retry = True
+        return {handler, node}
+    return set()
+
+
 def _business_catch_routes(graph, locked, covered, register, blocked, base):
     """Non-throwing links from a real catch to protected code or release.
 
@@ -1074,6 +1124,11 @@ def _business_catch_routes(graph, locked, covered, register, blocked, base):
     }
     if not roots:
         return set()
+    retries = set()
+    for root in roots:
+        retries.update(_retrying_catch(graph, root, locked, covered))
+    if retries:
+        return retries
     links = {}
     proved = set()
     seen = set()
@@ -1342,13 +1397,28 @@ def mark_synchronized(graph):
                     further.append(catcher)
         kept, outside = list(live_nodes), False
         kept_outside_nodes = []
+        retry_blocks = set()
+        released_throws = set()
+        if between == 'locked':
+            retry_blocks = _retry_prefix(graph, handler, chain)
+            if retry_blocks is None:
+                continue
+            if retry_blocks:
+                # If the hook throws, the very same handler must see
+                # the new exception while the monitor is still held.
+                handler.sync_retry = True
+                released_throws = {
+                    n for n in chain if len(n.get_ins()) == 2
+                    and isinstance(n.get_ins()[0], MonitorExitExpression)
+                    and isinstance(n.get_ins()[1], ThrowExpression)
+                }
         if between:
             # the handler stays, as a catch block
             further = []
             for node in chain:
                 # (the range of a catch-all covers its own handler, up to
                 # the unlock: javac writes it so)
-                if handler in graph.catch_edges.get(node, ()):
+                if node not in retry_blocks and handler in graph.catch_edges.get(node, ()):
                     graph.catch_edges[node].remove(handler)
                     graph.reverse_catch_edges[handler].remove(node)
             if between == 'locked':
@@ -1366,6 +1436,12 @@ def mark_synchronized(graph):
                         seen_u = True
                     sc = graph.sucs(cur_n)
                     cur_n = sc[0] if len(sc) == 1 else None
+                # A block containing only monitor-exit and throw also
+                # reaches its outer catcher with the lock released.
+                for n in released_throws:
+                    for catcher in graph.catch_edges.get(n, ()):
+                        if catcher not in chain_set and catcher not in further:
+                            further.append(catcher)
                 post_u = [n for n in chain if n not in pre_u]
                 pre_catchers = {
                     c for n in pre_u for c in graph.catch_edges.get(n, ())
@@ -1686,6 +1762,7 @@ def mark_synchronized(graph):
                 catch_unlocked = (
                     unlocked
                     or (node in live_nodes)
+                    or (now_exits and node in released_throws)
                     or (now_exits and node not in protected_set and node not in kept)
                 )
                 todo.extend(
@@ -1954,6 +2031,8 @@ def drop_self_protection(graph, idoms):
 
     doomed = []
     for (owner, handler), nodes in inside.items():
+        if owner is handler and getattr(handler, 'sync_retry', False):
+            continue
         if owner is not handler:
             if (handler, owner) not in inside:
                 continue  # owner's catch block is inside handler's try

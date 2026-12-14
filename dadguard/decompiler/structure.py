@@ -1136,6 +1136,8 @@ def build(graph, machines=True):
     exception from an unprotected statement to the wrong handler.
     """
     graph.try_covers_more = False
+    if any(getattr(h, 'sync_retry', False) for h in graph.reverse_catch_edges):
+        raise Unsupported('retry caught exception before unlock')
     try:
         return _build(graph, find_regions(graph), machines)
     except Unsupported as refused:
