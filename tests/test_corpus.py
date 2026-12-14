@@ -12674,6 +12674,67 @@ class RoadmapCoverageTests(unittest.TestCase):
                 self.assertNotIn(call + 'null)', body)
         self.assertEqual(method(java, 'choose').count('Target.other()'), 1)
 
+    def test_this_field_is_read_on_the_original_side_of_a_call(self):
+        """A non-null receiver does not make its fields immutable."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        owner = b'Lpkg/ThisReads;'
+        field = (owner, b'value', b'I')
+        change = (owner, b'change', b'I', ())
+
+        def modify(c):
+            return (
+                b'\x12\x70'  # v0 = 7
+                + struct.pack('<BBH', 0x59, 0x10, c['f'][field])
+                + b'\x12\x30\x0f\x00'  # return 3
+            )
+
+        def code(read_first):
+            def body(c):
+                read = struct.pack('<BBH', 0x52, 0x20, c['f'][field])
+                call = struct.pack('<BBHH', 0x6e, 0x10, c['m'][change], 2) + b'\x0a\x01'
+                # Java evaluates the subtraction's left operand first.
+                if read_first:
+                    return read + call + b'\x91\x00\x01\x00\x0f\x00'
+                return call + read + b'\x91\x00\x00\x01\x0f\x00'
+            return body
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'ifields': [(b'value', b'I', 1)],
+            'virtuals': [
+                (b'change', b'I', (), 1, (2, 1, 0, modify)),
+                (b'before', b'I', (), 1, (3, 1, 1, code(True))),
+                (b'after', b'I', (), 1, (3, 1, 1, code(False))),
+            ],
+        }])
+        source = AscHandler().getclass(dex, 'Lpkg/ThisReads;')
+        before, after = method(source, 'before'), method(source, 'after')
+        self.assertLess(before.index('.value'), before.index('.change('), before)
+        self.assertLess(after.index('.change('), after.index('.value'), after)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'ThisReads.java').write_text(source, encoding='utf-8')
+                (p / 'Run.java').write_text("""
+                    package pkg;
+                    class Run {
+                        public static void main(String[] args) {
+                            ThisReads r = new ThisReads();
+                            r.value = 1;
+                            if (r.before() != 2) throw new AssertionError();
+                            r.value = 1;
+                            if (r.after() != 4) throw new AssertionError();
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
+                subprocess.run(['java', '-cp', tmp, 'pkg.Run'], check=True)
+
     def test_static_read_stays_once_under_its_handler(self):
         """An sget can initialize its class, fail, or read a volatile value."""
         import shutil

@@ -268,10 +268,15 @@ def dead_code_elimination(graph, du, ud):
                         graph.remove_ins(i)
 
 
-def _expr_may_throw(expr) -> bool:
-    """Whether evaluation can fail, including during class initialization."""
+def _reads_or_may_throw(expr) -> bool:
+    """Effects that constrain inlining even without an explicit write.
+
+    A read of this.f cannot fail on a null receiver, but a call can change
+    f, and f may itself be volatile. Keep the read in evaluation order.
+    This test is separate from the exception edges used by reaching defs.
+    """
     if isinstance(expr, AssignExpression):
-        return _expr_may_throw(expr.rhs)
+        return _reads_or_may_throw(expr.rhs)
     if isinstance(
         expr,
         (
@@ -280,14 +285,13 @@ def _expr_may_throw(expr) -> bool:
             NewArrayExpression,
             FilledArrayExpression,
             StaticExpression,
+            InstanceExpression,
         ),
     ):
         return True
     if isinstance(expr, CheckCastExpression) and expr.has_side_effect():
         return True
     v_m = getattr(expr, 'var_map', None) or {}
-    if isinstance(expr, InstanceExpression) and not isinstance(v_m.get(expr.arg), ThisParam):
-        return True
     if (
         isinstance(expr, BinaryExpression)
         and expr.op in ('/', '%')
@@ -296,7 +300,7 @@ def _expr_may_throw(expr) -> bool:
         div = v_m.get(expr.arg2)
         if not (type(div) is Constant and div.cst2 not in (0, None)):
             return True
-    return any(_expr_may_throw(ch) for ch in _eval_children(expr))
+    return any(_reads_or_may_throw(ch) for ch in _eval_children(expr))
 
 
 def clear_path_node(graph, reg, loc1, loc2, check_side_effect=True, check_throw=False):
@@ -307,7 +311,7 @@ def clear_path_node(graph, reg, loc1, loc2, check_side_effect=True, check_throw=
         if (
             ins.get_lhs() == reg
             or (check_side_effect and ins.has_side_effect())
-            or (check_throw and _expr_may_throw(ins))
+            or (check_throw and _reads_or_may_throw(ins))
         ):
             return False
     return True
@@ -467,16 +471,13 @@ def _own_effect_loc(expr, src_locs, default=_INF_LOC) -> int:
                 StaticInstruction,
                 StaticExpression,
                 InstanceInstruction,
+                InstanceExpression,
                 FillArrayExpression,
                 MonitorEnterExpression,
                 MonitorExitExpression,
             ),
         )
         or (isinstance(expr, CheckCastExpression) and expr.has_side_effect())
-        or (
-            isinstance(expr, InstanceExpression)
-            and not isinstance((getattr(expr, 'var_map', None) or {}).get(expr.arg), ThisParam)
-        )
         or (
             isinstance(expr, BinaryExpression)
             and expr.op in ('/', '%')
@@ -539,7 +540,7 @@ def _prepare_inline_at_var(ins, var, orig_ins, orig_loc=0, src_locs=None) -> boo
     commutative binary operands when safe.
     """
     rhs = orig_ins.get_rhs()
-    if rhs.is_const() or not (orig_ins.has_side_effect() or _expr_may_throw(orig_ins)):
+    if rhs.is_const() or not (orig_ins.has_side_effect() or _reads_or_may_throw(orig_ins)):
         return True
     if _var_occurrences(ins, var) != 1:
         return False
@@ -751,8 +752,8 @@ def register_propagation(graph, du, ud):
                     orig_ins_used_vars = orig_ins.get_used_vars()
                     if orig_ins_used_vars:
                         safe = True
-                        orig_throws_or_se = orig_ins.has_side_effect() or _expr_may_throw(orig_ins)
-                        check_se = orig_throws_or_se or not never_throws(orig_ins)
+                        ordered = orig_ins.has_side_effect() or _reads_or_may_throw(orig_ins)
+                        check_se = ordered or not never_throws(orig_ins)
                         for var2 in orig_ins_used_vars:
                             if not clear_path(
                                 graph,
@@ -760,7 +761,7 @@ def register_propagation(graph, du, ud):
                                 loc,
                                 i,
                                 check_side_effect=check_se,
-                                check_throw=orig_throws_or_se,
+                                check_throw=ordered,
                             ):
                                 safe = False
                                 break
@@ -768,10 +769,9 @@ def register_propagation(graph, du, ud):
                             continue
 
                     # We also check that the instruction itself is
-                    # propagable. If the instruction has a side effect or may
-                    # throw it cannot cross another side-effecting or throwing
-                    # instruction along the path.
-                    if orig_ins.has_side_effect() or _expr_may_throw(orig_ins):
+                    # propagable. An ordered read, side effect or possible
+                    # exception must stay on its side of other such operations.
+                    if orig_ins.has_side_effect() or _reads_or_may_throw(orig_ins):
                         if not clear_path(graph, None, loc, i, check_side_effect=True, check_throw=True):
                             continue
 
