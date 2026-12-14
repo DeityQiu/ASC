@@ -393,6 +393,59 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual(len(bad_res['arith_shifts']), 1)
 
+    def test_dispatch_loop_keeps_argument_selection_on_each_edge(self):
+        owner = b'Lp/ExprProbe;'
+        sink = (owner, b'consume', b'V', (b'I',))
+
+        def run(c):
+            send = struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 0)
+            return (
+                b'\x12\x10' + struct.pack('<BBi', 0x2b, 0, 17)
+                + b'\x0e\x00\x38\x01\x07\x00'
+                + b'\x12\x10' + send + b'\x28\x05'
+                + b'\x12\x20' + send + b'\x12\x00\x28\xf0'
+                + struct.pack('<HHii', 0x100, 1, 1, 4)
+            )
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'consume', b'V', (b'I',), 0x109, None),
+                (b'run', b'V', (b'I',), 9, (2, 1, 1, run)),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            for flip in (False, True):
+                cls_dir = _compile_java(root, f"""
+                    package p;
+                    public class ExprProbe {{
+                        static native void consume(int x);
+                        static void run(int x) {{
+                            int state = 1;
+                            for (;;) {{
+                                switch (state) {{
+                                    case 1:
+                                        if (x {'!=' if flip else '=='} 0) consume(2);
+                                        else consume(1);
+                                        state = 0;
+                                        break;
+                                    default: return;
+                                }}
+                            }}
+                        }}
+                    }}
+                """)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    shifts = compare_expr_and_scopes(model, cls_dir)['polarity_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([(s[1], s[3][0]) for s in shifts],
+                                 [('run', 'branch_action_reversed')] if flip else [], shifts)
+
     def test_live_branch_values_and_coroutine_labels_keep_their_orientation(self):
         owner = b'Lp/ExprProbe;'
         sink = (owner, b'consume', b'V', (b'I',))

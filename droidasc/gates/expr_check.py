@@ -1918,6 +1918,11 @@ def _scan_jvm_method(
                         record_out['calls'].append((kind, c_own, c_nm, desc))
 
             if record_out is not None and ev_for_scope is not None:
+                if ints is None and not record_out['blk_events'].get(bi):
+                    if ev_for_scope[0] == 'call':
+                        record_out.setdefault('first_inputs', {})[bi] = tuple(arg_its)
+                    elif ev_for_scope[0] == 'aput':
+                        record_out.setdefault('first_inputs', {})[bi] = (arr_it, idx_it, val_it)
                 record_out['blk_events'][bi].append(ev_for_scope)
                 if locks:
                     record_out['locked_events'].append(ev_for_scope)
@@ -2229,11 +2234,10 @@ def _join_writes(scan, exits, fields, blocks, use_def):
     return writes
 
 
-def _write_orientations(scan, normalize, is_class):
-    """Index live assignments by guard and unordered pair of arm values."""
-    writes = scan.get('branch_writes')
-    if not writes:
-        return {}
+def _choice_orientations(scan, normalize, is_class):
+    """Index live assignments and first actions by predicate and alternative pair."""
+    writes = scan.get('branch_writes', {})
+    guards = {}
 
     def value(entry):
         if entry is None:
@@ -2256,7 +2260,7 @@ def _write_orientations(scan, normalize, is_class):
 
     result = collections.defaultdict(collections.Counter)
     for block, kind, op, lhs, rhs, taken, fall in scan['cond_branches']:
-        if block not in writes or rhs is None or kind not in ('INT', 'REF', 'LONG'):
+        if rhs is None or kind not in ('INT', 'REF', 'LONG'):
             continue
         l, r = value(lhs), value(rhs)
         if l is None or r is None or l == r:
@@ -2273,7 +2277,8 @@ def _write_orientations(scan, normalize, is_class):
             guard = ('LT', l, r)
         else:
             continue
-        for target, yes, no in writes[block]:
+        guards[block] = (guard, reverse, taken, fall)
+        for target, yes, no in writes.get(block, ()):
             a, b = value(yes), value(no)
             if a is None or b is None or a == b:
                 continue
@@ -2283,18 +2288,74 @@ def _write_orientations(scan, normalize, is_class):
                     continue
             pair = tuple(sorted((a, b), key=repr))
             result[(guard, target, pair)][(b if reverse else a) == pair[0]] += 1
+
+    def first(start, origin):
+        # Never look past a second decision, or use the destination of a
+        # switch as evidence about which case will execute.
+        node = start
+        seen = {origin}
+        while node not in seen and len(seen) <= 32:
+            seen.add(node)
+            events = scan['blk_events'].get(node)
+            if events:
+                event = events[0]
+                if event[0] == 'call':
+                    _, mode, owner, name, desc = event
+                    head = ('CALL_RET', mode == 'static', owner, name, desc, 0)
+                    callee = value((frozenset({head}), None))
+                    if not callee or callee == ('source', 'CALL_RET'):
+                        return None
+                    inputs = scan.get('first_inputs', {}).get(node, ())
+                    return ('call', callee, tuple(map(value, inputs)))
+                if event[0] == 'fput':
+                    _, mode, owner, name, desc = event[:5]
+                    head = ('IFIELD' if mode == 'iput' else 'SFIELD', owner, name, desc)
+                    return ('store', value((frozenset({head}), None)))
+                if event[0] == 'aput':
+                    inputs = scan.get('first_inputs', {}).get(node, ())
+                    return (*event, tuple(map(value, inputs)))
+                return event
+            if node in guards:
+                return ('test', guards[node][0])
+            if node in scan['blk_ret']:
+                kind, ps, tag = scan['blk_ret'][node]
+                return ('return', kind, value((ps, tag)))
+            successors = scan['norm_succs'].get(node, ())
+            if len(successors) != 1:
+                return None
+            node = successors[0]
+        return None
+
+    for block, (guard, reverse, taken, fall) in guards.items():
+        a, b = first(taken, block), first(fall, block)
+        if a is None or b is None or a == b:
+            continue
+        pair = tuple(sorted((a, b), key=repr))
+        result[(guard, 'next', pair)][(b if reverse else a) == pair[0]] += 1
     return result
 
 
-def _reversed_branch_write(dex_scan, cls_scan, normalize):
-    """Only report when both sides prove the same choice with opposite arms."""
-    original = _write_orientations(dex_scan, normalize, False)
+def _reversed_choice(dex_scan, cls_scan, normalize):
+    """A forward proof works even for switch loops and inlined bodies.
+
+    Unlike a whole-method comparison it does not require their control
+    flow graphs to match. Extra or unknown choices prove nothing.
+    """
+    if not dex_scan.get('cond_branches') or not cls_scan.get('cond_branches'):
+        return False, None
+    original = _choice_orientations(dex_scan, normalize, False)
+    compared = False
     if original:
-        compiled = _write_orientations(cls_scan, normalize, True)
+        compiled = _choice_orientations(cls_scan, normalize, True)
         for key in sorted(original.keys() & compiled.keys(), key=repr):
             d, c = original[key], compiled[key]
-            if sum(d.values()) == sum(c.values()) and d != c:
-                return ('branch_write_reversed', key, d[True], c[True])
+            if sum(d.values()) != sum(c.values()):
+                continue
+            compared = True
+            if d != c:
+                kind = 'branch_action_reversed' if key[1] == 'next' else 'branch_write_reversed'
+                return True, (kind, key, d[True], c[True])
+    return compared, None
 
 
 def _prune_dead_noop_jvm_conds(out: dict, block_insns: list, code_bytes, cp, exc_table: list, in_states: dict, find_block):
@@ -3978,6 +4039,11 @@ def scan_dex_method_expr_and_scopes(
                 last_res = (None, None)
 
             if record_out is not None and ev_for_scope is not None:
+                if ints is None and not record_out['blk_events'].get(bi):
+                    if ev_for_scope[0] == 'call':
+                        record_out.setdefault('first_inputs', {})[bi] = tuple(arg_its_d)
+                    elif ev_for_scope[0] == 'aput':
+                        record_out.setdefault('first_inputs', {})[bi] = (arr_it, idx_it, val_it)
                 record_out['blk_events'][bi].append(ev_for_scope)
                 if locks:
                     record_out['locked_events'].append(ev_for_scope)
@@ -4817,7 +4883,13 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         (bin_name, cmname, cmdesc, ('disjoint_return', _fmt_prov(d_runion), _fmt_prov(bad_c)))
                                     )
 
+                choice_compared, choice_shift = _reversed_choice(dm_scan, eff_c, norm_prov_set)
+                if choice_compared:
+                    stats['polarity_compared_methods'] += 1
+                polarity_before = len(polarity_shifts)
                 if has_dispatch or has_inlined_anon:
+                    if choice_shift:
+                        polarity_shifts.append((bin_name, cmname, cmdesc, choice_shift))
                     # Skip intra-method flat expression/scope multisets when anon/lambda bodies or state-machine dispatch alter local blocks
                     continue
 
@@ -6036,7 +6108,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         d_brs = _canon_branches(dm_scan, False)
                         c_brs = _canon_branches(eff_c, True)
                         if d_brs or c_brs:
-                            stats['polarity_compared_methods'] += 1
+                            if not choice_compared:
+                                stats['polarity_compared_methods'] += 1
                             unmatched_d_br = next((bd for bd in d_brs if not any(_branch_compat(bd, bc) for bc in c_brs)), None)
                             allow_extra_bool_c = bool(dm_scan.get('xor1_ops'))
 
@@ -6176,10 +6249,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         ),
                                     )
                                 )
-                            else:
-                                reversed_write = _reversed_branch_write(dm_scan, eff_c, norm_prov_set)
-                                if reversed_write:
-                                    polarity_shifts.append((bin_name, cmname, cmdesc, reversed_write))
+                if choice_shift and len(polarity_shifts) == polarity_before:
+                    polarity_shifts.append((bin_name, cmname, cmdesc, choice_shift))
     finally:
         cp_lookup.close()
 
