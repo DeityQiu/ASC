@@ -2251,8 +2251,11 @@ def scan_dex_method_order(dex, method):
     return blocks
 
 
-def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset()):
+def scan_dex_method_provenance(
+    dex, method, synth_methods: frozenset = frozenset(), emitted_names=None,
+):
     """Intramethod reaching-definitions call receiver & argument provenance on Dalvik bytecode."""
+    emitted_names = emitted_names or {}
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
 
     off = method._code_off
@@ -2866,12 +2869,17 @@ def scan_dex_method_provenance(dex, method, synth_methods: frozenset = frozenset
                     '(Ljava/lang/Object;)I',
                 ):
                     last_res = frozenset({_make_computed_atom('ARR_LEN', arg_ps[0] if arg_ps else None)})
-                elif dm_c.name.startswith('access$') or (owner_int, dm_c.name, call_desc) in synth_methods:
+                elif dm_c.name.startswith('access$') or (
+                    (owner_int, dm_c.name, call_desc) in synth_methods
+                    and (owner_int, dm_c.name, call_desc) not in emitted_names
+                ):
                     last_res = frozenset({'CALL_RET', 'IFIELD', 'SFIELD'})
                 elif r_str == 'V':
                     last_res = None
                 else:
-                    jn_d = dm_c.name if dm_c.name in ('<init>', '<clinit>') else util.java_name(dm_c.name)
+                    jn_d = emitted_names.get((owner_int, dm_c.name, call_desc))
+                    if jn_d is None:
+                        jn_d = dm_c.name if dm_c.name in ('<init>', '<clinit>') else util.java_name(dm_c.name)
                     rcat_d = 'REF' if r_str.startswith(('L', '[')) else r_str
                     ord_key_d = (
                         (True, owner_int, jn_d, len(p_types), rcat_d)
@@ -6077,11 +6085,15 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 d_counter = collections.Counter(
                     (canon_dkind(k, n), o, norm_dname(n), d) for k, o, n, d in expanded_dinvs
                 )
-                c_counter = collections.Counter(
-                    (canon_ckind(k, o, nn, d), o, nn, d)
-                    for k, o, n, d in cinvs
-                    for nn in (norm_cname(o, n, d),)
-                )
+                c_counter = collections.Counter()
+                emitted_calls = collections.defaultdict(set)
+                has_renames = False
+                for kind_c, owner_c, name_c, desc_c in cinvs:
+                    canonical = norm_cname(owner_c, name_c, desc_c)
+                    dispatch = canon_ckind(kind_c, owner_c, canonical, desc_c)
+                    c_counter[(dispatch, owner_c, canonical, desc_c)] += 1
+                    emitted_calls[(dispatch, canonical, desc_c)].add((owner_c, name_c))
+                    has_renames |= canonical != name_c
 
                 def _check_method_order():
                     c_order_entry = cinfo.get('order_methods', {}).get((cmname, cmdesc))
@@ -6481,7 +6493,32 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             c_prov_raw = as_pr
                     if c_prov_raw is None:
                         return
-                    d_prov_raw = scan_dex_method_provenance(dex, dm, synth_methods=dex_synth_methods)
+                    # Compute occurrence numbers in the same name space as javac.
+                    # A return-type twin has its own emitted name. Conversely, a
+                    # retained synthetic overload still consumes an ordinal. Only
+                    # use exact signatures with a unique resolved spelling.
+                    emitted_names = {}
+                    matched_twins = set()
+                    for dk, do, dn, dd in dinvs:
+                        if dd.endswith('V'):
+                            continue
+                        key = (do, dn, dd)
+                        if not has_renames and key not in dex_synth_methods:
+                            continue
+                        dispatch = canon_dkind(dk, dn)
+                        shown = util.java_name(dn)
+                        candidates = {
+                            (co, cn) for co, cn in emitted_calls.get((dispatch, shown, dd), ())
+                            if co == do or (dispatch == 'virt' and same_hierarchy(co, do))
+                        }
+                        if len(candidates) == 1:
+                            co, cn = next(iter(candidates))
+                            emitted_names[key] = cn
+                            if cn != shown:
+                                matched_twins.add((co, cn, dd))
+                    d_prov_raw = scan_dex_method_provenance(
+                        dex, dm, synth_methods=dex_synth_methods, emitted_names=emitted_names,
+                    )
                     if not d_prov_raw:
                         return
                     dm_proto = dex.get_prototype(dm.proto_idx)
@@ -6540,14 +6577,16 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 ud = unmap_desc(cd)
                                 if uo.startswith('@anon:'):
                                     return 'CALL_RET'
-                                nn = norm_cname(uo, mn, ud)
+                                nn = mn if (uo, mn, ud) in matched_twins else norm_cname(uo, mn, ud)
                                 ar = len(split_params(ud)[0])
                             else:
                                 if _is_inlined_dex_anon_cls(
                                     co, top_dex_prefix, dex, cls_records, bin_name_of, compiled_classes, model['owners']
                                 ):
                                     return 'CALL_RET'
-                                nn = mn if mn in ('<init>', '<clinit>') else util.java_name(mn)
+                                nn = emitted_names.get((co, mn, cd))
+                                if nn is None:
+                                    nn = mn if mn in ('<init>', '<clinit>') else util.java_name(mn)
                                 ar = len(split_params(cd)[0])
                             if o_has_sb_d and nn in ('toString', 'valueOf', 'concat'):
                                 ord_v = None

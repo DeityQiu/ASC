@@ -2335,6 +2335,71 @@ class InvokeCheckTests(unittest.TestCase):
                 self.assertEqual(c_res['provenance_shifts'][0][4][0], 'disjoint')
                 self.assertEqual(c_res['provenance_shifts'][0][4][3], expected_rhs)
 
+    def test_call_result_ordinals_follow_emitted_twins_and_retained_synthetics(self):
+        import struct
+        from tests.test_corpus import _build_custom_dex
+
+        cls = b'Lp/Reads;'
+        obj, string = b'Ljava/lang/Object;', b'Ljava/lang/String;'
+        sink = (b'consume', b'V', (obj,))
+        twins = [(b'read', string, ()), (b'read', obj, ())]
+        overloads = [(b'pick', string, (string,)), (b'pick', obj, (obj,))]
+
+        def body(pair):
+            def code(c):
+                def call(method, arg=0):
+                    count = len(method[2])
+                    return struct.pack('<BBHH', 0x71, count << 4, c['m'][(cls, *method)], arg if count else 0)
+                return (
+                    call(pair[0], 2) + b'\x0c\x00'
+                    + call(pair[1], 3) + b'\x0c\x01'
+                    + call(sink, 1) + b'\x0e\x00'
+                )
+            return code
+
+        dex = _build_custom_dex([{
+            'desc': cls, 'access': 1, 'super': obj,
+            'directs': [
+                (*sink, 0x109, None), (*twins[0], 0x109, None), (*twins[1], 0x109, None),
+                (*overloads[0], 0x1109, None), (*overloads[1], 0x109, None),
+                (b'twin', b'V', (), 9, (2, 0, 1, body(twins))),
+                (b'overloaded', b'V', (string, obj), 9, (4, 2, 1, body(overloads))),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            for value, shifts in [('second', set()), ('first', {'twin', 'overloaded'})]:
+                src = root / 'Reads.java'
+                src.write_text("""
+                    package p;
+                    public class Reads {
+                        static native void consume(Object x);
+                        static native String read_11();
+                        static native Object read();
+                        static native String pick(String s);
+                        static native Object pick(Object o);
+                        static void twin() {
+                            String first = read_11();
+                            Object second = read();
+                            consume(VALUE);
+                        }
+                        static void overloaded(String s, Object o) {
+                            String first = pick(s);
+                            Object second = pick(o);
+                            consume(VALUE);
+                        }
+                    }
+                """.replace('VALUE', value), encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    result = compare_invokes(model, root)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({r[1] for r in result['provenance_shifts']}, shifts)
+
     def test_definition_site_provenance_and_bipartite_multi_call_arg_matching(self):
         import struct
         from tests.test_corpus import _build_custom_dex
