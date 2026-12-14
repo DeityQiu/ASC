@@ -1050,6 +1050,91 @@ def _order_sync_handlers_inner_first(graph, raw_handlers):
     return ordered
 
 
+def _mark_caught_method(graph):
+    """Recover a single entry lock whose handlers consume every exception.
+
+    There is no unlock-and-rethrow handler to remove. Keep all business
+    catches and require a proof of release for every normal and exceptional
+    successor. In particular an unprotected call in a catch cannot acquire
+    an implicit finally just because other paths return through an exit.
+    """
+    entry = graph.entry
+    if not graph.reverse_catch_edges or entry is None or graph.catch_edges.get(entry):
+        return
+    start = entry.get_ins() or ()
+    enters = [ins for ins in start if isinstance(ins, MonitorEnterExpression)]
+    if len(enters) != 1 or graph.all_preds(entry):
+        return
+    enter = enters[0]
+    lock = _lock_id_set(enter)
+    if len(lock) != 1 or any(hasattr(n, 'sync_enter') for n in graph.nodes):
+        return
+    split = start.index(enter)
+    tail = start[split + 1:]
+    if not all(never_throws(i) for i in tail):
+        return
+
+    exits = []
+    nodes = set(graph.nodes)
+    for node in graph.nodes:
+        insns = tail if node is entry else node.get_ins() or ()
+        if (
+            len(insns) == 2 and isinstance(insns[0], MonitorExitExpression)
+            and isinstance(insns[1], ReturnInstruction)
+            and _lock_id_set(insns[0]) == lock and not graph.all_sucs(node)
+        ):
+            exits.append(node)
+            continue
+        if not graph.sucs(node) or any(
+            isinstance(i, (MonitorEnterExpression, MonitorExitExpression,
+                           ThrowExpression, ReturnInstruction))
+            for i in insns
+        ):
+            return
+        if not _has_catchall_into(graph, node, nodes) and not all(
+            never_throws(i) for i in insns
+        ):
+            return
+    # All terminal paths were checked above. Cycles inside the block are
+    # fine, but reject a closed component with no path to a release.
+    reachable = set(exits)
+    todo = list(exits)
+    while todo:
+        for pred in graph.all_preds(todo.pop()):
+            if pred not in reachable:
+                reachable.add(pred)
+                todo.append(pred)
+    if reachable != nodes:
+        return
+
+    site = entry
+    if tail:
+        site = StatementBlock('%s-enter' % entry.name, start[:split])
+        graph.add_node(site)
+        graph.add_edge(site, entry)
+        graph.entry = site
+        start[:] = tail
+    else:
+        start.pop()
+        nodes.remove(entry)
+    marker = StatementBlock('%s-sync' % entry.name, [enter])
+    marker.in_catch = True
+    marker.sync_enter = enter
+    marker.sync_site = site
+    marker.sync_inner = False
+    marker.sync_outside = set()
+    marker.sync_after = set()
+    marker.sync_acquire = set()
+    for node in exits:
+        release = node.get_ins()[0]
+        release.matched = True
+        release.matched_sites = {site}
+    graph.add_node(marker)
+    for node in graph.nodes:
+        if node in nodes:
+            graph.add_catch_edge(node, marker)
+
+
 def mark_synchronized(graph):
     """
     Replace the unlock-and-rethrow handlers by synchronized markers.
@@ -1644,6 +1729,7 @@ def mark_synchronized(graph):
             graph.remove_node(node)
         if split_any_here:
             graph.compute_rpo()
+    _mark_caught_method(graph)
 
 
 # -- try regions -------------------------------------------------------------

@@ -14469,6 +14469,99 @@ class Probe {
                     output = subprocess.check_output(['java', 'Probe'], cwd=base, text=True)
                     self.assertEqual(output, '377:33' if shape == 'resume' else '377:13', src)
 
+    def test_synchronized_without_rethrow_requires_coverage_until_each_unlock(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        lock = b'Ljava/lang/Object;'
+        call = (b'LWork;', b'run', b'V', (lock, b'Z'))
+
+        visit = (b'LWork;', b'visit', b'V', (lock,))
+
+        def loop(c):
+            code = (
+                b'\x1d\x00\x3d\x01\x08\x00'                   # 0 enter v0; if v1 <= 0 goto 9
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][visit], 0)
+                + b'\xd8\x01\x01\xff\x28\xf9'                 # 6 --v1; goto 1
+                + b'\x1e\x00\x0f\x01'                         # 9 exit, return
+            )
+            return code, [(3, 3, [], 9)]
+
+        def render(mode):
+            def body(c):
+                # The business catch swallows the error. Its empty head
+                # and the normal branch both reach monitor-exit at 6.
+                code = (
+                    b'\x1d\x01\x12\x00'                           # enter v1, result = 0
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][call], 0x21)
+                    + b'\x12\x10'                                # 5 result = 1
+                )
+                if mode == 'leak':
+                    code += b'\x0f\x00'
+                else:
+                    if mode == 'gap':
+                        code += struct.pack('<BBHH', 0x71, 0x20, c['m'][call], 0x21)
+                    code += b'\x1e\x01'
+                    if mode == 'after':
+                        code += struct.pack('<BBHH', 0x71, 0x20, c['m'][call], 0x21)
+                    code += b'\x0f\x00'
+                if mode == 'leak':
+                    code += b'\x1e\x01\x0f\x00'
+                return code, [(2, 3, [], 7 if mode == 'leak' else 6)]
+
+            dex = _build_custom_dex([{
+                'desc': b'LCaught;', 'access': 1, 'super': lock,
+                'directs': [
+                    (b'go', b'I', (lock, b'Z'), 9, (3, 2, 2, body)),
+                    (b'loop', b'I', (lock, b'I'), 9, (2, 2, 1, loop)),
+                ],
+            }], extra_methods=[call, visit])
+            return AscHandler().getclass(dex, 'LCaught;')
+
+        for mode in ('leak', 'gap', 'after'):
+            with self.subTest(mode=mode):
+                self.assertIn('// monitor-', render(mode))
+        src = render('covered')
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('synchronized (', src)
+        self.assertIn('catch (Throwable', src)
+        if shutil.which('java') and shutil.which('javac'):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                (base / 'Caught.java').write_text(src, encoding='utf-8')
+                (base / 'Work.java').write_text("""
+class Work {
+    static int hits;
+    static void run(Object lock, boolean fail) {
+        if (Thread.holdsLock(lock)) hits++;
+        if (fail) throw new AssertionError();
+    }
+    static void visit(Object lock) {
+        if (Thread.holdsLock(lock) && ++hits == 5) throw new IllegalStateException();
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        System.out.print(Caught.go(lock, false));
+        System.out.print(Caught.go(lock, true));
+        System.out.print(hits);
+        System.out.print(Caught.loop(lock, 0));
+        System.out.print(Caught.loop(lock, 5));
+        try { Caught.go(null, true); } catch (NullPointerException ex) {
+            System.out.print("N");
+        }
+    }
+}
+""", encoding='utf-8')
+                code = subprocess.run(
+                    ['javac', '--release', '17', 'Caught.java', 'Work.java'],
+                    cwd=base, capture_output=True, text=True,
+                )
+                self.assertEqual(code.returncode, 0, code.stderr + src)
+                out = subprocess.check_output(['java', 'Work'], cwd=base, text=True)
+                self.assertEqual(out, '10203N', src)
+
     def test_pre_throw_kill_and_shadowed_catch_isolate_primitive_return(self):
         import shutil
         import struct
