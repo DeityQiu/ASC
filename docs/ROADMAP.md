@@ -2318,3 +2318,7 @@ KernelSU 的 `F0/p_.<clinit>` 重新保留了对 `o_.a_` 的静态读取。Java 
 ### Gate 16 保留有实际作用的静态读取分支
 
 KernelSU 的 `t0/A0_.c` 和 reqable 的 `j2/b5_.<clinit>`、`o2/g9.<clinit>`、`o2/q7_.a` 分别在非空、真、真、假分支读取静态字段。逐条核对跳转目标，重编译结果保留了四个条件。门禁原来因读取结果未被使用而单独裁掉了 DEX 的条件。现在按字段声明核对两侧保留的读取，对 volatile 和可触发其他类初始化的读取也保留其条件，比较读取所处的分支。删除读取和翻转条件的反例均须报警。
+
+### 共享异常处理器保留各自的捕获类型
+
+Clash 的 `okhttp3/internal/http/HttpHeaders.receiveHeaders` 将若干异常分支跳到同一地址。编译器为其中一段声明了 `NumberFormatException`，另一段声明了 `IllegalArgumentException`。旧实现合并了处理器的全部类型，生成的 Java 会在前一段多捕获普通的 `IllegalArgumentException`。构图时现在按来源区间的有序类型列表分开入口，仅共享后续代码。同一区间原有的多类型捕获仍然保留。测试先复现错误，再编译并运行三种最小 DEX 的输出，覆盖异常未使用、交给后续代码、没有 `move-exception` 且含多类型捕获的情况。

@@ -216,6 +216,53 @@ class Graph:
             yield node
 
 
+def split_typed_entries(graph, block_to_node):
+    """Keep the exception filter of each incoming range.
+
+    A handler address identifies code, not the set of exceptions accepted
+    by every edge to it. In particular, merging a subtype with its parent
+    across different ranges would catch the parent on *both* paths. Give
+    each distinct filter a separate entry and share only the body.
+    """
+    shared = {h for h in graph.reverse_catch_edges if len(h.catch_types) > 1}
+    if not shared:
+        return
+    incoming = defaultdict(dict)
+    for block, node in block_to_node.items():
+        if not block.exception_analysis:
+            continue
+        for caught, _, target in block.exception_analysis.exceptions:
+            handler = block_to_node.get(target)
+            if handler in shared:
+                types = incoming[handler].setdefault(node, [])
+                if caught not in types:
+                    types.append(caught)
+
+    for handler, filters in incoming.items():
+        groups = defaultdict(list)
+        for node in graph.reverse_catch_edges[handler]:
+            groups[tuple(filters[node])].append(node)
+        if len(groups) <= 1:
+            continue
+        body = handler.get_ins()
+        move = (body.pop(0) if body and isinstance(body[0], MoveExceptionExpression) else None)
+        for index, (types, protected) in enumerate(groups.items()):
+            instructions = []
+            if move is not None:
+                instructions.append(MoveExceptionExpression(move.var_map[move.ref], types[0]))
+            head = StatementBlock('%s-caught-%d' % (handler.name, index), instructions)
+            head.in_catch = True
+            head.catch_types = list(types)
+            head.catch_type = types[0]
+            graph.add_node(head)
+            for node in protected:
+                graph.replace_catch_edge(node, handler, head)
+            graph.add_edge(head, handler)
+        del graph.reverse_catch_edges[handler]
+        handler.catch_types = []
+        handler.catch_type = None
+
+
 def split_shared_handlers(graph):
     """
     Give a handler that is also reached without an exception a node of
@@ -603,6 +650,7 @@ def construct(start_block, vmap, exceptions):
         graph.add_node(node)
 
     graph.entry = block_to_node[start_block]
+    split_typed_entries(graph, block_to_node)
     del block_to_node, bfs_blocks
 
     split_shared_handlers(graph)

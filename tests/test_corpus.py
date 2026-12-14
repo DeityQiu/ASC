@@ -5645,6 +5645,81 @@ class HandlerOrderTests(unittest.TestCase):
     """The catch clauses of one try and the nesting of tries sharing nodes
     stay in the order the VM tries their handlers."""
 
+    def test_shared_handler_does_not_widen_the_catch_at_another_range(self):
+        """The same catch target handles different exceptions at each PC."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        narrow = b'Ljava/lang/NumberFormatException;'
+        broad = b'Ljava/lang/IllegalArgumentException;'
+        fail = (b'Lpkg/Run;', b'fail', b'V', (b'I',))
+
+        def body(c):
+            invoke = struct.pack('<BBHH', 0x71, 0x10, c['m'][fail], 1)
+            # Both paths call fail. Only the fall-through path is restricted
+            # to NumberFormatException. Both handlers start at address 11.
+            code = (b'\x38\x01\x06\x00' + invoke + b'\x28\x04' + invoke
+                    + b'\x12\x10\x0f\x00\x0d\x00\x12\xf0\x0f\x00')
+            return code, [(2, 3, [(c['t'][narrow], 11)], None),
+                          (6, 3, [(c['t'][broad], 11)], None)]
+
+        handle = (b'Lpkg/Run;', b'handle', b'I', (broad,))
+        state = b'Ljava/lang/IllegalStateException;'
+
+        def live(c):
+            code, tries = body(c)
+            return (code[:24] + struct.pack('<BBHH', 0x71, 0x10, c['m'][handle], 0)
+                    + b'\x0a\x00\x0f\x00'), tries
+
+        def unused(c):
+            code, tries = body(c)
+            # A real multi-catch for just the first range, no move-exception.
+            tries[0][2].append((c['t'][state], 11))
+            return code[:22] + code[24:], tries
+
+        dex = _build_custom_dex([{
+            'desc': b'Lpkg/Shared;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(name, b'I', (b'I',), 9, (2, 1, 1, build))
+                        for name, build in ((b'run', body), (b'live', live), (b'unused', unused))],
+        }], extra_methods=[fail, handle, (narrow, b'<init>', b'V', ()), (state, b'<init>', b'V', ())])
+        source = AscHandler().getclass(dex, 'Lpkg/Shared;')
+        self.assertNotIn(FAILED_METHOD_MARKER, source)
+        self.assertIn('catch (NumberFormatException ', source, source)
+        self.assertIn('catch (IllegalArgumentException ', source, source)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Shared.java').write_text(source, encoding='utf-8')
+                (root / 'Run.java').write_text("""
+                    package pkg;
+                    public class Run {
+                        static void fail(int x) {
+                            if (x == 2) throw new NumberFormatException();
+                            if (x == 4) throw new IllegalStateException();
+                            if (x < 2) throw new IllegalArgumentException();
+                        }
+                        static int handle(IllegalArgumentException e) {
+                            return e instanceof NumberFormatException ? 5 : 6;
+                        }
+                        public static void main(String[] args) {
+                            if (Shared.live(0) != 6 || Shared.live(2) != 5 || Shared.unused(4) != -1)
+                                throw new AssertionError();
+                            try { Shared.live(1); throw new AssertionError(); }
+                            catch (IllegalArgumentException expected) {}
+                            try { Shared.unused(1); throw new AssertionError(); }
+                            catch (IllegalArgumentException expected) {}
+                            if (Shared.run(0) != -1 || Shared.run(2) != -1 || Shared.run(3) != 1)
+                                throw new AssertionError();
+                            try { Shared.run(1); throw new AssertionError(); }
+                            catch (IllegalArgumentException expected) {}
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', '.', 'Run.java', 'Shared.java'], cwd=root, check=True)
+                subprocess.run(['java', '-cp', '.', 'pkg.Run'], cwd=root, check=True)
+
     def test_a_handler_starting_with_a_test_keeps_its_place(self):
         body = method(decompile('corpus.dex', 'Flow'), 'closeQuietly')
         self.assertLess(body.index('catch (AssertionError '), body.index('catch (RuntimeException '))
