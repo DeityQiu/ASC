@@ -27,6 +27,7 @@ from dadguard.decompiler.regions import (
     drop_needless_protection,
     mark_synchronized,
     never_throws,
+    redirect_sync_handler,
 )
 
 
@@ -325,6 +326,8 @@ def split_if_nodes(graph):
                 cond_node.copy_from(node)
                 pre_node.catch_type = node.catch_type
                 pre_node.catch_types = node.catch_types
+                if node in graph.reverse_catch_edges:
+                    redirect_sync_handler(graph, node, pre_node)
                 for var in node.var_to_declare:
                     pre_node.add_variable_declaration(var)
                 pre_node.type.is_stmt = True
@@ -443,6 +446,7 @@ def simplify(graph):
                     node_map[node] = suc
                     if node in graph.reverse_catch_edges:
                         # suc takes over as the handler
+                        redirect_sync_handler(graph, node, suc)
                         for _type in node.catch_types:
                             if _type not in suc.catch_types:
                                 suc.catch_types.append(_type)

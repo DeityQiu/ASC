@@ -704,6 +704,26 @@ _NPE_CATCH_TYPES = (
 )
 
 
+def redirect_sync_handler(graph, old, new):
+    """Follow a replaced catch entry just as the graph's exception edges do."""
+    for marker in graph.reverse_catch_edges:
+        if not hasattr(marker, 'sync_enter'):
+            continue
+        for attr in ('sync_after', 'sync_outside', 'sync_acquire'):
+            handlers = getattr(marker, attr, None)
+            if handlers and old in handlers:
+                handlers.remove(old)
+                handlers.add(new)
+
+
+def misroutes_null_acquire(marker, handler, types):
+    """Would wrapping the acquisition route a null lock to the wrong handler?"""
+    return (
+        handler not in getattr(marker, 'sync_acquire', ())
+        and any(t in _NPE_CATCH_TYPES for t in types)
+    )
+
+
 def _must_equal_on_catches_to(graph, target_handler, lhs_reg, rhs_reg):
     """
     Whether ``rhs_reg`` is never modified in ``graph`` and every existing
@@ -2256,13 +2276,7 @@ def split_outer_catch_heads(graph):
             tried[tried.index(handler)] = head
         graph.reverse_catch_edges[head] = protected
         del graph.reverse_catch_edges[handler]
-        for h_node in graph.reverse_catch_edges:
-            if hasattr(h_node, 'sync_enter'):
-                for attr in ('sync_after', 'sync_outside', 'sync_acquire'):
-                    comp = getattr(h_node, attr, None)
-                    if comp and handler in comp:
-                        comp.remove(handler)
-                        comp.add(head)
+        redirect_sync_handler(graph, handler, head)
         for oc in list(graph.catch_edges.get(handler) or ()):
             graph.add_catch_edge(head, oc)
         graph.add_edge(head, handler)

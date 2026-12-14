@@ -14687,6 +14687,85 @@ class Run {
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'false', src)
 
+    def test_synchronized_split_outer_catch_runs_after_unlock_and_preserves_acquisition(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        fail = (b'LPulse;', b'fail', b'V', (obj,))
+        report = (b'LPulse;', b'report', b'V', (obj,))
+
+        def build(cover):
+            def body(c):
+                code = (
+                    b'\x1d\x01'                                         # 0 acquire
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][fail], 1)  # 1
+                    + b'\x1e\x01\x0e\x00'                               # 4 normal release
+                    + b'\x0d\x00\x1e\x01\x27\x00'                       # 6 release and throw
+                    + b'\x0d\x00\x38\x02\x05\x00'                       # 9 outer catch, if-eqz goto 15
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][report], 1)
+                    + b'\x27\x00'
+                )
+                outer = [(0, 1, [], 9)] if cover else []
+                return code, outer + [(1, 4, [], 6), (7, 1, [], 6), (8, 1, [], 9)]
+            return body
+
+        dex = _build_custom_dex([{
+            'desc': b'LSplitCleanup;', 'access': 1, 'super': obj,
+            'directs': [
+                (b'covered', b'V', (obj, b'Z'), 9, (3, 2, 1, build(True))),
+                (b'outside', b'V', (obj, b'Z'), 9, (3, 2, 1, build(False))),
+            ],
+        }], extra_methods=[fail, report])
+        src = AscHandler().getclass(dex, 'LSplitCleanup;')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertEqual(src.count('synchronized ('), 2, src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'SplitCleanup.java').write_text(src, encoding='utf-8')
+                (root / 'Pulse.java').write_text("""
+class Pulse {
+    static int reports;
+    static final IllegalStateException failure = new IllegalStateException();
+    static void fail(Object lock) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError();
+        throw failure;
+    }
+    static void report(Object lock) {
+        if (lock != null && Thread.holdsLock(lock)) throw new AssertionError("still locked");
+        reports++;
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        for (boolean enabled : new boolean[]{false, true}) {
+            for (boolean covered : new boolean[]{false, true}) {
+                int count = reports;
+                try {
+                    if (covered) SplitCleanup.covered(lock, enabled);
+                    else SplitCleanup.outside(lock, enabled);
+                    throw new AssertionError();
+                } catch (IllegalStateException e) {
+                    if (e != failure || reports - count != (enabled ? 1 : 0)) throw new AssertionError();
+                }
+                count = reports;
+                try {
+                    if (covered) SplitCleanup.covered(null, enabled);
+                    else SplitCleanup.outside(null, enabled);
+                    throw new AssertionError();
+                } catch (NullPointerException expected) {
+                    if (reports - count != (enabled && covered ? 1 : 0)) throw new AssertionError();
+                }
+            }
+        }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'SplitCleanup.java', 'Pulse.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Pulse'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_preserves_outer_sync_after_catch_outside_lock(self):
         import shutil
         import struct

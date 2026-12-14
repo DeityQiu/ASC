@@ -53,7 +53,12 @@ from dadguard.decompiler.instruction import (
     UnaryExpression,
     Variable,
 )
-from dadguard.decompiler.regions import find_regions, handler_order, never_throws
+from dadguard.decompiler.regions import (
+    misroutes_null_acquire,
+    find_regions,
+    handler_order,
+    never_throws,
+)
 
 # the translation recurses along the dominator tree
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 100000))
@@ -1038,6 +1043,13 @@ class _Level:
         for handler in region.handlers:
             if hasattr(handler, 'sync_enter'):
                 after = getattr(handler, 'sync_after', after)
+                if any(
+                    other in after and misroutes_null_acquire(handler, other, _types_of(region, other))
+                    for other in region.handlers
+                ):
+                    # Only the per-block dispatch can protect a post-release
+                    # throw without also intercepting a null acquisition.
+                    raise Unsupported('post-unlock handler excludes acquisition')
         for handler in region.handlers:
             marker = getattr(handler, 'sync_enter', None)
             if marker is not None:
