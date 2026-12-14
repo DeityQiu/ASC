@@ -15224,6 +15224,65 @@ class Probe {
                     output = subprocess.check_output(['java', 'Probe'], cwd=base, text=True)
                     self.assertEqual(output, '377:33' if shape == 'resume' else '377:13', src)
 
+    def test_synchronized_switch_without_a_handler_keeps_the_selector_before_acquire(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        choose = (b'LSelect;', b'choose', b'I', (obj,))
+
+        def render(mode):
+            def body(c):
+                read = struct.pack('<BBHH', 0x71, 0x10, c['m'][choose], 1) + b'\x0a\x00'
+                acquire = b'\x1d\x01'
+                prefix = acquire + read if mode == 'throws' else read + acquire
+                release = {'wrong': b'\x1e\x02', 'missing': b'\x00\x00'}.get(mode, b'\x1e\x01')
+                return (
+                    prefix
+                    + b'\x2b\x00\x07\x00\x00\x00'  # 5 packed-switch v0, payload at 12
+                    + b'\x1e\x01\x11\x02'          # 8 default
+                    + release + b'\x11\x01'        # 10 case 0
+                    + struct.pack('<HHii', 0x100, 1, 0, 5)
+                )
+
+            dex = _build_custom_dex([{
+                'desc': b'LChoice;', 'access': 1, 'super': obj,
+                'directs': [(b'pick', obj, (obj, obj), 0x20009, (3, 2, 1, body))],
+            }], extra_methods=[choose])
+            return AscHandler().getclass(dex, 'LChoice;')
+
+        src = render('valid')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertIn('synchronized (', src, src)
+        self.assertLess(src.index('Select.choose('), src.index('synchronized ('))
+        for mode in ('wrong', 'missing', 'throws'):
+            self.assertIn('// monitor-', render(mode), mode)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Choice.java').write_text(src, encoding='utf-8')
+                (root / 'Select.java').write_text("""
+class Select {
+    static int n;
+    static int choose(Object lock) {
+        if (lock != null && Thread.holdsLock(lock)) throw new AssertionError();
+        return n++;
+    }
+    public static void main(String[] args) {
+        Object a = new Object(), b = new Object();
+        if (Choice.pick(a, b) != a || Choice.pick(a, b) != b) throw new AssertionError();
+        try { Choice.pick(null, b); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        if (n != 3 || Thread.holdsLock(a)) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Select.java', 'Choice.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Select'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_without_rethrow_requires_coverage_until_each_unlock(self):
         import shutil
         import struct

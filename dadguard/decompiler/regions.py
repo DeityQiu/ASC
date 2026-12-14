@@ -1280,7 +1280,7 @@ def _order_sync_handlers_inner_first(graph, raw_handlers):
 
 
 def _mark_caught_method(graph):
-    """Recover a single entry lock whose handlers consume every exception.
+    """Recover a single entry lock with no uncaught exceptions in its body.
 
     There is no unlock-and-rethrow handler to remove. Keep all business
     catches and require a proof of release for every normal and exceptional
@@ -1288,7 +1288,7 @@ def _mark_caught_method(graph):
     an implicit finally just because other paths return through an exit.
     """
     entry = graph.entry
-    if not graph.reverse_catch_edges or entry is None or graph.catch_edges.get(entry):
+    if entry is None or graph.catch_edges.get(entry):
         return
     start = entry.get_ins() or ()
     enters = [ins for ins in start if isinstance(ins, MonitorEnterExpression)]
@@ -1300,6 +1300,14 @@ def _mark_caught_method(graph):
         return
     split = start.index(enter)
     tail = start[split + 1:]
+    if not graph.reverse_catch_edges:
+        # A split into non-throwing return arms needs no try table. Keep
+        # the selector's definition, including reads and calls, outside.
+        if (
+            not tail or len(graph.sucs(entry)) < 2
+            or not isinstance(tail[-1], (SwitchExpression, ConditionalExpression, ConditionalZExpression))
+        ):
+            return
     if not all(never_throws(i) for i in tail):
         return
 
