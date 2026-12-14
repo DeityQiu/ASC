@@ -2537,6 +2537,38 @@ def _choice_orientations(scan, normalize, is_class):
     return result
 
 
+def _reversed_operands(dex_ops, class_ops):
+    """Prove a change in direction without pairing blocks by layout.
+
+    Even in a dispatch loop the same two exact input sets can reach an
+    ordered operation. Compare both orientations together. A copied tail,
+    an unknown operand or a different producer cannot establish a swap.
+    """
+    def directions(ops):
+        return collections.Counter(
+            (op, left, right) for op, left, right in ops
+            if op in _NON_COMM_OPS and left and right and left != right
+        )
+
+    expected = directions(dex_ops)
+    if not expected:
+        return False, None
+    actual = directions(class_ops)
+    compared = False
+    for key, count in expected.items():
+        op, left, right = key
+        other = op, right, left
+        if count + expected[other] != actual[key] + actual[other]:
+            continue
+        compared = True
+        if count > actual[key]:
+            return True, (
+                'operand_reversed', op, _fmt_prov(left), _fmt_prov(right),
+                (count, expected[other]), (actual[key], actual[other]),
+            )
+    return compared, None
+
+
 def _reversed_choice(dex_scan, cls_scan, normalize):
     """A forward proof works even for switch loops and inlined bodies.
 
@@ -5248,6 +5280,18 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                 polarity_before = len(polarity_shifts)
                 init_shift = _initializer_shift(dm_scan, eff_c, norm_prov_set)
                 if has_dispatch or has_inlined_anon:
+                    def directional(scan, is_class):
+                        for op, lp, rp in scan['arith_ops']:
+                            if op in _NON_COMM_OPS:
+                                yield op, norm_prov_set(lp, is_class), norm_prov_set(rp, is_class)
+                    compared, reversal = _reversed_operands(
+                        directional(dm_scan, False), directional(eff_c, True)
+                    )
+                    if compared:
+                        stats['arith_compared_methods'] += 1
+                        stats['arith_direction_compared_methods'] += 1
+                    if reversal:
+                        arith_shifts.append((bin_name, cmname, cmdesc, reversal))
                     if dm_scan.get('array_inits'):
                         stats['array_compared_methods'] += 1
                     if init_shift:
@@ -5266,6 +5310,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                 # ---------------- GATE 11: ARITHMETIC & BITWISE EXPRESSIONS ----------------
                 if not has_str_switch:
                     stats['arith_compared_methods'] += 1
+                    arith_before = len(arith_shifts)
                     d_arith = [(opn, norm_prov_set(lp, False), norm_prov_set(rp, False)) for opn, lp, rp in dm_scan['arith_ops']]
                     c_arith = [(opn, norm_prov_set(lp, True), norm_prov_set(rp, True)) for opn, lp, rp in eff_c['arith_ops']]
                     # Re-attach DEX `xor-int/lit8 1` when javac also emitted an explicit `I_XOR` (i.e. `int ^ 1` rather than `!bool`),
@@ -5366,6 +5411,13 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     (bin_name, cmname, cmdesc, ('op_multiset_shift', dict(d_op_counts), dict(c_op_counts)))
                                 )
                                 break
+
+                    # Overlapping possible values may pass the compatibility
+                    # matching even when their full sets have changed sides.
+                    if len(arith_shifts) == arith_before:
+                        _, reversal = _reversed_operands(d_arith, c_arith)
+                        if reversal:
+                            arith_shifts.append((bin_name, cmname, cmdesc, reversal))
 
                 # ---------------- GATE 12: ARRAY ELEMENT READS & WRITES ----------------
                 stats['array_compared_methods'] += 1

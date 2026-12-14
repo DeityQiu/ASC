@@ -664,6 +664,55 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual(len(bad_res['arith_shifts']), 1)
 
+    def test_dispatch_operand_reversal_preserves_counts_and_ignores_layout(self):
+        from droidasc.gates.expr_check import _reversed_operands
+
+        left = frozenset({('PARAM', 0)})
+        right = frozenset({('PARAM', 1)})
+        sub = ('I_SUB', left, right)
+        rev = ('I_SUB', right, left)
+        # Both directions are present in the DEX. Block layout alone
+        # changes the order, whereas reversing one occurrence changes use.
+        self.assertEqual(_reversed_operands([sub, rev], [rev, sub]), (True, None))
+        self.assertIsNotNone(_reversed_operands([sub, rev, sub], [rev, sub, rev])[1])
+        self.assertIsNone(_reversed_operands([sub, rev], [rev, sub, rev])[1])
+        for op in ('I_ADD', 'F_MUL', 'I_AND'):
+            self.assertEqual(_reversed_operands([(op, left, right)], [(op, right, left)]),
+                             (False, None))
+        self.assertEqual(_reversed_operands([sub], [('I_SUB', right, None)]), (False, None))
+
+        dex = _build_custom_dex([{
+            'desc': b'Lp/ExprProbe;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'sub', b'I', (b'I', b'I'), 9, (3, 2, 0, lambda _: (
+                    b'\x91\x00\x01\x02\x0f\x00'
+                ))),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'classes.dex'
+            path.write_bytes(dex)
+            for flip in (False, True):
+                out = _compile_java(root, f"""
+                    package p;
+                    public class ExprProbe {{
+                        static int sub(int x, int y) {{
+                            int state = 0;
+                            for (;;) switch (state) {{
+                                case 0: state = 1; break;
+                                default: return {'y - x' if flip else 'x - y'};
+                            }}
+                        }}
+                    }}
+                """)
+                try:
+                    gate = compare_expr_and_scopes(_load_dex_model(str(path), 'classes.dex'), out)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([s[3][:2] for s in gate['arith_shifts']],
+                                 [('operand_reversed', 'I_SUB')] if flip else [])
+
     def test_dispatch_loop_keeps_argument_selection_on_each_edge(self):
         owner = b'Lp/ExprProbe;'
         sink = (owner, b'consume', b'V', (b'I',))
