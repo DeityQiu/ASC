@@ -13896,6 +13896,78 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '1:2')
 
+    def test_synchronized_conditional_hook_after_release_excludes_null_acquire(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        lock = b'Ljava/lang/Object;'
+        visit = (b'LTrace;', b'visit', b'V', (lock, b'Z'))
+        record = (b'LTrace;', b'record', b'V', (lock,))
+
+        def render(mode):
+            def body(c):
+                hook = (b'\x38\x02\x05\x00'
+                        + struct.pack('<BBHH', 0x71, 0x10, c['m'][record], 1))
+                release = b'\x1e\x04' if mode == 'other' else b'\x1e\x01'
+                code = (
+                    b'\x1d\x01'                                       # 0 enter
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][visit], 0x31)
+                    + b'\x1e\x01\x0e\x00'                             # 4 exit, return
+                    + b'\x0d\x00'                                     # 6 catch
+                    + (hook + release if mode == 'before' else release + hook)
+                    + b'\x27\x00'
+                )
+                return code, [(1, 3, [], 6)]
+
+            dex = _build_custom_dex([{
+                'desc': b'LConditional;', 'access': 1, 'super': lock,
+                'directs': [(b'go', b'V', (lock, b'Z', b'Z', lock), 9, (5, 4, 2, body))],
+            }], extra_methods=[visit, record])
+            return AscHandler().getclass(dex, 'LConditional;')
+
+        src = render('after')
+        self.assertIn('synchronized (', src, src)
+        self.assertNotIn('// monitor-', src, src)
+        for mode in ('before', 'other'):
+            self.assertIn('// monitor-', render(mode), mode)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Conditional.java').write_text(src, encoding='utf-8')
+                (root / 'Trace.java').write_text("""
+class Trace {
+    static final Error failure = new Error();
+    static int records;
+    static void visit(Object lock, boolean fail) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError();
+        if (fail) throw failure;
+    }
+    static void record(Object lock) {
+        records++;
+        if (lock == null || Thread.holdsLock(lock)) throw new AssertionError();
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        Conditional.go(lock, true, false, null);
+        for (boolean enabled : new boolean[]{false, true}) {
+            try { Conditional.go(lock, enabled, true, null); throw new AssertionError(); }
+            catch (Error ex) { if (ex != failure || Thread.holdsLock(lock)) throw ex; }
+        }
+        try { Conditional.go(null, true, true, null); throw new AssertionError(); }
+        catch (NullPointerException ok) {}
+        if (records != 1) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                result = subprocess.run(
+                    ['javac', '--release', '17', 'Conditional.java', 'Trace.java'],
+                    cwd=root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + src)
+                subprocess.check_call(['java', 'Trace'], cwd=root)
+
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil
         import struct

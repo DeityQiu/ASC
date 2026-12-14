@@ -391,6 +391,38 @@ def _outer_read_vars(graph, nodes, others):
     return read
 
 
+def _conditional_release(graph, handler):
+    """Exceptional exit, optional void hook, rethrow of the caught value."""
+    head = handler.get_ins()
+    if (
+        len(head) != 3 or not isinstance(head[0], MoveExceptionExpression)
+        or not isinstance(head[1], MonitorExitExpression)
+        or head[0].ref == head[1].ref
+        or not isinstance(head[2], ConditionalZExpression)
+        or graph.reverse_edges.get(handler) or graph.catch_edges.get(handler)
+        or (handler.catch_types or [handler.catch_type]) != ['Ljava/lang/Throwable;']
+    ):
+        return None
+    branches = graph.sucs(handler)
+    if len(branches) != 2:
+        return None
+    for hook, tail in (branches, branches[::-1]):
+        call, end = hook.get_ins(), tail.get_ins()
+        if (
+            len(call) == len(end) == 1
+            and isinstance(call[0], AssignExpression) and call[0].lhs is None
+            and type(call[0].rhs) is InvokeStaticInstruction
+            and isinstance(end[0], ThrowExpression)
+            and end[0].ref == head[0].ref and not graph.sucs(tail)
+            and not graph.catch_edges.get(hook) and not graph.catch_edges.get(tail)
+            and graph.sucs(hook) == [tail]
+            and set(graph.all_preds(hook)) == {handler}
+            and set(graph.all_preds(tail)) == {handler, hook}
+        ):
+            return head[1]
+    return None
+
+
 def _monitor_handler(graph, handler):
     """
     (lock register, chain nodes, what else it does) if handler unlocks and
@@ -1251,8 +1283,13 @@ def mark_synchronized(graph):
             register, chain, between, beside, live_stubs = (
                 _monitor_handler_with_live_stubs(graph, handler)
             )
+        conditional_release = None
         if register is None:
-            continue
+            conditional_release = _conditional_release(graph, handler)
+            if conditional_release is None:
+                continue
+            register, chain = _lock_id(conditional_release), [handler]
+            between, beside = 'unlocked', ()
         live_nodes = [entry[0] for entry in live_stubs]
         # (the handlers of other try ranges of the same block: they end in
         # the same unlock, and go with it)
@@ -1765,6 +1802,8 @@ def mark_synchronized(graph):
                         if r_node in graph.reverse_catch_edges.get(handler, ()):
                             graph.reverse_catch_edges[handler].remove(r_node)
             marker.sync_inner = outside
+            if conditional_release is not None:
+                marker.sync_conditional_release = conditional_release
             marker.sync_outside = {handler} if outside else set()
             # the handlers the exception goes on to once the lock is
             # given back: their clauses are around the block
