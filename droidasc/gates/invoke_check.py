@@ -2132,6 +2132,38 @@ def _compute_jvm_call_provenance(
     return tuple(call_sites_at_pc[pc] for pc in sorted(call_sites_at_pc))
 
 
+def _effect_permutation(d_blocks, c_blocks):
+    """Compare straight-line occurrences, even of non-unique effects.
+
+    Physical block order is not an execution order. Within a block, keep
+    the sequence of calls and stores. Across blocks compare its multiplicity
+    only when both sides have the same number of blocks with the same bag
+    of effects. Splitting a block or duplicating a tail is not a permutation.
+    """
+    def group(blocks):
+        bags = collections.defaultdict(collections.Counter)
+        for block in blocks:
+            if len(block) < 2:
+                continue
+            bag = frozenset(collections.Counter(block).items())
+            if len(bag) > 1:
+                bags[bag][tuple(block)] += 1
+        return bags
+
+    original = group(d_blocks)
+    if not original:
+        return None
+    compiled = group(c_blocks)
+    for bag, d in original.items():
+        c = compiled.get(bag)
+        if not c or c == d or sum(d.values()) != sum(c.values()):
+            continue
+        before, after = next(iter(d - c)), next(iter(c - d))
+        at = next(i for i in range(len(before)) if before[i] != after[i])
+        return ('block_effect_order', at, before[at], after[at])
+    return None
+
+
 def scan_dex_method_order(dex, method):
     """Return basic-block partitioned side-effect sequences (calls, iput/sput, aput) for a DexMethod."""
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
@@ -6528,6 +6560,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 [_sig(x) for x in c_blocks[0]],
                             )
 
+                        if not found_shift:
+                            found_shift = _effect_permutation(d_blocks, c_blocks)
                         if found_shift:
                             order_shifts.append((bin_name, cmname, cmdesc, found_shift))
 

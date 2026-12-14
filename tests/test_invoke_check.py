@@ -901,6 +901,52 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(len(bad['overload_shifts']), 1)
             self.assertEqual(bad['overload_shifts'][0][2], '(Ljava/lang/String;)V')
 
+    def test_effects_repeated_in_exclusive_branches_keep_their_local_order(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/Repeated;'
+
+        def run(c):
+            def call(name):
+                return struct.pack('<BBHH', 0x71, 0, c['m'][(owner, name, b'V', ())], 0)
+            a, b = call(b'a'), call(b'b')
+            return b'\x38\x00\x09\x00' + a + b + b'\x0e\x00' + b + a + b'\x0e\x00'
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'a', b'V', (), 0x109, None), (b'b', b'V', (), 0x109, None),
+                (b'run', b'V', (b'I',), 9, (1, 1, 0, run)),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, target = root / 'Repeated.java', root / 'classes.dex'
+            target.write_bytes(dex)
+            for swap in (False, True):
+                # The source puts the x == 0 arm first. The physical DEX
+                # order is the opposite, but only the swap changes a path.
+                src.write_text(f"""
+                    package p;
+                    public class Repeated {{
+                        static native void a();
+                        static native void b();
+                        static void run(int x) {{
+                            if (x == 0) {{ {'a(); b();' if swap else 'b(); a();'} return; }}
+                            a(); b();
+                        }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_invokes(model, root)['order_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([(s[1], s[3][0]) for s in shifts],
+                                 [('run', 'block_effect_order')] if swap else [], shifts)
+
     def test_evaluation_order_check_catches_call_and_write_swaps(self):
         import hashlib
         import struct
