@@ -413,7 +413,7 @@ class _Typer:
                         owner = ('[' * cls_text.count('[]') + prim) if prim else None
                 elif owner and owner[0] != '[':
                     owner = 'L%s;' % owner
-            self._child(node, node.base, owner)
+            self._child(node, node.receiver, owner)
             for key, ptype in zip(node.args, node.ptype):
                 self._child(node, key, ptype)
             for position, (key, ptype) in enumerate(zip(node.args, node.ptype)):
@@ -799,7 +799,7 @@ class _Typer:
         """
         import copy
 
-        seen = {node.base} if getattr(node, 'base', None) is not None else set()
+        seen = {node.receiver} if getattr(node, 'base', None) is not None else set()
         for position, key in enumerate(node.args):
             if key not in seen:
                 seen.add(key)

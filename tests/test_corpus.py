@@ -12196,7 +12196,7 @@ class RoadmapCoverageTests(unittest.TestCase):
                 # splitReg(4): v1_pre=9 -> v0=18 -> slot=23 -> v0=46 -> slot_2=9 -> v0=64 -> "64"
                 self.assertEqual(run.stdout, '12:118:64')
 
-    def test_generic_array_field_raw_access_avoids_cce_and_non_this_invoke_super_is_marked(self):
+    def test_invoke_super_preserves_foreign_receiver_and_nonvirtual_dispatch(self):
         import shutil
         import struct
         import subprocess
@@ -12204,14 +12204,23 @@ class RoadmapCoverageTests(unittest.TestCase):
         from droidasc.asc_client.asc_handler import AscHandler
         from droidasc.mcp_server import _confidence_of
 
-        # Part 1: non-`this` `invoke-super {v0}` emits explicit `/* ASC: invoke-super receiver is not this */`
-        # while ordinary `this` `invoke-super {p0}` remains clean without synthetic markers.
+        # The receiver and the dispatch mode both matter. this.tag, alt.tag
+        # and the superclass implementation on alt have three different results.
         def base_init(c):
             m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
             return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0x0000) + b'\x0e\x00'
 
-        def base_tag(_c):
-            return b'\x12\x70\x0f\x00'
+        def base_tag(c):
+            field = c['f'][(b'Lpkg/SupBase;', b'value', b'I')]
+            return struct.pack('<BBH', 0x52, 0x00, field) + b'\x0f\x00'
+
+        def sub_init(c):
+            init = c['m'][(b'Lpkg/SupBase;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, init, 0) + b'\x0e\x00'
+
+        def sub_range(c):
+            sup = c['m'][(b'Lpkg/SupBase;', b'tag', b'I', ())]
+            return struct.pack('<BBHH', 0x75, 1, sup, 1) + b'\x0a\x00\x0f\x00'
 
         def sub_normal(c):
             m_sup = c['m'][(b'Lpkg/SupBase;', b'tag', b'I', ())]
@@ -12236,6 +12245,7 @@ class RoadmapCoverageTests(unittest.TestCase):
                     'access': 0x0001,
                     'super': b'Ljava/lang/Object;',
                     'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, base_init))],
+                    'ifields': [(b'value', b'I', 0x0001)],
                     'virtuals': [(b'tag', b'I', (), 0x0001, (1, 1, 0, base_tag))],
                 },
                 {
@@ -12243,24 +12253,52 @@ class RoadmapCoverageTests(unittest.TestCase):
                     'access': 0x0001,
                     'super': b'Lpkg/SupBase;',
                     'ifields': [(b'alt', b'Lpkg/SupSub;', 0x0001)],
-                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, base_init))],
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sub_init))],
                     'virtuals': [
+                        (b'asc_super$0', b'I', (), 0x0001, (1, 1, 0, lambda _: b'\x12\x50\x0f\x00')),
                         (b'normalSuper', b'I', (), 0x0001, (1, 1, 1, sub_normal)),
                         (b'foreignSuper', b'I', (), 0x0001, (2, 1, 1, sub_foreign)),
+                        (b'rangeSuper', b'I', (b'Lpkg/SupSub;',), 0x0001, (2, 2, 1, sub_range)),
+                        (b'tag', b'I', (), 0x0001, (1, 1, 0, lambda _: b'\x12\x70\x0f\x00')),
                     ],
                 },
             ],
             extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
         )
-        src_sub = AscHandler().getclass(dex_sup, 'Lpkg/SupSub;')
-        m_norm = src_sub[src_sub.index('normalSuper') : src_sub.index('foreignSuper')]
-        m_for = src_sub[src_sub.index('foreignSuper') :]
+        src_sub, refs = AscHandler().getclass_with_metadata(dex_sup, 'Lpkg/SupSub;')
+        m_norm = method(src_sub, 'normalSuper')
+        m_for = method(src_sub, 'foreignSuper')
+        self.assertIn('super.tag()', m_norm)
         self.assertNotIn('ASC:', m_norm)
         self.assertFalse(_confidence_of(m_norm)['has_asc_synthetic'])
-        self.assertIn('/* ASC: invoke-super receiver is not this */ super.tag()', m_for)
+        self.assertNotIn('super.tag()', m_for)
+        self.assertIn('asc_super$1', m_for)
         self.assertTrue(_confidence_of(m_for)['has_asc_synthetic'])
+        self.assertEqual(src_sub.count('private int asc_super$'), 1)
+        self.assertTrue(any(src_sub[r[0]:r[1]].startswith('asc_super$') and r[4] == 'tag' for r in refs))
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'SupBase.java').write_text(AscHandler().getclass(dex_sup, 'Lpkg/SupBase;'))
+                (p / 'SupSub.java').write_text(src_sub)
+                (p / 'Run.java').write_text(
+                    'package pkg; public class Run { public static void main(String[] args) {'
+                    ' SupSub x = new SupSub(), y = new SupSub(); x.alt = y; x.value = 4; y.value = 9;'
+                    ' if (x.normalSuper() != 4 || x.foreignSuper() != 9 || x.rangeSuper(y) != 9'
+                    '     || y.tag() != 7 || x.asc_super$0() != 5) throw new AssertionError();'
+                    ' x.alt = null; try { x.foreignSuper(); throw new AssertionError(); }'
+                    ' catch (NullPointerException ok) {} }}'
+                )
+                subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
+                subprocess.run(['java', '-cp', tmp, 'pkg.Run'], check=True)
 
-        # Part 2: generic `T[]` field backed at runtime by `new Object[]` (Kotlin `MutableVector<T>.content`)
+    def test_generic_array_field_raw_access_avoids_cce(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        # Generic `T[]` field backed at runtime by `new Object[]` (Kotlin `MutableVector<T>.content`)
         # must raw-qualify external receiver access `((Vec) this.vec).content[0]` so recompiled Java
         # does not crash at runtime with `ClassCastException: [Ljava.lang.Object; cannot be cast to [Lpkg.Node;`.
         r8_cands = sorted(Path(os.path.expanduser('~/.cache/asc-tools')).glob('r8*.jar'))

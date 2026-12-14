@@ -397,7 +397,7 @@ def _eval_children(expr):
     if isinstance(expr, InvokeStaticInstruction):
         return [v_m[a] for a in expr.args]
     if isinstance(expr, InvokeInstruction):
-        return [v_m[expr.base]] + [v_m[a] for a in expr.args]
+        return [v_m[expr.receiver]] + [v_m[a] for a in expr.args]
     if isinstance(expr, ReturnInstruction):
         return [v_m[expr.arg]] if expr.arg is not None else []
     if isinstance(expr, SwitchExpression):
@@ -1093,7 +1093,7 @@ def _use_expects_category(ins, reg, want_ref, return_type=None):
             return not want_ref
         return None
     if isinstance(inner, InvokeInstruction):
-        if not isinstance(inner, InvokeStaticInstruction) and inner.base == reg:
+        if not isinstance(inner, InvokeStaticInstruction) and inner.receiver == reg:
             return want_ref
         for k, pt in zip(inner.args, inner.ptype):
             if k == reg:
@@ -1384,7 +1384,7 @@ def _use_families(ins, reg, return_type=None):
                         fams.update(('J', 'D'))
         return fams
     if isinstance(inner, InvokeInstruction) and not isinstance(inner, InvokeCustomExpression):
-        if not isinstance(inner, InvokeStaticInstruction) and inner.base == reg:
+        if not isinstance(inner, InvokeStaticInstruction) and inner.receiver == reg:
             fams.add('R')
         for k, pt in zip(inner.args, inner.ptype):
             if k == reg:
@@ -2034,7 +2034,7 @@ def _replace_null_expr(expr, source):
                     local = True
             if local:
                 changed = True
-                if expr.base != source:
+                if expr.receiver != source:
                     expr.var_map.pop(source, None)
         return changed
     if isinstance(expr, FilledArrayExpression):

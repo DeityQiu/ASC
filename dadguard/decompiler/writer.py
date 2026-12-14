@@ -131,7 +131,7 @@ def _ordered_children(node):
     if isinstance(node, (FilledArrayExpression, InvokeCustomExpression, InvokeStaticInstruction)):
         return [vmap.get(a) for a in node.args]
     if isinstance(node, InvokeInstruction):
-        return [vmap.get(node.base)] + [vmap.get(a) for a in node.args]
+        return [vmap.get(node.receiver)] + [vmap.get(a) for a in node.args]
     if hasattr(node, 'rhs') and not isinstance(node, (AssignExpression, MoveExpression)):
         return [vmap.get(node.rhs)]
     return []
@@ -1188,6 +1188,7 @@ class Writer:
             if info is not None and self._write_inline(info, args, invokeInstr):
                 return
         assigned = False
+        bridge_receiver = None
         created_inner = base if isinstance(base, NewInstance) else late_new
         inner_pair = (
             util.constructions.nonstatic_inner(getattr(created_inner, 'type', None))
@@ -1238,18 +1239,10 @@ class Writer:
                 assigned = True
             late_new.visit(self)  # `new T`, see _join_late_constructors
         elif not own_static:
-            if (
-                name != '<init>'
-                and isinstance(base, BaseClass)
-                and base.cls == 'super'
-                and invokeInstr is not None
-            ):
-                s_reg = getattr(invokeInstr, 'super_recv_reg', None)
-                s_obj = invokeInstr.var_map.get(s_reg) if s_reg is not None else None
-                if 'static' in (getattr(self.method, 'access', None) or ()):
-                    self.write('/* ASC: invoke-super in static method */ ', data="COMMENT_NOTE")
-                elif s_obj is not None and not isinstance(s_obj, ThisParam):
-                    self.write('/* ASC: invoke-super receiver is not this */ ', data="COMMENT_NOTE")
+            if getattr(invokeInstr, 'super_recv_reg', None) is not None:
+                recv = invokeInstr.var_map[invokeInstr.super_recv_reg]
+                if not isinstance(recv, ThisParam):
+                    bridge_receiver = recv
             itf_qual = None
             if (
                 name != '<init>'
@@ -1266,7 +1259,18 @@ class Writer:
                     name,
                     invokeInstr.triple[2],
                 )
-            if itf_qual is not None:
+            if bridge_receiver is not None:
+                self.write('/* ASC: invoke-super on the original receiver */ ', data="COMMENT_NOTE")
+                # A private method is only visible through the declaring type.
+                owner = self.method.cls_name
+                if (
+                    isinstance(bridge_receiver, (Variable, CheckCastExpression))
+                    and bridge_receiver.get_type() == owner
+                ):
+                    bridge_receiver.visit(self)
+                else:
+                    self.visit_check_cast(bridge_receiver, get_type(owner), owner)
+            elif itf_qual is not None:
                 shown_itf = get_type(itf_qual)
                 self.visit_base_class(shown_itf, data=itf_qual)
                 self.write('.super')
@@ -1331,6 +1335,8 @@ class Writer:
                     )
                     or shown
                 )
+            if bridge_receiver is not None:
+                shown = self.method.super_bridge(invokeInstr, itf_qual, shown)
             if own_static:
                 self.write(shown)
             else:
@@ -1338,7 +1344,7 @@ class Writer:
                 self.write_ext(('INVOKE', '.'))
             self.write_ext(
                 (
-                    'NAME_METHOD_INVOKE',
+                    'ASC_SUPER_CALL' if bridge_receiver is not None else 'NAME_METHOD_INVOKE',
                     '%s' % shown,
                     call_name,
                     ptype,

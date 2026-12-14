@@ -566,6 +566,11 @@ class InvokeInstruction(IRForm):
         self.triple = triple
         assert triple[1] == name
 
+    @property
+    def receiver(self):
+        """The evaluated receiver, distinct from the literal super qualifier."""
+        return getattr(self, 'super_recv_reg', self.base)
+
     def get_type(self):
         if self.name == '<init>':
             return self.var_map[self.base].get_type()

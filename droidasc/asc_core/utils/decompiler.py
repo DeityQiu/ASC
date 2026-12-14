@@ -546,7 +546,7 @@ def _source_with_member_references(source_ext):
                     method.triple[2],
                     True,
                 ))
-            elif kind == "NAME_METHOD_INVOKE" and len(token) >= 7:
+            elif kind in ("NAME_METHOD_INVOKE", "ASC_SUPER_CALL") and len(token) >= 7:
                 invoke = token[6]
                 references.append((
                     start, offset, "method",

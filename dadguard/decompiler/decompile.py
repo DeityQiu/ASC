@@ -1958,9 +1958,57 @@ class DvClass:
             dvmethod.enum_info = getattr(self, '_enum_info', None)
             dvmethod.enum_values_field = self._enum_values_field()
             dvmethod.enum_rebuilt = getattr(self, 'enum_values', None) is not None
-            dvmethod.process()
         else:
-            method.process()
+            dvmethod = method
+        # Do not keep the whole class alive through every method's writer.
+        dvmethod.super_bridge = self._super_bridge
+        try:
+            dvmethod.process()
+        finally:
+            del dvmethod.super_bridge
+
+    def _super_bridge(self, call, qualifier, shown):
+        """Run invokespecial on the DEX receiver, even when it is not this.
+
+        A private instance method cannot be overridden. Its own this is the
+        receiver supplied by the caller, and its super is still lexical.
+        """
+        bridges = self.__dict__.setdefault('_super_bridges', {})
+        key = tuple(call.triple)
+        if key in bridges:
+            return bridges[key][0]
+        if not bridges:
+            self._bridge_names = set(self._declared_names().values())
+            self._bridge_names.update(
+                util.java_name(self._method_name(i)) for i in range(len(self.methods))
+            )
+        index = len(bridges)
+        while 'asc_super$%d' % index in self._bridge_names:
+            index += 1
+        name = 'asc_super$%d' % index
+        self._bridge_names.add(name)
+        args = ['p%d' % i for i in range(len(call.ptype))]
+        params = ', '.join('%s %s' % (util.get_type(t), a) for t, a in zip(call.ptype, args))
+        target = qualifier or self.superclass
+        known = util.constructions
+        if hasattr(known, 'declared_throws'):
+            thrown = known.declared_throws(target, call.name, call.triple[2])
+        else:
+            thrown = util.thrown(target, call.name, call.triple[2])
+        throws = ' throws ' + ', '.join(map(util.get_type, thrown)) if thrown else ''
+        prefix = util.get_type(qualifier) + '.' if qualifier else ''
+        result = '' if call.rtype == 'V' else 'return '
+        tokens = [
+            ('COMMENT', '\n    // ASC: preserve the receiver of invoke-super.\n'),
+            ('ASC_SUPER', '    private %s %s(%s)%s\n    {\n        %s%ssuper.' % (
+                util.get_type(call.rtype), name, params, throws, result, prefix,
+            )),
+            ('NAME_METHOD_INVOKE', shown, 'super -> ' + call.name, call.ptype,
+             call.rtype, call.var_map[call.base], call),
+            ('ASC_SUPER', '(%s);\n    }\n' % ', '.join(args)),
+        ]
+        bridges[key] = (name, tokens)
+        return name
 
     def process(self) -> None:
         # A method that cannot be decompiled must stay visible: record why it
@@ -2364,6 +2412,8 @@ class DvClass:
         else:
             source.extend(self._missing_constructors(is_rebuilt))
             source.extend(self._unimplemented())
+        for _, tokens in getattr(self, '_super_bridges', {}).values():
+            source.append(('ASC_HELPER', tokens))
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))
         return source
 
