@@ -41,9 +41,11 @@ from droidasc.gates.invoke_check import (
     _desc_slots,
     _h,
     _i,
+    _jvm_call,
     _load_dex_model,
     _read_dex_inputs,
     _reset_util_hooks,
+    _super_bridge_targets,
     build_stubs,
     compile_clean_sources,
     is_boxing,
@@ -234,6 +236,7 @@ def parse_class_cfg(data: bytes):
         nt = cp[ref[2]]
         return owner, cp[nt[1]][1], cp[nt[2]][1]
 
+    bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
     methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         if code_bytes is None:
@@ -257,9 +260,7 @@ def parse_class_cfg(data: bytes):
             info = None
             if op in (0xB6, 0xB7, 0xB8, 0xB9):
                 idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
-                owner, cname, cdesc = resolve_ref(idx)
-                kind = {0xB6: 'virtual', 0xB7: 'special', 0xB8: 'static', 0xB9: 'interface'}[op]
-                info = ('call', kind, owner, cname, cdesc)
+                info = ('call', *_jvm_call(op, resolve_ref(idx), bridges))
                 npc = pc + (5 if op == 0xB9 else 3)
             elif op == 0xBA:
                 idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]

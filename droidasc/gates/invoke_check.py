@@ -130,6 +130,53 @@ def _desc_slots(desc: str):
     return arg_s, ret_s
 
 
+def _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref):
+    """Recognize private, exact forwards of the receiver and every argument.
+
+    A name alone proves nothing. Require the entire body to be aload_0,
+    the descriptor's ordered local loads, invokespecial on a direct parent
+    with the same descriptor, and the corresponding return. No handlers,
+    synchronization, argument conversions, side effects or virtual dispatch.
+    """
+    bridges = {}
+    for flags, name, desc, code, handlers in raw_methods:
+        if flags != 0x0002 or not name.startswith('asc_super$') or handlers or not code:
+            continue
+        if not name[len('asc_super$'):].isdigit():
+            continue
+        params, ret = split_params(desc)
+        loads = bytearray([0x2A])
+        slot = 1
+        # iload, lload, fload, dload, aload (also the xreturn order).
+        kinds = {'J': 1, 'F': 2, 'D': 3, 'L': 4, '[': 4, 'V': 5}
+        for param in params:
+            kind = kinds.get(param[0], 0)
+            if slot <= 3:
+                loads.append(0x1A + 4 * kind + slot)
+            elif slot <= 255:
+                loads.extend((0x15 + kind, slot))
+            else:
+                break
+            slot += 2 if param in ('J', 'D') else 1
+        if slot > 255 or len(code) != len(loads) + 4 or not code.startswith(loads):
+            continue
+        if code[-4] != 0xB7 or code[-1] != 0xAC + kinds.get(ret[0], 0):
+            continue
+        target = resolve_ref(struct.unpack_from('>H', code, len(loads) + 1)[0])
+        owner, method, proto = target
+        if (owner == sup_cls or owner in itfs) and method != '<init>' and proto == desc:
+            bridges[(this_cls, name, desc)] = target
+    return bridges
+
+
+def _jvm_call(op, ref, bridges):
+    # Only the symbolic callee changes. Scan the real caller's operands,
+    # execution order and protected regions at the original instruction.
+    if bridges and op in (0xB6, 0xB7) and ref in bridges:
+        return ('special', *bridges[ref])
+    return (('virtual', 'special', 'static', 'interface')[op - 0xB6], *ref)
+
+
 def _read_uleb(buf: bytes, pos: int):
     res, shift = 0, 0
     while True:
@@ -758,6 +805,7 @@ def parse_class_file(data: bytes):
         nt = cp[ref[2]]
         return owner, cp[nt[1]][1], cp[nt[2]][1]
 
+    bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
     methods = {}
     order_methods = {}
     prov_methods = {}
@@ -790,10 +838,9 @@ def parse_class_file(data: bytes):
             info = None
             if op in (0xB6, 0xB7, 0xB8, 0xB9):
                 idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
-                owner, name, desc = resolve_ref(idx)
-                kind = {0xB6: 'virtual', 0xB7: 'special', 0xB8: 'static', 0xB9: 'interface'}[op]
-                invokes.append((kind, owner, name, desc))
-                info = ('call', kind, owner, name, desc)
+                call = _jvm_call(op, resolve_ref(idx), bridges)
+                invokes.append(call)
+                info = ('call', *call)
                 npc = pc + (5 if op == 0xB9 else 3)
             elif op == 0xBA:
                 idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]

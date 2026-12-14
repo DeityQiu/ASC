@@ -47,6 +47,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _fmt_prov_atom,
     _is_cexpr_prov,
     _is_inlined_dex_anon_cls,
+    _jvm_call,
     _load_dex_model,
     _make_computed_atom,
     _merge_call_ords,
@@ -57,6 +58,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _read_dex_inputs,
     _read_uleb_fast,
     _reset_util_hooks,
+    _super_bridge_targets,
     _widen_prov_set,
     build_stubs,
     is_boxing,
@@ -557,12 +559,13 @@ def parse_class_expr_and_scopes(data: bytes):
         cname = cp[cp[cls_idx][1]][1]
         return cname if cname.startswith('[') else f'L{cname};'
 
+    bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
     methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         if code_bytes is None:
             continue
         methods[(mname, mdesc)] = _scan_jvm_method(
-            this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp
+            this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges
         )
     return {
         'this': this_cls,
@@ -574,7 +577,7 @@ def parse_class_expr_and_scopes(data: bytes):
 
 
 def _scan_jvm_method(
-    this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp
+    this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges=None
 ):
     n = len(code_bytes)
     leaders = {0}
@@ -598,8 +601,7 @@ def _scan_jvm_method(
             npc = pc + 3
         elif op in (0xB6, 0xB7, 0xB8, 0xB9):
             idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
-            kind = {0xB6: 'virtual', 0xB7: 'special', 0xB8: 'static', 0xB9: 'interface'}[op]
-            info = ('call', kind, *resolve_ref(idx))
+            info = ('call', *_jvm_call(op, resolve_ref(idx), bridges))
             npc = pc + (5 if op == 0xB9 else 3)
         elif op == 0xBA:
             idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]

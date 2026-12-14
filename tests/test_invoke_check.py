@@ -285,6 +285,55 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(indy[5][1], 'Sample')
             self.assertTrue(indy[5][2].startswith('lambda$'))
 
+    def test_private_super_bridge_requires_exact_forwarding(self):
+        from droidasc.gates.cfg_check import parse_class_cfg
+        from droidasc.gates.expr_check import parse_class_expr_and_scopes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'Child.java'
+            src.write_text("""
+                class Parent {
+                    int f(int x, int y) { return x - y; }
+                    void g(long x, double y, Object[] z) {}
+                }
+                class Child extends Parent {
+                    private int asc_super$0(int x, int y) { return super.f(x, y); }
+                    private int asc_super$1(int x, int y) { return super.f(y, x); }
+                    private int asc_super$2(int x, int y) { return this.f(x, y); }
+                    private synchronized int asc_super$3(int x, int y) { return super.f(x, y); }
+                    private int asc_super$4(int x, int y) { return super.f(x, y) + 1; }
+                    private int asc_super$5(int x, int y) {
+                        try { return super.f(x, y); } catch (Exception ex) { return 0; }
+                    }
+                    int asc_super$6(int x, int y) { return super.f(x, y); }
+                    private void asc_super$7(long x, double y, Object[] z) { super.g(x, y, z); }
+                    int good(Child other, int a, int b) { return other.asc_super$0(a, b); }
+                    int wrongReceiver(Child other, int a, int b) { return this.asc_super$0(a, b); }
+                    int bad(int a, int b) {
+                        return asc_super$1(a,b) + asc_super$2(a,b) + asc_super$3(a,b)
+                             + asc_super$4(a,b) + asc_super$5(a,b) + asc_super$6(a,b);
+                    }
+                    void wide(Child other, long a, double b, Object[] c) { other.asc_super$7(a,b,c); }
+                }
+            """, encoding='utf-8')
+            subprocess.run([JAVAC, '-d', tmp, str(src)], check=True)
+            data = (Path(tmp) / 'Child.class').read_bytes()
+        parsed = parse_class_file(data)
+        cfg = parse_class_cfg(data)
+        expr = parse_class_expr_and_scopes(data)
+        good = ('good', '(LChild;II)I')
+        target = ('special', 'Parent', 'f', '(II)I')
+        self.assertEqual(parsed['methods'][good][1], [target])
+        self.assertEqual(expr['methods'][good]['calls'], [target])
+        self.assertIn(('call', *target), cfg['methods'][good]['blocks_events'][0])
+        self.assertEqual(parsed['prov_methods'][good][0][5], {('PARAM', 0)})
+        self.assertEqual(parsed['prov_methods'][('wrongReceiver', good[1])][0][5], {'THIS'})
+        wide = ('wide', '(LChild;JD[Ljava/lang/Object;)V')
+        self.assertEqual(parsed['methods'][wide][1], [('special', 'Parent', 'g', '(JD[Ljava/lang/Object;)V')])
+        bad = ('bad', '(II)I')
+        for calls in (parsed['methods'][bad][1], expr['methods'][bad]['calls']):
+            self.assertEqual([c[2] for c in calls], [f'asc_super${i}' for i in range(1, 7)])
+
     def test_corpus_dex_has_zero_overload_shifts(self):
         res = run_invoke_check(str(CORPUS_DEX), jobs=2)
         self.assertGreater(res['compiled_top_files'], 0)
