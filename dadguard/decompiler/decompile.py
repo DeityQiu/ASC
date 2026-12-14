@@ -2143,6 +2143,12 @@ class DvClass:
                 and field.get_access_flags() & 0x100a == 0x1008
                 for field in self.fields
             )
+            if 'enum' in self.access and not self._expose_enum_values:
+                # Keep reads in an instrumented values() tied to the DEX
+                # array rather than to a second implicit Java copy.
+                self._expose_enum_values = bool(
+                    enums.static_name(self.thisclass, 'values', '()' + wanted)
+                )
         return found
 
     def _enum_constants(self) -> list[str]:
@@ -3737,8 +3743,8 @@ class DvClass:
         if not encoded.get_access_flags() & 0x8:  # static
             return False
         descriptor = encoded.get_descriptor()
-        if name == 'valueOf' and getattr(method, 'declared_name', None):
-            return False  # the DEX lookup has its own body and a distinct name
+        if name in ('values', 'valueOf') and getattr(method, 'declared_name', None):
+            return False  # the DEX method has its own body and a distinct name
         if name not in enums.GENERATED_METHODS:
             # (values() under another name, an obfuscator's, stays: what
             # calls it calls it by that name. It reads `values()` where

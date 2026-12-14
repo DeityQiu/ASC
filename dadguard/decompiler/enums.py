@@ -1564,20 +1564,23 @@ def _above_has(owner, name, parameters, platform_only=False):
     return None
 
 
-def _lookup_name(owner, name, descriptor):
-    if name != 'valueOf' or key(descriptor) != '(Ljava/lang/String;)' + owner:
+def _reserved_enum_name(owner, name, descriptor):
+    if name not in ('values', 'valueOf'):
+        return None
+    expected = ('()[' if name == 'values' else '(Ljava/lang/String;)') + owner
+    if key(descriptor) != expected:
         return None
     found = outline(owner)
     if not found or found[0] != 'Ljava/lang/Enum;':
         return None
-    custom = getattr(util.constructions, 'has_custom_enum_lookup', None)
-    if custom is None or not custom(owner):
+    custom = getattr(util.constructions, 'has_custom_enum_method', None)
+    if custom is None or not custom(owner, name):
         return None
     taken = {util.java_name(n) for n, _, _ in found[2]}
-    shown, i = 'asc_valueOf', 1
+    shown, i = 'asc_' + name, 1
     while shown in taken:
         i += 1
-        shown = 'asc_valueOf_%d' % i
+        shown = 'asc_%s_%d' % (name, i)
     return shown
 
 
@@ -1595,9 +1598,9 @@ def static_name(owner, name, descriptor):
     if slot not in _tables:
         found = None
         try:
-            # Java reserves valueOf(String) on enums. Both declarations and
-            # calls must keep an application-specific implementation.
-            found = _lookup_name(owner, name, descriptor)
+            # Both declarations and calls must preserve an application
+            # implementation of a method reserved by Java enums.
+            found = _reserved_enum_name(owner, name, descriptor)
             if found is None and _above_has(owner, name, tuple(_parameter_types(descriptor))):
                 found = '%s_static' % util.java_name(name)
         except Exception:

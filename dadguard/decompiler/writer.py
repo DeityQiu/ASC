@@ -716,11 +716,14 @@ class Writer:
         self.write('\n%s' % self.space())
         self.write_ext(('NEWLINE', '\n%s' % (self.space())))
         if (
-            self.method.name == 'valueOf'
-            and (getattr(self.method, 'declared_name', None) or '').startswith('asc_valueOf')
+            self.method.name in ('valueOf', 'values')
+            and (getattr(self.method, 'declared_name', None) or '').startswith(
+                'asc_' + self.method.name
+            )
         ):
-            note = ('// ASC: DEX valueOf(String) has custom behavior. '
-                    'Java reserves the original enum method.\n' + self.space())
+            signature = 'values()' if self.method.name == 'values' else 'valueOf(String)'
+            note = ('// ASC: DEX %s has custom behavior. '
+                    'Java reserves the original enum method.\n' % signature + self.space())
             self.write(note)
             self.write_ext(('COMMENT', note))
         if notes:

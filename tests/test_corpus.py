@@ -1453,6 +1453,103 @@ public class Names {
                 self.assertEqual(result.returncode, 0, result.stderr + src + other)
                 subprocess.check_call(['java', 'pkg.Names'], cwd=root)
 
+    def test_enum_values_keeps_hooks_and_clones_the_exposed_array(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj, base, enum = b'Ljava/lang/Object;', b'Ljava/lang/Enum;', b'Lpkg/Flag;'
+        array = b'[' + enum
+        ctor = (base, b'<init>', b'V', (b'Ljava/lang/String;', b'I'))
+        field = (enum, b'all', array)
+        tick = (b'Lpkg/Record;', b'tick', b'V', ())
+        clone = (array, b'clone', obj, ())
+        target = (enum, b'values', array, ())
+
+        def init(c):
+            return struct.pack('<BBHH', 0x70, 0x30, c['m'][ctor], 0x210) + b'\x0e\x00'
+
+        def clinit(c):
+            return (
+                struct.pack('<BBH', 0x22, 0, c['t'][enum])
+                + struct.pack('<BBH', 0x1a, 1, c['s'][b'OK'])
+                + b'\x12\x02'
+                + struct.pack('<BBHH', 0x70, 0x30, c['m'][(enum, *ctor[1:])], 0x210)
+                + struct.pack('<BBH', 0x69, 0, c['f'][(enum, b'OK', enum)])
+                + struct.pack('<BBHH', 0x24, 0x10, c['t'][array], 0)
+                + b'\x0c\x01' + struct.pack('<BBH', 0x69, 1, c['f'][field])
+                + b'\x0e\x00'
+            )
+
+        def read(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][target], 0) + b'\x0c\x00\x11\x00'
+
+        def build(hook, exposed):
+            def values(c):
+                return (
+                    (struct.pack('<BBHH', 0x71, 0, c['m'][tick], 0) if hook else b'')
+                    + struct.pack('<BBH', 0x62, 0, c['f'][field])
+                    + struct.pack('<BBHH', 0x6e, 0x10, c['m'][clone], 0)
+                    + b'\x0c\x00' + struct.pack('<BBH', 0x1f, 0, c['t'][array])
+                    + b'\x11\x00'
+                )
+
+            dex = _build_custom_dex([{
+                'desc': enum, 'access': 0x4011, 'super': base,
+                'sfields': [(b'OK', enum, 0x4019),
+                            (b'all', array, 0x1019 if exposed else 0x101a)],
+                'directs': [
+                    (b'<init>', b'V', ctor[3], 0x10002, (3, 3, 3, init)),
+                    (b'<clinit>', b'V', (), 0x10008, (3, 0, 3, clinit)),
+                    (*target[1:], 9, (1, 0, 1, values)),
+                ],
+            }, {
+                'desc': b'Lpkg/Read;', 'super': obj, 'access': 1,
+                'directs': [(b'get', array, (), 9, (1, 0, 1, read))],
+            }], extra_methods=[tick, ctor, clone])
+            h = AscHandler()
+            return h.getclass(dex, 'Lpkg/Flag;'), h.getclass(dex, 'Lpkg/Read;')
+
+        normal, call = build(False, False)
+        self.assertNotIn('asc_values', normal, normal)
+        self.assertIn('Flag.values()', call, call)
+        for hook, exposed in ((True, False), (False, True), (True, True)):
+            src, other = build(hook, exposed)
+            self.assertIn('// ASC: DEX values()', src, src)
+            self.assertIn('Flag.asc_values()', other, other)
+            self.assertEqual('Record.tick()' in src, hook, src)
+            if not shutil.which('javac') or not shutil.which('java'):
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Flag.java').write_text(src, encoding='utf-8')
+                (root / 'Read.java').write_text(other, encoding='utf-8')
+                change = 'Flag.all[0] = null;' if exposed else ''
+                expected = 'null' if exposed else 'Flag.OK'
+                (root / 'Record.java').write_text(f"""
+package pkg;
+public class Record {{
+    static int seen;
+    static void tick() {{ seen++; }}
+    public static void main(String[] args) {{
+        Flag[] a = Read.get();
+        if (a[0] != Flag.OK) throw new AssertionError();
+        a[0] = null;
+        if (Read.get()[0] != Flag.OK) throw new AssertionError();
+        {change}
+        if (Read.get()[0] != {expected} || seen != {3 if hook else 0})
+            throw new AssertionError();
+    }}
+}}
+""", encoding='utf-8')
+                result = subprocess.run(
+                    ['javac', '--release', '17', '-d', '.', 'Flag.java', 'Read.java', 'Record.java'],
+                    cwd=root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + src + other)
+                subprocess.check_call(['java', 'pkg.Record'], cwd=root)
+
     def test_non_private_enum_array_remains_shared_with_other_classes(self):
         """R8 can publish the synthetic array and read it for class initialization."""
         import shutil

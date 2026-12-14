@@ -76,6 +76,36 @@ def _implicit_enum_lookup(dex, method):
     )
 
 
+def _implicit_enum_values(dex, method):
+    """Only a clone of a private backing array is implicit in Java.
+
+    An exposed DEX array is independently mutable. Its reader must clone
+    that array, even when the code is otherwise the javac template.
+    """
+    off = method.code_offset
+    regs, params, _, tries, _, size = struct.unpack_from('<HHHHII', dex.buf, off)
+    if (
+        method.access_flags != 0x09 or regs != 1 or params or tries or size != 9
+    ):
+        return False
+    code = struct.unpack_from('<9H', dex.buf, off + 16)
+    if (
+        code[0] != 0x62 or code[2] != 0x106e or code[4:7] != (0, 0x0c, 0x1f)
+        or code[7] != method.prototype.return_type_idx or code[8] != 0x11
+    ):
+        return False
+    field = dex.get_field(code[1])
+    clone = dex.get_method(code[3])
+    return (
+        field.class_idx == method.class_idx
+        and field.type_idx == method.prototype.return_type_idx
+        and field.access_flags == 0x101a
+        and clone.cls.fullname in (field.type.descriptor, OBJECT)
+        and clone.name == 'clone' and not clone.prototype.parameters_type
+        and dex.get_type(clone.prototype.return_type_idx).descriptor == OBJECT
+    )
+
+
 def empty_finally_markers(dex):
     """Prove both Kotlin marker calls are inert in this program."""
     if dex is None:
@@ -346,7 +376,7 @@ class Constructions:
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error):
             return False
 
-    def has_custom_enum_lookup(self, owner):
+    def has_custom_enum_method(self, owner, name):
         dex = self.dex
         if dex.get_class(owner) is None and self.app is not None:
             dex = self.app.defining_dex(owner)
@@ -354,13 +384,16 @@ class Constructions:
         if cls is None or not _I(dex.buf, cls._class_def_off + 4)[0] & 0x4000:
             return False
         for method in cls.methods:
-            if (
-                method.name == 'valueOf' and method.access_flags & 8
-                and method.code_offset and method.prototype.return_type_idx == method.class_idx
-                and [t.descriptor for t in method.prototype.parameters_type]
-                == ['Ljava/lang/String;']
-            ):
-                return not _implicit_enum_lookup(dex, method)
+            if method.name != name or not method.access_flags & 8 or not method.code_offset:
+                continue
+            proto = method.prototype
+            params = [t.descriptor for t in proto.parameters_type]
+            if name == 'values':
+                if not params and dex.get_type(proto.return_type_idx).descriptor == '[' + owner:
+                    return not _implicit_enum_values(dex, method)
+            elif name == 'valueOf' and params == ['Ljava/lang/String;']:
+                if proto.return_type_idx == method.class_idx:
+                    return not _implicit_enum_lookup(dex, method)
         return False
 
     def has_empty_finally_markers(self):
