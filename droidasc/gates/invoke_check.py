@@ -6029,14 +6029,15 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         )
                 dex_methods_by_cls_key[(cls_mname, raw_desc)] = m
                 if (
-                    is_enum and mname == 'valueOf' and cls_mname.startswith('asc_valueOf')
+                    is_enum and mname in ('values', 'valueOf')
+                    and cls_mname.startswith('asc_' + mname)
                     and not any(
                         cn == cls_mname and unmap_desc(cd) == raw_desc
                         for cn, cd in cinfo['methods']
                     )
                 ):
                     # Missing custom implementation. Compare the generated
-                    # valueOf against the DEX body instead of skipping both.
+                    # enum method against the DEX body instead of skipping both.
                     dex_methods_by_cls_key[(mname, raw_desc)] = m
                 if is_enum and mname == '<init>':
                     params = enums._parameter_types(raw_desc)
@@ -6259,17 +6260,17 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 if raw_d != raw_c:
                     stats['raw_diff_methods'] += 1
 
-                def lookup_alias(owner_int, signature):
+                def lookup_alias(owner_int, name, signature):
                     odesc = f'L{owner_int};'
-                    if signature == '(Ljava/lang/String;)' + odesc:
-                        shown = enums.static_name(odesc, 'valueOf', signature)
-                        if shown and shown.startswith('asc_valueOf'):
-                            return shown
-                    return None
+                    expected = ('()[' if name == 'values' else '(Ljava/lang/String;)') + odesc
+                    if signature != expected:
+                        return None
+                    shown = enums.static_name(odesc, name, signature)
+                    return shown if shown and shown.startswith('asc_' + name) else None
 
                 def norm_dname(dname, owner_int, signature):
-                    if dname == 'valueOf':
-                        renamed = lookup_alias(owner_int, signature)
+                    if dname in ('values', 'valueOf'):
+                        renamed = lookup_alias(owner_int, dname, signature)
                         if renamed:
                             return renamed
                     if dname in ('<init>', '<clinit>'):
@@ -6282,8 +6283,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 def norm_cname(owner_int, cname, cdesc):
                     if cname in ('<init>', '<clinit>'):
                         return cname
-                    if cname.startswith('asc_valueOf') and cname == lookup_alias(owner_int, cdesc):
-                        return cname
+                    if cname.startswith(('asc_values', 'asc_valueOf')):
+                        reserved = 'values' if cname.startswith('asc_values') else 'valueOf'
+                        if cname == lookup_alias(owner_int, reserved, cdesc):
+                            return cname
                     odesc = f'L{owner_int};'
                     for anc in ancestors(odesc):
                         if anc not in cls_records:
@@ -6551,8 +6554,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if _is_order_sugar_call(o, n, d, 'dex'):
                             return None
                         jn = n if n in ('<init>', '<clinit>') else util.java_name(n)
-                        if n == 'valueOf':
-                            jn = lookup_alias(o, d) or jn
+                        if n in ('values', 'valueOf'):
+                            jn = lookup_alias(o, n, d) or jn
                         return ('call', n == '<init>', dk == 'static', o, jn, d)
 
                     def _norm_c_ev(ev):
@@ -6817,8 +6820,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if dd.endswith('V'):
                             continue
                         key = (do, dn, dd)
-                        if dn == 'valueOf':
-                            renamed = lookup_alias(do, dd)
+                        if dn in ('values', 'valueOf'):
+                            renamed = lookup_alias(do, dn, dd)
                             if renamed:
                                 emitted_names[key] = renamed
                                 continue

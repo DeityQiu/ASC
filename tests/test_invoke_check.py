@@ -354,6 +354,16 @@ class InvokeCheckTests(unittest.TestCase):
         def build(owner):
             target = (owner, b'valueOf', owner, (text,))
 
+            array = b'[' + owner
+            steps = (b'Lp/Names;', b'tick', b'V', ())
+
+            def list_body(c):
+                return struct.pack('<BBHH', 0x71, 0, c['m'][steps], 0) + b'\x12\x00\x11\x00'
+
+            def list_call(c):
+                values = (owner, b'values', array, ())
+                return struct.pack('<BBHH', 0x71, 0, c['m'][values], 0) + b'\x0c\x00\x11\x00'
+
             def body(c):
                 return (
                     struct.pack('<BBH', 0x1c, 0, c['t'][owner])
@@ -368,16 +378,21 @@ class InvokeCheckTests(unittest.TestCase):
             return {
                 'desc': owner, 'access': 0x4011, 'super': b'Ljava/lang/Enum;',
                 'directs': [(*target[1:], 9, (2, 1, 2, body)),
-                            (b'get', owner, (text,), 9, (1, 1, 1, call))],
+                            (b'get', owner, (text,), 9, (1, 1, 1, call)),
+                            (b'values', array, (), 9, (1, 0, 0, list_body)),
+                            (b'getAll', array, (), 9, (1, 0, 0, list_call))],
             }
 
         specs = [{
             'desc': helper[0], 'access': 1, 'super': b'Ljava/lang/Object;',
             'directs': [(b'find', *helper[2:], 0x109, None),
-                        (b'wrong', *helper[2:], 0x109, None)],
+                        (b'wrong', *helper[2:], 0x109, None),
+                        (b'tick', b'V', (), 0x109, None),
+                        (b'skip', b'V', (), 0x109, None)],
         }]
         java = ['package p; class Names { static native Enum<?> find(Class<?> c, String s);'
-                ' static native Enum<?> wrong(Class<?> c, String s); }']
+                ' static native Enum<?> wrong(Class<?> c, String s);'
+                ' static native void tick(); static native void skip(); }']
         for name in ('Good', 'Bypass', 'Wrong', 'Lost'):
             specs.append(build(('Lp/' + name + ';').encode()))
             call = 'valueOf' if name in ('Bypass', 'Lost') else 'asc_valueOf'
@@ -386,7 +401,12 @@ class InvokeCheckTests(unittest.TestCase):
                 f'static {name} asc_valueOf(String s) {{ '
                 f'return ({name}) Names.{lookup}({name}.class, s); }}'
             )
-            java.append(f'enum {name} {{ X; {body} static {name} get(String s) {{ return {call}(s); }} }}')
+            all_call = 'values' if name in ('Bypass', 'Lost') else 'asc_values'
+            hook = 'skip' if name == 'Wrong' else 'tick'
+            if name != 'Lost':
+                body += f'static {name}[] asc_values() {{ Names.{hook}(); return null; }}'
+            java.append(f'enum {name} {{ X; {body} static {name} get(String s) {{ return {call}(s); }}'
+                        f'static {name}[] getAll() {{ return {all_call}(); }} }}')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / 'Test.java'
@@ -403,6 +423,8 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(shifts, {
                 ('p/Bypass', 'get'), ('p/Wrong', 'asc_valueOf'),
                 ('p/Lost', 'get'), ('p/Lost', 'valueOf'),
+                ('p/Bypass', 'getAll'), ('p/Wrong', 'asc_values'),
+                ('p/Lost', 'getAll'), ('p/Lost', 'values'),
             }, result['missing_or_extra'])
 
     def test_private_super_bridge_requires_exact_forwarding(self):
