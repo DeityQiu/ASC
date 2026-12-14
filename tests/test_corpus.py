@@ -15046,6 +15046,110 @@ class Work {
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'ok:null')
 
+    def test_nested_unlocks_in_one_block_are_consumed_one_at_a_time(self):
+        """A release claimed by the inner handler cannot claim the next one too."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        lock = b'Ljava/lang/Object;'
+        both = (b'LCheckLocks;', b'both', b'V', (lock, lock))
+        outer = (b'LCheckLocks;', b'outer', b'V', (lock,))
+        after = (b'LCheckLocks;', b'after', b'V', (lock,))
+
+        def body(same):
+            def build(c):
+                inner = 1 if same else 2
+                code = (
+                    b'\x1d\x01'                                      # 0 enter outer
+                    + bytes([0x1d, inner])                            # 1 enter inner
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][both], 1 | inner << 4)
+                    + bytes([0x1e, inner])                            # 5 exit inner
+                )
+                if same:
+                    # Outer coverage includes a call between two releases
+                    # of the same lock, all in the same basic block.
+                    code += struct.pack('<BBHH', 0x71, 0x10, c['m'][outer], 1)
+                code += (
+                    b'\x1e\x01'                                      # exit outer
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][after], 1)
+                    + b'\x0e\x00'
+                )
+                head = len(code) // 2
+                code += bytes([0x0d, 0, 0x1e, inner, 0x27, 0])
+                code += b'\x0d\x00\x1e\x01\x27\x00'
+                tries = [(1, 1, [], head + 3), (2, 3, [], head)]
+                if same:
+                    tries.append((5, 5, [], head + 3))
+                tries.append((head + 2, 1, [], head + 3))
+                return code, tries
+            return build
+
+        dex = _build_custom_dex([{
+            'desc': b'LNested;', 'access': 1, 'super': lock,
+            'directs': [
+                (b'same', b'V', (lock, lock), 9, (3, 2, 2, body(True))),
+                (b'pair', b'V', (lock, lock), 9, (3, 2, 2, body(False))),
+            ],
+        }], extra_methods=[both, outer, after])
+        # Without outer coverage of the call following the inner
+        # release, fabricating an outer finally would change semantics.
+        def gap(c):
+            code, handlers = body(True)(c)
+            return code, handlers[:2] + handlers[3:]
+
+        unguarded = _build_custom_dex([{
+            'desc': b'LGap;', 'access': 1, 'super': lock,
+            'directs': [(b'go', b'V', (lock, lock), 9, (3, 2, 2, gap))],
+        }], extra_methods=[both, outer, after])
+        self.assertIn('// monitor-enter', AscHandler().getclass(unguarded, 'LGap;'))
+
+        src = AscHandler().getclass(dex, 'LNested;')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertEqual(src.count('synchronized ('), 4, src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Nested.java').write_text(src, encoding='utf-8')
+                (root / 'CheckLocks.java').write_text("""
+class CheckLocks {
+    static int seen;
+    static boolean fail;
+    static void both(Object a, Object b) {
+        if (!Thread.holdsLock(a) || !Thread.holdsLock(b)) throw new AssertionError();
+        if (fail) throw new IllegalStateException();
+        seen++;
+    }
+    static void outer(Object a) {
+        if (!Thread.holdsLock(a)) throw new AssertionError();
+        seen += 10;
+    }
+    static void after(Object a) {
+        if (Thread.holdsLock(a)) throw new AssertionError();
+        seen += 100;
+    }
+    public static void main(String[] args) {
+        Object a = new Object(), b = new Object();
+        Nested.same(a, b);
+        Nested.pair(a, b);
+        fail = true;
+        try { Nested.pair(a, b); throw new AssertionError(); }
+        catch (IllegalStateException ok) {}
+        try { Nested.pair(a, null); throw new AssertionError(); }
+        catch (NullPointerException ok) {}
+        if (Thread.holdsLock(a) || Thread.holdsLock(b) || seen != 212)
+            throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                result = subprocess.run(
+                    ['javac', '--release', '17', 'Nested.java', 'CheckLocks.java'],
+                    cwd=root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + src)
+                subprocess.check_call(['java', 'CheckLocks'], cwd=root)
+
     def test_nested_reentrant_synchronized_does_not_absorb_outer_unlock_handler(self):
         import shutil
         import struct

@@ -401,6 +401,14 @@ def simplify(graph):
                         continue
                     if node is suc:
                         continue
+                    if any(hasattr(h, 'sync_enter') for h in catches) and any(
+                        getattr(h, 'sync_site', None) is node
+                        for h in graph.catch_edges.get(suc, ())
+                    ):
+                        # The inner acquisition is the only thing separating
+                        # two nested synchronized regions. Dropping it would
+                        # give both markers exactly the same protected set.
+                        continue
                     if any(
                         graph.reverse_catch_edges.get(handler) == [node]
                         for handler in catches

@@ -941,6 +941,32 @@ def _has_unmatched_exit(
     )
 
 
+def _leaves_nested_lock(graph, node, sites):
+    """All paths enter this release from an already structured inner lock."""
+    todo = list(graph.all_preds(node))
+    if not todo:
+        return False
+    seen = set()
+    while todo:
+        pred = todo.pop()
+        if any(
+            getattr(h, 'sync_site', None) in sites
+            for h in graph.catch_edges.get(pred, ())
+        ):
+            continue
+        # A branch on locals can select one of several tails.
+        if (
+            pred in seen or pred is graph.entry
+            or graph.catch_edges.get(pred)
+            or not graph.all_preds(pred)
+            or not all(never_throws(i) for i in pred.get_ins())
+        ):
+            return False
+        seen.add(pred)
+        todo.extend(graph.all_preds(pred))
+    return True
+
+
 def _node_may_throw_before_unlock(
     node, register, graph=None, blocked_sites=(), base_protected=()
 ):
@@ -949,6 +975,16 @@ def _node_may_throw_before_unlock(
             ins, register, node, graph, blocked_sites, base_protected
         ):
             return False
+        if isinstance(ins, MonitorExitExpression) and graph is not None:
+            # Adjacent inner/outer releases can be outside both protected
+            # ranges. Entering this tail already releases the proven inner
+            # Java lock. Only skip it when *all* incoming paths leave the
+            # matching nested region. An arbitrary unlock can still throw.
+            sites = getattr(ins, 'matched_sites', ())
+            if sites and sites.issubset(blocked_sites) and _leaves_nested_lock(
+                graph, node, sites
+            ):
+                continue
         try:
             if may_throw(ins):
                 return True
@@ -1317,17 +1353,7 @@ def mark_synchronized(graph):
         target_chain_set = set(chain) | {handler}
         inner_sync_sites = set()
         for m in graph.reverse_catch_edges:
-            if not (
-                hasattr(m, 'sync_enter')
-                and bool(
-                    _lock_id_set(m.sync_enter)
-                    & (
-                        register
-                        if isinstance(register, frozenset)
-                        else frozenset({register})
-                    )
-                )
-            ):
+            if not hasattr(m, 'sync_enter'):
                 continue
             prev_s = getattr(m, 'sync_site', None)
             if prev_s is None:
@@ -1515,7 +1541,7 @@ def mark_synchronized(graph):
             )
             region, seen = [], {site}
             locked_non_prot = []
-            site_exits = set()
+            site_exits = {}
             bad_site = False
             site_is_prot = site in protected_set
             todo = [
@@ -1564,7 +1590,15 @@ def mark_synchronized(graph):
                     locked_non_prot.append(node)
                     next_pre_prot = True
                 if not unlocked and now_exits:
-                    site_exits.add(node)
+                    # One lock consumes one instruction, not every exit
+                    # on this register in the rest of the basic block.
+                    site_exits[node] = next(
+                        ins for ins in node.get_ins()
+                        if _is_usable_exit_ins(
+                            ins, register, node, graph, site_blocked,
+                            base_protected,
+                        )
+                    )
                 next_unlocked = unlocked or now_exits
                 catch_unlocked = (
                     unlocked
@@ -1759,7 +1793,8 @@ def mark_synchronized(graph):
             for node in exit_nodes:
                 if node in chain:
                     continue
-                for ins in node.get_ins():
+                exits = node.get_ins() if m_site is None else (exit_nodes[node],)
+                for ins in exits:
                     if (
                         isinstance(ins, MonitorExitExpression)
                         and _lock_matches(ins, register)

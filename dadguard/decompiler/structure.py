@@ -1039,6 +1039,10 @@ class _Level:
         for handler in region.handlers:
             marker = getattr(handler, 'sync_enter', None)
             if marker is not None:
+                if enter is not None:
+                    # Do not overwrite the other lock with this one if a
+                    # graph reduction made both regions indistinguishable.
+                    raise Unsupported('synchronized blocks share a region')
                 enter = marker
                 inner = getattr(handler, 'sync_inner', False)
                 continue
