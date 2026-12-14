@@ -1020,6 +1020,11 @@ def parse_class_file(data: bytes):
             if pc in block_of_pc and block_of_pc[pc] != cur_bi:
                 cur_bi = block_of_pc[pc]
                 stk = []
+            if 0x2E <= op <= 0x35:
+                block_type = ('I32', 'W64', 'I32', 'W64', 'L', 'B', 'C', 'S')[op - 0x2E]
+                blocks_events[cur_bi].append(('aget', block_type))
+            elif op == 0xBE:
+                blocks_events[cur_bi].append(('length',))
             if op in (0xAA, 0xAB):
                 switch_bis.add(cur_bi)
                 pop_n(1)
@@ -1073,6 +1078,8 @@ def parse_class_file(data: bytes):
             elif info is not None and info[0] in ('sget', 'sput', 'iget', 'iput'):
                 fk, owner, fname, fdesc = info
                 w = 2 if fdesc in ('J', 'D') else 1
+                if fk in ('iget', 'sget'):
+                    blocks_events[cur_bi].append(('fget', fk, owner, fname, fdesc))
                 if fk == 'sget':
                     stk.extend(['O'] * w)
                 elif fk == 'iget':
@@ -2165,7 +2172,7 @@ def _effect_permutation(d_blocks, c_blocks):
 
 
 def scan_dex_method_order(dex, method):
-    """Return basic-block partitioned side-effect sequences (calls, iput/sput, aput) for a DexMethod."""
+    """Return basic-block sequences of calls, field accesses and array accesses."""
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
 
     off = method._code_off
@@ -2282,6 +2289,15 @@ def scan_dex_method_order(dex, method):
                     ev = ('call', ikind, owner_int, dm.name, f'({p_str}){r_str}')
             else:
                 ev = ('call', ikind, owner_int, dm.name, f'({p_str}){r_str}')
+        elif op == 0x21:
+            ev = ('length',)
+        elif 0x44 <= op <= 0x4A:
+            ev = ('aget', ('I32', 'W64', 'L', 'B', 'B', 'C', 'S')[op - 0x44])
+        elif 0x52 <= op <= 0x58 or 0x60 <= op <= 0x66:
+            df = dex.get_field(_H(buf, pos + 2)[0])
+            owner = df.cls.fullname
+            owner = owner[1:-1] if owner.startswith('L') else owner
+            ev = ('fget', 'iget' if op <= 0x58 else 'sget', owner, df.name, df.type.descriptor)
         elif 0x59 <= op <= 0x5F or 0x67 <= op <= 0x6D:
             fidx = _H(buf, pos + 2)[0]
             df = dex.get_field(fidx)
@@ -6437,13 +6453,47 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             for d_t, c_t in zip(dp, cp_)
                         )
 
-                    d_blocks = [[x for ev in b for x in (_norm_d_ev(ev),) if x is not None] for b in d_blocks_raw]
-                    c_blocks = [[x for ev in b for x in (_norm_c_ev(ev),) if x is not None] for b in c_blocks_raw]
+                    def event_blocks(raw, is_class):
+                        # Keep the original projection. An extra or optimized-out
+                        # read must never mask an existing call/store permutation.
+                        effects, accesses = [], []
+                        normalize = _norm_c_ev if is_class else _norm_d_ev
+                        for block in raw:
+                            writes, ordered = [], []
+                            has_read = False
+                            for ev in block:
+                                if ev[0] == 'fget':
+                                    _, mode, owner, name, fd = ev
+                                    if is_class:
+                                        owner, fd = unmap_bin(owner), unmap_desc(fd)
+                                        if owner.startswith('@anon:'):
+                                            continue
+                                    decl, shown, rd, flags = resolve_field(owner, name, fd, is_class)
+                                    if flags & 0x1000:
+                                        continue
+                                    ordered.append(('fget', mode, decl, shown, rd))
+                                    has_read = True
+                                elif ev[0] in ('aget', 'length'):
+                                    ordered.append(ev)
+                                    has_read = True
+                                else:
+                                    item = normalize(ev)
+                                    if item is not None:
+                                        writes.append(item)
+                                        if not (item[0] == 'call' and item[1] and cmname == '<init>'):
+                                            ordered.append(item)
+                            effects.append(writes)
+                            if has_read and len(ordered) >= 2:
+                                accesses.append(ordered)
+                        return effects, accesses
+
+                    d_blocks, d_accesses = event_blocks(d_blocks_raw, False)
+                    c_blocks, c_accesses = event_blocks(c_blocks_raw, True)
                     c_cfg = {bi: set(nxts) for bi, nxts in c_succs.items()}
                     if cmname == '<clinit>' and asc_static_bin in anon_compiled:
                         as_m = anon_compiled[asc_static_bin].get('order_methods', {}).get(('<clinit>', '()V'))
                         if as_m is not None and as_m[1]:
-                            c_blocks = [[x for ev in sb for x in (_norm_c_ev(ev),) if x is not None] for sb in as_m[1]]
+                            c_blocks, c_accesses = event_blocks(as_m[1], True)
                             c_cfg = {bi: set(nxts) for bi, nxts in as_m[2].items()}
                             c_sw_loop_nodes = as_m[3]
 
@@ -6565,6 +6615,13 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             found_shift = _effect_permutation(d_blocks, c_blocks)
                         if found_shift:
                             order_shifts.append((bin_name, cmname, cmdesc, found_shift))
+
+                    read_shift = None
+                    if len(order_shifts) == prior_order and d_accesses and c_accesses:
+                        shift = _effect_permutation(d_accesses, c_accesses)
+                        if shift:
+                            read_shift = ('read_order', *shift[1:])
+                            order_shifts.append((bin_name, cmname, cmdesc, read_shift))
 
                     # Gate 10: Intramethod reaching-definitions call receiver & argument provenance
                     c_prov_raw = cinfo.get('prov_methods', {}).get((cmname, cmdesc))
@@ -6736,13 +6793,20 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 result.append(seq)
                         return result if next(calls, None) is None else ()
 
-                    if len(order_shifts) == prior_order:
+                    if len(order_shifts) == prior_order or read_shift:
                         ordered = ordered_inputs(d_blocks_raw, d_prov_raw, False)
                         if ordered:
                             paired = ordered_inputs(c_blocks_raw, c_prov_raw, True)
                             shift = _effect_permutation(ordered, paired)
                             if shift:
-                                order_shifts.append((bin_name, cmname, cmdesc, ('call_input_order', *shift[1:])))
+                                # One diagnostic per method, but keep both pieces
+                                # of evidence. A pre-existing read shift must not
+                                # hide a new permutation of the call arguments.
+                                detail = ('call_input_order', *shift[1:])
+                                if read_shift:
+                                    order_shifts[-1] = (bin_name, cmname, cmdesc, (*detail, read_shift))
+                                else:
+                                    order_shifts.append((bin_name, cmname, cmdesc, detail))
 
                     d_p_by_sig = collections.defaultdict(list)
                     d_ifield_by_sig = collections.defaultdict(list)

@@ -1002,6 +1002,91 @@ class InvokeCheckTests(unittest.TestCase):
                 self.assertEqual({s[1] for s in shifts}, {'args', 'receivers', 'build'} if swapped else set(), shifts)
                 self.assertTrue(all(s[3][0] == 'call_input_order' for s in shifts), shifts)
 
+    def test_field_and_array_reads_keep_their_position_relative_to_a_call(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner, obj = b'Lp/ReadOrder;', b'Ljava/lang/Object;'
+        tick = (owner, b'tick', b'V', ())
+        use = (owner, b'use', b'V', (obj,))
+
+        def both(c):
+            return (
+                struct.pack('<BBH', 0x60, 0, c['f'][owner, b's', b'I'])
+                + struct.pack('<BBHH', 0x71, 0, c['m'][tick], 0)
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][use], 1)
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][use], 2)
+                + b'\x0f\x00'
+            )
+
+        def read(kind):
+            def body(c):
+                insn = {
+                    'static': struct.pack('<BBH', 0x60, 0, c['f'][owner, b's', b'I']),
+                    'instance': struct.pack('<BBH', 0x52, 0x10, c['f'][owner, b'i', b'I']),
+                    'length': b'\x21\x10',
+                    'element': b'\x44\x00\x01\x02',
+                }[kind]
+                return insn + struct.pack('<BBHH', 0x71, 0, c['m'][tick], 0) + b'\x0f\x00'
+            return body
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': obj,
+            'sfields': [(b's', b'I', 0x49)], 'ifields': [(b'i', b'I', 0x41)],
+            'directs': [
+                (b'tick', b'V', (), 0x109, None),
+                (b'use', b'V', (obj,), 0x109, None),
+                (b'both', b'I', (obj, obj), 9, (3, 2, 1, both)),
+                (b'getS', b'I', (), 9, (1, 0, 0, read('static'))),
+                (b'getI', b'I', (owner,), 9, (2, 1, 0, read('instance'))),
+                (b'length', b'I', (b'[I',), 9, (2, 1, 0, read('length'))),
+                (b'element', b'I', (b'[I', b'I'), 9, (3, 2, 0, read('element'))),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, target = root / 'ReadOrder.java', root / 'classes.dex'
+            target.write_bytes(dex)
+            for swapped in (False, True):
+                def body(expr):
+                    return f'tick(); return {expr};' if swapped else f'int x = {expr}; tick(); return x;'
+
+                src.write_text(f"""
+                    package p;
+                    public class ReadOrder {{
+                        static volatile int s;
+                        volatile int i;
+                        static native void tick();
+                        static native void use(Object x);
+                        static int both(Object a, Object b) {{
+                            tick();
+                            int v = s;
+                            {"use(b); use(a);" if swapped else "use(a); use(b);"}
+                            return v;
+                        }}
+                        static int getS() {{ {body("s")} }}
+                        static int getI(ReadOrder a) {{ {body("a.i")} }}
+                        static int length(int[] a) {{ {body("a.length")} }}
+                        static int element(int[] a, int k) {{ {body("a[k]")} }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_invokes(model, root)['order_shifts']
+                finally:
+                    _reset_util_hooks()
+                expected = {'getS', 'getI', 'length', 'element'} if swapped else set()
+                self.assertEqual({s[1] for s in shifts}, expected | {'both'}, shifts)
+                self.assertEqual(len(shifts), len(expected) + 1)
+                self.assertTrue(all(s[3][0] == 'read_order' for s in shifts if s[1] != 'both'), shifts)
+                both_shift = next(s[3] for s in shifts if s[1] == 'both')
+                if swapped:
+                    self.assertEqual(both_shift[0], 'call_input_order')
+                    self.assertEqual(both_shift[-1][0], 'read_order')
+                else:
+                    self.assertEqual(both_shift[0], 'read_order')
+
     def test_evaluation_order_check_catches_call_and_write_swaps(self):
         import hashlib
         import struct
