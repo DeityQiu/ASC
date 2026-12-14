@@ -344,6 +344,67 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertIn('other', str(diffs['p/ChangedBody']))
             self.assertNotIn('done', str(diffs['p/ChangedBody']))
 
+    def test_enum_lookup_compares_the_delegate_and_rejects_generated_bypass(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        text = b'Ljava/lang/String;'
+        helper = (b'Lp/Names;', b'find', b'Ljava/lang/Enum;', (b'Ljava/lang/Class;', text))
+
+        def build(owner):
+            target = (owner, b'valueOf', owner, (text,))
+
+            def body(c):
+                return (
+                    struct.pack('<BBH', 0x1c, 0, c['t'][owner])
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][helper], 0x10)
+                    + b'\x0c\x01' + struct.pack('<BBH', 0x1f, 1, c['t'][owner])
+                    + b'\x11\x01'
+                )
+
+            def call(c):
+                return struct.pack('<BBHH', 0x71, 0x10, c['m'][target], 0) + b'\x0c\x00\x11\x00'
+
+            return {
+                'desc': owner, 'access': 0x4011, 'super': b'Ljava/lang/Enum;',
+                'directs': [(*target[1:], 9, (2, 1, 2, body)),
+                            (b'get', owner, (text,), 9, (1, 1, 1, call))],
+            }
+
+        specs = [{
+            'desc': helper[0], 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'find', *helper[2:], 0x109, None),
+                        (b'wrong', *helper[2:], 0x109, None)],
+        }]
+        java = ['package p; class Names { static native Enum<?> find(Class<?> c, String s);'
+                ' static native Enum<?> wrong(Class<?> c, String s); }']
+        for name in ('Good', 'Bypass', 'Wrong', 'Lost'):
+            specs.append(build(('Lp/' + name + ';').encode()))
+            call = 'valueOf' if name in ('Bypass', 'Lost') else 'asc_valueOf'
+            lookup = 'wrong' if name == 'Wrong' else 'find'
+            body = '' if name == 'Lost' else (
+                f'static {name} asc_valueOf(String s) {{ '
+                f'return ({name}) Names.{lookup}({name}.class, s); }}'
+            )
+            java.append(f'enum {name} {{ X; {body} static {name} get(String s) {{ return {call}(s); }} }}')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'Test.java'
+            src.write_text('\n'.join(java), encoding='utf-8')
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(specs))
+            subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+            model = _load_dex_model(str(dex), 'all')
+            try:
+                result = compare_invokes(model, root)
+            finally:
+                _reset_util_hooks()
+            shifts = {(r[0], r[1]) for r in result['missing_or_extra']}
+            self.assertEqual(shifts, {
+                ('p/Bypass', 'get'), ('p/Wrong', 'asc_valueOf'),
+                ('p/Lost', 'get'), ('p/Lost', 'valueOf'),
+            }, result['missing_or_extra'])
+
     def test_private_super_bridge_requires_exact_forwarding(self):
         from droidasc.gates.cfg_check import parse_class_cfg
         from droidasc.gates.expr_check import parse_class_expr_and_scopes

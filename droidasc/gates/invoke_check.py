@@ -6028,6 +6028,16 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             or shown
                         )
                 dex_methods_by_cls_key[(cls_mname, raw_desc)] = m
+                if (
+                    is_enum and mname == 'valueOf' and cls_mname.startswith('asc_valueOf')
+                    and not any(
+                        cn == cls_mname and unmap_desc(cd) == raw_desc
+                        for cn, cd in cinfo['methods']
+                    )
+                ):
+                    # Missing custom implementation. Compare the generated
+                    # valueOf against the DEX body instead of skipping both.
+                    dex_methods_by_cls_key[(mname, raw_desc)] = m
                 if is_enum and mname == '<init>':
                     params = enums._parameter_types(raw_desc)
                     stripped = [p for idx_p, p in enumerate(params) if idx_p not in (0, 1)]
@@ -6249,7 +6259,19 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 if raw_d != raw_c:
                     stats['raw_diff_methods'] += 1
 
-                def norm_dname(dname):
+                def lookup_alias(owner_int, signature):
+                    odesc = f'L{owner_int};'
+                    if signature == '(Ljava/lang/String;)' + odesc:
+                        shown = enums.static_name(odesc, 'valueOf', signature)
+                        if shown and shown.startswith('asc_valueOf'):
+                            return shown
+                    return None
+
+                def norm_dname(dname, owner_int, signature):
+                    if dname == 'valueOf':
+                        renamed = lookup_alias(owner_int, signature)
+                        if renamed:
+                            return renamed
                     if dname in ('<init>', '<clinit>'):
                         return dname
                     jname = util.java_name(dname)
@@ -6259,6 +6281,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                 def norm_cname(owner_int, cname, cdesc):
                     if cname in ('<init>', '<clinit>'):
+                        return cname
+                    if cname.startswith('asc_valueOf') and cname == lookup_alias(owner_int, cdesc):
                         return cname
                     odesc = f'L{owner_int};'
                     for anc in ancestors(odesc):
@@ -6323,7 +6347,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     return 'virt'
 
                 d_counter = collections.Counter(
-                    (canon_dkind(k, n), o, norm_dname(n), d) for k, o, n, d in expanded_dinvs
+                    (canon_dkind(k, n), o, norm_dname(n, o, d), d) for k, o, n, d in expanded_dinvs
                 )
                 c_counter = collections.Counter()
                 emitted_calls = collections.defaultdict(set)
@@ -6527,6 +6551,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if _is_order_sugar_call(o, n, d, 'dex'):
                             return None
                         jn = n if n in ('<init>', '<clinit>') else util.java_name(n)
+                        if n == 'valueOf':
+                            jn = lookup_alias(o, d) or jn
                         return ('call', n == '<init>', dk == 'static', o, jn, d)
 
                     def _norm_c_ev(ev):
@@ -6791,6 +6817,11 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if dd.endswith('V'):
                             continue
                         key = (do, dn, dd)
+                        if dn == 'valueOf':
+                            renamed = lookup_alias(do, dd)
+                            if renamed:
+                                emitted_names[key] = renamed
+                                continue
                         if not has_renames and key not in dex_synth_methods:
                             continue
                         dispatch = canon_dkind(dk, dn)
