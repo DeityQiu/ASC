@@ -4716,6 +4716,40 @@ class StateMachineTests(unittest.TestCase):
             del os.environ['ASC_STRUCTURE']
             _sources.pop(('corpus.dex', class_name), None)
 
+    def test_dispatch_preserves_proven_unlock_aliases(self):
+        import struct
+        from unittest.mock import patch
+
+        lock = b'Ljava/lang/Object;'
+        fetch = (b'LVisit;', b'get', lock, ())
+        visit = (b'LVisit;', b'visit', b'V', (lock,))
+
+        def render(unrelated):
+            def body(c):
+                code = (
+                    struct.pack('<BBHH', 0x71, 0, c['m'][fetch], 0)
+                    + b'\x0c\x02\x1d\x02'                            # 4 acquire v2
+                    + b'\x38\x03\x04\x00'                            # 5 if !v3 goto 9
+                    + (b'\x07\x31' if unrelated else b'\x07\x21')    # 7 copy
+                    + b'\x28\x03'                                    # 8 goto 11
+                    + (b'\x08\x01\x03\x00' if unrelated else b'\x08\x01\x02\x00')
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][visit], 1)
+                    + b'\x1e\x01\x0e\x00'                            # 14 release v1
+                    + b'\x0d\x00\x1e\x01\x27\x00'                    # 16 release, rethrow
+                )
+                return code, [(11, 4, [], 16)]
+            dex = _build_custom_dex([{
+                'desc': b'LRelease;', 'access': 1, 'super': lock,
+                'directs': [(b'go', b'V', (lock,), 9, (4, 1, 1, body))],
+            }], extra_methods=[visit, fetch])
+            with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+                return AscHandler().getclass(dex, 'LRelease;')
+
+        src = render(False)
+        self.assertIn('synchronized (', src, src)
+        self.assertNotIn('// monitor-', src, src)
+        self.assertIn('// monitor-exit', render(True))
+
     def test_dispatch_protects_the_lock_site_and_exits_at_a_shared_tail(self):
         """A failed acquisition goes to the outer handler, never the unlock."""
         import shutil
@@ -15108,6 +15142,11 @@ class Work {
         src = AscHandler().getclass(dex, 'LNested;')
         self.assertNotIn('// monitor-', src, src)
         self.assertEqual(src.count('synchronized ('), 4, src)
+        from unittest.mock import patch
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            machine = AscHandler().getclass(dex, 'LNested;')
+        self.assertNotIn('// monitor-', machine, machine)
+        self.assertEqual(machine.count('synchronized ('), 4, machine)
         if shutil.which('javac') and shutil.which('java'):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)

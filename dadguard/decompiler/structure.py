@@ -1336,18 +1336,33 @@ def dispatch(graph, constructor=False):
     def held(node, ins):
         """Whether the lock a monitor-exit gives back is one of a block
         the node is written in."""
+        sites = getattr(ins, 'matched_sites', None)
+        proven = sites and sites <= by_site.keys()
         machine = owner[node]
         while machine is not None:
-            if machine.enter is not None and machine.enter.ref == ins.ref:
-                return True
+            if machine.enter is not None:
+                if machine.enter.ref == ins.ref:
+                    return True
+                # A move or a join can give the unlock a different register.
+                # Only use aliases attributed to an emitted acquisition.
+                marker = marker_by_machine[machine]
+                if proven and marker.sync_site in sites:
+                    return True
             machine = machine.parent
-        # The first instruction of a shared exit block can be an unlock.
-        # Jumping out of the inner dispatch has already released it. Require
-        # proof for every incoming path and the exact sites found by the
-        # monitor pass. A degraded or unrelated exit stays visible.
-        sites = getattr(ins, 'matched_sites', None)
-        if not sites or not sites <= by_site.keys() or node.get_ins()[0] is not ins:
+        # A shared tail can start with several adjacent releases. Leaving
+        # each inner dispatch has released its lock. Check every preceding
+        # exit, never stepping past a real instruction or reusing a site.
+        if not proven:
             return False
+        for earlier in node.get_ins():
+            if earlier is ins:
+                break
+            prior = getattr(earlier, 'matched_sites', None)
+            if not (
+                isinstance(earlier, MonitorExitExpression) and earlier.matched
+                and prior and prior <= by_site.keys() and prior.isdisjoint(sites)
+            ):
+                return False
         preds = graph.all_preds(node)
         return bool(preds) and all(
             any(pred in blocks_by_marker[by_site[site]] for site in sites)
