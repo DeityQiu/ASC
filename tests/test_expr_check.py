@@ -526,6 +526,81 @@ class ExprCheckTests(unittest.TestCase):
                 self.assertEqual({s[1] for s in shifts}, set() if case == 'same' else {'first', 'sample'},
                                  (case, shifts))
 
+    def test_branch_uses_the_allocation_type_with_an_inlined_super_constructor(self):
+        base, left, right = b'Lp/Base;', b'Lp/Left;', b'Lp/Right;'
+
+        def build(c):
+            def create(owner):
+                return (struct.pack('<BBH', 0x22, 0, c['t'][owner])
+                        + b'\x07\x01'  # pass an alias of the newly allocated object
+                        + struct.pack('<BBHH', 0x70, 0x10, c['m'][(base, b'<init>', b'V', ())], 1))
+            return b'\x38\x02\x09\x00' + create(left) + b'\x28\x07' + create(right) + b'\x11\x00'
+
+        dex = _build_custom_dex([
+            {'desc': base, 'access': 1, 'super': b'Ljava/lang/Object;'},
+            {'desc': left, 'access': 1, 'super': base},
+            {'desc': right, 'access': 1, 'super': base},
+            {'desc': b'Lp/ExprProbe;', 'access': 1, 'super': b'Ljava/lang/Object;',
+             'directs': [(b'pick', b'Ljava/lang/Object;', (b'I',), 9, (3, 1, 1, build))]},
+        ], extra_methods=[(base, b'<init>', b'V', ())])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'classes.dex'
+            target.write_bytes(dex)
+            for flip in (False, True):
+                out = _compile_java(root, f"""
+                    package p;
+                    class Base {{}}
+                    class Left extends Base {{}}
+                    class Right extends Base {{}}
+                    public class ExprProbe {{
+                        static Object pick(int x) {{
+                            return x {'==' if flip else '!='} 0 ? new Left() : new Right();
+                        }}
+                    }}
+                """)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_expr_and_scopes(model, out)['polarity_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([s[1] for s in shifts], ['pick'] if flip else [], shifts)
+
+    def test_guard_selects_the_same_constructor_owner(self):
+        a, b = b'Ljava/util/ArrayList;', b'Ljava/util/HashSet;'
+
+        def build(c):
+            def create(owner):
+                return (
+                    struct.pack('<BBH', 0x22, 0, c['t'][owner])
+                    + struct.pack('<BBHH', 0x70, 0x10, c['m'][(owner, b'<init>', b'V', ())], 0)
+                )
+            return b'\x38\x01\x08\x00' + create(a) + b'\x28\x06' + create(b) + b'\x11\x00'
+
+        dex = _build_custom_dex([{
+            'desc': b'Lp/ExprProbe;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'pick', b'Ljava/lang/Object;', (b'I',), 9, (2, 1, 1, build))],
+        }], extra_methods=[(owner, b'<init>', b'V', ()) for owner in (a, b)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'classes.dex'
+            target.write_bytes(dex)
+            for flip in (False, True):
+                out = _compile_java(root, f"""
+                    package p;
+                    public class ExprProbe {{
+                        static Object pick(int x) {{
+                            return x {'!=' if flip else '=='} 0 ? new java.util.HashSet<>() : new java.util.ArrayList<>();
+                        }}
+                    }}
+                """)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_expr_and_scopes(model, out)['polarity_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([s[1] for s in shifts], ['pick'] if flip else [], shifts)
+
     def test_gate16_branch_polarity_catches_bound_and_polarity_flips_and_accepts_equivalences(self):
         def fn_lt256(_c):
             # if (p0 >= 256) goto false_arm; return 1; false_arm: return 0

@@ -3598,7 +3598,7 @@ def scan_dex_method_expr_and_scopes(
                 nt_d = dex.get_type(_H(buf, ipos + 2)[0]).descriptor
                 cur_regs[buf[ipos + 1]] = (
                     frozenset({'NEW'}),
-                    'SB_INST' if nt_d == 'Ljava/lang/StringBuilder;' else None,
+                    'SB_INST' if nt_d == 'Ljava/lang/StringBuilder;' else ('NEW_TYPE', nt_d[1:-1]),
                 )
             elif op == 0x23:
                 if ints is not None:
@@ -3840,6 +3840,13 @@ def scan_dex_method_expr_and_scopes(
                     ev_for_scope = ('call', ikind, eff_owner_int, dm_c.name, call_desc)
                     if record_out is not None:
                         record_out['calls'].append((ikind, eff_owner_int, dm_c.name, call_desc))
+                        if dm_c.name == '<init>':
+                            tag = recv_it_d[1]
+                            if isinstance(tag, tuple) and tag[0] == 'NEW_TYPE':
+                                # R8 may call an ancestor constructor directly
+                                # after allocating a concrete subclass.
+                                index = len(record_out['blk_events'].get(bi, ()))
+                                record_out.setdefault('allocated_types', {})[(bi, index)] = tag[1]
             elif 0x7B <= op <= 0x8F:
                 a = buf[ipos + 1] & 0xF
                 b = (buf[ipos + 1] >> 4) & 0xF
@@ -5264,6 +5271,19 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     d_raw_brs = dm_scan.get('cond_branches', ())
                     c_raw_brs = eff_c.get('cond_branches', ())
                     if d_raw_brs or c_raw_brs:
+                        # Distinct implementations can have identical constructor
+                        # names and arities. Use the allocated type when both
+                        # representations contain the same alternatives.
+                        alloc = dm_scan.get('allocated_types', {})
+                        d_ctors = {
+                            alloc.get((block, index), ev[2])
+                            for block, events in dm_scan['blk_events'].items()
+                            for index, ev in enumerate(events)
+                            if ev[0] == 'call' and ev[3] == '<init>'
+                        }
+                        c_ctors = {unmap_bin(o) for _, o, n, _ in eff_c['calls'] if n == '<init>'}
+                        shared_ctors = d_ctors & c_ctors
+
                         def _build_outcome_fn(scan_dict, is_cls_side: bool):
                             b_evs = scan_dict.get('blk_events', {})
                             guarded = dm_scan.get('guarded_sgets', {})
@@ -5463,9 +5483,14 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             def _own_ev(b_id):
                                 if b_id in own_ev_cache:
                                     return own_ev_cache[b_id]
-                                for raw_e in b_evs.get(b_id, ()):
+                                for index, raw_e in enumerate(b_evs.get(b_id, ())):
                                     ne = norm_scope_ev(raw_e, is_cls_side)
                                     if ne is not None:
+                                        if len(shared_ctors) > 1 and raw_e[0] == 'call' and raw_e[3] == '<init>':
+                                            owner = (unmap_bin(raw_e[2]) if is_cls_side
+                                                     else alloc.get((b_id, index), raw_e[2]))
+                                            if owner in shared_ctors:
+                                                ne = (*ne, owner)
                                         ans_o = frozenset({('EV', ne)})
                                         own_ev_cache[b_id] = ans_o
                                         return ans_o
