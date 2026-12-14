@@ -1776,6 +1776,8 @@ class TreeWriter(Writer):
 
     def write_Sync(self, statement):
         enter = statement.enter
+        if getattr(enter, 'unreachable_throw', False):
+            self.line('// ASC: unreachable throw null follows a helper that always throws', 'COMMENT')
         if getattr(enter, 'empty_inline_markers', False):
             self.line('// ASC: omitted empty Kotlin finallyStart/finallyEnd pairs', 'COMMENT')
         if (

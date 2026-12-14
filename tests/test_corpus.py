@@ -14499,6 +14499,81 @@ class Parent {
                 subprocess.run(['javac', 'Parent.java', 'SwitchCtor.java'], cwd=root, check=True)
                 subprocess.run(['java', 'Parent'], cwd=root, timeout=15, check=True)
 
+    def test_synchronized_null_throw_tail_requires_nonreturning_helper(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        owner = b'LLockedAbort;'
+        obj = b'Ljava/lang/Object;'
+        text = b'Ljava/lang/String;'
+        error = b'Ljava/lang/IllegalArgumentException;'
+        ctor = (error, b'<init>', b'V', (text,))
+        abort = (owner, b'abort', b'V', (text,))
+
+        def render(mode):
+            def stop(c):
+                body = (
+                    struct.pack('<BBH', 0x22, 0, c['t'][error])
+                    + struct.pack('<BBHH', 0x70, 0x20, c['m'][ctor], 0x10)
+                    + b'\x27\x00'
+                )
+                if mode == 'returns':
+                    return body[:-2] + b'\x0e\x00'
+                if mode == 'catches':
+                    return body + b'\x0e\x00', [(0, 6, [], 6)]
+                return body
+
+            def run(c):
+                code = (
+                    b'\x1d\x01'                                   # 0 acquire
+                    + (b'\x38\x02\x05\x00' if mode == 'bypass' else b'\x38\x02\x07\x00')
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][abort], 2)
+                    + b'\x12\x01\x27\x01'                         # 6 unprotected throw null
+                    + b'\x1e\x01\x0e\x00'                         # 8 normal release
+                    + b'\x0d\x00\x1e\x01\x27\x00'                 # 10 release and rethrow
+                )
+                return code, [(1, 5, [], 10), (11, 1, [], 10)]
+
+            dex = _build_custom_dex([{
+                'desc': owner, 'access': 1, 'super': obj,
+                'directs': [
+                    (*abort[1:], 9, (2, 1, 2, stop)),
+                    (b'go', b'V', (obj, text), 9, (3, 2, 1, run)),
+                ],
+            }], extra_methods=[ctor])
+            return AscHandler().getclass(dex, 'LLockedAbort;')
+
+        src = render('throws')
+        self.assertIn('synchronized (', src, src)
+        self.assertNotIn('// monitor-', src)
+        self.assertIn('// ASC: unreachable throw', src)
+        for mode in ('returns', 'catches', 'bypass'):
+            other = render(mode)
+            self.assertIn('// monitor-', other, other)
+            self.assertNotIn('// ASC: unreachable throw', other)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'LockedAbort.java').write_text(src, encoding='utf-8')
+                (root / 'Run.java').write_text("""
+class Run {
+    public static void main(String[] args) {
+        Object lock = new Object();
+        LockedAbort.go(lock, null);
+        try { LockedAbort.go(lock, "bad"); throw new AssertionError(); }
+        catch (IllegalArgumentException e) {
+            if (!"bad".equals(e.getMessage()) || Thread.holdsLock(lock)) throw new AssertionError(e);
+        }
+        try { LockedAbort.go(null, "bad"); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'LockedAbort.java', 'Run.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Run'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil
         import struct

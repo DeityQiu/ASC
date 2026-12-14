@@ -376,6 +376,41 @@ class Constructions:
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error):
             return False
 
+    def is_throw_helper(self, triple):
+        """Prove a direct static call has no normal continuation in this DEX."""
+        owner, name, signature = triple
+        dex = self.dex
+        cls = dex.get_class('L' + owner + ';')
+        if cls is None:
+            return False
+        for method in cls.methods:
+            if method.name != name or not method.access_flags & 8 or not method.code_offset:
+                continue
+            proto = method.prototype
+            if dex.get_type(proto.return_type_idx).descriptor != 'V':
+                continue
+            params = ''.join(p.descriptor for p in proto.parameters_type)
+            if signature.replace(' ', '') != '(' + params + ')V':
+                continue
+            # new-instance vX, C / invoke-direct {vX, ...}, C.<init> / throw vX.
+            # No branch and no local handler that might return instead.
+            off = method.code_offset
+            regs, _, _, tries, _, size = struct.unpack_from('<4HII', dex.buf, off)
+            if tries or size != 6:
+                return False
+            new, cls_idx, op, target, args, end = struct.unpack_from('<6H', dex.buf, off + 16)
+            reg = new >> 8
+            if new & 255 != 0x22 or reg >= regs or end != (reg << 8 | 0x27):
+                return False
+            if op & 255 == 0x70:
+                if not 1 <= op >> 12 <= 5 or args & 15 != reg:
+                    return False
+            elif op & 255 != 0x76 or not op >> 8 or args != reg:
+                return False
+            ctor = dex.get_method(target)
+            return ctor.class_idx == cls_idx and ctor.name == '<init>'
+        return False
+
     def has_custom_enum_method(self, owner, name):
         dex = self.dex
         if dex.get_class(owner) is None and self.app is not None:

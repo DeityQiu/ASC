@@ -1059,6 +1059,33 @@ def _node_may_throw_before_unlock(
     return False
 
 
+def _unreachable_null_throw(graph, node, protected, handler):
+    """An unguarded throw-null sentinel following a proven throwing call."""
+    ins = node.get_ins()
+    if (
+        len(ins) != 2 or not _is_const_reg_assign(ins[0]) or ins[0].rhs.cst2 != 0
+        or not isinstance(ins[1], ThrowExpression) or ins[1].ref != ins[0].lhs
+        or graph.sucs(node) or graph.catch_edges.get(node)
+        or graph.reverse_catch_edges.get(node) or node is graph.entry
+    ):
+        return False
+    prove = getattr(util.constructions, 'is_throw_helper', None)
+    preds = graph.reverse_edges.get(node, ())
+    if not prove or not preds:
+        return False
+    for pred in preds:
+        block = pred.get_ins()
+        if (
+            pred not in protected or graph.sucs(pred) != [node]
+            or list(graph.catch_edges.get(pred, ())) != [handler]
+            or not block or not isinstance(block[-1], AssignExpression)
+            or block[-1].lhs is not None or type(block[-1].rhs) is not InvokeStaticInstruction
+            or not prove(block[-1].rhs.triple)
+        ):
+            return False
+    return True
+
+
 def _retry_prefix(graph, handler, chain):
     """Blocks that can throw before the exceptional release, or no proof."""
     retry = set()
@@ -1649,6 +1676,7 @@ def mark_synchronized(graph):
         allowed_locked = set()
         released = set()
         markers = []
+        unreachable_tails = set()
         again = []
         matched_exits_by_site = (
             [(None, set(kept))]
@@ -1713,6 +1741,11 @@ def mark_synchronized(graph):
                     node, register, graph, site_blocked, base_protected
                 )
                 if not unlocked and node not in protected_set and node not in kept:
+                    if _unreachable_null_throw(graph, node, base_protected, handler):
+                        # Keep the sentinel outside. Control cannot reach it,
+                        # and all exceptions from the call take the release.
+                        unreachable_tails.add(site)
+                        continue
                     if _node_may_throw_before_unlock(
                         node, register, graph, site_blocked, base_protected
                     ):
@@ -1888,6 +1921,8 @@ def mark_synchronized(graph):
                 and _lock_matches(ins, register)
             ][-1]
             enter = s_ins[e_idx]
+            if site in unreachable_tails:
+                enter.unreachable_throw = True
             eff_site = site
             if split_site_tail and site in region:
                 pre_ins = s_ins[:e_idx]
