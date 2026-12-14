@@ -108,6 +108,213 @@ class ExprCheckTests(unittest.TestCase):
                 self.assertEqual({s[1] for s in shifts}, expected, shifts)
                 self.assertTrue(all(s[3][0] == 'monitor_access_shift' for s in shifts), shifts)
 
+    def test_try_preserves_read_failures_and_repeated_call_coverage(self):
+        owner, npe = b'Lp/ExprProbe;', b'Ljava/lang/NullPointerException;'
+        touch = (owner, b'touch', b'V', ())
+        get_class = (b'Ljava/lang/Object;', b'getClass', b'Ljava/lang/Class;', ())
+        params = (owner, b'[I')
+
+        def call(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][touch], 0)
+
+        def protected(read):
+            def make(c):
+                body = read(c) + call(c)
+                n = len(body) // 2
+                code = body + b'\x0f\x00\x0d\x01\x12\xf0\x0f\x00'
+                return code, [(0, n, [(c['t'][npe], n + 1)], None)]
+            return make
+
+        cases = [
+            (b'field', protected(lambda c: struct.pack('<BBH', 0x52, 0x20, c['f'][(owner, b'x', b'I')]))),
+            (b'element', protected(lambda _: b'\x12\x01\x44\x00\x03\x01')),
+            (b'length', protected(lambda _: b'\x21\x30')),
+            (b'twice', protected(lambda c: call(c) + b'\x12\x00')),
+            (b'nullCheck', protected(lambda c: struct.pack('<BBHH', 0x6e, 0x10, c['m'][get_class], 2)
+                                      + b'\x12\x00')),
+        ]
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'ifields': [(b'x', b'I', 1)],
+            'directs': [(b'touch', b'V', (), 0x109, None)] + [
+                (name, b'I', params, 9, (4, 2, 1, code)) for name, code in cases
+            ],
+        }], extra_methods=[get_class, (npe, b'<init>', b'V', ())])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            for outside in (False, True):
+                def method(name, stmt):
+                    return (f'static int {name}(ExprProbe p, int[] a) {{ int t; '
+                            f'{stmt if outside else ""} try {{ {"" if outside else stmt} touch(); }} '
+                            f'catch (NullPointerException e) {{ return -1; }} return t; }}')
+                cls_dir = _compile_java(root, f"""
+                    package p;
+                    public class ExprProbe {{
+                        int x;
+                        static native void touch();
+                        {method('field', 't = p.x;')}
+                        {method('element', 't = a[0];')}
+                        {method('length', 't = a.length;')}
+                        {method('twice', 'touch(); t = 0;')}
+                        {method('nullCheck', 'p.getClass(); t = 0;')}
+                    }}
+                """)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    shifts = compare_expr_and_scopes(model, cls_dir)['try_shifts']
+                finally:
+                    _reset_util_hooks()
+                expected = {name.decode() for name, _ in cases} if outside else set()
+                self.assertEqual({s[1] for s in shifts}, expected, shifts)
+                self.assertTrue(all(s[3][0] == 'try_access_shift' for s in shifts), shifts)
+
+    def test_try_coverage_proves_exact_rethrow_and_checks_the_handler_slot(self):
+        from droidasc.gates.expr_check import parse_class_expr_and_scopes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = _compile_java(Path(tmp), """
+                package p;
+                public class ExprProbe {
+                    static native void work();
+                    static native void cleanup();
+                    @SuppressWarnings("unchecked")
+                    private static <T extends Throwable> RuntimeException asc_rethrow(Throwable t) throws T {
+                        throw (T) t;
+                    }
+                    static void same() {
+                        try { work(); } catch (Throwable e) { throw asc_rethrow(e); }
+                    }
+                    static void replaced(Throwable other) {
+                        try { work(); } catch (Throwable e) { throw asc_rethrow(other); }
+                    }
+                    static void touched() {
+                        try { work(); } catch (Throwable e) { cleanup(); throw asc_rethrow(e); }
+                    }
+                    static void forwarded(boolean b) throws Throwable {
+                        try { work(); } catch (Throwable e) {
+                            if (b) cleanup();
+                            try { throw e; } catch (IllegalArgumentException expected) {}
+                        }
+                    }
+                    static void swallowed(boolean b) throws Throwable {
+                        try { work(); } catch (Throwable e) {
+                            if (b) return;
+                            try { throw e; } catch (IllegalArgumentException expected) {}
+                        }
+                    }
+                    static void reassigned(Throwable other) throws Throwable {
+                        try { work(); } catch (Throwable e) {
+                            e = other;
+                            try { throw e; } catch (IllegalArgumentException expected) {}
+                        }
+                    }
+                    static class Inner {
+                        static void nested() {
+                            try { work(); } catch (Throwable e) { throw asc_rethrow(e); }
+                        }
+                    }
+                    static class Fake {
+                        private static RuntimeException asc_rethrow(Throwable t) { return new RuntimeException(t); }
+                        static void wrong() {
+                            try { work(); } catch (Throwable e) { throw asc_rethrow(e); }
+                        }
+                    }
+                    static class Locked {
+                        @SuppressWarnings("unchecked")
+                        private static synchronized <T extends Throwable> RuntimeException asc_rethrow(Throwable t) throws T {
+                            throw (T) t;
+                        }
+                        static void locked() {
+                            try { work(); } catch (Throwable e) { throw asc_rethrow(e); }
+                        }
+                    }
+                    static { try { work(); } catch (Throwable e) { throw asc_rethrow(e); } }
+                }
+            """)
+            known = set()
+
+            def read(suffix, proofs):
+                data = (out / 'p' / ('ExprProbe' + suffix + '.class')).read_bytes()
+                cls = parse_class_expr_and_scopes(data, proven_rethrows=proofs)
+                return {name: scan for (name, _), scan in cls['methods'].items()}
+
+            def coverage(scan):
+                return [types for (event, types) in scan['access_handlers'] if event[0] == 'call' and event[3] == 'work']
+
+            throwable = [('Ljava/lang/Throwable;',)]
+            self.assertEqual(coverage(read('$Inner', set())['nested']), throwable)
+            methods = read('', known)
+            for name in ('same', '<clinit>'):
+                self.assertEqual(coverage(methods[name]), [()], name)
+            for name in ('replaced', 'touched'):
+                self.assertEqual(coverage(methods[name]), throwable, name)
+            self.assertEqual(coverage(read('$Inner', known)['nested']), [()])
+            self.assertEqual(coverage(read('$Fake', known)['wrong']), throwable)
+            self.assertEqual(coverage(read('$Locked', known)['locked']), throwable)
+            for name in ('forwarded', 'swallowed', 'reassigned'):
+                events = methods[name]['try_events'].get('Ljava/lang/IllegalArgumentException;', ())
+                self.assertEqual(any(e[0] == 'call' and e[3] == 'work' for e in events), name == 'forwarded', name)
+
+    def test_try_access_distinguishes_real_calls_from_min_and_concat_lowering(self):
+        owner = b'Lp/ExprProbe;'
+        sb = b'Ljava/lang/StringBuilder;'
+        interrupted = b'Ljava/lang/InterruptedException;'
+        local_min = (owner, b'min', b'I', (b'I', b'I'))
+        math_min = (b'Ljava/lang/Math;', b'min', b'I', (b'I', b'I'))
+        append = (sb, b'append', sb, (b'I',))
+        touch = (owner, b'touch', b'V', ())
+
+        def calls(target):
+            def make(c):
+                op = 0x6e if target == append else 0x71
+                invoke = struct.pack('<BBHH', op, 0x20, c['m'][target], 0x10)
+                work = struct.pack('<BBHH', 0x71, 0, c['m'][touch], 0)
+                # Only the second occurrence and touch are protected.
+                code = invoke + invoke + work + b'\x0e\x00\x0d\x00\x0e\x00'
+                return code, [(3, 6, [(c['t'][interrupted], 10)], None)]
+            return make
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'touch', b'V', (), 0x109, None),
+                (b'min', b'I', (b'I', b'I'), 0x109, None),
+                (b'pure', b'V', (b'I', b'I'), 9, (2, 2, 2, calls(math_min))),
+                (b'custom', b'V', (b'I', b'I'), 9, (2, 2, 2, calls(local_min))),
+                (b'builder', b'V', (sb, b'I'), 9, (2, 2, 2, calls(append))),
+            ],
+        }], extra_methods=[math_min, append, (interrupted, b'<init>', b'V', ())])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = root / 'classes.dex'
+            p.write_bytes(dex)
+            out = _compile_java(root, """
+                package p;
+                public class ExprProbe {
+                    static native void touch() throws InterruptedException;
+                    static native int min(int a, int b);
+                    static void pure(int a, int b) {
+                        try { Math.min(a, b); Math.min(a, b); touch(); } catch (InterruptedException e) {}
+                    }
+                    static void custom(int a, int b) {
+                        try { min(a, b); min(a, b); touch(); } catch (InterruptedException e) {}
+                    }
+                    static void builder(StringBuilder b, int i) {
+                        String other = "prefix" + i;
+                        try { b.append(i); b.append(i); touch(); } catch (InterruptedException e) {}
+                    }
+                }
+            """)
+            model = _load_dex_model(str(p), 'classes.dex')
+            try:
+                shifts = compare_expr_and_scopes(model, out)['try_shifts']
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({s[1] for s in shifts}, {'custom', 'builder'}, shifts)
+            self.assertTrue(all(s[3][0] == 'try_access_shift' for s in shifts), shifts)
+
     def test_post_monitorexit_field_write_is_not_pulled_inside_synchronized(self):
         # Regression test for real JMM bug caught by monitor_shifts:
         # `monitor-enter p1; v0 = this.count; monitor-exit p1; this.count = v0; return;`

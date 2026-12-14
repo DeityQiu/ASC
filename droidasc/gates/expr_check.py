@@ -454,7 +454,54 @@ def _fmt_prov(pset) -> list:
     return sorted(_fmt_prov_atom(a) for a in (cleaned or pset))
 
 
-def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None):
+def _rethrow_wrappers(methods, owner, resolve_ref, class_desc, host, members, proven):
+    """Recognize only a final handler that forwards the very same throwable.
+
+    The helper's name alone proves nothing. Check its body, the local slot
+    and the call target, and require the handler to end in athrow.
+    """
+    signature = '(Ljava/lang/Throwable;)Ljava/lang/RuntimeException;'
+    targets = set()
+    if any(
+        name == 'asc_rethrow' and desc == signature and flags & 0x2F == 0x0A
+        and code == b'\x2a\xbf' and not handlers
+        for flags, name, desc, code, handlers in methods
+    ):
+        targets.add(owner)
+        if proven is not None:
+            proven.update((owner, member) for member in members)
+    if proven is not None and (host, owner) in proven:
+        targets.add(host)
+    if not targets:
+        return {}
+
+    wrappers = {}
+    for _, name, desc, code, handlers in methods:
+        for _, end, hp, caught in handlers:
+            if not caught or end > hp or class_desc(caught) != 'Ljava/lang/Throwable;':
+                continue
+            tail = code[hp:]
+            # javac can put the normal void return after the outer catch.
+            if desc.endswith(')V') and tail.endswith(b'\xbf\xb1'):
+                tail = tail[:-1]
+            if not 6 <= len(tail) <= 12 or tail[-4] != 0xB8 or tail[-1] != 0xBF:
+                continue
+            pair = tail[:-4]
+            if len(pair) == 2:
+                same = 0x4B <= pair[0] <= 0x4E and pair[1] == 0x2A + pair[0] - 0x4B
+            elif len(pair) == 4:
+                same = pair[0] == 0x3A and pair[2] == 0x19 and pair[1] == pair[3]
+            else:
+                same = (len(pair) == 8 and pair[:2] == b'\xc4\x3a' and pair[4:6] == b'\xc4\x19'
+                        and pair[2:4] == pair[6:8])
+            if same:
+                target, fn, sig = resolve_ref(struct.unpack_from('>H', tail, len(tail) - 3)[0])
+                if target in targets and fn == 'asc_rethrow' and sig == signature:
+                    wrappers.setdefault((name, desc), set()).add(hp)
+    return wrappers
+
+
+def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_rethrows=None):
     """Parse a JVM .class file for gates 11-15 (arith, array, return, monitor, try)."""
     if data[:4] != b'\xca\xfe\xba\xbe':
         return None
@@ -553,12 +600,18 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None):
         raw_methods.append((mflags, mname, mdesc, code_bytes, exc_table))
 
     bsms = []
+    nest_host, nest_members = None, ()
     cls_ac = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     for _ in range(cls_ac):
         aname_idx, al = struct.unpack_from('>HI', data, pos)
         pos += 6
-        if cp[aname_idx][1] == 'BootstrapMethods':
+        if cp[aname_idx][1] == 'NestHost' and al == 2:
+            nest_host = cp[cp[struct.unpack_from('>H', data, pos)[0]][1]][1]
+        elif cp[aname_idx][1] == 'NestMembers' and al >= 2:
+            count = struct.unpack_from('>H', data, pos)[0]
+            nest_members = tuple(cp[cp[i][1]][1] for i in struct.unpack_from(f'>{count}H', data, pos + 2))
+        elif cp[aname_idx][1] == 'BootstrapMethods':
             bpos = pos
             nb = struct.unpack_from('>H', data, bpos)[0]
             bpos += 2
@@ -581,6 +634,8 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None):
         return cname if cname.startswith('[') else f'L{cname};'
 
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
+    wrappers = _rethrow_wrappers(raw_methods, this_cls, resolve_ref, cls_desc_from_cp,
+                                 nest_host, nest_members, proven_rethrows)
     methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         key = (mname, mdesc)
@@ -589,6 +644,7 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None):
         methods[key] = _scan_jvm_method(
             this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges,
             integer_uses=integer_methods[key] if integer_methods is not None else None,
+            transparent=wrappers.get(key, ()),
         )
     return {
         'this': this_cls,
@@ -601,7 +657,7 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None):
 
 def _scan_jvm_method(
     this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp,
-    bridges=None, *, integer_uses=None,
+    bridges=None, *, integer_uses=None, transparent=(),
 ):
     n = len(code_bytes)
     leaders = {0}
@@ -946,6 +1002,54 @@ def _scan_jvm_method(
             seq = seq[:-2]
         return seq
 
+    def forwarded_types(hp):
+        """Prove that a cleanup forwards the original throwable to a typed
+        catch. A copied finally can surround just the final rethrow. Every
+        normal path must rethrow the unmodified handler slot, and no path
+        may swallow it, loop or substitute a different exception.
+        """
+        first = find_block(hp)
+        if first is None or not block_insns[first]:
+            return ()
+        slot = _jvm_store_slot_of(block_insns[first][0])
+        if slot is None:
+            return ()
+        memo = {}
+
+        def visit(bi):
+            if bi in memo:
+                return memo[bi]
+            if len(memo) >= 32:
+                return frozenset()
+            memo[bi] = frozenset()
+            insns = block_insns[bi]
+            for pc, _, op, _, _, _ in insns[int(bi == first):]:
+                if slot in _jvm_insn_local_use_def(code_bytes, pc, op)[1]:
+                    return memo[bi]
+            if insns and insns[-1][2] == 0xBF:
+                if len(insns) < 2 or _jvm_load_slot_of(insns[-2]) != slot:
+                    return memo[bi]
+                pc = insns[-1][0]
+                reached = set()
+                for sp, ep, target, ct in exc_table:
+                    if sp <= pc < ep:
+                        if not ct or cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;':
+                            break
+                        if target != hp:
+                            reached.add(cls_desc_from_cp(ct))
+                memo[bi] = frozenset(reached)
+            elif norm_succs[bi]:
+                memo[bi] = frozenset.intersection(*(visit(nxt) for nxt in norm_succs[bi]))
+            return memo[bi]
+
+        return visit(first)
+
+    forwarded = {}
+    if any(ct and cls_desc_from_cp(ct) != 'Ljava/lang/Throwable;' for _, _, _, ct in exc_table):
+        for _, _, hp, ct in exc_table:
+            if hp not in forwarded and (not ct or cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;'):
+                forwarded[hp] = forwarded_types(hp)
+
     # Identify pure `*return`, `(*load slot | *const); [i2b/i2c/i2s]; [aload mon; monitorexit]*; *return` blocks
     # and close backward over `goto` trampolines, `*store slot -> *load slot` joins, and `monitorexit` blocks.
     jvm_all_pure_ret_bis = {}
@@ -1243,7 +1347,10 @@ def _scan_jvm_method(
             ev_for_scope = None
             read_for_scope = None
             const_taken_bi = None
-            if op == 0x00 or op in (0xA7, 0xC8, 0xC0):
+            if op == 0xC0:
+                if record_out is not None and exc_table:
+                    read_for_scope = ('cast', cls_desc_from_cp(struct.unpack_from('>H', code_bytes, pc + 1)[0]))
+            elif op == 0x00 or op in (0xA7, 0xC8):
                 pass
             elif op in (0xA8, 0xC9):
                 stk.append((frozenset({'CONST'}), _lit_i(1)))
@@ -1924,7 +2031,15 @@ def _scan_jvm_method(
                         record_out['calls'].append((kind, c_own, c_nm, desc))
 
             if record_out is not None and ints is None:
-                _record_depth(record_out, read_for_scope or ev_for_scope, locks)
+                access = read_for_scope or ev_for_scope
+                _record_depth(record_out, access, locks)
+                if access and exc_table and access[0] != 'athrow':
+                    handlers = [
+                        cls_desc_from_cp(ct) if ct else '@FINALLY'
+                        for sp, ep, hp, ct in exc_table
+                        if sp <= pc < ep and hp not in transparent and (ct or hp in finally_handler_hps)
+                    ]
+                    _record_handlers(record_out, access, handlers)
             if record_out is not None and ev_for_scope is not None:
                 if ints is None and not record_out['blk_events'].get(bi):
                     if ev_for_scope[0] == 'call':
@@ -1940,6 +2055,8 @@ def _scan_jvm_method(
                             record_out['try_events'][cls_desc_from_cp(ct)].append(ev_for_scope)
                         elif hp in finally_handler_hps:
                             record_out['finally_events'].append(ev_for_scope)
+                        for outer in forwarded.get(hp, ()):
+                            record_out['try_events'][outer].append(ev_for_scope)
 
             if record_out is None and idx_in_b == len(b_ins) - 1:
                 if const_taken_bi is not None:
@@ -2179,6 +2296,15 @@ def _record_depth(out, event, locks):
     if event is not None and event[0] in ('fget', 'fput', 'call', 'aget', 'aput', 'length'):
         depths = out.setdefault('access_depths', collections.Counter())
         depths[(event, len(locks))] += 1
+
+
+def _record_handlers(out, event, handlers):
+    """Associate all simultaneous handlers with one occurrence, including
+    accesses before the first try or after the last try. Exception-table
+    splitting must not turn one access into multiple observations.
+    """
+    counts = out.setdefault('access_handlers', collections.Counter())
+    counts[(event, tuple(dict.fromkeys(handlers)))] += 1
 
 
 def _coverage_shift(dex, cls, normalize):
@@ -3456,7 +3582,10 @@ def scan_dex_method_expr_and_scopes(
             ev_for_scope = None
             read_for_scope = None
             d_const_taken_bi = None
-            if op == 0x00 or op in (0x1F, 0x26) or (0x28 <= op <= 0x2C):
+            if op == 0x1F:
+                if record_out is not None and tries_list:
+                    read_for_scope = ('cast', dex.get_type(_H(buf, ipos + 2)[0]).descriptor)
+            elif op == 0x00 or op == 0x26 or (0x28 <= op <= 0x2C):
                 pass
             elif 0x32 <= op <= 0x3D:
                 if op <= 0x37:
@@ -4078,7 +4207,24 @@ def scan_dex_method_expr_and_scopes(
                 last_res = (None, None)
 
             if record_out is not None and ints is None:
-                _record_depth(record_out, read_for_scope or ev_for_scope, locks)
+                access = read_for_scope or ev_for_scope
+                _record_depth(record_out, access, locks)
+                if access and tries_list and access[0] != 'athrow':
+                    handlers = []
+                    for ts, te, h_pairs in tries_list:
+                        if ts <= u < te:
+                            for tdesc, h_addr in h_pairs:
+                                if tdesc is not None:
+                                    handlers.append(tdesc)
+                                elif h_addr in explicit_throwable_catchalls:
+                                    handlers.append('Ljava/lang/Throwable;')
+                                elif h_addr in finally_catchalls:
+                                    handlers.append('@FINALLY')
+                                else:
+                                    # A pure monitor cleanup only forwards the
+                                    # exception. A real finally runs code first.
+                                    handlers.extend(sorted(catchall_rethrow_outer.get(h_addr, ())))
+                    _record_handlers(record_out, access, handlers)
             if record_out is not None and ev_for_scope is not None:
                 if ints is None and not record_out['blk_events'].get(bi):
                     if ev_for_scope[0] == 'call':
@@ -4261,8 +4407,11 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
     compiled_classes = {}
     anon_compiled = {}
-    for cf in sorted(out_dir.rglob('*.class')):
-        info = parse_class_expr_and_scopes(cf.read_bytes())
+    # Verify each nest host's helper before its members. A '$' in a name
+    # alone does not establish either nest membership or helper behavior.
+    proven_rethrows = set()
+    for cf in sorted(out_dir.rglob('*.class'), key=lambda path: path.with_suffix('')):
+        info = parse_class_expr_and_scopes(cf.read_bytes(), proven_rethrows=proven_rethrows)
         if info is None:
             continue
         bname = info['this']
@@ -4945,6 +5094,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         if owner.startswith('@anon:'):
                             return None
                         return 'call', static, owner, name, md
+                    if kind == 'cast' and is_class:
+                        return kind, unmap_desc(event[1])
                     return event
 
                 # Balanced site counts are independent of the layout of a
@@ -4957,11 +5108,86 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     if depth_shift:
                         depth_shift = (bin_name, cmname, cmdesc, ('monitor_access_shift', *depth_shift))
 
+                def try_access_shift():
+                    def types(scan, is_class):
+                        caught = {unmap_desc(t) if is_class else t for t in scan['explicit_catch_types']}
+                        if scan.get('has_finally_catchall'):
+                            caught.add('Ljava/lang/Throwable;')
+                        return caught
+
+                    shared = types(dm_scan, False) & types(eff_c, True)
+                    if not shared:
+                        return None
+                    # A builder chain can be lowered to invokedynamic while
+                    # another chain is duplicated. Even a balanced count of
+                    # append(Object) need not represent the same operations.
+                    def builders(scan):
+                        return collections.Counter(
+                            (name, desc) for _, owner, name, desc in scan['calls']
+                            if is_string_builder(owner, name)
+                        )
+
+                    mixed_concat = any(
+                        owner == 'java/lang/invoke/StringConcatFactory' for owner, _, _ in eff_c['indys']
+                    ) and builders(dm_scan) != builders(eff_c)
+
+                    # Bytecode optimizers can shorten a protected range past
+                    # a non-throwing access. Only compare meaningful edges.
+                    def relevant(event, handler):
+                        kind = event[0]
+                        if kind == 'call' and event[3:5] != ('getClass', '()Ljava/lang/Class;'):
+                            if mixed_concat and is_string_builder(event[2], event[3]):
+                                return False
+                            if (event[1:4] == ('static', 'java/lang/Math', 'min')
+                                    and event[4] in ('(II)I', '(JJ)J')
+                                    and is_checked_only_exc(handler)):
+                                return False
+                            return True
+                        if kind in ('fget', 'fput') and event[5]:
+                            return False  # non-null receiver or own static field
+                        if handler == 'Ljava/lang/Throwable;':
+                            return True
+                        if is_checked_only_exc(handler):
+                            return False
+                        if kind in ('fget', 'fput') and event[1] in ('sget', 'sput'):
+                            return handler in ancestors('Ljava/lang/Error;') or 'Ljava/lang/Error;' in ancestors(handler)
+                        if kind == 'cast':
+                            return handler in ancestors('Ljava/lang/ClassCastException;')
+                        if handler in ancestors('Ljava/lang/NullPointerException;'):
+                            return True
+                        if kind in ('aget', 'aput') and handler in ancestors('Ljava/lang/ArrayIndexOutOfBoundsException;'):
+                            return True
+                        return kind == 'aput' and handler in ancestors('Ljava/lang/ArrayStoreException;')
+
+                    def regions(scan, is_class):
+                        result = collections.Counter()
+                        for (event, raw), n in scan.get('access_handlers', {}).items():
+                            covered = set()
+                            for c in raw:
+                                caught = ('Ljava/lang/Throwable;' if c == '@FINALLY'
+                                          else (unmap_desc(c) if is_class else c))
+                                if not any(is_sub_desc(caught, earlier) for earlier in covered):
+                                    covered.add(caught)
+                            region = tuple(sorted(c for c in covered & shared if relevant(event, c)))
+                            result[(event, region)] += n
+                        return result
+
+                    return _coverage_shift(regions(dm_scan, False), regions(eff_c, True), access_key)
+
+                handler_shift = None
+                if dm_scan.get('access_handlers') and eff_c.get('access_handlers'):
+                    sites = try_access_shift()
+                    if sites:
+                        handler_shift = (bin_name, cmname, cmdesc, ('try_access_shift', *sites))
+                try_before = len(try_shifts)
                 choice_compared, choice_shift = _reversed_choice(dm_scan, eff_c, norm_prov_set)
                 if choice_compared:
                     stats['polarity_compared_methods'] += 1
                 polarity_before = len(polarity_shifts)
                 if has_dispatch or has_inlined_anon:
+                    if handler_shift:
+                        stats['try_compared_methods'] += 1
+                        try_shifts.append(handler_shift)
                     if depth_shift:
                         stats['monitor_compared_methods'] += 1
                         monitor_shifts.append(depth_shift)
@@ -5416,6 +5642,11 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                             ('try_covered_events_shift', sorted(d_af - c_af), sorted(c_af - d_af)),
                                         )
                                     )
+
+                if handler_shift and len(try_shifts) == try_before:
+                    if has_twr or has_asc_rethrow:
+                        stats['try_compared_methods'] += 1
+                    try_shifts.append(handler_shift)
 
                 # ---------------- GATE 16: BRANCH POLARITY, CONSTANT BOUND & OUTCOME CORRESPONDENCE ----------------
                 if not has_str_switch and not has_enum_sw and not has_twr and not has_asc_rethrow:
