@@ -46,7 +46,9 @@ from dadguard.decompiler.instruction import (
     InvokeInstruction,
     MonitorExitExpression,
     MoveExceptionExpression,
+    RawConstant,
     ReturnInstruction,
+    SwitchExpression,
     ThisParam,
     UnaryExpression,
     Variable,
@@ -1296,6 +1298,68 @@ def _constructor_call(instructions):
         ):
             return position
     return None
+
+
+def lift_constructor_switch(graph, tree):
+    """Pull one identical constructor call out of a switch on a local int.
+
+    Java cannot initialize this in a case arm. Reading a primitive local
+    is inert, and a constructor cannot change its caller's local. Check
+    every arm, including the default, before moving any instruction.
+    """
+    for pos, switch in enumerate(tree):
+        if isinstance(switch, Basic):
+            if _constructor_call(switch.instructions) is not None:
+                return False
+            continue
+        if not isinstance(switch, Switch) or switch.subject is not None:
+            return False
+        test = switch.node.get_ins()[-1]
+        if not isinstance(test, SwitchExpression) or graph.catch_edges.get(switch.node):
+            return False
+        key = test.var_map[test.src]
+        if not isinstance(key, Variable) or key.get_type() not in ('I', 'S', 'B', 'C'):
+            return False
+        if len(switch.groups) < 2 or not any(default for _, default, _ in switch.groups):
+            return False
+        arms = []
+        signature = None
+        for _, _, body in switch.groups:
+            if not body or not isinstance(body[0], Basic):
+                return False
+            head = body[0]
+            if graph.catch_edges.get(head.node) or _constructor_call(head.instructions) != 0:
+                return False
+            # Exclude fallthrough and a duplicated prefix reached from
+            # somewhere other than the switch.
+            if set(graph.reverse_edges.get(head.node, ())) != {switch.node}:
+                return False
+            ins = head.instructions[0]
+            if not isinstance(ins, AssignExpression) or ins.lhs is not None:
+                return False
+            call = ins.rhs
+            args = []
+            for reg in call.args:
+                arg = call.var_map[reg]
+                if isinstance(arg, Variable):
+                    args.append(arg)
+                elif type(arg) is RawConstant and arg.cst == 'null':
+                    args.append((RawConstant, arg.type))
+                elif type(arg) is Constant:
+                    args.append((Constant, arg.type, repr(arg.cst), repr(arg.cst2), arg.clsdesc))
+                else:
+                    return False
+            current = call.triple, call.var_map[call.base], args
+            if arms and signature != current:
+                return False
+            signature = current
+            arms.append(head)
+        common = arms[0].instructions[0]
+        for head in arms:
+            head.instructions = head.instructions[1:]
+        tree.insert(pos, Basic(switch.node, [common], cut=True))
+        return True
+    return False
 
 
 def dispatch(graph, constructor=False):

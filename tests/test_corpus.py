@@ -14426,6 +14426,79 @@ class NestedProbe {
                 subprocess.run(['javac', 'NestedRetry.java', 'NestedProbe.java'], cwd=root, check=True)
                 subprocess.run(['java', 'NestedProbe'], cwd=root, timeout=15, check=True)
 
+    def test_identical_super_calls_in_a_constructor_switch(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        parent = b'LParent;'
+        ctor = (parent, b'<init>', b'V', (b'I', b'I'))
+        nullable = (parent, b'<init>', b'V', (b'Ljava/lang/Object;', b'I'))
+        first = (parent, b'first', b'V', ())
+        second = (parent, b'second', b'V', ())
+
+        def render(mode):
+            def body(c):
+                def arm(args, method):
+                    call = nullable if mode == 'null' else ctor
+                    return (
+                        (b'\x12\x01' if mode == 'null' else b'')
+                        + struct.pack('<BBHH', 0x70, 0x30, c['m'][call], args)
+                        + struct.pack('<BBHH', 0x71, 0, c['m'][method], 0)
+                        + b'\x0e\x00'
+                    )
+
+                prefix = b''
+                if mode == 'early':
+                    prefix = struct.pack('<BBHH', 0x71, 0, c['m'][first], 0)
+                default = arm(0x210, first)
+                branches = (
+                    default + prefix
+                    + arm(0x120 if mode == 'swap' else 0x210, second)
+                )
+                pos = 3 + len(branches) // 2
+                return (
+                    struct.pack('<BBi', 0x2c, 3, pos + pos % 2)
+                    + branches + b'\x00\x00' * (pos % 2)
+                    + struct.pack('<HHii', 0x0200, 1, 5, 3 + len(default) // 2)
+                )
+
+            dex = _build_custom_dex([{
+                'desc': b'LSwitchCtor;', 'access': 1, 'super': parent,
+                'directs': [(b'<init>', b'V', (b'I', b'I', b'I'), 0x10001, (4, 4, 3, body))],
+            }], extra_methods=[ctor, nullable, first, second])
+            return AscHandler().getclass(dex, 'LSwitchCtor;')
+
+        src = render('common')
+        self.assertEqual(src.count('super('), 1, src)
+        self.assertLess(src.index('super('), src.index('switch ('))
+        self.assertIn('// ASC: identical constructor', src)
+        self.assertEqual(render('null').count('super(null, p2)'), 1)
+        for mode in ('swap', 'early'):
+            other = render(mode)
+            self.assertNotIn('// ASC: identical constructor', other, other)
+            self.assertLess(other.index('switch ('), other.index('super('), other)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'SwitchCtor.java').write_text(src, encoding='utf-8')
+                (root / 'Parent.java').write_text("""
+class Parent {
+    static String log = "";
+    Parent(int x, int y) { log += x + ":" + y; }
+    static void first() { log += "a"; }
+    static void second() { log += "b"; }
+    public static void main(String[] args) {
+        new SwitchCtor(4, 8, 5);
+        new SwitchCtor(7, 3, -1);
+        if (!log.equals("4:8b7:3a")) throw new AssertionError(log);
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Parent.java', 'SwitchCtor.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Parent'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil
         import struct

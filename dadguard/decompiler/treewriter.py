@@ -172,6 +172,10 @@ class TreeWriter(Writer):
     def __init__(self, graph, method, tree, caught):
         super().__init__(graph, method)
         self.tree = tree
+        self.shared_constructor = (
+            method.name == '<init>' and not getattr(method, 'enum_rebuilt', False)
+            and structure.lift_constructor_switch(graph, tree)
+        )
         self.caught = caught
         self.reassigned_catch_vars = set()
         self.catch_clause_types = {}
@@ -886,6 +890,8 @@ class TreeWriter(Writer):
 
     def _write_body(self):
         tree = self.tree
+        if self.shared_constructor:
+            self.line('// ASC: identical constructor call in every switch arm', "COMMENT")
         if getattr(self.graph, 'try_covers_more', False):
             self.line(
                 '// ASC: a try block here also covers code the bytecode does not protect',
