@@ -1289,6 +1289,7 @@ def dispatch(graph, constructor=False):
     every = {node for node in graph.rpo if not hasattr(node, 'sync_enter')}
     root = _Machine(every, None, None, graph.entry.num)
     owner = {node: root for node in every}
+    blocks_by_marker = {}
     said = set()  # the markers written as synchronized blocks
     for marker, nodes in _locked_regions(graph):
         nodes = nodes & every
@@ -1299,8 +1300,11 @@ def dispatch(graph, constructor=False):
             continue
         machine = _Machine(nodes, parent, marker.sync_enter, None)
         said.add(marker)
+        blocks_by_marker[marker] = nodes
         for node in nodes:
             owner[node] = machine
+
+    by_site = {getattr(m, 'sync_site', None): m for m in said}
 
     def held(node, ins):
         """Whether the lock a monitor-exit gives back is one of a block
@@ -1310,7 +1314,18 @@ def dispatch(graph, constructor=False):
             if machine.enter is not None and machine.enter.ref == ins.ref:
                 return True
             machine = machine.parent
-        return False
+        # The first instruction of a shared exit block can be an unlock.
+        # Jumping out of the inner dispatch has already released it. Require
+        # proof for every incoming path and the exact sites found by the
+        # monitor pass. A degraded or unrelated exit stays visible.
+        sites = getattr(ins, 'matched_sites', None)
+        if not sites or not sites <= by_site.keys() or node.get_ins()[0] is not ins:
+            return False
+        preds = graph.all_preds(node)
+        return bool(preds) and all(
+            any(pred in blocks_by_marker[by_site[site]] for site in sites)
+            for pred in preds
+        )
 
     def place(machine):
         """The case of the machine around it that a synchronized block is."""

@@ -4687,6 +4687,71 @@ class StateMachineTests(unittest.TestCase):
             del os.environ['ASC_STRUCTURE']
             _sources.pop(('corpus.dex', class_name), None)
 
+    def test_dispatch_protects_the_lock_site_and_exits_at_a_shared_tail(self):
+        """Every path out of the locked dispatch releases the monitor once."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        lock = b'Ljava/lang/Object;'
+        probe = (b'Lpkg/Run;', b'probe', b'I', (lock,))
+
+        def body(c):
+            code = (
+                b'\x1d\x02'                                      # 0 enter
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][probe], 2)
+                + b'\x0a\x00'                                    # 4 result
+                + b'\x38\x00\x03\x00\x12\x10'                    # 5 conditional
+                + b'\x1e\x02\x0f\x00'                            # 8 normal exit
+                + b'\x0d\x01\x1e\x02\x27\x01'                    # a exceptional exit
+                + b'\x0d\x01\x12\xf0\x0f\x00'                    # d outer catch
+            )
+            return code, [(0, 1, [], 13), (1, 4, [], 10),
+                          (8, 1, [], 13), (11, 2, [], 13)]
+
+        def outside(c):
+            code, tries = body(c)
+            return code, tries[1:]
+
+        dex = _build_custom_dex([{
+            'desc': b'Lpkg/Guard;', 'access': 1, 'super': lock,
+            'directs': [(b'run', b'I', (lock,), 9, (3, 1, 1, body)),
+                        (b'outside', b'I', (lock,), 9, (3, 1, 1, outside))],
+        }], extra_methods=[probe])
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            source = AscHandler().getclass(dex, 'Lpkg/Guard;')
+        self.assertIn('synchronized (', source, source)
+        self.assertNotIn('// monitor-', source, source)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Guard.java').write_text(source, encoding='utf-8')
+                (root / 'Run.java').write_text("""
+                    package pkg;
+                    public class Run {
+                        static int value;
+                        static int probe(Object lock) {
+                            if (!Thread.holdsLock(lock)) return 0;
+                            if (value == -1) throw new IllegalArgumentException();
+                            return value;
+                        }
+                        public static void main(String[] args) {
+                            Object lock = new Object();
+                            try { Guard.outside(null); throw new AssertionError(); }
+                            catch (NullPointerException expected) {}
+                            for (value = -1; value <= 1; value++) {
+                                if (Guard.run(lock) != value || Guard.outside(lock) != value
+                                    || Thread.holdsLock(lock))
+                                    throw new AssertionError();
+                            }
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', '.', 'Run.java', 'Guard.java'], cwd=root, check=True)
+                subprocess.run(['java', '-cp', '.', 'pkg.Run'], cwd=root, check=True, timeout=15)
+
     def test_one_case_for_each_block(self):
         body = squeeze(method(self._dispatched('Control'), 'tryFinally'))
         self.assertIn('// ASC: control flow no Java statement can say', body)
