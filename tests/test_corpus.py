@@ -13968,6 +13968,45 @@ class Trace {
                 self.assertEqual(result.returncode, 0, result.stderr + src)
                 subprocess.check_call(['java', 'Trace'], cwd=root)
 
+    def test_synchronized_try_tail_may_include_a_released_return(self):
+        """A detached return cannot jump to the unlock-and-rethrow handler."""
+        import struct
+
+        lock = b'Ljava/lang/Object;'
+        work = (b'LCheck;', b'work', b'I', (lock,))
+        after = (b'LCheck;', b'after', b'V', (lock,))
+
+        def render(extra, separate=True):
+            def body(c):
+                step = struct.pack('<BBHH', 0x71, 0x10, c['m'][after], 1)
+                code = (
+                    b'\x1d\x01'
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][work], 1)
+                    + b'\x0a\x00\x1e\x01'                            # 4 result, release
+                    + (b'\x28\x01' if separate else b'')             # split the tail
+                    + step                                            # outside lock
+                    + (step if extra else b'')
+                    + b'\x0f\x00'                                     # protected return
+                    + b'\x0d\x00\x1e\x01\x27\x00'
+                )
+                start = 10 if separate else 9
+                target = start + (4 if extra else 1)
+                return code, [(1, 4, [], target), (start, target - start, [], target)]
+
+            dex = _build_custom_dex([{
+                'desc': b'LDetached;', 'access': 1, 'super': lock,
+                'directs': [(b'run', b'I', (lock,), 9, (2, 1, 1, body))],
+            }], extra_methods=[work, after])
+            return AscHandler().getclass(dex, 'LDetached;')
+
+        src = render(False)
+        self.assertIn('synchronized (', src, src)
+        self.assertNotIn('// monitor-', src, src)
+        self.assertLess(src.index('Check.work('), src.index('Check.after('), src)
+        self.assertIn('}', src[src.index('Check.work('):src.index('Check.after(')], src)
+        self.assertIn('// monitor-', render(True))
+        self.assertIn('// monitor-', render(True, separate=False))
+
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil
         import struct

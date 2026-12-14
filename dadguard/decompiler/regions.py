@@ -1611,7 +1611,14 @@ def mark_synchronized(graph):
                 elif unlocked:
                     # The try range may run on past the unlock (a trailing
                     # const or goto). That accounts for the node, but it
-                    # is not locked: it stays out of the block.
+                    # is not locked: it stays out of the block. A call
+                    # still covered by the same unlock handler can cause
+                    # a second release. Do not remove that exceptional edge.
+                    if node in base_protected and not all(
+                        never_throws(ins) for ins in node.get_ins()
+                    ):
+                        bad_site = True
+                        break
                     released.add(node)
                 elif node in protected_set:
                     region.append(node)
@@ -1708,6 +1715,17 @@ def mark_synchronized(graph):
             claimed.update(region)
             matched_exits_by_site.append((site, site_exits))
             markers.append((site, region, split_site_tail))
+        # A try span may also include a detached return after unprotected
+        # code. It has no exceptional edge to the handler and is unreachable
+        # while locked. Do not expand the lock over the intervening code.
+        for tail in base_protected - claimed - released - locked_reach:
+            ins = tail.get_ins()
+            if (
+                len(ins) == 1 and isinstance(ins[0], ReturnInstruction)
+                and never_throws(ins[0]) and not graph.sucs(tail)
+                and not graph.reverse_catch_edges.get(tail)
+            ):
+                released.add(tail)
         if (
             not markers
             or not (base_protected <= (claimed | released))
