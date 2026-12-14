@@ -1087,6 +1087,113 @@ class InvokeCheckTests(unittest.TestCase):
                 else:
                     self.assertEqual(both_shift[0], 'read_order')
 
+    def test_anonymous_callbacks_require_an_unambiguous_enclosing_method_and_hierarchy(self):
+        import struct
+        from test_corpus import _build_custom_dex
+        from droidasc.gates import cfg_check, const_check, expr_check, invoke_check
+
+        owner, obj = b'Lp/Factory;', b'Ljava/lang/Object;'
+        interface = b'Ljava/util/function/IntBinaryOperator;'
+        target = (owner, b'emit', b'I', (b'I', b'I'))
+        init = (obj, b'<init>', b'V', ())
+
+        def fixture(names):
+            def make(c):
+                result = bytearray()
+                for name in names:
+                    result.extend(struct.pack('<BBH', 0x22, 0, c['t'][name]))
+                    result.extend(struct.pack('<BBHH', 0x70, 0x10, c['m'][name, b'<init>', b'V', ()], 0))
+                return bytes(result) + b'\x11\x00'
+
+            def apply(c, name):
+                return (
+                    struct.pack('<BBHH', 0x6e, 0x20, c['m'][name, b'visit', b'V', (b'I',)], 0x21)
+                    + b'\x12\x70'  # v0 = 7, v1 = this, v2 = x, v3 = y
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][target], 2)
+                    + b'\x0a\x00\x91\x00\x00\x03\x0f\x00'  # return emit(x, 7) - y
+                )
+
+            classes = [{
+                'desc': owner, 'access': 1, 'super': obj,
+                'directs': [
+                    (b'emit', b'I', (b'I', b'I'), 0x109, None),
+                    (b'make', interface, (), 9, (1, 0, 1, make)),
+                ],
+            }]
+            for name in names:
+                classes.append({
+                    'desc': name, 'access': 0x10, 'super': obj, 'interfaces': [interface],
+                    'directs': [(b'<init>', b'V', (), 0x10000, (1, 1, 1, lambda c:
+                        struct.pack('<BBHH', 0x70, 0x10, c['m'][init], 0) + b'\x0e\x00'))],
+                    'virtuals': [
+                        (b'visit', b'V', (b'I',), 1, (2, 2, 0, lambda c: b'\x0e\x00')),
+                        (b'applyAsInt', b'I', (b'I', b'I'), 1, (4, 3, 2, lambda c, n=name: apply(c, n))),
+                    ],
+                })
+            return _build_custom_dex(classes, extra_methods=[init])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, target_path = root / 'Factory.java', root / 'classes.dex'
+            for changed in (False, True):
+                body = ('int r = emit(y, 91); visit(x); return r + y;' if changed
+                        else 'visit(x); return emit(x, 7) - y;')
+                src.write_text(f"""
+                    package p;
+                    import java.util.function.IntBinaryOperator;
+                    public class Factory {{
+                        static native int emit(int a, int b);
+                        static IntBinaryOperator make() {{
+                            return new IntBinaryOperator() {{
+                                public void visit(int x) {{}}
+                                public int applyAsInt(int x, int y) {{ {body} }}
+                            }};
+                        }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                target_path.write_bytes(fixture([b'Lp/Factory$7;']))
+                model = _load_dex_model(str(target_path), 'classes.dex')
+                try:
+                    for check, gate in [
+                        (compare_invokes, 'provenance_shifts'),
+                        (const_check.compare_consts, 'const_shifts'),
+                        (expr_check.compare_expr_and_scopes, 'arith_shifts'),
+                        (cfg_check.compare_cfg, None),
+                    ]:
+                        result = check(model, root)
+                        self.assertEqual(result['stats']['anonymous_bodies_matched'], 1)
+                        if check is compare_invokes:
+                            order = {r[1] for r in result['order_shifts'] if r[0] == 'p/Factory$1'}
+                            self.assertEqual(order, {'applyAsInt'} if changed else set(), result['order_shifts'])
+                        if gate:
+                            names = {r[1] for r in result[gate] if r[0] == 'p/Factory$1'}
+                            self.assertEqual(names, {'applyAsInt'} if changed else set(), result[gate])
+
+                    # Neither the ordinal suffix nor the callback's contents
+                    # distinguish two matching implementations.
+                    cn = 'p/Factory$1'
+                    info = parse_class_file((root / (cn + '.class')).read_bytes())
+                    outer = parse_class_file((root / 'p/Factory.class').read_bytes())
+                    known = {'p/Factory': outer}
+                    match = invoke_check._anonymous_callbacks
+                    self.assertEqual(match(model, known, {cn: info}), {cn: 'Lp/Factory$7;'})
+                    for unrelated in (
+                        dict(info, interfaces=['java/lang/Runnable']),
+                        dict(info, anonymous=False),
+                        dict(info, enclosing_method=('p/Factory', 'emit', '(II)I')),
+                    ):
+                        self.assertFalse(match(model, known, {cn: unrelated}))
+                    self.assertFalse(match(model, known, {cn: info, 'p/Factory$2': info}))
+                finally:
+                    _reset_util_hooks()
+            target_path.write_bytes(fixture([b'Lp/Factory$7;', b'Lp/Factory$8;']))
+            model = _load_dex_model(str(target_path), 'classes.dex')
+            try:
+                self.assertFalse(match(model, known, {cn: info}))
+            finally:
+                _reset_util_hooks()
+
     def test_evaluation_order_check_catches_call_and_write_swaps(self):
         import hashlib
         import struct

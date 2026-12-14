@@ -44,6 +44,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _DESC_CLASS_RE,
     _H,
     _I,
+    _anonymous_callbacks,
     _decompile_entry,
     _load_dex_model,
     _read_dex_inputs,
@@ -1643,8 +1644,8 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
             if parsed is None:
                 continue
             bname = parsed['this']
+            parsed['class_path'] = Path(root) / fn
             if bname in dex_desc_of_bin:
-                parsed['class_path'] = Path(root) / fn
                 compiled_classes[bname] = parsed
             else:
                 anon_compiled[bname] = parsed
@@ -1683,8 +1684,11 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
 
     prev_dex = None
     str_cache = {}
-    for bin_name, cinfo in sorted(compiled_classes.items()):
-        desc = dex_desc_of_bin.get(bin_name)
+    callbacks = _anonymous_callbacks(model, compiled_classes, anon_compiled)
+    stats['anonymous_bodies_matched'] = len(callbacks)
+    bodies = {**compiled_classes, **{name: anon_compiled[name] for name in callbacks}}
+    for bin_name, cinfo in sorted(bodies.items()):
+        desc = dex_desc_of_bin.get(bin_name) or callbacks.get(bin_name)
         if desc is None or desc not in cls_records:
             stats['anon_or_helper_classes'] += 1
             continue
@@ -1761,7 +1765,7 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
         provisional_matches = {}
         initial_dead = len(dead_dex_consts)
         for (cmname, cmdesc), (cmflags, raw_cconsts, raw_ccalls) in cinfo['methods'].items():
-            if cmflags & 0x1000:
+            if cmflags & 0x1000 or (bin_name in callbacks and cmname.startswith('<')):
                 continue
             dm = dex_methods_by_cls_key.get((cmname, unmap_desc(cmdesc)))
             if dm is None or (is_enum and cmname == '<clinit>'):

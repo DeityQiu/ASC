@@ -40,6 +40,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _PROV_UNARY_OPS,
     _UNBOX_NUMBER_METHODS,
     _UNBOX_NUMBER_OWNERS,
+    _anonymous_callbacks,
     _atom_cat,
     _atoms_match_norm,
     _decompile_entry,
@@ -4468,6 +4469,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
         if bname in dex_desc_of_bin:
             compiled_classes[bname] = info
         else:
+            info['class_path'] = cf
             anon_compiled[bname] = info
 
     def unmap_bin(bname: str) -> str:
@@ -4807,8 +4809,11 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
     try:
         prev_dex = None
-        for bin_name, cinfo in sorted(compiled_classes.items()):
-            desc = dex_desc_of_bin.get(bin_name)
+        callbacks = _anonymous_callbacks(model, compiled_classes, anon_compiled)
+        stats['anonymous_bodies_matched'] = len(callbacks)
+        bodies = {**compiled_classes, **{name: anon_compiled[name] for name in callbacks}}
+        for bin_name, cinfo in sorted(bodies.items()):
+            desc = dex_desc_of_bin.get(bin_name) or callbacks.get(bin_name)
             if desc is None or desc not in cls_records:
                 continue
             dex, cons, cdef, cdef_flags = cls_records[desc]
@@ -4849,7 +4854,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
             asc_static_bin = f'{bin_name}$AscStatic'
 
             for (cmname, cmdesc), cm_scan in cinfo['methods'].items():
-                if cm_scan['mflags'] & 0x1000:
+                if cm_scan['mflags'] & 0x1000 or (bin_name in callbacks and cmname.startswith('<')):
                     continue
                 if is_enum and cmname in ('<clinit>', 'values', 'valueOf'):
                     continue

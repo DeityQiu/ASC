@@ -37,6 +37,7 @@ from droidasc.gates.invoke_check import (
     _DESC_CLASS_RE,
     _H,
     _I,
+    _anonymous_callbacks,
     _b,
     _desc_slots,
     _h,
@@ -1055,8 +1056,11 @@ def compare_cfg(model: dict, out_dir: Path, classpath: str = None):
     for root, _, fs in os.walk(out_dir):
         for f in fs:
             if f.endswith('.class'):
-                parsed = parse_class_cfg((Path(root) / f).read_bytes())
+                path = Path(root) / f
+                parsed = parse_class_cfg(path.read_bytes())
                 if parsed is not None:
+                    if parsed['this'] not in dex_desc_of_bin:
+                        parsed['class_path'] = path
                     compiled_classes[parsed['this']] = parsed
 
     anon_compiled = {
@@ -1203,8 +1207,10 @@ def compare_cfg(model: dict, out_dir: Path, classpath: str = None):
 
     try:
         prev_dex = None
+        callbacks = _anonymous_callbacks(model, compiled_classes, anon_compiled)
+        stats['anonymous_bodies_matched'] = len(callbacks)
         for bin_name, cinfo in sorted(compiled_classes.items()):
-            desc = dex_desc_of_bin.get(bin_name)
+            desc = dex_desc_of_bin.get(bin_name) or callbacks.get(bin_name)
             if desc is None or desc not in cls_records:
                 continue
             dex, cons, cdef, cdef_flags = cls_records[desc]
@@ -1242,7 +1248,7 @@ def compare_cfg(model: dict, out_dir: Path, classpath: str = None):
                     dex_methods.setdefault(('<init>', f"(Ljava/lang/String;I{''.join(st)})V"), m)
 
             for (cmname, cmdesc), cm_cfg in cinfo['methods'].items():
-                if cm_cfg['flags'] & 0x1000:
+                if cm_cfg['flags'] & 0x1000 or (bin_name in callbacks and cmname.startswith('<')):
                     continue
                 if is_enum and cmname in ('<clinit>', 'values', 'valueOf'):
                     continue

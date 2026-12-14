@@ -782,6 +782,8 @@ def parse_class_file(data: bytes):
         raw_methods.append((mflags, mname, mdesc, code_bytes, exc_table))
 
     bsms = []
+    enclosing_method = None
+    anonymous = False
     cls_ac = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     for _ in range(cls_ac):
@@ -797,6 +799,18 @@ def parse_class_file(data: bytes):
                 b_args = struct.unpack_from(f'>{n_args}H', data, bpos) if n_args else ()
                 bpos += 2 * n_args
                 bsms.append((mh_idx, b_args))
+        elif cp[aname_idx][1] == 'EnclosingMethod' and al == 4:
+            owner_idx, method_idx = struct.unpack_from('>HH', data, pos)
+            if method_idx:
+                nt = cp[method_idx]
+                enclosing_method = (cp[cp[owner_idx][1]][1], cp[nt[1]][1], cp[nt[2]][1])
+        elif cp[aname_idx][1] == 'InnerClasses' and al >= 2:
+            count = struct.unpack_from('>H', data, pos)[0]
+            if al == 2 + 8 * count:
+                for k in range(count):
+                    inner, _, short = struct.unpack_from('>HHH', data, pos + 2 + k * 8)
+                    if inner == this_idx and not short:
+                        anonymous = True
         pos += al
 
     def resolve_ref(ref_idx):
@@ -1199,6 +1213,8 @@ def parse_class_file(data: bytes):
         'order_methods': order_methods,
         'prov_methods': prov_methods,
         'str_info_methods': str_info_methods,
+        'anonymous': anonymous,
+        'enclosing_method': enclosing_method,
         'asc_trigger_fields': asc_trigger_fields,
         'asc_done': asc_done,
     }
@@ -2137,6 +2153,69 @@ def _compute_jvm_call_provenance(
                     merge_into(find_block(npc), cur_loc, out_stk, cur_ords)
 
     return tuple(call_sites_at_pc[pc] for pc in sorted(call_sites_at_pc))
+
+
+def _anonymous_callbacks(model, compiled, anonymous):
+    """Identify anonymous callback bodies without relying on javac's numbering.
+
+    An enclosing method and direct supertypes must agree. The DEX method
+    must construct exactly one candidate of that shape, with no other JVM
+    class claiming it. Keep the original naming tables intact: the outer
+    method still needs the ordinary inlining and capture rules.
+    """
+    from dadguard.decompiler import util
+
+    dnames = model['dex_desc_of_bin']
+    records = model['cls_records']
+
+    def unmap(md):
+        return _DESC_CLASS_RE.sub(lambda m: dnames.get(m[1], m[0]), md)
+
+    sites = {}
+    claims = collections.defaultdict(list)
+    for name, info in anonymous.items():
+        if not _ANON_DEX_RE.search(name):
+            continue
+        if 'enclosing_method' not in info:
+            info = parse_class_file(info['class_path'].read_bytes())
+        enclosing = info.get('enclosing_method')
+        if not enclosing or not info['anonymous']:
+            continue
+        owner, mn, md = enclosing
+        parent = dnames.get(owner)
+        if (parent not in records or owner not in compiled
+                or (mn, md) not in compiled[owner]['methods']
+                or name.rsplit('$', 1)[0] != owner):
+            continue
+        if enclosing not in sites:
+            dex, _, cdef, _ = records[parent]
+            found = []
+            for method in cdef.methods:
+                if not method._code_off:
+                    continue
+                shown = method.name if method.name == '<init>' else util.java_name(method.name)
+                if shown != mn:
+                    continue
+                proto = dex.get_prototype(method.proto_idx)
+                args = ''.join(p.descriptor for p in proto.parameters_type)
+                ret = dex.get_type(proto.return_type_idx).descriptor
+                if f'({args}){ret}' == unmap(md):
+                    found.append(method)
+            targets = set()
+            if len(found) == 1:
+                for _, target, callee, _ in scan_dex_method_invokes(dex, found[0]) or ():
+                    if (callee != '<init>' or not _ANON_DEX_RE.search(target)
+                            or target.rsplit('$', 1)[0] != parent[1:-1]):
+                        continue
+                    desc = f'L{target};'
+                    if desc in records and model['bin_name_of'].get(desc) not in compiled:
+                        targets.add(desc)
+            sites[enclosing] = targets
+        parents = tuple(unmap(f'L{p};') for p in (info['super'], *info['interfaces']))
+        matching = [d for d in sites[enclosing] if model['supers_of'][d] == parents]
+        if len(matching) == 1:
+            claims[matching[0]].append(name)
+    return {names[0]: desc for desc, names in claims.items() if len(names) == 1}
 
 
 def _effect_permutation(d_blocks, c_blocks):
@@ -5835,8 +5914,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
     try:
         prev_dex = None
+        callbacks = _anonymous_callbacks(model, compiled_classes, anon_compiled)
+        stats['anonymous_bodies_matched'] = len(callbacks)
         for bin_name, cinfo in sorted(compiled_classes.items()):
-            desc = dex_desc_of_bin.get(bin_name)
+            desc = dex_desc_of_bin.get(bin_name) or callbacks.get(bin_name)
             if desc is None or desc not in cls_records:
                 stats['anon_or_helper_classes'] += 1
                 continue
@@ -5899,7 +5980,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
             }
 
             for (cmname, cmdesc), (cmflags, raw_cinvs) in cinfo['methods'].items():
-                if cmflags & 0x1000:
+                if cmflags & 0x1000 or (bin_name in callbacks and cmname.startswith('<')):
                     continue
                 unmapped_cmdesc = unmap_desc(cmdesc)
                 dm = dex_methods_by_cls_key.get((cmname, unmapped_cmdesc))
@@ -6412,7 +6493,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if ev[0] == 'indy':
                             return None
                         _, ck, co, cn, cd = ev
-                        uo = unmap_bin(co)
+                        # Calls on the proven callback itself use the DEX
+                        # owner even when javac assigned a different suffix.
+                        uo = desc[1:-1] if co == bin_name and co in callbacks else unmap_bin(co)
                         ud = unmap_desc(cd)
                         if cn == '<init>' and co in anon_compiled:
                             return None
@@ -6776,7 +6859,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 if name == '<init>':
                                     continue
                                 if is_class:
-                                    own, md = unmap_bin(own), unmap_desc(md)
+                                    own = desc[1:-1] if own == bin_name and own in callbacks else unmap_bin(own)
+                                    md = unmap_desc(md)
                                 else:
                                     name = util.java_name(name)
                                 groups[(own, name)].append((mode == 'static', md, recv, args))
