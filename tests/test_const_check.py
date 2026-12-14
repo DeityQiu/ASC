@@ -371,6 +371,65 @@ class ConstCheckTests(unittest.TestCase):
                     args = next(s for s in result['const_shifts'] if s[1] == 'args')
                     self.assertEqual({c[2] for c in args[4]}, {'use:arg/send/2/0/I', 'use:arg/send/2/1/I'})
 
+    def test_boolean_arm_copies_keep_their_own_integer_comparison(self):
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/Flags;'
+        predicate = (owner, b'flag', b'Z', ())
+        consume = (owner, b'tick', b'V', ())
+
+        def branch(c, copy):
+            return (
+                b'\x12\x00\x12\x11'                                 # result = 0, one = 1
+                + struct.pack('<BBHH', 0x71, 0, c['m'][predicate], 0)
+                + b'\x0a\x02'                                       # v2 = flag()
+                + struct.pack('<BBh', 0x33, 0x12, 2 + len(copy) // 2)
+                + copy                                              # if (v2 == one) result = one
+                + b'\x38\x00\x05\x00'                               # if (result == 0) return
+                + struct.pack('<BBHH', 0x71, 0, c['m'][consume], 0)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'super': b'Ljava/lang/Object;', 'access': 1,
+            'directs': [
+                (b'flag', b'Z', (), 0x109, None), (b'tick', b'V', (), 0x109, None),
+                (b'shortCopy', b'V', (), 9, (3, 0, 0, lambda c: branch(c, b'\x01\x10'))),
+                (b'longCopy', b'V', (), 9, (3, 0, 0, lambda c: branch(c, b'\x02\x00\x01\x00'))),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = root / 'classes.dex'
+            p.write_bytes(dex)
+            src = root / 'Flags.java'
+            body = """
+                static void NAME() {
+                    int pc = 0, result = 0;
+                    boolean probe = false;
+                    for (;;) switch (pc) {
+                        case 0: probe = flag(); pc = 1; continue;
+                        case 1: if (probe == true) result = 1; pc = 2; continue;
+                        default: if (result != LIMIT) tick(); return;
+                    }
+                }
+            """
+            for limit in (0, 1, 2):
+                src.write_text(
+                    'package p; class Flags { static native boolean flag(); static native void tick();'
+                    + ''.join(body.replace('NAME', n).replace('LIMIT', str(limit))
+                              for n in ('shortCopy', 'longCopy')) + '}',
+                    encoding='utf-8',
+                )
+                subprocess.run([JAVAC, '-d', tmp, str(src)], check=True)
+                try:
+                    result = compare_consts(_load_dex_model(str(p), 'classes.dex'), root)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({s[1] for s in result['const_shifts']},
+                                 {'shortCopy', 'longCopy'} if limit else set(),
+                                 result['const_shifts'])
+
     def test_joined_mask_arms_are_paired_by_the_opposite_operand(self):
         from droidasc.gates.const_check import _IntegerUses
 

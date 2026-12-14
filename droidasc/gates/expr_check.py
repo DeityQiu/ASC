@@ -889,7 +889,11 @@ def _scan_jvm_method(
                 bool_arm_conds[b_a] = fc
             for cb in fc:
                 cond_feeds_arms[cb].update(all_arms)
-        elif j_bi != 'RET' and slot_k is not None and (len(arms[0]) + len(arms[1]) == 1):
+        # A one-sided write keeps the slot's other incoming value. For
+        # integer uses, track the written literal and the join separately
+        # from the predicate that controls the write.
+        elif (integer_uses is None and j_bi != 'RET' and slot_k is not None
+              and len(arms[0]) + len(arms[1]) == 1):
             b_arm = (arms[0] or arms[1])[0]
             if all(j_bi in norm_succs[p] or norm_succs[p] <= (norm_preds[b_arm] | {b_arm, j_bi}) for p in norm_preds[b_arm]):
                 fc = _collect_cond_chain(norm_preds[b_arm], {b_arm, j_bi})
@@ -3351,7 +3355,10 @@ def scan_dex_method_expr_and_scopes(
                     d_bool_arm_conds[(b_a, reg_d)] = fc
                 for cb in fc:
                     d_cond_feeds_arms[cb].update(all_arms_d)
-        elif j_d != 'RET' and (len(arms_d[0]) + len(arms_d[1]) == 1):
+        # As on the JVM side, a conditional move from a constant
+        # register does not turn the destination into the tested value.
+        elif (integer_uses is None and j_d != 'RET'
+              and len(arms_d[0]) + len(arms_d[1]) == 1):
             b_arm = (arms_d[0] or arms_d[1])[0]
             # Exclude `return-object` (`0x11`): `const/4 r, 0` feeding `return-object` is `null`, never boolean!
             is_ref_ret_join = isinstance(j_d, int) and len(block_insns[j_d]) == 1 and block_insns[j_d][0][3] == 0x11
