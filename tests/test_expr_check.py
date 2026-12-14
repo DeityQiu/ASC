@@ -4690,6 +4690,8 @@ class ExprCheckTests(unittest.TestCase):
                     ('b', 'a[0] = 7;', False),
                     ('b', '', True),
                     ('b', 'b[0] = 7;', True),
+                    ('a', 'a[0] = 7; a[0] = 7;', True),
+                    ('a', 'if (a.length > 0) a[0] = 7; else a[0] = 7;', False),
                 ]):
                     with self.subTest(published=published, store=store):
                         src = template.replace('PUBLISHED', published).replace('STORE', store)

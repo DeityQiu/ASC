@@ -1327,6 +1327,7 @@ def _scan_jvm_method(
                 }[op]
                 if record_out is not None:
                     record_out['array_ops'].append(('aget', acat, arr_it[0], idx_it[0], None))
+                    record_out['array_block_counts'][('aget', acat, bi)] += 1
                 e = (frozenset({('ARRAY_ELEM', _prov_head(arr_it[0]), _prov_head(idx_it[0]))}), None)
                 if op in (0x2F, 0x31):
                     stk.extend((e, e))
@@ -1360,6 +1361,7 @@ def _scan_jvm_method(
                     ev_for_scope = ('aput', acat)
                     if record_out is not None:
                         record_out['array_ops'].append(('aput', acat, arr_it[0], idx_it[0], val_it[0]))
+                        record_out['array_block_counts'][('aput', acat, bi)] += 1
             elif op == 0x57:
                 pop1()
             elif op == 0x58:
@@ -1953,6 +1955,7 @@ def _scan_jvm_method(
         'has_switch_loop': has_switch_loop,
         'arith_ops': [],
         'array_ops': [],
+        'array_block_counts': collections.Counter(),
         'returns': [],
         'monitor_enters': list(init_locks),
         'monitor_underflow': False,
@@ -4688,7 +4691,17 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         c_sub = [(ap, ip, vp) for ak, ac, ap, ip, vp in c_arr if (ak, ac) == key_ac]
                         is_aget_k = key_ac[0] == 'aget'
                         is_ref_ek = key_ac[1] == 'REF'
-                        if len(c_sub) < len(d_sub):
+                        # Copies of a shared tail can lie on different paths.
+                        # Operations in a single block execute together, so
+                        # they cannot all stand for the same DEX instruction.
+                        if len(c_sub) < len(d_sub) or (
+                            len(c_sub) > len(d_sub)
+                            and any(
+                                count > len(d_sub)
+                                for (ak, ac, _), count in eff_c['array_block_counts'].items()
+                                if (ak, ac) == key_ac
+                            )
+                        ):
                             array_shifts.append(
                                 (bin_name, cmname, cmdesc, ('array_multiset_shift', key_ac, len(d_sub), len(c_sub)))
                             )
