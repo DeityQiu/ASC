@@ -1740,6 +1740,7 @@ def _scan_jvm_method(
                 if fk == 'sget':
                     if record_out is not None:
                         record_out['sgets'].append((f_own, f_nm, fdesc))
+                        record_out.setdefault('block_sgets', {}).setdefault(bi, []).append((f_own, f_nm, fdesc))
                     if (f_own in BOX_TYPES or f_own == 'java/lang/Void') and f_nm == 'TYPE' and fdesc == 'Ljava/lang/Class;':
                         a = (frozenset({'CONST'}), None)
                     else:
@@ -2322,7 +2323,8 @@ def _is_pure_nonthrowing_dex_op(op: int) -> bool:
 
 
 def _prune_dead_noop_dex_conds(
-    out: dict, block_insns: list, buf, regs_size: int, tries_list: list, find_block, dex=None, this_reg: int = -1
+    out: dict, block_insns: list, buf, regs_size: int, tries_list: list, find_block, dex=None, this_reg: int = -1,
+    static_read_key=None,
 ):
     cbrs = out.get('cond_branches')
     if not cbrs:
@@ -2498,6 +2500,22 @@ def _prune_dead_noop_dex_conds(
                         if ck_ft.isdisjoint(live_in[te_x] | eh_live_ft):
                             join_target = te_x
                             pruned_chain = ch_ft
+            if pruned_chain and static_read_key is not None:
+                # A dead *result* does not make a class initialization or
+                # volatile read unobservable. Retain the predicate and its
+                # selected arm, including reads kept by both compilers.
+                guarded = {}
+                for block in pruned_chain:
+                    for _, _, pos, op, _, _ in block_insns[block]:
+                        if 0x60 <= op <= 0x66:
+                            field = dex.get_field(_H(buf, pos + 2)[0])
+                            key = static_read_key(field.cls.fullname[1:-1], field.name, field.type.descriptor)
+                            if key is not None:
+                                guarded.setdefault(block, []).append(key)
+                if guarded:
+                    out.setdefault('guarded_sgets', {}).update(guarded)
+                    kept_cbrs.append(br_item)
+                    continue
             if join_target is not None:
                 collapsed_bis.add(bi_x)
                 cur_succs[bi_x] = (join_target,)
@@ -2551,7 +2569,9 @@ def _empty_method_scan():
     }
 
 
-def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), const_sfield_fn=None):
+def scan_dex_method_expr_and_scopes(
+    dex, method, synth_methods=frozenset(), const_sfield_fn=None, *, static_read_key=None,
+):
     """Scan a Dalvik DexMethod for gates 11-15 (arith, array, return, monitor, try)."""
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
 
@@ -3863,7 +3883,8 @@ def scan_dex_method_expr_and_scopes(dex, method, synth_methods=frozenset(), cons
     out['try_events'] = dict(out['try_events'])
     out['blk_events'] = dict(out['blk_events'])
     _prune_dead_noop_dex_conds(
-        out, block_insns, buf, regs_size, tries_list, find_block, dex=dex, this_reg=this_reg
+        out, block_insns, buf, regs_size, tries_list, find_block, dex=dex, this_reg=this_reg,
+        static_read_key=static_read_key,
     )
     return out
 
@@ -4291,8 +4312,30 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         return None
                     return _lookup_dex_jls_const_field(o_i, f_n, f_d)
 
+                c_read_blocks = None
+
+                def _static_read_key(owner, name, fd):
+                    nonlocal c_read_blocks
+                    if c_read_blocks is None:
+                        c_read_blocks = collections.defaultdict(list)
+                        for block, reads in eff_c.get('block_sgets', {}).items():
+                            for co, cn, cd in reads:
+                                raw_fd = unmap_desc(cd)
+                                decl, shown, _ = resolve_field(unmap_bin(co), cn, raw_fd, True)
+                                c_read_blocks[block].append((decl, shown, raw_fd))
+                    decl, shown, flags = resolve_field(owner, name, fd, False)
+                    key = (decl, shown, fd)
+                    if flags & 0x0040 or any(key in reads for reads in c_read_blocks.values()):
+                        return key
+                    if decl != desc and decl in cls_records and any(
+                        m.name == '<clinit>' and m._code_off for m in cls_records[decl][2].methods
+                    ):
+                        return key
+                    return None
+
                 dm_scan = scan_dex_method_expr_and_scopes(
-                    dex, dm, synth_methods=dex_synth_methods, const_sfield_fn=_method_const_sfield
+                    dex, dm, synth_methods=dex_synth_methods, const_sfield_fn=_method_const_sfield,
+                    static_read_key=_static_read_key,
                 )
                 if dm_scan is None:
                     continue
@@ -4979,6 +5022,13 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     if d_raw_brs or c_raw_brs:
                         def _build_outcome_fn(scan_dict, is_cls_side: bool):
                             b_evs = scan_dict.get('blk_events', {})
+                            guarded = dm_scan.get('guarded_sgets', {})
+                            if guarded and is_cls_side:
+                                active = {k for keys in guarded.values() for k in keys}
+                                guarded = {
+                                    b: [k for k in keys if k in active]
+                                    for b, keys in c_read_blocks.items()
+                                }
                             b_ret = scan_dict.get('blk_ret', {})
                             e_ret = scan_dict.get('edge_ret', {})
                             b_vops = scan_dict.get('blk_var_ops', {})
@@ -5175,6 +5225,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         ans_o = frozenset({('EV', ne)})
                                         own_ev_cache[b_id] = ans_o
                                         return ans_o
+                                if guarded.get(b_id) and b_id not in b_ret:
+                                    ans_o = frozenset({('EV', ('sget', *guarded[b_id][0]))})
+                                    own_ev_cache[b_id] = ans_o
+                                    return ans_o
                                 own_ev_cache[b_id] = None
                                 return None
 

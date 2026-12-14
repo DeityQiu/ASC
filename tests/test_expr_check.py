@@ -393,6 +393,62 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual(len(bad_res['arith_shifts']), 1)
 
+    def test_guarded_read_preserves_initialization_and_volatile_effects(self):
+        owner = b'Lp/ExprProbe;'
+        other = b'Lp/External;'
+
+        def guard(field):
+            def body(c):
+                return (
+                    b'\x38\x01\x04\x00'
+                    + struct.pack('<BBH', 0x60, 0, c['f'][field]) + b'\x0e\x00'
+                )
+            return body
+
+        dex = _build_custom_dex([
+            {
+                'desc': other, 'access': 1, 'super': b'Ljava/lang/Object;',
+                'sfields': [(b'init', b'I', 9)],
+                'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, lambda c: (
+                    b'\x12\x10' + struct.pack('<BBH', 0x67, 0, c['f'][(other, b'init', b'I')]) + b'\x0e\x00'
+                )))],
+            },
+            {
+                'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+                'sfields': [(b'flag', b'I', 0x49)],
+                'directs': [
+                    (b'first', b'V', (b'I',), 9, (2, 1, 0, guard((other, b'init', b'I')))),
+                    (b'sample', b'V', (b'I',), 9, (2, 1, 0, guard((owner, b'flag', b'I')))),
+                ],
+            },
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'classes.dex'
+            target.write_bytes(dex)
+            for case in ('same', 'flipped', 'deleted'):
+                def read(field):
+                    if case == 'deleted':
+                        return ''
+                    return f"if (x {'!=' if case == 'same' else '=='} 0) {{ int t = {field}; }}"
+
+                out = _compile_java(root, f"""
+                    package p;
+                    class External {{ static int init = 1; }}
+                    public class ExprProbe {{
+                        public static volatile int flag;
+                        public static void first(int x) {{ {read('External.init')} }}
+                        public static void sample(int x) {{ {read('flag')} }}
+                    }}
+                """)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_expr_and_scopes(model, out)['polarity_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({s[1] for s in shifts}, set() if case == 'same' else {'first', 'sample'},
+                                 (case, shifts))
+
     def test_gate16_branch_polarity_catches_bound_and_polarity_flips_and_accepts_equivalences(self):
         def fn_lt256(_c):
             # if (p0 >= 256) goto false_arm; return 1; false_arm: return 0
