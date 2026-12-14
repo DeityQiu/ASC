@@ -5173,6 +5173,63 @@ class ExprCheckTests(unittest.TestCase):
             self.assertEqual(by_m['sumThree'][0], 'op_multiset_shift')
             self.assertEqual(by_m['extraUnmatched'][0], 'op_multiset_shift')
 
+    def test_array_initializers_keep_explicit_and_packed_stores(self):
+        obj, array = b'Ljava/lang/Object;', b'[Ljava/lang/Object;'
+
+        def repeated(c):
+            return (
+                b'\x12\x11'  # v1 = 1
+                + struct.pack('<BBH', 0x23, 0x10, c['t'][array])
+                + b'\x12\x01'              # v1 = 0
+                + b'\x4d\x02\x00\x01'      # v0[0] = v2
+                + b'\x4d\x03\x00\x01'      # v0[0] = v3
+                + b'\x11\x00'
+            )
+
+        def packed(op):
+            def body(c):
+                args = (0x20, 0x21) if op == 0x24 else (2, 1)
+                return struct.pack('<BBHH', op, args[0], c['t'][array], args[1]) + b'\x0c\x00\x11\x00'
+            return body
+
+        dex = _build_custom_dex([{
+            'desc': b'Lp/ExprProbe;', 'access': 1, 'super': obj,
+            'directs': [
+                (b'repeat', array, (obj, obj), 9, (4, 2, 0, repeated)),
+                (b'pair', array, (obj, obj), 9, (3, 2, 2, packed(0x24))),
+                (b'range', array, (obj, obj), 9, (3, 2, 2, packed(0x25))),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'init.dex'
+            path.write_bytes(dex)
+            for idx, (stores, literal, expected) in enumerate([
+                ('a[0] = x; a[0] = y;', 'new Object[] {x, y}', {}),
+                ('a[0] = y; a[0] = x;', 'new Object[] {x, y}', {'repeat': 'initializer_store_order'}),
+                ('a[0] = x;', 'new Object[2]', {
+                    name: 'initializer_store_missing' for name in ('repeat', 'pair', 'range')
+                }),
+            ]):
+                with self.subTest(stores=stores, literal=literal):
+                    classes = _compile_java(path.parent / str(idx), f"""
+                        package p;
+                        public class ExprProbe {{
+                            static Object[] repeat(Object x, Object y) {{
+                                Object[] a = new Object[1];
+                                {stores}
+                                return a;
+                            }}
+                            static Object[] pair(Object x, Object y) {{ return {literal}; }}
+                            static Object[] range(Object x, Object y) {{ return {literal}; }}
+                        }}
+                    """)
+                    model = _load_dex_model(str(path), 'classes.dex')
+                    try:
+                        shifts = compare_expr_and_scopes(model, classes)['array_shifts']
+                    finally:
+                        _reset_util_hooks()
+                    self.assertEqual({s[1]: s[3][0] for s in shifts}, expected, shifts)
+
     def test_array_escape_follows_aliases_of_one_allocation(self):
         """A constant-index store is observable after another alias escapes."""
         sink = (b'Lp/ExprProbe;', b'sink', b'V', (b'[I',))

@@ -44,6 +44,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _atoms_match_norm,
     _decompile_entry,
     _desc_slots,
+    _effect_permutation,
     _fmt_prov_atom,
     _is_cexpr_prov,
     _is_inlined_dex_anon_cls,
@@ -1484,7 +1485,11 @@ def _scan_jvm_method(
                 }[op]
                 if ints is not None:
                     ints.array_store(acat, idx_it[1], val_it[1])
-                if not (_is_new_arr_tag(arr_it[1]) and idx_it[0] <= _CONST_ONLY_PROV):
+                if _is_new_arr_tag(arr_it[1]) and idx_it[0] <= _CONST_ONLY_PROV:
+                    if record_out is not None and ints is None:
+                        seq = record_out.setdefault('array_inits', {}).setdefault((acat, arr_it[1], bi), [])
+                        seq.append((_tag_int_val(idx_it[1]), val_it[0]))
+                else:
                     ev_for_scope = ('aput', acat)
                     if record_out is not None:
                         record_out['array_ops'].append(('aput', acat, arr_it[0], idx_it[0], val_it[0]))
@@ -2289,6 +2294,40 @@ def _is_pure_nonthrowing_jvm_op(code_bytes, pc: int, op: int, cp) -> bool:
     if op == 0xC4:
         return code_bytes[pc + 1] in (0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x84)
     return False
+
+
+def _initializer_shift(dex, cls, normalize):
+    """Check stores omitted from the ordinary post-publication array stream.
+
+    javac can implement filled-new-array with a sequence of xastore. Bound
+    missing stores using *all* stores on both sides, so losing a fresh-array
+    tag in a merge is harmless. Never order writes across blocks/allocations.
+    """
+    if not dex.get('array_inits'):
+        return None
+
+    def totals(scan):
+        result = collections.Counter()
+        for (kind, _, _), entries in scan.get('array_inits', {}).items():
+            result[kind] += len(entries)
+        result.update(ac for op, ac, *_ in scan['array_ops'] if op == 'aput')
+        return result
+
+    original, compiled = totals(dex), totals(cls)
+    for kind in dict.fromkeys(k[0] for k in dex['array_inits']):
+        if original[kind] > compiled[kind]:
+            return 'initializer_store_missing', kind, original[kind], compiled[kind]
+
+    def blocks(scan, is_class):
+        for (kind, _, _), entries in scan.get('array_inits', {}).items():
+            if len(entries) > 1 and all(index is not None for index, _ in entries):
+                yield [(kind, index, tuple(sorted(normalize(value, is_class) or (), key=repr)))
+                       for index, value in entries]
+
+    shift = _effect_permutation(blocks(dex, False), blocks(cls, True))
+    if shift:
+        return ('initializer_store_order', *shift[1:])
+    return None
 
 
 def _record_depth(out, event, locks):
@@ -3830,9 +3869,16 @@ def scan_dex_method_expr_and_scopes(
                 cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'NEW'}), ('NEW_ARR', u))
             elif op in (0x24, 0x25):
                 regs = _dex_insn_use_def(buf, ipos, op, regs_size)[0]
-                if ints is not None:
+                if record_out is not None:
                     desc = dex.get_type(_H(buf, ipos + 2)[0]).descriptor
-                    ints.filled(desc, [get_r(reg)[1] for reg in regs])
+                    if ints is not None:
+                        ints.filled(desc, [get_r(reg)[1] for reg in regs])
+                    elif regs:
+                        acat = {'[Z': 'BZ', '[B': 'BZ', '[C': 'C', '[S': 'S',
+                                '[I': 'I32', '[F': 'I32'}.get(desc, 'REF')
+                        record_out.setdefault('array_inits', {})[(acat, ('NEW_ARR', u), bi)] = [
+                            (index, get_r(reg)[0]) for index, reg in enumerate(regs)
+                        ]
                 for reg in regs:
                     _escape_array(cur_regs.get(reg), cur_regs)
                 last_res = (frozenset({'NEW'}), ('NEW_ARR', u))
@@ -3873,7 +3919,11 @@ def scan_dex_method_expr_and_scopes(
                         if dex.get_type(_H(buf, allocation + 2)[0]).descriptor in ('[F', '[D'):
                             value = None
                     ints.array_store(acat, idx_it[1], value)
-                if not (_is_new_arr_tag(arr_it[1]) and idx_it[0] <= _CONST_ONLY_PROV):
+                if _is_new_arr_tag(arr_it[1]) and idx_it[0] <= _CONST_ONLY_PROV:
+                    if record_out is not None and ints is None:
+                        seq = record_out.setdefault('array_inits', {}).setdefault((acat, arr_it[1], bi), [])
+                        seq.append((_tag_int_val(idx_it[1]), val_it[0]))
+                else:
                     ev_for_scope = ('aput', acat)
                     if record_out is not None:
                         record_out['array_ops'].append(('aput', acat, arr_it[0], idx_it[0], val_it[0]))
@@ -5184,7 +5234,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                 if choice_compared:
                     stats['polarity_compared_methods'] += 1
                 polarity_before = len(polarity_shifts)
+                init_shift = _initializer_shift(dm_scan, eff_c, norm_prov_set)
                 if has_dispatch or has_inlined_anon:
+                    if dm_scan.get('array_inits'):
+                        stats['array_compared_methods'] += 1
+                    if init_shift:
+                        array_shifts.append((bin_name, cmname, cmdesc, init_shift))
                     if handler_shift:
                         stats['try_compared_methods'] += 1
                         try_shifts.append(handler_shift)
@@ -5302,6 +5357,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
                 # ---------------- GATE 12: ARRAY ELEMENT READS & WRITES ----------------
                 stats['array_compared_methods'] += 1
+                array_before = len(array_shifts)
                 d_arr = [
                     (ak, ac, norm_prov_set(ap, False), norm_prov_set(ip, False), norm_prov_set(vp, False))
                     for ak, ac, ap, ip, vp in dm_scan['array_ops']
@@ -5405,6 +5461,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 (bin_name, cmname, cmdesc, ('array_multiset_shift', key_ac, len(d_sub), len(c_sub)))
                             )
                             break
+
+                if init_shift and len(array_shifts) == array_before:
+                    array_shifts.append((bin_name, cmname, cmdesc, init_shift))
 
                 # Normalize scope events for Gates 14 (monitor), 15 (try), & 16 (branch polarity)
 
