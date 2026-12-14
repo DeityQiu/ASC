@@ -1185,6 +1185,9 @@ def _scan_jvm_method(
                 in_work.add(target_bi)
                 work.append(target_bi)
 
+    branch_exits = {}
+    int_fields = collections.defaultdict(list)
+
     def sim_block(bi, record_out=None):
         # The convergence pass can visit a block many times. Only its final
         # incoming definitions are valid evidence for positional constants.
@@ -1764,8 +1767,12 @@ def _scan_jvm_method(
             elif info is not None and info[0] in ('sget', 'sput', 'iget', 'iput'):
                 fk, f_own, f_nm, fdesc = info
                 w = 2 if fdesc in ('J', 'D') else 1
-                if ints is not None and fk in ('iput', 'sput') and stk:
-                    ints.field(fk, f_nm, fdesc, stk[-1][1])
+                if record_out is not None and fk in ('iput', 'sput') and stk:
+                    if ints is not None:
+                        ints.field(fk, f_nm, fdesc, stk[-1][1])
+                    elif fdesc == 'I':
+                        field = ('IFIELD' if fk == 'iput' else 'SFIELD', f_own, f_nm, fdesc)
+                        int_fields[bi].append((field, stk[-1]))
                 if fk == 'sget':
                     if record_out is not None:
                         record_out['sgets'].append((f_own, f_nm, fdesc))
@@ -1964,6 +1971,17 @@ def _scan_jvm_method(
                                 record_out['blk_ret'][bi] = ret_it_jr
                                 if isinstance(l_sl_jr, int):
                                     record_out['blk_ret_var'][bi] = l_sl_jr
+        if record_out is not None and ints is None:
+            # Preserve the actual 0/1 arm here. The provenance join uses
+            # the guard as its boolean source on *both* edges.
+            if bi in bool_const_sole_succ:
+                val, target, slot = bool_const_sole_succ[bi]
+                if target != 'RET':
+                    if slot is not None:
+                        cur_loc[slot] = (cur_loc.get(slot, (None,))[0], _lit_i(val))
+                    elif stk:
+                        stk[-1] = (stk[-1][0], _lit_i(val))
+            branch_exits[bi] = (cur_loc, stk)
 
     while work:
         bi = work.popleft()
@@ -2060,6 +2078,11 @@ def _scan_jvm_method(
     out['try_events'] = dict(out['try_events'])
     out['blk_events'] = dict(out['blk_events'])
     _prune_dead_noop_jvm_conds(out, block_insns, code_bytes, cp, exc_table, in_states, find_block)
+    if branch_exits and out['cond_branches']:
+        out['branch_writes'] = _join_writes(
+            out, branch_exits, int_fields, block_insns,
+            lambda ins: _jvm_insn_local_use_def(code_bytes, ins[0], ins[2]),
+        )
     return out
 
 
@@ -2136,6 +2159,142 @@ def _is_pure_nonthrowing_jvm_op(code_bytes, pc: int, op: int, cp) -> bool:
     if op == 0xC4:
         return code_bytes[pc + 1] in (0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x84)
     return False
+
+
+def _join_writes(scan, exits, fields, blocks, use_def):
+    """Record the two values that reach a common use, without slot numbers.
+
+    A DEX register at a merge can be a Java local or a value on javac's
+    operand stack. Compare only slot definitions read before a subsequent
+    overwrite. A write to a state field (e.g. a coroutine's label) is itself
+    observable. A split, cycle or unknown value cannot prove a reversal.
+    """
+    succs = scan['norm_succs']
+    reads = {}
+
+    def chain(start, guard):
+        path = {}
+        node, prev = start, guard
+        while node != guard and node not in path and len(path) < 32:
+            path[node] = prev
+            outgoing = succs.get(node, ())
+            if len(outgoing) != 1:
+                break
+            prev, node = node, outgoing[0]
+        return path
+
+    def live_at(join):
+        if join not in reads:
+            live, killed = set(), set()
+            for block in chain(join, None):
+                for ins in blocks[block]:
+                    uses, defs = use_def(ins)
+                    live.update(r for r in uses if r not in killed)
+                    killed.update(defs)
+            reads[join] = live
+        return reads[join]
+
+    def state_stores(path, join):
+        found = {}
+        for node in path:
+            if node == join:
+                break
+            for name, value in fields.get(node, ()):
+                found[name] = value
+        return found
+
+    writes = {}
+    for guard, _, _, _, _, taken, fall in scan['cond_branches']:
+        if taken == fall:
+            continue
+        left, right = chain(taken, guard), chain(fall, guard)
+        join = next((b for b in left if b in right), None)
+        if join is None or left[join] not in exits or right[join] not in exits:
+            continue
+        lt, ls = exits[left[join]]
+        rt, rs = exits[right[join]]
+        pairs = []
+        for slot in live_at(join):
+            if slot in lt and slot in rt and lt[slot] != rt[slot]:
+                pairs.append(('local', lt[slot], rt[slot]))
+        if len(ls) == len(rs):
+            pairs.extend(('local', x, y) for x, y in zip(ls, rs) if x != y)
+        if fields:
+            lf, rf = state_stores(left, join), state_stores(right, join)
+            for field in lf.keys() | rf.keys():
+                if lf.get(field) != rf.get(field):
+                    pairs.append((field, lf.get(field), rf.get(field)))
+        if pairs:
+            writes[guard] = pairs
+    return writes
+
+
+def _write_orientations(scan, normalize, is_class):
+    """Index live assignments by guard and unordered pair of arm values."""
+    writes = scan.get('branch_writes')
+    if not writes:
+        return {}
+
+    def value(entry):
+        if entry is None:
+            return ('no_store',)
+        prov, tag = entry
+        literal = _tag_int_val(tag)
+        if literal is not None:
+            return ('int', literal)
+        atoms = normalize(prov, is_class)
+        if not atoms:
+            return None
+        if len(atoms) > 1:
+            return ('merged', tuple(sorted(atoms, key=repr)))
+        atom = next(iter(atoms))
+        if atom == 'NULL_ZERO':
+            return ('int', 0)
+        if atom in ('THIS', 'CALL_RET', 'IFIELD', 'SFIELD') or isinstance(atom, tuple):
+            return ('source', atom)
+        return None
+
+    result = collections.defaultdict(collections.Counter)
+    for block, kind, op, lhs, rhs, taken, fall in scan['cond_branches']:
+        if block not in writes or rhs is None or kind not in ('INT', 'REF', 'LONG'):
+            continue
+        l, r = value(lhs), value(rhs)
+        if l is None or r is None or l == r:
+            continue
+        reverse = op in ('NE', 'GE', 'LE')
+        if op in ('EQ', 'NE'):
+            if (l == ('int', 1) and rhs[1] == 'Z_VAL') or (r == ('int', 1) and lhs[1] == 'Z_VAL'):
+                reverse = not reverse
+                l, r = (l if r == ('int', 1) else r), ('int', 0)
+            guard = ('EQ', *sorted((l, r), key=repr))
+        elif op in ('LT', 'GE', 'GT', 'LE'):
+            if op in ('GT', 'LE'):
+                l, r = r, l
+            guard = ('LT', l, r)
+        else:
+            continue
+        for target, yes, no in writes[block]:
+            a, b = value(yes), value(no)
+            if a is None or b is None or a == b:
+                continue
+            if target != 'local':
+                target = value((frozenset({target}), None))
+                if target is None:
+                    continue
+            pair = tuple(sorted((a, b), key=repr))
+            result[(guard, target, pair)][(b if reverse else a) == pair[0]] += 1
+    return result
+
+
+def _reversed_branch_write(dex_scan, cls_scan, normalize):
+    """Only report when both sides prove the same choice with opposite arms."""
+    original = _write_orientations(dex_scan, normalize, False)
+    if original:
+        compiled = _write_orientations(cls_scan, normalize, True)
+        for key in sorted(original.keys() & compiled.keys(), key=repr):
+            d, c = original[key], compiled[key]
+            if sum(d.values()) == sum(c.values()) and d != c:
+                return ('branch_write_reversed', key, d[True], c[True])
 
 
 def _prune_dead_noop_jvm_conds(out: dict, block_insns: list, code_bytes, cp, exc_table: list, in_states: dict, find_block):
@@ -3160,6 +3319,9 @@ def scan_dex_method_expr_and_scopes(
                 in_work.add(target_bi)
                 work.append(target_bi)
 
+    branch_exits = {}
+    int_fields = collections.defaultdict(list)
+
     def sim_dex_block(bi, record_out=None):
         # The convergence pass can visit a block many times. Only its final
         # incoming definitions are valid evidence for positional constants.
@@ -3507,6 +3669,8 @@ def scan_dex_method_expr_and_scopes(
                         _escape_array(cur_regs.get(a), cur_regs)
                     if ints is not None:
                         ints.field('iput', df_p.name, fd_p, get_r(a)[1])
+                    elif record_out is not None and fd_p == 'I':
+                        int_fields[bi].append((('IFIELD', fo_i, df_p.name, fd_p), get_r(a)))
                     rp_f = get_r(recv_r)[0]
                     is_nn_d = bool(rp_f and rp_f <= frozenset({'THIS', 'NEW'}))
                     ev_for_scope = ('fput', 'iput', fo_i, df_p.name, fd_p, is_nn_d)
@@ -3538,6 +3702,8 @@ def scan_dex_method_expr_and_scopes(
                         _escape_array(cur_regs.get(a), cur_regs)
                     if ints is not None:
                         ints.field('sput', df_s.name, fd_s, get_r(a)[1])
+                    elif record_out is not None and fd_s == 'I':
+                        int_fields[bi].append((('SFIELD', fo_si, df_s.name, fd_s), get_r(a)))
                     ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, mname_dex == '<clinit>' and fo_si == self_cls_int)
             elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
                 dm_c = dex.get_method(_H(buf, ipos + 2)[0])
@@ -3858,6 +4024,11 @@ def scan_dex_method_expr_and_scopes(
                             record_out['blk_ret'][bi] = ret_it_dr
                             if isinstance(rreg_dr2, int):
                                 record_out['blk_ret_var'][bi] = rreg_dr2
+        if record_out is not None and ints is None:
+            for val, target, slot in d_bool_sole_succ.get(bi, ()):
+                if slot in cur_regs and target != 'RET':
+                    cur_regs[slot] = (cur_regs[slot][0], _lit_i(val))
+            branch_exits[bi] = (cur_regs, ())
 
     while work:
         bi = work.popleft()
@@ -3954,6 +4125,11 @@ def scan_dex_method_expr_and_scopes(
         out, block_insns, buf, regs_size, tries_list, find_block, dex=dex, this_reg=this_reg,
         static_read_key=static_read_key,
     )
+    if branch_exits and out['cond_branches']:
+        out['branch_writes'] = _join_writes(
+            out, branch_exits, int_fields, block_insns,
+            lambda ins: _dex_insn_use_def(buf, ins[2], ins[3], regs_size),
+        )
     return out
 
 
@@ -5975,6 +6151,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         ),
                                     )
                                 )
+                            else:
+                                reversed_write = _reversed_branch_write(dm_scan, eff_c, norm_prov_set)
+                                if reversed_write:
+                                    polarity_shifts.append((bin_name, cmname, cmdesc, reversed_write))
     finally:
         cp_lookup.close()
 

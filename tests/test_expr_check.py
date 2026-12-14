@@ -393,6 +393,83 @@ class ExprCheckTests(unittest.TestCase):
                 _reset_util_hooks()
             self.assertEqual(len(bad_res['arith_shifts']), 1)
 
+    def test_live_branch_values_and_coroutine_labels_keep_their_orientation(self):
+        owner = b'Lp/ExprProbe;'
+        sink = (owner, b'consume', b'V', (b'I',))
+
+        def local(c):
+            # v1 == 0 selects 2, otherwise 1. Both arms have a single common call.
+            return (
+                b'\x38\x01\x04\x00\x12\x10\x28\x02\x12\x20'
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 0) + b'\x0e\x00'
+            )
+
+        def bit(c):
+            return (
+                b'\x38\x01\x04\x00\x12\x10\x28\x02\x12\x00'
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 0) + b'\x0e\x00'
+            )
+
+        def pick(c):
+            # A source choice, not a constant choice. javac keeps it on the stack.
+            return (
+                b'\x38\x01\x04\x00\x01\x20\x28\x02\x01\x30'
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 0) + b'\x0e\x00'
+            )
+
+        def state(c):
+            write = struct.pack('<BBH', 0x59, 0x10, c['f'][(owner, b'label', b'I')])
+            return (
+                b'\x38\x02\x06\x00\x12\x10' + write + b'\x28\x04\x12\x20' + write + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'ifields': [(b'label', b'I', 1)],
+            'directs': [
+                (b'consume', b'V', (b'I',), 0x109, None),
+                (b'local', b'V', (b'I',), 9, (2, 1, 1, local)),
+                (b'bit', b'V', (b'I',), 9, (2, 1, 1, bit)),
+                (b'pick', b'V', (b'I', b'I', b'I'), 9, (4, 3, 1, pick)),
+                (b'dead', b'V', (b'I',), 9, (2, 1, 0, lambda _: (
+                    b'\x38\x01\x04\x00\x12\x10\x28\x02\x12\x20\x12\x30\x0e\x00'
+                ))),
+            ],
+            'virtuals': [(b'invokeSuspend', b'V', (b'I',), 1, (3, 2, 0, state))],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            for flip in (False, True):
+                cls_dir = _compile_java(root, f"""
+                    package p;
+                    public class ExprProbe {{
+                        public int label;
+                        static native void consume(int i);
+                        static void local(int x) {{
+                            int t;
+                            if (x == 0) t = {1 if flip else 2}; else t = {2 if flip else 1};
+                            consume(t);
+                        }}
+                        static void bit(int x) {{ consume(x {'==' if flip else '!='} 0 ? 1 : 0); }}
+                        static void pick(int x, int a, int b) {{ consume(x {'==' if flip else '!='} 0 ? a : b); }}
+                        static void dead(int x) {{ int d = (x == 0 ? 1 : 2); d = 3; }}
+                        public void invokeSuspend(int x) {{
+                            if (x {'==' if flip else '!='} 0) this.label = 1; else this.label = 2;
+                        }}
+                    }}
+                """)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    result = compare_expr_and_scopes(model, cls_dir)
+                finally:
+                    _reset_util_hooks()
+                shifts = {s[1]: s[3][0] for s in result['polarity_shifts']}
+                expected = {'local', 'bit', 'pick', 'invokeSuspend'} if flip else set()
+                self.assertEqual(set(shifts), expected, result['polarity_shifts'])
+                self.assertEqual(set(shifts.values()), {'branch_write_reversed'} if flip else set())
+
     def test_guarded_read_preserves_initialization_and_volatile_effects(self):
         owner = b'Lp/ExprProbe;'
         other = b'Lp/External;'
