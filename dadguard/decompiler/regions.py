@@ -1500,6 +1500,18 @@ def mark_synchronized(graph):
             marker.in_catch = True
             marker.sync_enter = enter
             marker.sync_site = eff_site
+            # Removing an otherwise empty acquisition block also removes
+            # its exception edges. Preserve the first matching handler for
+            # a null monitor when it also protects the released body.
+            marker.sync_acquire = set()
+            for catcher in graph.catch_edges.get(site, ()):
+                if hasattr(catcher, 'sync_enter'):
+                    continue
+                types = catcher.catch_types or [catcher.catch_type]
+                if any(t in _NPE_CATCH_TYPES for t in types):
+                    if catcher in further:
+                        marker.sync_acquire.add(catcher)
+                    break
             # the catch blocks of the same try are around the block
             if outside:
                 for r_node in released:
@@ -1781,7 +1793,7 @@ def split_outer_catch_heads(graph):
         del graph.reverse_catch_edges[handler]
         for h_node in graph.reverse_catch_edges:
             if hasattr(h_node, 'sync_enter'):
-                for attr in ('sync_after', 'sync_outside'):
+                for attr in ('sync_after', 'sync_outside', 'sync_acquire'):
                     comp = getattr(h_node, attr, None)
                     if comp and handler in comp:
                         comp.remove(handler)

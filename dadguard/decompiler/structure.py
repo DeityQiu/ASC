@@ -1289,6 +1289,7 @@ def dispatch(graph, constructor=False):
     every = {node for node in graph.rpo if not hasattr(node, 'sync_enter')}
     root = _Machine(every, None, None, graph.entry.num)
     owner = {node: root for node in every}
+    marker_by_machine = {}
     blocks_by_marker = {}
     said = set()  # the markers written as synchronized blocks
     for marker, nodes in _locked_regions(graph):
@@ -1301,6 +1302,7 @@ def dispatch(graph, constructor=False):
         machine = _Machine(nodes, parent, marker.sync_enter, None)
         said.add(marker)
         blocks_by_marker[marker] = nodes
+        marker_by_machine[machine] = marker
         for node in nodes:
             owner[node] = machine
 
@@ -1327,17 +1329,27 @@ def dispatch(graph, constructor=False):
             for pred in preds
         )
 
+    def route(handler, machine):
+        first = (handler.get_ins() or [None])[0]
+        exception = first if isinstance(first, MoveExceptionExpression) else None
+        types = list(handler.catch_types) or [handler.catch_type]
+        return types, exception, handler.num, machine.reaching(handler)
+
     def place(machine):
         """The case of the machine around it that a synchronized block is."""
         if machine.placed or machine.parent is None:
             return
         machine.placed = True
         place(machine.parent)
+        body = [Sync(machine.enter, [machine.dispatch])]
+        # A catch inside synchronized cannot catch a null lock. Restore
+        # the original outer route only if it covered the acquisition too.
+        marker = marker_by_machine[machine]
+        for handler in getattr(marker, 'sync_acquire', ()):
+            if handler in every and handler not in machine.nodes:
+                body = [Guarded(body, [route(handler, machine.parent)])]
         machine.parent.dispatch.cases.append(
-            (
-                sorted(node.num for node in machine.nodes),
-                [Sync(machine.enter, [machine.dispatch])],
-            )
+            (sorted(node.num for node in machine.nodes), body)
         )
 
     before = []
@@ -1455,10 +1467,7 @@ def dispatch(graph, constructor=False):
         for handler in handlers:
             if hasattr(handler, 'sync_enter'):
                 continue
-            first = (handler.get_ins() or [None])[0]
-            exception = first if isinstance(first, MoveExceptionExpression) else None
-            types = list(handler.catch_types) or [handler.catch_type]
-            routes.append((types, exception, handler.num, machine.reaching(handler)))
+            routes.append(route(handler, machine))
         if routes:
             body = [Guarded(body, routes)]
         machine.dispatch.cases.append((node.num, body))

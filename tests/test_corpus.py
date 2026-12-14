@@ -4688,7 +4688,7 @@ class StateMachineTests(unittest.TestCase):
             _sources.pop(('corpus.dex', class_name), None)
 
     def test_dispatch_protects_the_lock_site_and_exits_at_a_shared_tail(self):
-        """Every path out of the locked dispatch releases the monitor once."""
+        """A failed acquisition goes to the outer handler, never the unlock."""
         import shutil
         import struct
         import subprocess
@@ -4739,6 +4739,7 @@ class StateMachineTests(unittest.TestCase):
                         }
                         public static void main(String[] args) {
                             Object lock = new Object();
+                            if (Guard.run(null) != -1) throw new AssertionError();
                             try { Guard.outside(null); throw new AssertionError(); }
                             catch (NullPointerException expected) {}
                             for (value = -1; value <= 1; value++) {
