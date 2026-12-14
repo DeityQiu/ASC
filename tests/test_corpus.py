@@ -4366,7 +4366,7 @@ class EntryPieceTests(unittest.TestCase):
     As one block h's try would start at p and have f in it.
     """
 
-    def _graph(self):
+    def _graph(self, retry=False):
         from dadguard.decompiler.basic_blocks import CondBlock, ReturnBlock, StatementBlock
         from dadguard.decompiler.graph import Graph
         from dadguard.decompiler.instruction import (
@@ -4388,7 +4388,7 @@ class EntryPieceTests(unittest.TestCase):
         add('t', StatementBlock)
         add('f', StatementBlock)
         add('m', StatementBlock)
-        add('n', StatementBlock)
+        add('n', CondBlock if retry else StatementBlock)
         add('x', ReturnBlock)
         for name in ('k', 'h'):
             add(name, StatementBlock)
@@ -4398,15 +4398,44 @@ class EntryPieceTests(unittest.TestCase):
             nodes[name].ins.insert(
                 0, MoveExceptionExpression(Variable(len(nodes)), 'Ljava/lang/Throwable;')
             )
-        for source, target in ('pt', 'pf', 'tm', 'fn', 'mn', 'nx', 'kx', 'hx'):
+        for source, target in ('pt', 'pf', 'tm', 'fn', 'mn', 'nx', 'kx', 'ht' if retry else 'hx'):
             graph.add_edge(nodes[source], nodes[target])
         nodes['p'].true, nodes['p'].false = nodes['t'], nodes['f']
-        graph.add_catch_edge(nodes['t'], nodes['k'])
-        graph.add_catch_edge(nodes['m'], nodes['h'])
-        graph.add_catch_edge(nodes['n'], nodes['h'])
+        if retry:
+            graph.add_edge(nodes['n'], nodes['t'])
+            nodes['n'].true, nodes['n'].false = nodes['t'], nodes['x']
+            graph.add_catch_edge(nodes['t'], nodes['h'])
+            for name in ('f', 'm', 'n'):
+                graph.add_catch_edge(nodes[name], nodes['k'])
+        else:
+            graph.add_catch_edge(nodes['t'], nodes['k'])
+            graph.add_catch_edge(nodes['m'], nodes['h'])
+            graph.add_catch_edge(nodes['n'], nodes['h'])
         graph.entry = nodes['p']
         graph.compute_rpo()
         return graph, nodes
+
+    def test_crossing_ranges_never_widen_to_make_a_structured_loop(self):
+        """A retry edge and a second loop entry defeat both structured cuts."""
+        from dadguard.decompiler import structure
+        from dadguard.decompiler.basic_blocks import CondBlock
+
+        graph, nodes = self._graph(retry=True)
+        # t is retried by h. f, m and n share k. Putting the loop in one
+        # try would also catch failures from h, which is outside both.
+        self.assertIsInstance(nodes['n'], CondBlock)
+        with self.assertRaises(structure.Unsupported):
+            structure.build(graph)
+        tree, _ = structure.dispatch(graph)
+        self.assertIsInstance(tree[0], structure.Dispatch)
+        cases = dict(tree[0].cases)
+        for name in ('t', 'f', 'm', 'n'):
+            guarded = cases[nodes[name].num][0]
+            self.assertIsInstance(guarded, structure.Guarded)
+            self.assertEqual([route[2] for route in guarded.routes],
+                             [nodes['h' if name == 't' else 'k'].num])
+        for name in ('p', 'h', 'k', 'x'):
+            self.assertFalse(any(isinstance(s, structure.Guarded) for s in cases[nodes[name].num]))
 
     def test_the_pieces(self):
         from dadguard.decompiler import regions
@@ -5911,6 +5940,9 @@ class HandlerOrderTests(unittest.TestCase):
         self.assertEqual(''.join(_run_tree(tree, [True], ('m',))), 'pmix')
         self.assertEqual(''.join(_run_tree(tree, [False], ('n',))), 'pfnix')
         self.assertEqual(''.join(_run_tree(tree, [True], ('m', 'i'))), 'pmiox')
+        self.assertFalse(graph.try_covers_more)
+        with self.assertRaises(_Thrown):
+            _run_tree(tree, [False], ('f',))
 
     def test_checked_catch_dropped_only_where_nothing_calls_or_throws(self):
         from dadguard.decompiler import regions, util

@@ -601,6 +601,40 @@ class _Level:
                     and not self.graph.preds(handler)
                 ):
                     self.replaced.add(handler)
+                elif (
+                    handler in self.nodes and _takes_exception(handler)
+                    and isinstance(self.vertex(handler), _Super)
+                    and self._inlined_under_same_catch(handler)
+                ):
+                    self.replaced.add(self.vertex(handler))
+
+    def _inlined_under_same_catch(self, handler):
+        """The exception binding is already inside its original outer try.
+
+        Splitting two nested tries by entry can leave a single-node region
+        for the inner handler itself. Each copy of that handler is emitted
+        in region_code under the outer catch. Account for the redundant
+        vertex only if every incoming edge has exactly that protection.
+        """
+        if self.graph.preds(handler):
+            return False
+        group = self.vertex(handler).region
+        if group.region != {handler} or len(group.handlers) != 1:
+            return False
+        outer = group.handlers[0]
+        if hasattr(outer, 'sync_enter') or self.graph.catch_edges.get(handler) != [outer]:
+            return False
+        for site in self.graph.reverse_catch_edges[handler]:
+            parent = self.vertex(site)
+            if not (
+                isinstance(parent, _Super) and parent.region.region == {site}
+                and self.graph.catch_edges.get(site) == [handler, outer]
+                and parent.region.handlers == [outer]
+                and _types_of(parent.region, outer) == _types_of(group, outer)
+                and handler in self.outside_handlers(parent)
+            ):
+                return False
+        return True
 
     def _split(self, source, target):
         """
@@ -1089,9 +1123,9 @@ def build(graph, machines=True):
     A try block is taken whole, as the source most likely had it, unless
     it would then cover code it does not protect; such a one is cut into
     pieces that are each entered at one place and share the catch blocks
-    (regions.find_regions). If that cannot be said all are cut that way;
-    and if that cannot either, the whole blocks are used after all and
-    the method says so.
+    (regions.find_regions). If neither structured cut works, let the
+    caller use dispatch. Combining the ranges anyway could route an
+    exception from an unprotected statement to the wrong handler.
     """
     graph.try_covers_more = False
     try:
@@ -1100,20 +1134,7 @@ def build(graph, machines=True):
         try:
             return _build(graph, find_regions(graph, by_entry=True), machines)
         except Unsupported:
-            pass
-        # As whole blocks, then, though some cover code that the bytecode
-        # does not protect: said in a comment (the writer reads the flag).
-        # An exception from that code, of a type the block catches, is
-        # caught here and was not there.
-        regions = find_regions(graph, whole=True)
-        if not any(region.wide for region in regions):
             raise refused from None
-        try:
-            built = _build(graph, regions, machines)
-        except Unsupported:
-            raise refused from None
-        graph.try_covers_more = True
-        return built
 
 
 def _build(graph, regions, machines=True):
