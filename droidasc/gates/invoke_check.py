@@ -3198,6 +3198,67 @@ def scan_dex_method_provenance(
     return tuple(call_sites_at_u[u] for u in sorted(call_sites_at_u))
 
 
+_INLINE_MARKER = 'kotlin/jvm/internal/InlineMarker'
+_INLINE_PAIR = (
+    ('static', _INLINE_MARKER, 'finallyStart', '(I)V'),
+    ('static', _INLINE_MARKER, 'finallyEnd', '(I)V'),
+)
+
+
+def _elided_unlock_markers(dex, method, records, dex_calls, jvm_calls):
+    """Recognize exactly two empty marker pairs bracketing the two exits.
+
+    Check the input bytes independently of the decompiled source. Neither
+    a missing definition nor a partial deletion is an equivalence proof.
+    """
+    owner = 'L' + _INLINE_MARKER + ';'
+    if owner not in records or _INLINE_PAIR[0] not in dex_calls:
+        return False
+    if any(call[1] == _INLINE_MARKER for call in jvm_calls):
+        return False
+    if tuple(c for c in dex_calls if c[1] == _INLINE_MARKER) != _INLINE_PAIR * 2:
+        return False
+    from droidasc.asc_client.constructions import empty_finally_markers
+    from droidasc.asc_core.models.dvm_opcode import opcodes
+
+    if not empty_finally_markers(records[owner][0]):
+        return False
+    buf, off = dex.buf, method._code_off
+    if not off or _H(buf, off + 6)[0] != 1:
+        return False
+    pc = off + 16
+    end = pc + 2 * _I(buf, off + 12)[0]
+    markers, exits, enters = [], [], []
+    while pc < end:
+        op = buf[pc]
+        if op not in opcodes or (op == 0 and buf[pc + 1]):
+            return False
+        if op == 0x1d:
+            enters.append(buf[pc + 1])
+        elif op == 0x1e:
+            exits.append((pc, buf[pc + 1]))
+        elif op in (0x71, 0x77):
+            target = dex.get_method(_H(buf, pc + 2)[0])
+            if target.cls.fullname == owner:
+                if op == 0x71:
+                    if buf[pc + 1] >> 4 != 1:
+                        return False
+                    arg = buf[pc + 4] & 15
+                else:
+                    if buf[pc + 1] != 1:
+                        return False
+                    arg = _H(buf, pc + 4)[0]
+                markers.append((pc, arg))
+        pc += opcodes[op].oplen * 2
+    return (
+        len(enters) == 1 and len(exits) == 2 and len(markers) == 4
+        and len({arg for _, arg in markers}) == 1
+        and all(reg == enters[0] and markers[i * 2][0] == pos - 6
+                and markers[i * 2 + 1][0] == pos + 2
+                for i, (pos, reg) in enumerate(exits))
+    )
+
+
 def scan_dex_method_invokes(dex, method):
     """Return [(kind, owner_internal, name, desc)] for a tinydex DexMethod."""
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
@@ -6125,6 +6186,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         expand_cinvs(as_clinit[1], asc_static_bin, as_lambdas, 1)
                         m_noise['asc_helper'] += 1
                 stats['total_javac_invokes'] += len(cinvs)
+                empty_unlocks = _elided_unlock_markers(dex, dm, cls_records, dinvs, cinvs)
+                if empty_unlocks:
+                    dinvs = [call for call in dinvs if call not in _INLINE_PAIR]
+                    m_sugar['empty_inline_unlock_markers'] += 4
 
                 top_dex_prefix = desc[1:-1].split('$', 1)[0] + '$'
                 top_bin_prefix = bin_name.split('$', 1)[0] + '$'
@@ -6348,6 +6413,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     )
 
                     def _is_order_sugar_call(o, n, d, side):
+                        if empty_unlocks and side == 'dex' and ('static', o, n, d) in _INLINE_PAIR:
+                            return True
                         if is_boxing(o, n, d):
                             return True
                         if side == 'javac' and (o, n, d) in (

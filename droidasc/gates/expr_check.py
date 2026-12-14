@@ -35,6 +35,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     BOX_TYPES,
     _ClasspathLookup,
     _DESC_CLASS_RE,
+    _INLINE_PAIR,
     _PROV_FINE_CATS,
     _PROV_NON_COMM_OPS,
     _PROV_UNARY_OPS,
@@ -46,6 +47,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _decompile_entry,
     _desc_slots,
     _effect_permutation,
+    _elided_unlock_markers,
     _fmt_prov_atom,
     _is_cexpr_prov,
     _is_inlined_dex_anon_cls,
@@ -5534,6 +5536,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
                 # Normalize scope events for Gates 14 (monitor), 15 (try), & 16 (branch polarity)
 
+                empty_unlocks = _elided_unlock_markers(
+                    dex, dm, cls_records, dm_scan['calls'], eff_c['calls']
+                )
+
                 def norm_scope_ev(ev, is_cls_side: bool, for_try: bool = False, catch_desc: str = None):
                     tag = ev[0]
                     if tag == 'monitorenter':
@@ -5561,6 +5567,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             return None
                         return ('fput', fk, decl_d, shown_fn)
                     _, ck, o, n, d = ev
+                    if empty_unlocks and not is_cls_side and ev[1:] in _INLINE_PAIR:
+                        return None
                     uo = unmap_bin(o) if is_cls_side else o
                     ud = unmap_desc(d) if is_cls_side else d
                     if is_boxing(uo, n, ud) or (uo in _UNBOX_NUMBER_OWNERS and (n, ud) in _UNBOX_NUMBER_METHODS):

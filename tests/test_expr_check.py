@@ -227,6 +227,54 @@ class ExprCheckTests(unittest.TestCase):
                     _reset_util_hooks()
                 self.assertEqual([s[3][0] for s in shifts], ['try_access_shift'] if shadow else [], shifts)
 
+    def test_only_proven_empty_marker_pairs_may_disappear_at_both_exits(self):
+        from droidasc.gates.invoke_check import compare_invokes
+        from test_corpus import _inline_lock_fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = _compile_java(root, """
+                class Work { static native Object run(Object lock); }
+                class InlineLock {
+                    public static Object call(Object lock) {
+                        synchronized (lock) { return Work.run(lock); }
+                    }
+                }
+            """)
+            (out / 'Work.class').unlink()  # external to this DEX
+            for mode in ('empty', 'start', 'end', 'synchronized', 'initializer', 'broken', 'missing'):
+                with self.subTest(mode=mode):
+                    path = root / 'classes.dex'
+                    path.write_bytes(_inline_lock_fixture(mode)[0])
+                    try:
+                        model = _load_dex_model(str(path), 'classes.dex')
+                        calls = compare_invokes(model, out)
+                        scope = compare_expr_and_scopes(model, out)
+                    finally:
+                        _reset_util_hooks()
+                    self.assertEqual(bool(calls['missing_or_extra']), mode != 'empty', calls)
+                    self.assertEqual(bool(scope['monitor_shifts']), mode != 'empty', scope)
+            # Removing the lock itself or moving the actual call past the
+            # unlock must remain visible even when all four markers are inert.
+            path.write_bytes(_inline_lock_fixture()[0])
+            for body in ('', 'synchronized (lock) {}'):
+                out = _compile_java(root, """
+                    class Work { static native Object run(Object lock); }
+                    class InlineLock {
+                        public static Object call(Object lock) {
+                            BODY
+                            return Work.run(lock);
+                        }
+                    }
+                """.replace('BODY', body))
+                (out / 'Work.class').unlink()
+                try:
+                    model = _load_dex_model(str(path), 'classes.dex')
+                    scope = compare_expr_and_scopes(model, out)
+                finally:
+                    _reset_util_hooks()
+                self.assertTrue(scope['monitor_shifts'], scope)
+
     def test_try_coverage_proves_exact_rethrow_and_checks_the_handler_slot(self):
         from droidasc.gates.expr_check import parse_class_expr_and_scopes
 
