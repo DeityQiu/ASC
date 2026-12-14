@@ -35,6 +35,47 @@ OBJECT = 'Ljava/lang/Object;'
 KOTLIN_MARKER = 'Lkotlin/jvm/internal/InlineMarker;'
 
 
+def _implicit_enum_lookup(dex, method):
+    """The exact forwarding body of javac's implicit valueOf(String).
+
+    Check the class literal, both argument registers, target prototype,
+    result, cast and return. An instrumented lookup can look just like
+    this one except for its callee.
+    """
+    off = method.code_offset
+    regs, params, _, tries, _, size = struct.unpack_from('<HHHHII', dex.buf, off)
+    if (
+        method.access_flags != 0x09 or params != 1 or tries or size != 9
+        or regs < 2
+    ):
+        return False
+    code = struct.unpack_from('<9H', dex.buf, off + 16)
+    literal, result = code[0] >> 8, code[5] >> 8
+    if (
+        code[0] & 255 != 0x1c or code[1] != method.class_idx
+        or literal >= regs - 1 or result >= regs
+        or code[5] & 255 != 0x0c
+        or code[6] != (result << 8 | 0x1f) or code[7] != method.class_idx
+        or code[8] != (result << 8 | 0x11)
+    ):
+        return False
+    if code[2] == 0x2071:  # invoke-static
+        if regs > 16 or code[4] != (literal | (regs - 1) << 4):
+            return False
+    elif code[2] == 0x0277:  # invoke-static/range
+        if code[4] != literal or literal + 1 != regs - 1:
+            return False
+    else:
+        return False
+    target = dex.get_method(code[3])
+    return (
+        target.cls.fullname == 'Ljava/lang/Enum;' and target.name == 'valueOf'
+        and [t.descriptor for t in target.prototype.parameters_type]
+        == ['Ljava/lang/Class;', 'Ljava/lang/String;']
+        and dex.get_type(target.prototype.return_type_idx).descriptor == 'Ljava/lang/Enum;'
+    )
+
+
 def empty_finally_markers(dex):
     """Prove both Kotlin marker calls are inert in this program."""
     if dex is None:
@@ -304,6 +345,23 @@ class Constructions:
             )
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error):
             return False
+
+    def has_custom_enum_lookup(self, owner):
+        dex = self.dex
+        if dex.get_class(owner) is None and self.app is not None:
+            dex = self.app.defining_dex(owner)
+        cls = dex.get_class(owner) if dex is not None else None
+        if cls is None or not _I(dex.buf, cls._class_def_off + 4)[0] & 0x4000:
+            return False
+        for method in cls.methods:
+            if (
+                method.name == 'valueOf' and method.access_flags & 8
+                and method.code_offset and method.prototype.return_type_idx == method.class_idx
+                and [t.descriptor for t in method.prototype.parameters_type]
+                == ['Ljava/lang/String;']
+            ):
+                return not _implicit_enum_lookup(dex, method)
+        return False
 
     def has_empty_finally_markers(self):
         try:

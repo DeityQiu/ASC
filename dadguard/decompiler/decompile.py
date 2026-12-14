@@ -3737,6 +3737,8 @@ class DvClass:
         if not encoded.get_access_flags() & 0x8:  # static
             return False
         descriptor = encoded.get_descriptor()
+        if name == 'valueOf' and getattr(method, 'declared_name', None):
+            return False  # the DEX lookup has its own body and a distinct name
         if name not in enums.GENERATED_METHODS:
             # (values() under another name, an obfuscator's, stays: what
             # calls it calls it by that name. It reads `values()` where

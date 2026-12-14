@@ -1351,6 +1351,108 @@ class SugarSwitchTests(unittest.TestCase):
 class EnumTests(unittest.TestCase):
     """P5: enum classes written as enums (dadguard/decompiler/enums.py)."""
 
+    def test_custom_enum_lookup_and_its_same_and_cross_dex_callers(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.siblings import Siblings
+
+        owner = b'Lpkg/Mode;'
+        base = b'Ljava/lang/Enum;'
+        text = b'Ljava/lang/String;'
+        ctor = (base, b'<init>', b'V', (text, b'I'))
+        lookup = (owner, b'valueOf', owner, (text,))
+        standard = (base, b'valueOf', base, (b'Ljava/lang/Class;', text))
+        delegate = (b'Lpkg/Names;', b'find', *standard[2:])
+
+        def init(c):
+            return struct.pack('<BBHH', 0x70, 0x30, c['m'][ctor], 0x210) + b'\x0e\x00'
+
+        def clinit(c):
+            return (
+                struct.pack('<BBH', 0x22, 0, c['t'][owner])
+                + struct.pack('<BBH', 0x1a, 1, c['s'][b'ON'])
+                + b'\x12\x02'
+                + struct.pack('<BBHH', 0x70, 0x30, c['m'][(owner, *ctor[1:])], 0x210)
+                + struct.pack('<BBH', 0x69, 0, c['f'][(owner, b'ON', owner)])
+                + b'\x0e\x00'
+            )
+
+        def call(c):
+            return struct.pack('<BBHH', 0x71, 0x10, c['m'][lookup], 0) + b'\x0c\x00\x11\x00'
+
+        def build(mode):
+            def body(c):
+                hook = (struct.pack('<BBHH', 0x71, 0, c['m'][audit], 0)
+                        if mode == 'hook' else b'')
+                target = delegate if mode == 'delegate' else standard
+                return (
+                    hook + struct.pack('<BBH', 0x1c, 0, c['t'][owner])
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][target], 0x10)
+                    + b'\x0c\x01' + struct.pack('<BBH', 0x1f, 1, c['t'][owner])
+                    + b'\x11\x01'
+                )
+
+            audit = (b'Lpkg/Names;', b'audit', b'V', ())
+            return _build_custom_dex([{
+                'desc': owner, 'access': 0x4011, 'super': base,
+                'sfields': [(b'ON', owner, 0x4019)],
+                'directs': [
+                    (b'<init>', b'V', ctor[3], 0x10002, (3, 3, 3, init)),
+                    (b'<clinit>', b'V', (), 0x10008, (3, 0, 3, clinit)),
+                    (*lookup[1:], 9, (2, 1, 2, body)),
+                    (b'asc_valueOf', b'V', (), 9, (0, 0, 0, lambda c: b'\x0e\x00')),
+                    (b'local', owner, (text,), 9, (1, 1, 1, call)),
+                ],
+            }], extra_methods=[ctor, standard, delegate, audit])
+
+        caller = _build_custom_dex([{
+            'desc': b'Lpkg/Other;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'get', owner, (text,), 9, (1, 1, 1, call))],
+        }], extra_methods=[lookup])
+        ordinary = AscHandler().getclass(build('standard'), 'Lpkg/Mode;')
+        self.assertIn('Mode.valueOf(', ordinary, ordinary)
+        self.assertNotIn('asc_valueOf_2', ordinary)
+        hooked = AscHandler().getclass(build('hook'), 'Lpkg/Mode;')
+        self.assertIn('Names.audit()', hooked, hooked)
+        dex = build('delegate')
+        handler = AscHandler()
+        handler.siblings = Siblings([lambda: [caller], lambda: [dex]])
+        other = handler.getclass(caller, 'Lpkg/Other;')
+        src = handler.getclass(dex, 'Lpkg/Mode;')
+        self.assertIn('public enum Mode', src, src)
+        self.assertIn('// ASC: DEX valueOf(String)', src, src)
+        self.assertIn('Names.find(', src, src)
+        for java in (other, src):
+            self.assertIn('Mode.asc_valueOf_2(', java, java)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Mode.java').write_text(src, encoding='utf-8')
+                (root / 'Other.java').write_text(other, encoding='utf-8')
+                (root / 'Names.java').write_text("""
+package pkg;
+public class Names {
+    static int visits;
+    static Enum<?> find(Class<?> type, String name) {
+        visits++;
+        if (type != Mode.class) throw new AssertionError();
+        return "alias".equals(name) ? Mode.ON : null;
+    }
+    public static void main(String[] args) {
+        if (Other.get("alias") != Mode.ON || Mode.local("missing") != null || visits != 2)
+            throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                result = subprocess.run(
+                    ['javac', '--release', '17', '-d', '.', 'Mode.java', 'Other.java', 'Names.java'],
+                    cwd=root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + src + other)
+                subprocess.check_call(['java', 'pkg.Names'], cwd=root)
+
     def test_non_private_enum_array_remains_shared_with_other_classes(self):
         """R8 can publish the synthetic array and read it for class initialization."""
         import shutil
