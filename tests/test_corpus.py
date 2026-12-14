@@ -12271,6 +12271,60 @@ class RoadmapCoverageTests(unittest.TestCase):
                 # splitReg(4): v1_pre=9 -> v0=18 -> slot=23 -> v0=46 -> slot_2=9 -> v0=64 -> "64"
                 self.assertEqual(run.stdout, '12:118:64')
 
+    def test_synthetic_class_initialization_field_is_not_a_java_constant(self):
+        """R8's unused read must still initialize the class after javac."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        flag = (b'Lpkg/Marker;', b'barrier', b'I')
+        observe = (b'Lpkg/Run;', b'seen', b'I')
+
+        def init(c):
+            return b'\x12\x70' + struct.pack('<BBH', 0x67, 0, c['f'][observe]) + b'\x0e\x00'
+
+        def touch(c):
+            return struct.pack('<BBH', 0x60, 0, c['f'][flag]) + b'\x0e\x00'
+
+        dex = _build_custom_dex([
+            {
+                'desc': flag[0], 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                'sfields': [(b'barrier', b'I', 0x1019), (b'ordinary', b'I', 0x0019)],
+                'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, init))],
+            },
+            {
+                'desc': b'Lpkg/Touch;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                'directs': [(b'run', b'V', (), 0x0009, (1, 0, 0, touch))],
+            },
+        ], extra_fields=[observe])
+        handler = AscHandler()
+        marker, refs = handler.getclass_with_metadata(dex, 'Lpkg/Marker;')
+        touch_source = handler.getclass(dex, 'Lpkg/Touch;')
+        self.assertIn('Marker.barrier', touch_source)
+        self.assertIn('final int ordinary = 0;', marker)
+        self.assertIn('final int barrier;', marker)
+        self.assertEqual(sum(r[2] == 'field' and r[4] == 'barrier' for r in refs), 2)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'Marker.java').write_text(marker, encoding='utf-8')
+                (p / 'Touch.java').write_text(touch_source, encoding='utf-8')
+                (p / 'Run.java').write_text("""
+                    package pkg;
+                    public class Run {
+                        public static int seen;
+                        public static void main(String[] args) {
+                            if (seen != 0) throw new AssertionError();
+                            Touch.run();
+                            if (seen != 7) throw new AssertionError();
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
+                subprocess.run(['java', '-cp', tmp, 'pkg.Run'], check=True)
+
     def test_shared_calls_keep_their_merged_arguments(self):
         """The DEX has one call each, with null and non-null reaching definitions."""
         import struct

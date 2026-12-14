@@ -2523,16 +2523,29 @@ class DvClass:
                     (token[1] for token in tokens if token[0] == 'FIELD_ACCESS'), ''
                 ).split()
                 descriptor = tokens[kinds.index('FIELD_TYPE')][2]
-                name = next(
-                    (
-                        token[3].get_name() for token in tokens
-                        if token[0] == 'NAME_FIELD' and len(token) > 3
-                    ),
-                    None,
+                field_token = next(
+                    (t for t in tokens if t[0] == 'NAME_FIELD' and len(t) > 3), None
                 )
+                name = field_token[3].get_name() if field_token else None
                 if interface or (
                     'static' in access and 'final' in access and name in unassigned
                 ):
+                    # R8 uses reads of an unassigned synthetic int to trigger
+                    # class initialization. A declaration initializer of 0
+                    # makes it a Java constant and javac erases the getstatic.
+                    if (
+                        not interface and descriptor == 'I'
+                        and field_token[3].get_access_flags() & 0x1000
+                        and any(self._method_name(i) == '<clinit>' for i in range(len(self.methods)))
+                    ):
+                        changed.append(section)
+                        changed.append(('ASC_HELPER', [
+                            ('COMMENT', '    // ASC: keep reads of this field active for class initialization.\n'),
+                            ('STATIC_INIT', '    static { '),
+                            ('PUT_STATIC', field_token[1], StaticExpression(self.thisclass, descriptor, name)),
+                            ('STATIC_INIT', ' = 0; }\n'),
+                        ]))
+                        continue
                     value = (
                         'false' if descriptor == 'Z'
                         else 'null' if descriptor[:1] in ('L', '[')
