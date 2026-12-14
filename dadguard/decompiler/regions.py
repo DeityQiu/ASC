@@ -912,6 +912,74 @@ def _node_may_throw_before_unlock(
     return False
 
 
+def _business_catch_routes(graph, locked, covered, register, blocked, base):
+    """Non-throwing links from a real catch to protected code or release.
+
+    A catch need not rethrow. Its body may merge into normal control flow
+    before another protected operation or return via its own monitor-exit.
+    Prove this backwards over *all* successors, so a cycle, a throwing gap
+    or a single missing unlock cannot establish coverage. Only the paths
+    starting at handlers are included, never an unrelated normal tail.
+    """
+    roots = {
+        h for n in locked for h in graph.catch_edges.get(n, ())
+        if h in locked and h not in covered and not hasattr(h, 'sync_enter')
+    }
+    if not roots:
+        return set()
+    links = {}
+    proved = set()
+    seen = set()
+    todo = list(roots)
+    while todo:
+        node = todo.pop()
+        if node in seen or node in covered or node not in locked:
+            continue
+        seen.add(node)
+        if node is graph.entry or any(
+            p not in locked for p in graph.all_preds(node)
+        ):
+            continue
+        insns = node.get_ins() or ()
+        for i, ins in enumerate(insns):
+            if _is_usable_exit_ins(ins, register, node, graph, blocked, base):
+                # Only a pure return may be moved up to the release. A
+                # separate throw or cleanup belongs outside the lock.
+                if (
+                    _lock_id(ins) == register
+                    and not graph.sucs(node)
+                    and all(never_throws(t) for t in insns[i + 1:])
+                    and isinstance(insns[-1], ReturnInstruction)
+                ):
+                    proved.add(node)
+                break
+            if not never_throws(ins):
+                break
+        else:
+            sucs = graph.sucs(node)
+            if sucs:
+                links[node] = sucs
+                todo.extend(sucs)
+    changed = True
+    while changed:
+        changed = False
+        for node, sucs in links.items():
+            if node not in proved and all(s in covered or s in proved for s in sucs):
+                proved.add(node)
+                changed = True
+    result = set()
+    todo = list(roots & proved)
+    while todo:
+        node = todo.pop()
+        if node in result or node not in proved:
+            continue
+        result.add(node)
+        todo.extend(links.get(node, ()))
+    # A normal release shared by a catch and fallthrough is the boundary
+    # of the block. Leave it to the existing site/exit matcher.
+    return {n for n in result if n in links or n in roots}
+
+
 def _has_catchall_into(graph, node, covered):
     catches = [
         h for h in graph.catch_edges.get(node, ()) if not hasattr(h, 'sync_enter')
@@ -922,7 +990,9 @@ def _has_catchall_into(graph, node, covered):
         htypes = getattr(h, 'catch_types', None) or [
             getattr(h, 'catch_type', None)
         ]
-        if htypes and all(t in (None, 'Ljava/lang/Throwable;') for t in htypes):
+        # A range may name the same target for both a typed exception
+        # and its catch-all. The filter belongs to this incoming range.
+        if any(t in (None, 'Ljava/lang/Throwable;') for t in htypes):
             return True
     return False
 
@@ -1209,6 +1279,14 @@ def mark_synchronized(graph):
         while changed_prot:
             changed_prot = False
             covered_now = protected_set | chain_cover
+            routes = _business_catch_routes(
+                graph, locked_reach, covered_now, register,
+                inner_sync_sites, base_protected,
+            )
+            if routes:
+                protected_set.update(routes)
+                covered_now.update(routes)
+                changed_prot = True
             for cand in locked_reach:
                 if cand in protected_set or cand in chain:
                     continue

@@ -14379,6 +14379,96 @@ class RoadmapCoverageTests(unittest.TestCase):
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'true:true')
 
+    def test_synchronized_business_catch_must_reach_a_protected_block_or_release(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        check = (b'LProbe;', b'check', b'I', (obj, b'I'))
+        probe = (b'LProbe;', b'after', b'V', (obj,))
+        exc = b'Ljava/lang/Exception;'
+        anchor = b'LCatchLock;'
+
+        def make(shape):
+            def body(c):
+                # v2 = monitor, v3 = outcome. The first call has a real
+                # catch, the second one has an unlock-and-rethrow handler.
+                code = (
+                    b'\x1d\x02'                                    # 0 enter
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][check], 0x32)
+                    + b'\x0a\x00'                                  # 4 result
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][probe], 2)
+                    + b'\x1e\x02\x0f\x00'                          # 8 exit, return
+                    + b'\x0d\x01\x1e\x02\x27\x01'                  # 10 unwind
+                )
+                if shape == 'resume':
+                    # The exception target is a harmless jump, followed by
+                    # a constant assignment and a branch into the next try.
+                    code += b'\x28\x01\x12\x70\x28\xf6'            # 13 -> 14 -> 5
+                else:
+                    if shape == 'cast':
+                        code += struct.pack('<BBH', 0x1f, 2, c['t'][exc])
+                    code += b'\x12\x70'                             # 7
+                    code += b'\x1e\x04' if shape == 'wrong' else b'\x1e\x02'
+                    code += b'\x0f\x00'
+                typed = [(c['t'][exc], 13)] if shape in ('mixed', 'narrow') else []
+                return code, [
+                    (1, 4, typed, None if shape == 'narrow' else 13),
+                    (5, 3, [], 10), (11, 1, [], 10),
+                ]
+
+            args = (obj, b'I', obj) if shape == 'wrong' else (obj, b'I')
+            dex = _build_custom_dex([{
+                'desc': anchor, 'access': 1, 'super': obj,
+                'directs': [(b'run', b'I', args, 9, (len(args) + 2, len(args), 2, body))],
+            }], extra_methods=[check, probe, (exc, b'<init>', b'V', ())])
+            return AscHandler().getclass(dex, anchor.decode())
+
+        for shape in ('narrow', 'cast', 'wrong'):
+            with self.subTest(shape=shape):
+                self.assertIn('// monitor-', make(shape))
+        for shape in ('direct', 'mixed', 'resume'):
+            with self.subTest(shape=shape):
+                src = make(shape)
+                self.assertNotIn('// monitor-', src)
+                self.assertIn('synchronized (', src)
+                self.assertIn('catch (', src)
+                if not (shutil.which('java') and shutil.which('javac')):
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp)
+                    (base / 'CatchLock.java').write_text(src, encoding='utf-8')
+                    (base / 'Probe.java').write_text("""
+class Probe {
+    static int held;
+    static int check(Object lock, int mode) {
+        if (Thread.holdsLock(lock)) held++;
+        if (mode == 1) throw new IllegalArgumentException();
+        if (mode == 2) throw new AssertionError();
+        return 3;
+    }
+    static void after(Object lock) {
+        if (Thread.holdsLock(lock)) held += 10;
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        for (int i = 0; i < 3; i++) System.out.print(CatchLock.run(lock, i));
+        try { CatchLock.run(null, 1); } catch (NullPointerException ex) {
+            System.out.print(":" + held);
+        }
+    }
+}
+""", encoding='utf-8')
+                    result = subprocess.run(
+                        ['javac', '--release', '17', 'CatchLock.java', 'Probe.java'],
+                        cwd=base, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr + src)
+                    output = subprocess.check_output(['java', 'Probe'], cwd=base, text=True)
+                    self.assertEqual(output, '377:33' if shape == 'resume' else '377:13', src)
+
     def test_pre_throw_kill_and_shadowed_catch_isolate_primitive_return(self):
         import shutil
         import struct
