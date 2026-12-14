@@ -44,6 +44,70 @@ class ExprCheckTests(unittest.TestCase):
         self.assertEqual(res['try_shifts'], [])
         self.assertEqual(res['polarity_shifts'], [])
 
+    def test_lock_keeps_reads_and_repeated_calls_at_the_same_depth(self):
+        owner = b'Lp/ExprProbe;'
+        touch = (owner, b'touch', b'V', ())
+        params = (owner, b'[I')
+
+        def locked(body):
+            def make(c):
+                middle = body(c)
+                n = len(middle) // 2
+                insns = (b'\x1d\x02' + middle + b'\x1e\x02\x0f\x00'
+                         + b'\x0d\x01\x1e\x02\x27\x01')
+                return insns, [(1, n + 1, [], n + 3), (n + 4, 1, [], n + 3)]
+            return make
+
+        cases = [
+            (b'field', locked(lambda c: struct.pack('<BBH', 0x52, 0x20, c['f'][(owner, b'x', b'I')]))),
+            (b'staticRead', locked(lambda c: struct.pack('<BBH', 0x60, 0, c['f'][(owner, b'y', b'I')]))),
+            (b'element', locked(lambda _: b'\x12\x01\x44\x00\x03\x01')),
+            (b'length', locked(lambda _: b'\x21\x30')),
+            (b'twice', locked(lambda c: struct.pack('<BBHH', 0x71, 0, c['m'][touch], 0) * 2 + b'\x12\x00')),
+        ]
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'ifields': [(b'x', b'I', 1)], 'sfields': [(b'y', b'I', 9)],
+            'directs': [(b'touch', b'V', (), 0x109, None)] + [
+                (name, b'I', params, 9, (4, 2, 0, code)) for name, code in cases
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            for outside in (False, True):
+                def method(name, read):
+                    init = f'int t = {read};' if outside else 'int t;'
+                    stmt = '' if outside else f't = {read};'
+                    return (f'static int {name}(ExprProbe p, int[] a) {{ {init} '
+                            f'synchronized (p) {{ {stmt} }} return t; }}')
+                cls_dir = _compile_java(root, f"""
+                    package p;
+                    public class ExprProbe {{
+                        int x;
+                        static int y;
+                        static native void touch();
+                        {method('field', 'p.x')}
+                        {method('staticRead', 'y')}
+                        {method('element', 'a[0]')}
+                        {method('length', 'a.length')}
+                        static int twice(ExprProbe p, int[] a) {{
+                            {'touch();' if outside else ''}
+                            synchronized (p) {{ touch(); {'' if outside else 'touch();'} }}
+                            return 0;
+                        }}
+                    }}
+                """)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    shifts = compare_expr_and_scopes(model, cls_dir)['monitor_shifts']
+                finally:
+                    _reset_util_hooks()
+                expected = {name.decode() for name, _ in cases} if outside else set()
+                self.assertEqual({s[1] for s in shifts}, expected, shifts)
+                self.assertTrue(all(s[3][0] == 'monitor_access_shift' for s in shifts), shifts)
+
     def test_post_monitorexit_field_write_is_not_pulled_inside_synchronized(self):
         # Regression test for real JMM bug caught by monitor_shifts:
         # `monitor-enter p1; v0 = this.count; monitor-exit p1; this.count = v0; return;`

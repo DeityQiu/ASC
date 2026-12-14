@@ -1241,6 +1241,7 @@ def _scan_jvm_method(
                             break
 
             ev_for_scope = None
+            read_for_scope = None
             const_taken_bi = None
             if op == 0x00 or op in (0xA7, 0xC8, 0xC0):
                 pass
@@ -1342,6 +1343,7 @@ def _scan_jvm_method(
                 if ints is not None:
                     ints.add(('aget', acat), idx_it[1])
                 if record_out is not None:
+                    read_for_scope = ('aget', acat)
                     record_out['array_ops'].append(('aget', acat, arr_it[0], idx_it[0], None))
                     record_out['array_block_counts'][('aget', acat, bi)] += 1
                 e = (frozenset({('ARRAY_ELEM', _prov_head(arr_it[0]), _prov_head(idx_it[0]))}), None)
@@ -1484,6 +1486,7 @@ def _scan_jvm_method(
             elif op in (0xBE, 0xC1):
                 s_al = pop1()
                 if op == 0xBE:
+                    read_for_scope = ('length',)
                     stk.append((frozenset({_make_computed_atom('ARR_LEN', s_al[0])}), None))
                 else:
                     stk.append((frozenset({'COMPUTED'}), 'Z_VAL'))
@@ -1774,6 +1777,7 @@ def _scan_jvm_method(
                         field = ('IFIELD' if fk == 'iput' else 'SFIELD', f_own, f_nm, fdesc)
                         int_fields[bi].append((field, stk[-1]))
                 if fk == 'sget':
+                    read_for_scope = ('fget', fk, f_own, f_nm, fdesc, f_own == this_cls)
                     if record_out is not None:
                         record_out['sgets'].append((f_own, f_nm, fdesc))
                         record_out.setdefault('block_sgets', {}).setdefault(bi, []).append((f_own, f_nm, fdesc))
@@ -1783,7 +1787,9 @@ def _scan_jvm_method(
                         a = (frozenset({('SFIELD', f_own, f_nm, fdesc)}), 'Z_VAL' if fdesc == 'Z' else None)
                     stk.extend([a] * w)
                 elif fk == 'iget':
-                    pop1()
+                    recv_f = pop1()
+                    is_nn = bool(recv_f[0] and recv_f[0] <= frozenset({'THIS', 'NEW'}))
+                    read_for_scope = ('fget', fk, f_own, f_nm, fdesc, is_nn)
                     a = (frozenset({('IFIELD', f_own, f_nm, fdesc)}), 'Z_VAL' if fdesc == 'Z' else None)
                     stk.extend([a] * w)
                 elif fk == 'sput':
@@ -1917,6 +1923,8 @@ def _scan_jvm_method(
                     if record_out is not None:
                         record_out['calls'].append((kind, c_own, c_nm, desc))
 
+            if record_out is not None and ints is None:
+                _record_depth(record_out, read_for_scope or ev_for_scope, locks)
             if record_out is not None and ev_for_scope is not None:
                 if ints is None and not record_out['blk_events'].get(bi):
                     if ev_for_scope[0] == 'call':
@@ -2164,6 +2172,30 @@ def _is_pure_nonthrowing_jvm_op(code_bytes, pc: int, op: int, cp) -> bool:
     if op == 0xC4:
         return code_bytes[pc + 1] in (0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x84)
     return False
+
+
+def _record_depth(out, event, locks):
+    """Keep total counts too. A shared tail can duplicate a locked access."""
+    if event is not None and event[0] in ('fget', 'fput', 'call', 'aget', 'aput', 'length'):
+        depths = out.setdefault('access_depths', collections.Counter())
+        depths[(event, len(locks))] += 1
+
+
+def _coverage_shift(dex, cls, normalize):
+    """Compare occurrences only when the same number of sites survived."""
+    def grouped(counts, is_class):
+        result = collections.defaultdict(collections.Counter)
+        for (event, region), count in counts.items():
+            key = normalize(event, is_class)
+            if key is not None:
+                result[key][region] += count
+        return result
+
+    d = grouped(dex, False)
+    c = grouped(cls, True)
+    for key in sorted(d.keys() & c.keys(), key=repr):
+        if d[key] != c[key] and sum(d[key].values()) == sum(c[key].values()):
+            return key, sorted(d[key].items()), sorted(c[key].items())
 
 
 def _join_writes(scan, exits, fields, blocks, use_def):
@@ -3422,6 +3454,7 @@ def scan_dex_method_expr_and_scopes(
                                 break
 
             ev_for_scope = None
+            read_for_scope = None
             d_const_taken_bi = None
             if op == 0x00 or op in (0x1F, 0x26) or (0x28 <= op <= 0x2C):
                 pass
@@ -3652,6 +3685,7 @@ def scan_dex_method_expr_and_scopes(
             elif op in (0x20, 0x21):
                 b_al = (buf[ipos + 1] >> 4) & 0xF
                 if op == 0x21:
+                    read_for_scope = ('length',)
                     cur_regs[buf[ipos + 1] & 0xF] = (frozenset({_make_computed_atom('ARR_LEN', get_r(b_al)[0])}), None)
                 else:
                     cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'COMPUTED'}), 'Z_VAL')
@@ -3684,6 +3718,7 @@ def scan_dex_method_expr_and_scopes(
                 if ints is not None:
                     ints.add(('aget', acat), idx_it[1])
                 if record_out is not None:
+                    read_for_scope = ('aget', acat)
                     record_out['array_ops'].append(('aget', acat, arr_it[0], idx_it[0], None))
                 e = (frozenset({('ARRAY_ELEM', _prov_head(arr_it[0]), _prov_head(idx_it[0]))}), None)
                 cur_regs[a] = e
@@ -3721,6 +3756,9 @@ def scan_dex_method_expr_and_scopes(
                 fo_i = fo_d[1:-1] if fo_d.startswith('L') else fo_d
                 fd_p = df_p.type.descriptor
                 if op <= 0x58:
+                    rp_f = get_r(recv_r)[0]
+                    is_nn_d = bool(rp_f and rp_f <= frozenset({'THIS', 'NEW'}))
+                    read_for_scope = ('fget', 'iget', fo_i, df_p.name, fd_p, is_nn_d)
                     e = (frozenset({('IFIELD', fo_i, df_p.name, fd_p)}), 'Z_VAL' if fd_p == 'Z' else None)
                     cur_regs[a] = e
                     if op == 0x53:
@@ -3742,6 +3780,7 @@ def scan_dex_method_expr_and_scopes(
                 fo_si = fo_sd[1:-1] if fo_sd.startswith('L') else fo_sd
                 fd_s = df_s.type.descriptor
                 if op <= 0x66:
+                    read_for_scope = ('fget', 'sget', fo_si, df_s.name, fd_s, fo_si == self_cls_int)
                     cst_sf = const_sfield_fn(fo_si, df_s.name, fd_s) if const_sfield_fn is not None else None
                     if cst_sf is not None:
                         e = cst_sf
@@ -4038,6 +4077,8 @@ def scan_dex_method_expr_and_scopes(
             else:
                 last_res = (None, None)
 
+            if record_out is not None and ints is None:
+                _record_depth(record_out, read_for_scope or ev_for_scope, locks)
             if record_out is not None and ev_for_scope is not None:
                 if ints is None and not record_out['blk_events'].get(bi):
                     if ev_for_scope[0] == 'call':
@@ -4883,11 +4924,47 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                         (bin_name, cmname, cmdesc, ('disjoint_return', _fmt_prov(d_runion), _fmt_prov(bad_c)))
                                     )
 
+                def access_key(event, is_class):
+                    kind = event[0]
+                    if kind in ('fget', 'fput'):
+                        _, op, owner, name, fd = event[:5]
+                        if is_class:
+                            owner = unmap_bin(owner)
+                            fd = unmap_desc(fd)
+                        if owner.startswith('@anon:'):
+                            return None
+                        decl, shown, _ = resolve_field(owner, name, fd, is_class)
+                        return op, decl, shown, fd
+                    if kind == 'call':
+                        _, mode, owner, name, md = event
+                        static = mode == 'static'
+                        if is_class:
+                            owner, md = unmap_bin(owner), unmap_desc(md)
+                        elif name != '<init>':
+                            name = resolve_dex_method_name(owner, name, md, static)
+                        if owner.startswith('@anon:'):
+                            return None
+                        return 'call', static, owner, name, md
+                    return event
+
+                # Balanced site counts are independent of the layout of a
+                # dispatch loop. Preserve the older scope and presence checks
+                # as well, without emitting two diagnostics for one method.
+                depth_shift = None
+                if dm_scan['monitor_enters'] and eff_c['monitor_enters']:
+                    depth_shift = _coverage_shift(dm_scan.get('access_depths', {}),
+                                                  eff_c.get('access_depths', {}), access_key)
+                    if depth_shift:
+                        depth_shift = (bin_name, cmname, cmdesc, ('monitor_access_shift', *depth_shift))
+
                 choice_compared, choice_shift = _reversed_choice(dm_scan, eff_c, norm_prov_set)
                 if choice_compared:
                     stats['polarity_compared_methods'] += 1
                 polarity_before = len(polarity_shifts)
                 if has_dispatch or has_inlined_anon:
+                    if depth_shift:
+                        stats['monitor_compared_methods'] += 1
+                        monitor_shifts.append(depth_shift)
                     if choice_shift:
                         polarity_shifts.append((bin_name, cmname, cmdesc, choice_shift))
                     # Skip intra-method flat expression/scope multisets when anon/lambda bodies or state-machine dispatch alter local blocks
@@ -5208,7 +5285,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 for x in (norm_scope_ev(e, True),)
                                 if x is not None and x != ('athrow',)
                             }
-                            if d_levs != c_levs:
+                            if d_levs == c_levs and depth_shift:
+                                monitor_shifts.append(depth_shift)
+                            elif d_levs != c_levs:
                                 monitor_shifts.append(
                                     (
                                         bin_name,
