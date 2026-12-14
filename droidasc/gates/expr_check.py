@@ -354,6 +354,8 @@ def _eval_const_fold(op_name: str, lhs_tag, rhs_tag=None):
 
 
 def _is_z_compatible_tag(t) -> bool:
+    if isinstance(t, tuple) and t[0] == 'INT_PHI':
+        return t[2]
     return t == 'Z_VAL' or (isinstance(t, tuple) and t[0] == 'LIT_I' and t[1] in (0, 1))
 
 
@@ -452,7 +454,7 @@ def _fmt_prov(pset) -> list:
     return sorted(_fmt_prov_atom(a) for a in (cleaned or pset))
 
 
-def parse_class_expr_and_scopes(data: bytes):
+def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None):
     """Parse a JVM .class file for gates 11-15 (arith, array, return, monitor, try)."""
     if data[:4] != b'\xca\xfe\xba\xbe':
         return None
@@ -581,10 +583,12 @@ def parse_class_expr_and_scopes(data: bytes):
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
     methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
-        if code_bytes is None:
+        key = (mname, mdesc)
+        if code_bytes is None or (integer_methods is not None and key not in integer_methods):
             continue
-        methods[(mname, mdesc)] = _scan_jvm_method(
-            this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges
+        methods[key] = _scan_jvm_method(
+            this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges,
+            integer_uses=integer_methods[key] if integer_methods is not None else None,
         )
     return {
         'this': this_cls,
@@ -596,7 +600,8 @@ def parse_class_expr_and_scopes(data: bytes):
 
 
 def _scan_jvm_method(
-    this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges=None
+    this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp,
+    bridges=None, *, integer_uses=None,
 ):
     n = len(code_bytes)
     leaders = {0}
@@ -1134,7 +1139,10 @@ def _scan_jvm_method(
     pruned_const_taken = None
 
     def _join_entry(a_it, b_it):
-        return _join_prov_tag(a_it, b_it)
+        joined = _join_prov_tag(a_it, b_it)
+        if integer_uses is not None:
+            return integer_uses.merge(a_it, b_it, joined)
+        return joined
 
     def merge_into(target_bi, new_loc, new_stk, new_locks, new_ords):
         if target_bi is None:
@@ -1178,6 +1186,9 @@ def _scan_jvm_method(
                 work.append(target_bi)
 
     def sim_block(bi, record_out=None):
+        # The convergence pass can visit a block many times. Only its final
+        # incoming definitions are valid evidence for positional constants.
+        ints = integer_uses if record_out is not None else None
         in_loc, in_stk, in_locks = in_states[bi]
         cur_loc = dict(in_loc)
         cur_ords = dict(in_ords.get(bi, ()))
@@ -1325,6 +1336,8 @@ def _scan_jvm_method(
                     0x2E: 'I32', 0x30: 'I32', 0x2F: 'W64', 0x31: 'W64',
                     0x32: 'REF', 0x33: 'BZ', 0x34: 'C', 0x35: 'S',
                 }[op]
+                if ints is not None:
+                    ints.add(('aget', acat), idx_it[1])
                 if record_out is not None:
                     record_out['array_ops'].append(('aget', acat, arr_it[0], idx_it[0], None))
                     record_out['array_block_counts'][('aget', acat, bi)] += 1
@@ -1357,6 +1370,8 @@ def _scan_jvm_method(
                     0x4F: 'I32', 0x51: 'I32', 0x50: 'W64', 0x52: 'W64',
                     0x53: 'REF', 0x54: 'BZ', 0x55: 'C', 0x56: 'S',
                 }[op]
+                if ints is not None:
+                    ints.array_store(acat, idx_it[1], val_it[1])
                 if not (_is_new_arr_tag(arr_it[1]) and idx_it[0] <= _CONST_ONLY_PROV):
                     ev_for_scope = ('aput', acat)
                     if record_out is not None:
@@ -1393,6 +1408,8 @@ def _scan_jvm_method(
                 r_it = pop1()
                 l_it = pop1()
                 op_nm_j = _JVM_BIN_INT_OPS[op]
+                if ints is not None:
+                    ints.binary(op_nm_j, l_it[1], r_it[1])
                 if record_out is not None:
                     ca = _canon_arith(op_nm_j, l_it[0], r_it[0], l_it[1], r_it[1])
                     if ca is not None:
@@ -1416,6 +1433,8 @@ def _scan_jvm_method(
                 r_it = pop2_wide()
                 l_it = pop2_wide()
                 op_nm_w = _JVM_BIN_WIDE_OPS[op]
+                if ints is not None:
+                    ints.binary(op_nm_w, l_it[1], r_it[1])
                 if record_out is not None:
                     ca = _canon_arith(op_nm_w, l_it[0], r_it[0], l_it[1], r_it[1])
                     if ca is not None:
@@ -1435,6 +1454,8 @@ def _scan_jvm_method(
                 r_it = pop1()
                 l_it = pop2_wide()
                 op_nm_sw = _JVM_SHIFT_WIDE_OPS[op]
+                if ints is not None:
+                    ints.binary(op_nm_sw, l_it[1], r_it[1])
                 if record_out is not None:
                     ca = _canon_arith(op_nm_sw, l_it[0], r_it[0], l_it[1], r_it[1])
                     if ca is not None:
@@ -1517,6 +1538,8 @@ def _scan_jvm_method(
                 delta = _b(code_bytes, pc + 2)[0]
                 old_it = cur_loc.get(sl, (frozenset({'COMPUTED'}), None))
                 op_inc = 'I_ADD' if delta > 0 else 'I_SUB'
+                if ints is not None:
+                    ints.binary('I_ADD', old_it[1], _lit_i(delta))
                 if record_out is not None and delta != 0:
                     ca = _canon_arith(op_inc, old_it[0], frozenset({'CONST'}), old_it[1], _lit_i(abs(delta)))
                     if ca is not None:
@@ -1703,7 +1726,9 @@ def _scan_jvm_method(
             elif op == 0xBB:
                 stk.append((frozenset({'NEW'}), None))
             elif op in (0xBC, 0xBD):
-                pop1()
+                size_it = pop1()
+                if ints is not None:
+                    ints.add(('length',), size_it[1])
                 stk.append((frozenset({'NEW'}), ('NEW_ARR', pc)))
             elif op == 0xC4:
                 sub = code_bytes[pc + 1]
@@ -1721,6 +1746,8 @@ def _scan_jvm_method(
                     delta = struct.unpack_from('>h', code_bytes, pc + 4)[0]
                     old_it = cur_loc.get(widx, (frozenset({'COMPUTED'}), None))
                     op_winc = 'I_ADD' if delta > 0 else 'I_SUB'
+                    if ints is not None:
+                        ints.binary('I_ADD', old_it[1], _lit_i(delta))
                     if record_out is not None and delta != 0:
                         ca = _canon_arith(op_winc, old_it[0], frozenset({'CONST'}), old_it[1], _lit_i(abs(delta)))
                         if ca is not None:
@@ -1737,6 +1764,8 @@ def _scan_jvm_method(
             elif info is not None and info[0] in ('sget', 'sput', 'iget', 'iput'):
                 fk, f_own, f_nm, fdesc = info
                 w = 2 if fdesc in ('J', 'D') else 1
+                if ints is not None and fk in ('iput', 'sput') and stk:
+                    ints.field(fk, f_nm, fdesc, stk[-1][1])
                 if fk == 'sget':
                     if record_out is not None:
                         record_out['sgets'].append((f_own, f_nm, fdesc))
@@ -1785,6 +1814,8 @@ def _scan_jvm_method(
                     escape_arr(ait)
                     arg_its[ai] = ait
                     arg_ps[ai] = ait[0]
+                if ints is not None:
+                    ints.call(c_nm, c_params, arg_its)
                 if kind != 'static':
                     rit_c = pop1()
                     escape_arr(rit_c)
@@ -2570,7 +2601,7 @@ def _empty_method_scan():
 
 
 def scan_dex_method_expr_and_scopes(
-    dex, method, synth_methods=frozenset(), const_sfield_fn=None, *, static_read_key=None,
+    dex, method, synth_methods=frozenset(), const_sfield_fn=None, *, integer_uses=None, static_read_key=None,
 ):
     """Scan a Dalvik DexMethod for gates 11-15 (arith, array, return, monitor, try)."""
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
@@ -3085,7 +3116,10 @@ def scan_dex_method_expr_and_scopes(
     in_ords = {0: {}}
 
     def _join_reg(a_it, b_it):
-        return _join_prov_tag(a_it, b_it)
+        joined = _join_prov_tag(a_it, b_it)
+        if integer_uses is not None:
+            return integer_uses.merge(a_it, b_it, joined)
+        return joined
 
     def merge_into(target_bi, new_regs, new_res, new_locks, new_ords):
         if target_bi is None:
@@ -3127,6 +3161,9 @@ def scan_dex_method_expr_and_scopes(
                 work.append(target_bi)
 
     def sim_dex_block(bi, record_out=None):
+        # The convergence pass can visit a block many times. Only its final
+        # incoming definitions are valid evidence for positional constants.
+        ints = integer_uses if record_out is not None else None
         in_regs, in_res, in_locks = in_states[bi]
         cur_regs = dict(in_regs)
         cur_ords = dict(in_ords.get(bi, ()))
@@ -3402,9 +3439,15 @@ def scan_dex_method_expr_and_scopes(
                     'SB_INST' if nt_d == 'Ljava/lang/StringBuilder;' else None,
                 )
             elif op == 0x23:
+                if ints is not None:
+                    ints.add(('length',), get_r(buf[ipos + 1] >> 4)[1])
                 cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'NEW'}), ('NEW_ARR', u))
             elif op in (0x24, 0x25):
-                for reg in _dex_insn_use_def(buf, ipos, op, regs_size)[0]:
+                regs = _dex_insn_use_def(buf, ipos, op, regs_size)[0]
+                if ints is not None:
+                    desc = dex.get_type(_H(buf, ipos + 2)[0]).descriptor
+                    ints.filled(desc, [get_r(reg)[1] for reg in regs])
+                for reg in regs:
                     _escape_array(cur_regs.get(reg), cur_regs)
                 last_res = (frozenset({'NEW'}), ('NEW_ARR', u))
             elif 0x44 <= op <= 0x4A:
@@ -3415,6 +3458,8 @@ def scan_dex_method_expr_and_scopes(
                     0x44: 'I32', 0x45: 'W64', 0x46: 'REF',
                     0x47: 'BZ', 0x48: 'BZ', 0x49: 'C', 0x4A: 'S',
                 }[op]
+                if ints is not None:
+                    ints.add(('aget', acat), idx_it[1])
                 if record_out is not None:
                     record_out['array_ops'].append(('aget', acat, arr_it[0], idx_it[0], None))
                 e = (frozenset({('ARRAY_ELEM', _prov_head(arr_it[0]), _prov_head(idx_it[0]))}), None)
@@ -3431,6 +3476,16 @@ def scan_dex_method_expr_and_scopes(
                     0x4B: 'I32', 0x4C: 'W64', 0x4D: 'REF',
                     0x4E: 'BZ', 0x4F: 'BZ', 0x50: 'C', 0x51: 'S',
                 }[op]
+                if ints is not None:
+                    value = val_it[1]
+                    if op in (0x4B, 0x4C) and _is_new_arr_tag(arr_it[1]):
+                        # DEX aput[-wide] uses the same opcode for int/float
+                        # and long/double. Keep the index but do not compare
+                        # the raw floating bits with an unrelated int[].
+                        allocation = start + 2 * arr_it[1][1]
+                        if dex.get_type(_H(buf, allocation + 2)[0]).descriptor in ('[F', '[D'):
+                            value = None
+                    ints.array_store(acat, idx_it[1], value)
                 if not (_is_new_arr_tag(arr_it[1]) and idx_it[0] <= _CONST_ONLY_PROV):
                     ev_for_scope = ('aput', acat)
                     if record_out is not None:
@@ -3450,6 +3505,8 @@ def scan_dex_method_expr_and_scopes(
                 else:
                     if op == 0x5B:
                         _escape_array(cur_regs.get(a), cur_regs)
+                    if ints is not None:
+                        ints.field('iput', df_p.name, fd_p, get_r(a)[1])
                     rp_f = get_r(recv_r)[0]
                     is_nn_d = bool(rp_f and rp_f <= frozenset({'THIS', 'NEW'}))
                     ev_for_scope = ('fput', 'iput', fo_i, df_p.name, fd_p, is_nn_d)
@@ -3479,6 +3536,8 @@ def scan_dex_method_expr_and_scopes(
                 else:
                     if op == 0x69:
                         _escape_array(cur_regs.get(a), cur_regs)
+                    if ints is not None:
+                        ints.field('sput', df_s.name, fd_s, get_r(a)[1])
                     ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, mname_dex == '<clinit>' and fo_si == self_cls_int)
             elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
                 dm_c = dex.get_method(_H(buf, ipos + 2)[0])
@@ -3523,6 +3582,8 @@ def scan_dex_method_expr_and_scopes(
                     arg_its_d.append(ait_d)
                     arg_ps.append(ait_d[0])
                     pos_r += 2 if pd in ('J', 'D') else 1
+                if ints is not None:
+                    ints.call(dm_c.name, p_types, arg_its_d)
                 is_dex_int_long_cmp = (
                     ikind == 'static'
                     and (owner_int, dm_c.name, call_desc) in (
@@ -3667,6 +3728,8 @@ def scan_dex_method_expr_and_scopes(
                     c = (buf[ipos + 1] >> 4) & 0xF
                     op_nm = _DEX_BIN_TABLE[op - 0xB0]
                 lb_it, rc_it = get_r(b), get_r(c)
+                if ints is not None:
+                    ints.binary(op_nm, lb_it[1], rc_it[1])
                 if op_nm == 'I_XOR' and (_tag_is_pos_one(rc_it[1]) or _tag_is_pos_one(lb_it[1])):
                     other_it = lb_it if _tag_is_pos_one(rc_it[1]) else rc_it
                     cur_regs[a] = (other_it[0], 'Z_VAL' if _is_z_compatible_tag(other_it[1]) else None)
@@ -3713,6 +3776,11 @@ def scan_dex_method_expr_and_scopes(
                 lb_it = get_r(b)
                 lit_p = frozenset({'NULL_ZERO' if lit == 0 else 'CONST'})
                 lit_tag = _lit_i(lit)
+                if ints is not None:
+                    if op_nm == 'I_RSUB':
+                        ints.binary('I_SUB', lit_tag, lb_it[1])
+                    else:
+                        ints.binary(op_nm, lb_it[1], lit_tag)
                 if op_nm == 'I_XOR' and lit == 1:
                     # Dalvik boolean negation `!z` (`xor-int/lit8 vA, vB, 1`) compiles to branch diamond in javac
                     cur_regs[a] = (lb_it[0], 'Z_VAL' if _is_z_compatible_tag(lb_it[1]) else None)

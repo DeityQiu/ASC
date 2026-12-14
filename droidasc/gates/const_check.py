@@ -255,6 +255,7 @@ def scan_dex_method_consts(dex, method, str_cache: dict = None):
     invokes = []
     sgets = []
     unnamed_cls_consts = []
+    integer_arrays = []
     arr_types = {}
     last_reg_int = {}
     max_arr_len = 0
@@ -357,6 +358,10 @@ def scan_dex_method_consts(dex, method, str_cache: dict = None):
                 elif ew == 8:
                     for v in struct.unpack_from(f'<{sz}Q', buf, p + 8):
                         consts.append(('W64', v, 'fill_array'))
+                if sz and ew == {'[B': 1, '[C': 2, '[S': 2, '[I': 4, '[J': 8}.get(adesc):
+                    # Reuse the decoded (and sign-extended) element bits. The
+                    # original payload itself has no explicit index constants.
+                    integer_arrays.append((adesc, consts[-sz:]))
         elif op == 0x2B:
             has_switch = True
             rel = struct.unpack_from('<i', buf, pos + 2)[0]
@@ -405,6 +410,7 @@ def scan_dex_method_consts(dex, method, str_cache: dict = None):
         'sgets': sgets,
         'unnamed_cls_consts': unnamed_cls_consts,
         'max_arr_len': max_arr_len,
+        'integer_arrays': integer_arrays,
         'has_switch': has_switch,
     }
 
@@ -1367,6 +1373,232 @@ def _eval_dex_folded_consts(dex, method, sget_cval_fn=None):
     return fold_i32, fold_f32, fold_j64, fold_d64
 
 
+class _IntegerUses:
+    """Literal values at observable uses, independent of local slots and PCs.
+
+    The expression scanners resolve registers, stack shuffles and constant
+    expressions. Keep the argument/operand position, not evaluation order
+    across disjoint branches. Never infer an integer from a bare CONST atom.
+    """
+
+    def __init__(self, dex_side):
+        self.dex_side = dex_side
+        self.sites = collections.defaultdict(list)
+        self.joined = set()
+        self.directions = collections.defaultdict(list)
+
+    @staticmethod
+    def number(tag):
+        if isinstance(tag, tuple) and tag[0] in ('LIT_I', 'LIT_L'):
+            return tag[1]
+        return None
+
+    def merge(self, a, b, joined):
+        """Carry the set of constant arms without treating a phi as a literal.
+
+        Widening is sticky so a loop cannot oscillate between a small set
+        and an unknown value. The original boolean flag remains available
+        to the expression scanner.
+        """
+        if joined[1] not in (None, 'Z_VAL'):
+            return joined
+        values = set()
+        for entry in (a, b):
+            tag = entry[1] if entry is not None else None
+            if isinstance(tag, tuple) and tag[0] == 'INT_PHI':
+                if tag[1] is None:
+                    return (joined[0], ('INT_PHI', None, joined[1] == 'Z_VAL'))
+                values.update(tag[1])
+            elif self.number(tag) is not None:
+                values.add(tag[1])
+        if not values:
+            return joined
+        kept = frozenset(values) if len(values) <= 16 else None
+        return (joined[0], ('INT_PHI', kept, joined[1] == 'Z_VAL'))
+
+    def add(self, key, tag):
+        value = self.number(tag)
+        if value is not None:
+            self.sites[key].append(value)
+        elif isinstance(tag, tuple) and tag[0] == 'INT_PHI' and tag[1]:
+            self.sites[key].extend(tag[1])
+            self.joined.add(key)
+
+    def call(self, name, params, args):
+        from dadguard.decompiler import util
+        if self.dex_side and name != '<init>':
+            name = util.java_name(name)
+        for pos, (desc, arg) in enumerate(zip(params, args)):
+            if desc in ('B', 'C', 'S', 'I', 'J'):
+                self.add(('arg', name, len(params), pos, desc), arg[1])
+
+    def field(self, kind, name, desc, tag):
+        from dadguard.decompiler import util
+        if desc in ('B', 'C', 'S', 'I', 'J'):
+            self.add((kind, util.field_name(name) if self.dex_side else name, desc), tag)
+
+    def array_store(self, kind, index, value):
+        self.add(('aput', kind), index)
+        if kind != 'REF':
+            self.add(('element', kind, self.number(index)), value)
+
+    def payload(self, desc, elements):
+        kind = {'[B': 'BZ', '[C': 'C', '[S': 'S', '[I': 'I32', '[J': 'W64'}[desc]
+        for pos, (width, bits, _) in enumerate(elements):
+            sign = 1 << (63 if width == 'W64' else 31)
+            self.sites[('element', kind, pos)].append((bits ^ sign) - sign)
+            self.sites[('aput', kind)].append(pos)
+
+    def filled(self, desc, elements):
+        kind = {'[B': 'BZ', '[C': 'C', '[S': 'S', '[I': 'I32'}.get(desc)
+        if kind is None:
+            return
+        # filled-new-array[/range] encodes the length implicitly.
+        self.sites[('length',)].append(len(elements))
+        for pos, tag in enumerate(elements):
+            self.array_store(kind, ('LIT_I', pos), tag)
+
+    def binary(self, op, left, right):
+        if not op.startswith(('I_', 'L_')):
+            return
+        a, b = self.number(left), self.number(right)
+        for side, tag in (('lhs', left), ('rhs', right)):
+            if isinstance(tag, tuple) and tag[0] == 'INT_PHI':
+                # An arm may feed arithmetic without first reaching a store,
+                # e.g. acc + (obj == null ? 0 : obj.hashCode()).
+                # Keep independent masked joins apart. A Java boolean
+                # materialization can add a literal arm to one of them.
+                peer = b if side == 'lhs' else a
+                self.add(('arm', op, side, peer), tag)
+        if (a is None) == (b is None):
+            return  # pure literal expressions are observed at their folded use
+        which = 'rhs' if a is None else 'lhs'
+        value = b if a is None else a
+        if op.endswith(('_SUB', '_DIV', '_REM', '_SHL', '_SHR', '_USHR')):
+            self.directions[op].append((which, value))
+        if op.endswith('_SUB') and a is None:
+            op = op[0] + '_ADD'
+            # Negating MIN_VALUE wraps in the original operand width.
+            sign = 1 << (63 if op.startswith('L_') else 31)
+            value = (sign - value) % (sign << 1) - sign
+        if op.endswith(('_ADD', '_MUL', '_AND', '_OR', '_XOR')):
+            which = 'either'
+        if op.endswith(('_SHL', '_SHR', '_USHR')) and a is None:
+            value &= 63 if op.startswith('L_') else 31
+        self.sites[('op', op, which)].append(value)
+
+    def branch_source(self, operand):
+        """Keep unrelated comparisons apart even if one test was lowered."""
+        from dadguard.decompiler import util
+        heads = set()
+        for atom in operand[0] or ():
+            if not isinstance(atom, tuple):
+                heads.add(atom)
+            elif atom[0] == 'CALL_RET' and len(atom) == 6:
+                name = util.java_name(atom[3]) if self.dex_side else atom[3]
+                heads.add('call:' + name)
+            elif atom[0] in ('IFIELD', 'SFIELD') and len(atom) == 4:
+                name = util.field_name(atom[2]) if self.dex_side else atom[2]
+                heads.add(atom[0] + ':' + name)
+            elif atom[0] in ('PARAM', 'COMPUTED') and len(atom) >= 2:
+                heads.add(atom[0] + ':' + str(atom[1]))
+            else:
+                heads.add(atom[0])
+        return '|'.join(sorted(heads))
+
+    def finish(self, scan, ret):
+        if ret in ('B', 'C', 'S', 'I', 'J'):
+            for _, _, tag in scan['blk_ret'].values():
+                self.add(('return', ret), tag)
+        for _, kind, cmp, lhs, rhs, _, _ in scan['cond_branches']:
+            if kind not in ('INT', 'LONG') or rhs is None:
+                continue
+            a, b = self.number(lhs[1]), self.number(rhs[1])
+            if (a is None) == (b is None):
+                continue
+            # Inverting a branch and exchanging operands leave its cut point
+            # unchanged. Distinguish strict and inclusive integer boundaries.
+            if a is not None:
+                cmp = {'LT': 'GT', 'LE': 'GE', 'GE': 'LE', 'GT': 'LT'}.get(cmp, cmp)
+            value = a if a is not None else b
+            group = 'eq' if cmp in ('EQ', 'NE') else 'range'
+            if cmp in ('GT', 'LE'):
+                value += 1
+            source = self.branch_source(rhs if a is not None else lhs)
+            self.sites[('branch', kind, group, source)].append(value)
+
+    @staticmethod
+    def _wide_operand(op, side):
+        return op.startswith('L_') and not (
+            side == 'rhs' and op.endswith(('_SHL', '_SHR', '_USHR'))
+        )
+
+    def differences(self, other):
+        def directed(op, side, value, dex):
+            wide = self._wide_operand(op, side)
+            mask = (1 << (64 if wide else 32)) - 1
+            kind = ('W64' if wide else 'W32') if dex else ('J' if wide else 'I')
+            return kind, value & mask, f'use:op/{op}/{side}'
+
+        for op, expected in self.directions.items():
+            actual = other.directions.get(op, ())
+            if len(expected) != len(actual):
+                continue
+            # With exactly one literal on each operation, moving it to the
+            # opposite side cannot be masked by a whole-method match.
+            left, right = collections.Counter(expected), collections.Counter(actual)
+            if sum(side == 'lhs' for side, _ in expected) != sum(side == 'lhs' for side, _ in actual):
+                yield (
+                    [directed(op, s, v, True) for s, v in (left - right).elements()],
+                    [directed(op, s, v, False) for s, v in (right - left).elements()],
+                )
+
+        for key, expected in self.sites.items():
+            actual = other.sites.get(key)
+            if not actual or expected == actual:
+                continue
+            if key in self.joined or key in other.joined:
+                expected, actual = set(expected), set(actual)
+            if len(expected) != len(actual):
+                continue
+            left, right = collections.Counter(expected), collections.Counter(actual)
+            if left == right:
+                continue
+            where = 'use:' + '/'.join(map(str, key))
+            wide = (
+                (key[0] in ('arg', 'iput', 'sput', 'return') and key[-1] == 'J')
+                or (key[0] == 'branch' and key[1] == 'LONG')
+                or (key[0] == 'element' and key[1] == 'W64')
+                or (key[0] in ('op', 'arm') and self._wide_operand(key[1], key[2]))
+            )
+            mask = (1 << (64 if wide else 32)) - 1
+            yield (
+                [('W64' if wide else 'W32', v & mask, where) for v in sorted((left - right).elements())],
+                [('J' if wide else 'I', v & mask, where) for v in sorted((right - left).elements())],
+            )
+
+
+def _compare_integer_uses(path, dex, selected):
+    """Inspect live uses, including permutations within an equal multiset."""
+    from droidasc.gates import expr_check
+    targets = {key: _IntegerUses(False) for key in selected}
+    methods = expr_check.parse_class_expr_and_scopes(path.read_bytes(), integer_methods=targets)['methods']
+    for key, c_scan in methods.items():
+        dex_uses = _IntegerUses(True)
+        method, arrays = selected[key]
+        for desc, elements in arrays:
+            dex_uses.payload(desc, elements)
+        d_scan = expr_check.scan_dex_method_expr_and_scopes(dex, method, integer_uses=dex_uses)
+        if not d_scan:
+            continue
+        ret = key[1].rsplit(')', 1)[1]
+        dex_uses.finish(d_scan, ret)
+        targets[key].finish(c_scan, ret)
+        diffs = list(dex_uses.differences(targets[key]))
+        if diffs:
+            yield key, [x for d, _ in diffs for x in d], [x for _, c in diffs for x in c]
+
+
 def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
     """Compare DEX static_values_off and method constants against compiled .class files."""
     from dadguard.decompiler import enums, util
@@ -1412,6 +1644,7 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                 continue
             bname = parsed['this']
             if bname in dex_desc_of_bin:
+                parsed['class_path'] = Path(root) / fn
                 compiled_classes[bname] = parsed
             else:
                 anon_compiled[bname] = parsed
@@ -1524,6 +1757,9 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
         }
         top_dex_prefix = desc[1:-1].split('$', 1)[0] + '$'
 
+        integer_candidates = {}
+        provisional_matches = {}
+        initial_dead = len(dead_dex_consts)
         for (cmname, cmdesc), (cmflags, raw_cconsts, raw_ccalls) in cinfo['methods'].items():
             if cmflags & 0x1000:
                 continue
@@ -1650,7 +1886,12 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
             d_counter = collections.Counter((k, v) for k, v, _ in d_consts)
             c_counter = collections.Counter(norm_c(k, v) for k, v, _ in c_consts)
 
+            key = (cmname, cmdesc)
+            if any(k in ('W32', 'W64') for k, v in d_counter) or any(k in ('I', 'J') for k, _, _ in c_consts):
+                integer_candidates[key] = (dm, d_scan['integer_arrays'])
+
             if d_counter == c_counter:
+                provisional_matches[key] = 'exact_match_methods'
                 stats['exact_match_methods'] += 1
                 continue
 
@@ -1840,13 +2081,32 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                 sugar_rule_methods[rk] += 1
 
             if not c_left and not d_left:
+                provisional_matches[key] = 'sugar_equivalent_methods'
                 stats['sugar_equivalent_methods'] += 1
                 continue
 
             if c_left:
+                integer_candidates.pop(key, None)
                 const_shifts.append((bin_name, cmname, cmdesc, d_left, c_left))
             else:
                 dead_dex_consts.append((bin_name, cmname, cmdesc, d_left))
+
+        # The set-based rules above cannot prove that a mask, index, call
+        # argument or branch still uses the same literal at the same site.
+        if integer_candidates:
+            reopened = set()
+            for (mn, md), left, right in _compare_integer_uses(cinfo['class_path'], dex, integer_candidates):
+                previous = provisional_matches.get((mn, md))
+                if previous:
+                    stats[previous] -= 1
+                else:
+                    reopened.add((mn, md))
+                stats['integer_use_shifts'] += 1
+                const_shifts.append((bin_name, mn, md, left, right))
+            if reopened:
+                dead_dex_consts[initial_dead:] = [
+                    entry for entry in dead_dex_consts[initial_dead:] if entry[1:3] not in reopened
+                ]
 
     return {
         'stats': stats,

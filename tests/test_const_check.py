@@ -243,6 +243,153 @@ class ConstCheckTests(unittest.TestCase):
             self.assertIn(('S', decode_mutf8_units(b'pre:'), 'concat'), mconsts)
             self.assertIn(('S', decode_mutf8_units(b':post'), 'concat'), mconsts)
 
+    def test_integers_are_checked_at_their_uses_before_range_exemptions(self):
+        from test_corpus import _build_custom_dex
+
+        cls = b'Lp/Use;'
+        send = (b'send', b'V', (b'I', b'I'))
+        field = (cls, b'flags', b'I')
+
+        def arguments(c):
+            return (
+                b'\x12\x00\x12\x11'  # v0 = 0, v1 = 1
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][(cls, *send)], 0x10)
+                + b'\x0e\x00'
+            )
+
+        def payload(c):
+            return (
+                b'\x12\x30' + struct.pack('<BBH', 0x23, 0, c['t'][b'[B'])
+                + struct.pack('<BBi', 0x26, 0, 5) + b'\x11\x00\x00\x00'
+                + struct.pack('<HHIbbbB', 0x300, 1, 3, -1, 1, 2, 0)
+            )
+
+        def mixed(c):
+            return (
+                b'\x12\x10' + struct.pack('<BBH', 0x23, 1, c['t'][b'[F'])
+                + b'\x12\x02\x4b\x02\x01\x02'  # float[0] = +0.0f
+                + struct.pack('<BBHH', 0x24, 0x10, c['t'][b'[I'], 0)
+                + b'\x0c\x00\x11\x00'
+            )
+
+        def store(c):
+            return b'\x12\x10' + struct.pack('<BBH', 0x67, 0, c['f'][field]) + b'\x0e\x00'
+
+        dex = _build_custom_dex([{
+            'desc': cls, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'sfields': [(b'flags', b'I', 9)],
+            'directs': [
+                (*send, 0x109, None),
+                (b'args', b'V', (), 9, (2, 0, 2, arguments)),
+                (b'put', b'V', (), 9, (1, 0, 0, store)),
+                (b'data', b'[B', (), 9, (1, 0, 0, payload)),
+                (b'mixed', b'[I', (b'[F',), 9, (4, 1, 1, mixed)),
+                (b'filled', b'[I', (), 9, (2, 0, 2, lambda c: (
+                    b'\x12\x10\x12\x21' + struct.pack('<BBHH', 0x24, 0x20, c['t'][b'[I'], 0x10)
+                    + b'\x0c\x00\x11\x00'
+                ))),
+                (b'range', b'[I', (), 9, (2, 0, 2, lambda c: (
+                    b'\x12\x10\x12\x21' + struct.pack('<BBHH', 0x25, 2, c['t'][b'[I'], 0)
+                    + b'\x0c\x00\x11\x00'
+                ))),
+                (b'side', b'I', (b'I',), 9, (2, 1, 0, lambda _: (
+                    b'\x12\x10\x98\x00\x00\x01\x0f\x00'
+                ))),
+                (b'mask', b'I', (b'I',), 9, (2, 1, 0, lambda _: (
+                    b'\xdd\x00\x01\x0f\xde\x00\x00\x10\x0f\x00'  # (x & 15) | 16
+                ))),
+                (b'index', b'I', (b'[I',), 9, (2, 1, 0, lambda _: (
+                    b'\x12\x00\x44\x00\x01\x00\x0f\x00'
+                ))),
+                (b'lower', b'I', (b'I',), 9, (2, 1, 0, lambda _: (
+                    b'\x12\x30\x35\x01\x04\x00\x12\x10\x0f\x00\x12\x00\x0f\x00'
+                ))),
+                (b'sub', b'I', (b'I',), 9, (1, 1, 0, lambda _: b'\xd8\x00\x00\xfd\x0f\x00')),
+                (b'shift', b'I', (b'I',), 9, (1, 1, 0, lambda _: b'\xe0\x00\x00\x22\x0f\x00')),
+                (b'code', b'I', (), 9, (1, 0, 0, lambda _: b'\x12\x00\x0f\x00')),
+                (b'both', b'I', (b'I', b'I'), 9, (3, 2, 0, lambda _: (
+                    b'\x12\x10\x33\x01\x07\x00\x12\x20\x33\x02\x04\x00'
+                    b'\x12\x10\x0f\x00\x12\x00\x0f\x00'
+                ))),
+                (b'arm', b'I', (b'I', b'I'), 9, (3, 2, 0, lambda _: (
+                    b'\x38\x01\x04\x00\x01\x10\x28\x02\x12\x00\xb0\x20\x0f\x00'
+                ))),
+                (b'wide', b'J', (b'J',), 9, (4, 2, 0, lambda _: (
+                    b'\x16\x00\x01\x00\xa0\x00\x02\x00\x10\x00'  # x & 1L
+                ))),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / 'Use.java'
+            p = root / 'classes.dex'
+            p.write_bytes(dex)
+            for bad in (False, True):
+                f.write_text(f"""
+                    package p;
+                    public class Use {{
+                        static int flags;
+                        static native void send(int a, int b);
+                        static void args() {{ send({ '1, 0' if bad else '0, 1' }); }}
+                        static void put() {{ flags = {0 if bad else 1}; }}
+                        static byte[] data() {{ return new byte[] {{-1, {'2, 1' if bad else '1, 2'}}}; }}
+                        static int[] mixed(float[] f) {{
+                            float[] fs = new float[1];
+                            fs[0] = 0.0f;
+                            return new int[] {{ {0 if bad else 1} }};
+                        }}
+                        static int[] filled() {{ return new int[] {{ {'2, 1' if bad else '1, 2'} }}; }}
+                        static int[] range() {{ return new int[] {{ {'2, 1' if bad else '1, 2'} }}; }}
+                        static int side(int x) {{ return {'x << 1' if bad else '1 << x'}; }}
+                        static int mask(int x) {{ return (x & {16 if bad else '(7 + 8)'}) | 16; }}
+                        static int index(int[] a) {{ return a[{1 if bad else 0}]; }}
+                        static int lower(int x) {{ return x <= {3 if bad else 2} ? 1 : 0; }}
+                        static int sub(int x) {{ return x - {4 if bad else 3}; }}
+                        static int shift(int x) {{ return x << {3 if bad else 2}; }}
+                        static int code() {{ return {1 if bad else 0}; }}
+                        static int both(int x, int y) {{ return x == {2 if bad else 1} && y == {1 if bad else 2} ? 1 : 0; }}
+                        static int arm(int x, int y) {{ return ((x == 0) ? {1 if bad else 0} : x) + y; }}
+                        static long wide(long x) {{ return x & {0 if bad else 1}L; }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(f)], check=True)
+                model = _load_dex_model(str(p), 'classes.dex')
+                try:
+                    result = compare_consts(model, root)
+                finally:
+                    _reset_util_hooks()
+                expected = {'args', 'put', 'mask', 'index', 'lower', 'sub', 'shift', 'code', 'wide', 'both', 'arm', 'data', 'side', 'filled', 'range', 'mixed'}
+                self.assertEqual({s[1] for s in result['const_shifts']}, expected if bad else set(),
+                                 result['const_shifts'])
+                stats = result['stats']
+                self.assertEqual(
+                    stats['compared_methods'],
+                    stats['exact_match_methods'] + stats['sugar_equivalent_methods']
+                    + len(result['const_shifts']) + len(result['dead_dex_consts']),
+                )
+                if bad:
+                    args = next(s for s in result['const_shifts'] if s[1] == 'args')
+                    self.assertEqual({c[2] for c in args[4]}, {'use:arg/send/2/0/I', 'use:arg/send/2/1/I'})
+
+    def test_joined_mask_arms_are_paired_by_the_opposite_operand(self):
+        from droidasc.gates.const_check import _IntegerUses
+
+        def masks(dex, *arms):
+            uses = _IntegerUses(dex)
+            for mask, values in arms:
+                uses.binary('I_OR', ('INT_PHI', frozenset(values), False), ('LIT_I', mask))
+            return uses
+
+        # A materialized boolean adds a 1 only to the first use. Different
+        # sets of constant arms at a second use must not cancel this out.
+        expected = masks(True, (2, [0]), (4, [0, 2]))
+        actual = masks(False, (2, [0, 1]), (4, [0]))
+        self.assertFalse(list(expected.differences(actual)))
+        other = masks(False, (2, [2]), (4, [0, 2]))
+        self.assertTrue(list(expected.differences(other)))
+        swapped = masks(False, (2, [1]), (4, [0]))
+        self.assertTrue(list(masks(True, (2, [0]), (4, [1])).differences(swapped)))
+
     def test_corpus_dex_has_zero_const_shifts(self):
         res = run_const_check(str(CORPUS_DEX), jobs=2)
         self.assertGreater(res['compiled_top_files'], 0)
