@@ -269,7 +269,7 @@ def dead_code_elimination(graph, du, ud):
 
 
 def _expr_may_throw(expr) -> bool:
-    """Whether ``expr`` (or a child) may raise a JLS runtime exception (NPE, AIOOBE, ArithmeticException, NegativeArraySizeException, CCE)."""
+    """Whether evaluation can fail, including during class initialization."""
     if isinstance(expr, AssignExpression):
         return _expr_may_throw(expr.rhs)
     if isinstance(
@@ -279,6 +279,7 @@ def _expr_may_throw(expr) -> bool:
             ArrayLengthExpression,
             NewArrayExpression,
             FilledArrayExpression,
+            StaticExpression,
         ),
     ):
         return True
@@ -464,6 +465,7 @@ def _own_effect_loc(expr, src_locs, default=_INF_LOC) -> int:
                 NewArrayExpression,
                 FilledArrayExpression,
                 StaticInstruction,
+                StaticExpression,
                 InstanceInstruction,
                 FillArrayExpression,
                 MonitorEnterExpression,

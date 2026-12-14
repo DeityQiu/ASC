@@ -12271,6 +12271,80 @@ class RoadmapCoverageTests(unittest.TestCase):
                 # splitReg(4): v1_pre=9 -> v0=18 -> slot=23 -> v0=46 -> slot_2=9 -> v0=64 -> "64"
                 self.assertEqual(run.stdout, '12:118:64')
 
+    def test_static_read_stays_once_under_its_handler(self):
+        """An sget can initialize its class, fail, or read a volatile value."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        field = (b'Lpkg/Source;', b'value', b'I')
+        sink = (b'Lpkg/Sink;', b'use', b'I', (b'I', b'I'))
+
+        def read(c):
+            return struct.pack('<BBH', 0x60, 0, c['f'][field])
+
+        def guarded(c):
+            # The sget is protected, the call is not. Both arguments use
+            # the same snapshot, including in a recompiled volatile read.
+            code = (
+                read(c)
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][sink], 0)
+                + b'\x0a\x00\x0f\x00'  # move-result v0; return v0
+                + b'\x0d\x00\x12\xf0\x0f\x00'  # caught -> return -1
+            )
+            return code, [(0, 2, [], 7)]
+
+        dex = _build_custom_dex([{
+            'desc': b'Lpkg/StaticReads;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'guarded', b'I', (), 0x0009, (1, 0, 2, guarded)),
+                (b'unused', b'V', (), 0x0009, (1, 0, 0, lambda c: read(c) + b'\x0e\x00')),
+            ],
+        }], extra_fields=[field], extra_methods=[sink])
+        source = AscHandler().getclass(dex, 'Lpkg/StaticReads;')
+        body = method(source, 'guarded')
+        self.assertEqual(body.count('Source.value'), 1, body)
+        self.assertLess(body.index('try {'), body.index('Source.value'))
+        self.assertLess(body.index('Source.value'), body.index('catch ('))
+        self.assertLess(body.index('catch ('), body.index('Sink.use'))
+        self.assertIn('Source.value', method(source, 'unused'))
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'StaticReads.java').write_text(source, encoding='utf-8')
+                (p / 'Run.java').write_text("""
+                    package pkg;
+                    class Source {
+                        static volatile int value = init();
+                        static int init() {
+                            if (Boolean.getBoolean("fail")) throw new IllegalStateException();
+                            Run.initialized = true;
+                            return 7;
+                        }
+                    }
+                    class Sink {
+                        static int use(int a, int b) { throw new IllegalArgumentException(); }
+                    }
+                    public class Run {
+                        static boolean initialized;
+                        public static void main(String[] args) {
+                            if (Boolean.getBoolean("fail")) {
+                                if (StaticReads.guarded() != -1) throw new AssertionError();
+                            } else {
+                                StaticReads.unused();
+                                if (!initialized) throw new AssertionError();
+                                try { StaticReads.guarded(); throw new AssertionError(); }
+                                catch (IllegalArgumentException expected) {}
+                            }
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
+                for fail in ('true', 'false'):
+                    subprocess.run(['java', '-Dfail=' + fail, '-cp', tmp, 'pkg.Run'], check=True)
+
     def test_invoke_super_preserves_foreign_receiver_and_nonvirtual_dispatch(self):
         import shutil
         import struct

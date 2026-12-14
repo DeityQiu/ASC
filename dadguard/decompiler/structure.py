@@ -46,7 +46,6 @@ from dadguard.decompiler.instruction import (
     MonitorExitExpression,
     MoveExceptionExpression,
     ReturnInstruction,
-    StaticExpression,
     ThisParam,
     UnaryExpression,
     Variable,
@@ -2102,8 +2101,8 @@ def _harmless(ins):
     if isinstance(ins, MonitorExitExpression) and ins.matched:
         return True  # prints nothing
     if isinstance(ins, ReturnInstruction) and ins.arg is not None:
-        if isinstance(ins.var_map[ins.arg], (Constant, StaticExpression)):
-            return True  # (a class that fails to initialise aside)
+        if isinstance(ins.var_map[ins.arg], Constant):
+            return True
     return never_throws(ins)
 
 

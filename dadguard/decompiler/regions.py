@@ -61,6 +61,7 @@ from dadguard.decompiler.util import common_dom
 
 _THROWING = (
     InvokeInstruction,
+    StaticExpression,
     NewInstance,
     ArrayStoreInstruction,
     ArrayLoadExpression,

@@ -1607,6 +1607,11 @@ class StaticExpression(IRForm):
     def get_type(self):
         return self.ftype
 
+    def has_side_effect(self):
+        # A read may initialize the declaring class or acquire a volatile
+        # value, even when the result is dead.
+        return True
+
     def visit(self, visitor):
         return visitor.visit_get_static(self.cls, self.name)
 
