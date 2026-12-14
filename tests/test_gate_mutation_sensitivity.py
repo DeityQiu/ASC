@@ -264,6 +264,48 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
 
 
 class GateMutationSensitivityTests(unittest.TestCase):
+    def test_dollar_names_use_the_longest_source_owner_in_the_manifest(self):
+        # A.java, A$Api.java and A$Api$V2.java are separate compilation units.
+        owners = frozenset({'p/A', 'p/A$Api', 'p/A$Api$V2', 'p/$Bridge', 'p$/B'})
+        rows = [
+            ('p/A$Inner', 'f'), ('p/A$Api', 'g'), ('p/A$Api$1', 'h'),
+            ('Lq/obfuscated;', 'i'), ('p/$Bridge', 'j'), ('p$/B$1', 'k'),
+            ('p/AB$Api', 'no prefix match'),
+        ]
+        groups = group_shifts_by_top_bin(
+            {'order': rows}, {}, {'Lq/obfuscated;': 'p/A$Api$V2$Helper'}, owners,
+        )
+        self.assertEqual(set(groups), owners)
+        for owner, indices in [('p/A', [0]), ('p/A$Api', [1, 2]), ('p/A$Api$V2', [3]),
+                               ('p/$Bridge', [4]), ('p$/B', [5])]:
+            self.assertCountEqual(groups[owner]['order'], [repr(rows[i]) for i in indices])
+
+    def test_dollar_siblings_do_not_steal_each_others_mutations(self):
+        import json
+        from unittest.mock import patch
+        from droidasc.gates import mutation_audit as audit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'compile_meta.json').write_text('{"sampled_dex_entries": ["classes.dex"]}')
+            rows = [
+                {'id': i, 'batch': 'batch_00', 'top_bin': name, 'kind': 'replace_call_arg',
+                 'method_name': 'f', 'line': 1, 'before': 'p0', 'after': 'p1'}
+                for i, name in enumerate(('p/A', 'p/A$One', 'p/A$Two'))
+            ]
+            (root / 'manifest.json').write_text(json.dumps({
+                'apk': 'probe.apk', 'apk_path': 'probe.apk', 'persist_work_dir': tmp,
+                'batches': ['batch_00'], 'mutations': rows,
+            }))
+            old = ('p/A$Two', 'f', 'original')
+            new = ('p/A$One$Inner', 'f', 'changed')
+            with patch.object(ic, '_load_dex_model', return_value={'dex_desc_of_bin': {}, 'bin_name_of': {}}), \
+                    patch.object(audit, 'run_16_gates_on_dir', side_effect=[
+                        {'provenance': [old]}, {'provenance': [old, new]},
+                    ]):
+                result = audit.evaluate_compiled_mutation_benchmark(root, '', workers=1)
+            self.assertEqual([m['detected'] for m in result['results']], [False, True, False])
+
     def test_corpus_mutation_sensitivity_does_not_regress(self):
         res = run_corpus_mutation_suite(seed=20261208, per_kind_cap=6)
         # Every one of the 12 mutation categories must produce compilable single-point mutations

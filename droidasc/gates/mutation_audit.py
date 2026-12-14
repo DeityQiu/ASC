@@ -34,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Dict, List, Optional, Sequence, Set, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -1520,7 +1520,10 @@ def run_16_gates_on_dir(model: dict, classes_dir: Path, gate_cp: str) -> Dict[st
     }
 
 
-def _top_bin_of_shift_entry(entry, dex_desc_of_bin: Dict[str, str], bin_name_of: Dict[str, str]) -> Optional[str]:
+def _top_bin_of_shift_entry(
+    entry, dex_desc_of_bin: Dict[str, str], bin_name_of: Dict[str, str],
+    source_bins: Optional[AbstractSet[str]] = None,
+) -> Optional[str]:
     if not isinstance(entry, (tuple, list)) or not entry:
         return None
     b0 = entry[0]
@@ -1530,19 +1533,32 @@ def _top_bin_of_shift_entry(entry, dex_desc_of_bin: Dict[str, str], bin_name_of:
         bname = bin_name_of.get(b0, b0[1:-1])
     else:
         bname = b0
-    return bname.split('$', 1)[0]
+    # A '$' is legal in a top-level Java identifier. Use the actual source
+    # set for the entire benchmark, including when only one sibling was
+    # recompiled in this batch. Walk only the class part of the binary name.
+    package, sep, simple = bname.rpartition('/')
+    prefix = package + sep
+    if source_bins is None:
+        return prefix + simple.split('$', 1)[0]
+    while simple:
+        candidate = prefix + simple
+        if candidate in source_bins:
+            return candidate
+        simple = simple.rpartition('$')[0]
+    return None
 
 
 def group_shifts_by_top_bin(
     raw_gate_lists: Dict[str, List],
     dex_desc_of_bin: Dict[str, str],
     bin_name_of: Dict[str, str],
+    source_bins: Optional[AbstractSet[str]] = None,
 ) -> Dict[str, Dict[str, List[str]]]:
     """Map `top_bin_name -> {raw_gate_key: [serialized_shift, ...]}`."""
     by_top: Dict[str, Dict[str, List[str]]] = collections.defaultdict(lambda: collections.defaultdict(list))
     for gk, items in raw_gate_lists.items():
         for ent in items:
-            tb = _top_bin_of_shift_entry(ent, dex_desc_of_bin, bin_name_of)
+            tb = _top_bin_of_shift_entry(ent, dex_desc_of_bin, bin_name_of, source_bins)
             if tb:
                 by_top[tb][gk].append(repr(ent))
     for tb in by_top:
@@ -1814,7 +1830,7 @@ def build_compiled_mutation_benchmark(
 def _eval_single_batch_worker(job):
     from droidasc.gates import invoke_check as ic
 
-    tag, apk_path_str, is_sampled, entries_list, cls_dir_str, gate_cp = job
+    tag, apk_path_str, is_sampled, entries_list, cls_dir_str, gate_cp, source_bins = job
     entries = set(entries_list)
     full_model = ic._load_dex_model(
         apk_path_str,
@@ -1826,7 +1842,7 @@ def _eval_single_batch_worker(job):
     else:
         model = full_model
     raw = run_16_gates_on_dir(model, Path(cls_dir_str), gate_cp)
-    grouped = group_shifts_by_top_bin(raw, model['dex_desc_of_bin'], model['bin_name_of'])
+    grouped = group_shifts_by_top_bin(raw, model['dex_desc_of_bin'], model['bin_name_of'], source_bins)
     return tag, {k: dict(v) for k, v in grouped.items()}
 
 
@@ -1851,9 +1867,14 @@ def evaluate_compiled_mutation_benchmark(
     active_batches = manifest['batches'][:max_batches] if max_batches else manifest['batches']
     active_batch_set = set(active_batches)
 
-    jobs = [('__baseline__', str(apk_path), is_sampled, entries_list, str(bench_dir / 'baseline_classes'), gate_cp)]
+    source_bins = frozenset(m['top_bin'] for m in manifest['mutations'])
+    jobs = [
+        ('__baseline__', str(apk_path), is_sampled, entries_list,
+         str(bench_dir / 'baseline_classes'), gate_cp, source_bins)
+    ]
     for bname in active_batches:
-        jobs.append((bname, str(apk_path), is_sampled, entries_list, str(bench_dir / bname / 'classes'), gate_cp))
+        jobs.append((bname, str(apk_path), is_sampled, entries_list,
+                     str(bench_dir / bname / 'classes'), gate_cp, source_bins))
 
     batch_shifts: Dict[str, Dict[str, Dict[str, List[str]]]] = {}
     base_by_top: Dict[str, Dict[str, List[str]]] = {}
