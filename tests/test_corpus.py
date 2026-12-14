@@ -14007,6 +14007,78 @@ class Trace {
         self.assertIn('// monitor-', render(True))
         self.assertIn('// monitor-', render(True, separate=False))
 
+    def test_synchronized_initial_field_read_requires_resolved_nonnull_owner(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        box = b'LBox;'
+        lock = (box, b'guard', obj)
+        active = (box, b'active', b'Z')
+        tick = (b'LProbe;', b'tick', b'V', (obj,))
+
+        def render(mode):
+            def body(c):
+                code = (
+                    struct.pack('<BBH', 0x54, 0x20, c['f'][lock])     # 0 guard = a.guard
+                    + b'\x1d\x00'                                     # 2 lock
+                    + struct.pack('<BBH', 0x55, 0x31 if mode == 'other' else 0x21, c['f'][active])
+                    + b'\x38\x01\x05\x00'                             # 5 skip to release
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][tick], 0)
+                    + b'\x1e\x00\x0e\x00'                             # 10 release, return
+                    + b'\x0d\x01\x1e\x00\x27\x01'
+                )
+                return code, [(7, 3, [], 12)]
+
+            dex = _build_custom_dex([
+                {'desc': box, 'access': 0x11, 'super': obj,
+                 'ifields': [(b'guard', obj, 0x11),
+                             (b'active', b'Z', 2 if mode == 'private' else 1)]},
+                {'desc': b'LRead;', 'access': 1, 'super': obj,
+                 'directs': [(b'go', b'V', (box, box), 9, (4, 2, 1, body))]},
+            ], extra_methods=[tick])
+            return AscHandler().getclass(dex, 'LRead;')
+
+        src = render('valid')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertLess(src.index('synchronized ('), src.index('.active'), src)
+        for mode in ('other', 'private'):
+            self.assertIn('// monitor-', render(mode), mode)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Read.java').write_text(src, encoding='utf-8')
+                (root / 'Probe.java').write_text("""
+final class Box {
+    public final Object guard = new Object();
+    public boolean active;
+}
+class Probe {
+    static int ticks;
+    static void tick(Object guard) {
+        if (!Thread.holdsLock(guard)) throw new AssertionError();
+        ticks++;
+    }
+    public static void main(String[] args) {
+        Box a = new Box();
+        Read.go(a, null);
+        a.active = true;
+        Read.go(a, null);
+        try { Read.go(null, a); throw new AssertionError(); }
+        catch (NullPointerException ok) {}
+        if (ticks != 1 || Thread.holdsLock(a.guard)) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                result = subprocess.run(
+                    ['javac', '--release', '17', 'Read.java', 'Probe.java'],
+                    cwd=root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + src)
+                subprocess.check_call(['java', 'Probe'], cwd=root)
+
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil
         import struct

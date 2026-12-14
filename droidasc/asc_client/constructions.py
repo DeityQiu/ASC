@@ -291,6 +291,20 @@ class Constructions:
 
     # -- what the DEX declares -------------------------------------------------
 
+    def declares_public_instance_field(self, descriptor, name, field_type):
+        """A direct, accessible instance field of a public application class."""
+        try:
+            cls = self.dex.get_class(descriptor)
+            if cls is None or not (_I(self.dex.buf, cls._class_def_off + 4)[0] & 1):
+                return False
+            return any(
+                f.name == name and f.type.descriptor == field_type
+                and not f.is_static and (f.access_flags & 0x0f) == 1
+                for f in cls.fields
+            )
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error):
+            return False
+
     def has_empty_finally_markers(self):
         try:
             dex = self.dex

@@ -391,6 +391,40 @@ def _outer_read_vars(graph, nodes, others):
     return read
 
 
+def _resolved_guard_read(graph, site, pos):
+    """The lock field was already read from the same non-null receiver.
+
+    Only the second read and its branch move inside synchronized. No
+    resolution failure, cast or call may acquire a new unlock handler.
+    """
+    ins = site.get_ins()
+    if (
+        pos < 1 or pos + 3 != len(ins) or len(graph.sucs(site)) != 2
+        or graph.catch_edges.get(site) or graph.reverse_catch_edges.get(site)
+        or not isinstance(ins[-1], ConditionalZExpression)
+        or any(isinstance(i, (MonitorEnterExpression, MonitorExitExpression))
+               for i in ins[:pos])
+    ):
+        return False
+    lock, enter, read = ins[pos - 1:pos + 2]
+    if not (
+        isinstance(lock, AssignExpression) and isinstance(read, AssignExpression)
+        and isinstance(lock.rhs, InstanceExpression)
+        and isinstance(read.rhs, InstanceExpression)
+        and lock.lhs == enter.ref and lock.rhs.arg != lock.lhs
+        and lock.rhs.arg == read.rhs.arg
+        and lock.rhs.clsdesc == read.rhs.clsdesc
+        and lock.rhs.ftype == 'Ljava/lang/Object;' and read.rhs.ftype == 'Z'
+        and read.lhs != enter.ref and never_throws(ins[-1])
+    ):
+        return False
+    proof = getattr(util.constructions, 'declares_public_instance_field', None)
+    return proof is not None and all(
+        proof(field.clsdesc, field.name, field.ftype)
+        for field in (lock.rhs, read.rhs)
+    )
+
+
 def _conditional_release(graph, handler):
     """Exceptional exit, optional void hook, rethrow of the caught value."""
     head = handler.get_ins()
@@ -1558,6 +1592,7 @@ def mark_synchronized(graph):
                 if isinstance(ins, MonitorEnterExpression)
                 and _lock_matches(ins, register)
             ]
+            resolved_read = False
             if site not in protected_set and enter_idxs:
                 tail_ins = site_ins[enter_idxs[-1] + 1 :]
                 if any(
@@ -1567,14 +1602,18 @@ def mark_synchronized(graph):
                     or may_throw(ins)
                     for ins in tail_ins
                 ):
-                    continue
+                    resolved_read = _resolved_guard_read(graph, site, enter_idxs[-1])
+                    if not resolved_read:
+                        continue
             split_site_tail = (
                 site not in protected_set
                 and bool(enter_idxs)
                 and bool(site_ins[enter_idxs[-1] + 1 :])
                 and len(graph.sucs(site)) > 1
                 and not graph.reverse_catch_edges.get(site)
-                and not any(may_throw(x) for x in site_ins[: enter_idxs[-1]])
+                and (resolved_read or not any(
+                    may_throw(x) for x in site_ins[: enter_idxs[-1]]
+                ))
             )
             region, seen = [], {site}
             locked_non_prot = []
@@ -1675,6 +1714,8 @@ def mark_synchronized(graph):
                     p in (cand_reg_set - {site})
                     for p in graph.reverse_edges.get(site, ())
                 ):
+                    if resolved_read:
+                        continue
                     split_site_tail = False
                     if site in region:
                         region.remove(site)
