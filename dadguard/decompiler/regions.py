@@ -40,6 +40,7 @@ from dadguard.decompiler.instruction import (
     InstanceExpression,
     InstanceInstruction,
     InvokeInstruction,
+    InvokeStaticInstruction,
     MonitorEnterExpression,
     MonitorExitExpression,
     MoveExceptionExpression,
@@ -210,16 +211,61 @@ def _is_const_reg_assign(ins):
     )
 
 
-def _is_kotlin_inline_marker(ins):
-    if not (isinstance(ins, AssignExpression) and ins.lhs is None):
-        return False
-    rhs = ins.rhs
-    return isinstance(rhs, InvokeInstruction) and getattr(
-        rhs, 'triple', ('', '', '')
-    )[:2] in (
-        ('Lkotlin/jvm/internal/InlineMarker;', 'finallyStart'),
-        ('Lkotlin/jvm/internal/InlineMarker;', 'finallyEnd'),
-    )
+def _fold_empty_unlock_markers(graph):
+    """Recognize both exits of Kotlin's four-block inline lock template.
+
+    A name alone cannot make an unprotected invocation non-throwing.
+    Require the application's definitions, including the exceptional copy,
+    before giving the ordinary monitor matcher the underlying unlocks.
+    """
+    if len(graph.nodes) != 4 or len(graph.reverse_catch_edges) != 1:
+        return
+    entry = graph.entry
+    if entry is None or len(graph.sucs(entry)) != 1:
+        return
+    body = graph.sucs(entry)[0]
+    if len(graph.sucs(body)) != 1 or len(graph.catch_edges.get(body, ())) != 1:
+        return
+    normal, handler = graph.sucs(body)[0], graph.catch_edges[body][0]
+    if (
+        len({entry, body, normal, handler}) != 4 or graph.all_preds(entry)
+        or graph.all_sucs(normal) or graph.all_sucs(handler)
+        or graph.catch_edges.get(entry) or not _has_catchall_into(graph, body, {handler})
+    ):
+        return
+    start, done, fail = entry.get_ins(), normal.get_ins(), handler.get_ins()
+    if (
+        len(start) < 2 or not isinstance(start[-2], MonitorEnterExpression)
+        or not _is_const_reg_assign(start[-1]) or len(done) < 4 or len(fail) != 5
+        or not isinstance(fail[0], MoveExceptionExpression)
+        or not isinstance(fail[-1], ThrowExpression) or fail[-1].ref != fail[0].ref
+        or any(isinstance(i, (MonitorEnterExpression, MonitorExitExpression))
+               for i in body.get_ins())
+    ):
+        return
+
+    def marker(ins, name):
+        return (
+            isinstance(ins, AssignExpression) and ins.lhs is None
+            and type(ins.rhs) is InvokeStaticInstruction
+            and ins.rhs.triple == ('kotlin/jvm/internal/InlineMarker', name, '(I)V')
+            and ins.rhs.args == [start[-1].lhs]
+        )
+
+    enter = start[-2]
+    for first, release, last in (done[:3], fail[1:4]):
+        if (
+            not marker(first, 'finallyStart') or not marker(last, 'finallyEnd')
+            or not isinstance(release, MonitorExitExpression)
+            or _lock_id_set(release) != _lock_id_set(enter)
+        ):
+            return
+    proof = getattr(util.constructions, 'has_empty_finally_markers', None)
+    if proof is None or not proof():
+        return
+    done[:3] = [done[1]]
+    fail[1:4] = [fail[2]]
+    enter.empty_inline_markers = True
 
 
 def _clone_stub_reg_write(ins):
@@ -395,8 +441,7 @@ def _monitor_handler(graph, handler):
     copies = [
         ins
         for ins in instructions[1:-1]
-        if (isinstance(ins, MoveExpression) and ins not in moved)
-        or _is_kotlin_inline_marker(ins)
+        if isinstance(ins, MoveExpression) and ins not in moved
     ]
     before = [
         ins for ins in instructions[1 : unlocks[0]] if ins not in copies
@@ -1143,6 +1188,7 @@ def mark_synchronized(graph):
     instruction; it is recognised by its ``sync_enter``.
     """
     _assign_lock_ids(graph)
+    _fold_empty_unlock_markers(graph)
     raw_handlers = [
         node
         for node in graph.nodes

@@ -736,6 +736,23 @@ class Siblings:
                     self._save_disk_cache()
         return self._classes.get(descriptor)
 
+    def defining_dex(self, descriptor):
+        """Read the same sibling definition used for the class outline."""
+        from droidasc.asc_client import asc_handler
+
+        if self.cls(descriptor) is None:
+            return None
+        asc_handler._lazy_import()
+        place = self._where[descriptor]
+        dex = self._parsed.get(place)
+        if dex is None:
+            buffer = self.buffer(place)
+            dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
+            while len(self._parsed) >= self.kept:
+                del self._parsed[next(iter(self._parsed))]
+            self._parsed[place] = dex
+        return dex
+
     def outline(self, descriptor):
         """
         (superclass, interfaces, ((method name, descriptor, access
@@ -749,18 +766,9 @@ class Siblings:
         if descriptor not in self._outlines:
             found = None
             try:
-                from droidasc.asc_client import asc_handler
                 from droidasc.asc_client.constructions import methods_of
 
-                asc_handler._lazy_import()
-                place = self._where[descriptor]
-                dex = self._parsed.get(place)
-                if dex is None:
-                    buffer = self.buffer(place)
-                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
-                    while len(self._parsed) >= self.kept:
-                        del self._parsed[next(iter(self._parsed))]
-                    self._parsed[place] = dex
+                dex = self.defining_dex(descriptor)
                 found = (known[0], tuple(known[1]), methods_of(dex, descriptor))
             except Exception:
                 found = None
@@ -776,18 +784,9 @@ class Siblings:
         if descriptor not in cache:
             found = (None, {})
             try:
-                from droidasc.asc_client import asc_handler
                 from droidasc.asc_client.constructions import dex_signatures
 
-                asc_handler._lazy_import()
-                place = self._where[descriptor]
-                dex = self._parsed.get(place)
-                if dex is None:
-                    buffer = self.buffer(place)
-                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
-                    while len(self._parsed) >= self.kept:
-                        del self._parsed[next(iter(self._parsed))]
-                    self._parsed[place] = dex
+                dex = self.defining_dex(descriptor)
                 found = dex_signatures(dex, descriptor)
             except Exception:
                 found = (None, {})
@@ -802,18 +801,9 @@ class Siblings:
         if descriptor not in cache:
             found = {}
             try:
-                from droidasc.asc_client import asc_handler
                 from droidasc.asc_client.constructions import dex_field_signatures
 
-                asc_handler._lazy_import()
-                place = self._where[descriptor]
-                dex = self._parsed.get(place)
-                if dex is None:
-                    buffer = self.buffer(place)
-                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
-                    while len(self._parsed) >= self.kept:
-                        del self._parsed[next(iter(self._parsed))]
-                    self._parsed[place] = dex
+                dex = self.defining_dex(descriptor)
                 found = dex_field_signatures(dex, descriptor)
             except Exception:
                 found = {}
@@ -841,17 +831,7 @@ class Siblings:
         if descriptor not in cache:
             found = ()
             try:
-                from droidasc.asc_client import asc_handler
-
-                asc_handler._lazy_import()
-                place = self._where[descriptor]
-                dex = self._parsed.get(place)
-                if dex is None:
-                    buffer = self.buffer(place)
-                    dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
-                    while len(self._parsed) >= self.kept:
-                        del self._parsed[next(iter(self._parsed))]
-                    self._parsed[place] = dex
+                dex = self.defining_dex(descriptor)
                 cls_obj = dex.get_class(descriptor)
                 if cls_obj is not None:
                     found = tuple(f.name for f in cls_obj.fields)

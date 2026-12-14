@@ -7794,6 +7794,49 @@ def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
     return bytes(buf)
 
 
+def _inline_lock_fixture(mode='empty'):
+    """A marker-wrapped normal exit and its catch/rethrow copy."""
+    import struct
+
+    owner = b'Lkotlin/jvm/internal/InlineMarker;'
+    obj = b'Ljava/lang/Object;'
+    before = (owner, b'finallyStart', b'V', (b'I',))
+    after = (owner, b'finallyEnd', b'V', (b'I',))
+    work = (b'LWork;', b'run', obj, (obj,))
+    side = (b'LWork;', b'sideEffect', b'V', ())
+
+    def effect(c):
+        return struct.pack('<BBHH', 0x71, 0, c['m'][side], 0) + b'\x0e\x00'
+
+    def run(c):
+        def invoke(key, reg=0):
+            return struct.pack('<BBHH', 0x71, 0x10, c['m'][key], reg)
+        unlock = invoke(before) + b'\x1e\x02' + invoke(after)
+        handler = invoke(before) + b'\x1e\x02' + invoke(before) if mode == 'broken' else unlock
+        code = (b'\x1d\x02\x12\x10' + invoke(work, 2) + b'\x0c\x01'
+                + unlock + b'\x11\x01\x0d\x01' + handler + b'\x27\x01')
+        return code, [(2, 4, [], 14)]
+
+    empty = lambda _: b'\x0e\x00'
+    flags = 0x29 if mode == 'synchronized' else 9
+    defs = [
+        (*before[1:], flags, (1, 1, 0, effect if mode == 'start' else empty)),
+        (*after[1:], 9, (1, 1, 0, effect if mode == 'end' else empty)),
+    ]
+    if mode == 'initializer':
+        defs.append((b'<clinit>', b'V', (), 0x10008, (0, 0, 0, effect)))
+    marker = {'desc': owner, 'access': 1, 'super': obj, 'directs': defs}
+    user = {
+        'desc': b'LInlineLock;', 'access': 1, 'super': obj,
+        'directs': [(b'call', obj, (obj,), 9, (3, 1, 1, run))],
+    }
+    if mode in ('missing', 'sibling'):
+        main = _build_custom_dex([user], extra_methods=[work, before, after])
+        sibling = _build_custom_dex([marker], extra_methods=[side]) if mode == 'sibling' else None
+        return main, sibling
+    return _build_custom_dex([user, marker], extra_methods=[work, side]), None
+
+
 class RoadmapCoverageTests(unittest.TestCase):
     """End-to-end coverage for the 4 roadmap verification items."""
 
@@ -14561,6 +14604,62 @@ class Work {
                 self.assertEqual(code.returncode, 0, code.stderr + src)
                 out = subprocess.check_output(['java', 'Work'], cwd=base, text=True)
                 self.assertEqual(out, '10203N', src)
+
+    def test_inline_unlock_requires_empty_local_or_sibling_marker_bodies(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.siblings import Siblings
+
+        def render(mode):
+            main, sibling = _inline_lock_fixture(mode)
+            handler = AscHandler()
+            if sibling:
+                handler.siblings = Siblings([lambda: [main], lambda: [sibling]])
+            return handler.getclass(main, 'LInlineLock;')
+
+        for mode in ('missing', 'start', 'end', 'initializer', 'synchronized', 'broken'):
+            with self.subTest(mode=mode):
+                src = render(mode)
+                self.assertIn('// monitor-', src)
+                self.assertIn('finallyStart(', src)
+                self.assertIn('finallyEnd(', src)
+        for mode in ('empty', 'sibling'):
+            with self.subTest(mode=mode):
+                src = render(mode)
+                self.assertNotIn('// monitor-', src)
+                self.assertNotIn('finallyStart(', src)
+                self.assertIn('synchronized (', src)
+                self.assertIn('// ASC: omitted empty Kotlin', src)
+        if shutil.which('java') and shutil.which('javac'):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                (base / 'InlineLock.java').write_text(src, encoding='utf-8')
+                (base / 'Work.java').write_text("""
+class Work {
+    static final RuntimeException failure = new RuntimeException();
+    static boolean fail;
+    static Object run(Object lock) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError();
+        if (fail) throw failure;
+        return lock;
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        System.out.print(InlineLock.call(lock) == lock);
+        fail = true;
+        try { InlineLock.call(lock); }
+        catch (RuntimeException e) { System.out.print(e == failure && !Thread.holdsLock(lock)); }
+        try { InlineLock.call(null); }
+        catch (NullPointerException e) { System.out.print("N"); }
+    }
+}
+""", encoding='utf-8')
+                proc = subprocess.run(['javac', '--release', '17', 'InlineLock.java', 'Work.java'],
+                                      cwd=base, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr + src)
+                out = subprocess.check_output(['java', 'Work'], cwd=base, text=True)
+                self.assertEqual(out, 'truetrueN')
 
     def test_pre_throw_kill_and_shadowed_catch_isolate_primitive_return(self):
         import shutil

@@ -32,6 +32,39 @@ _I = struct.Struct('<I').unpack_from
 OBJECT = 'Ljava/lang/Object;'
 
 
+KOTLIN_MARKER = 'Lkotlin/jvm/internal/InlineMarker;'
+
+
+def empty_finally_markers(dex):
+    """Prove both Kotlin marker calls are inert in this program."""
+    if dex is None:
+        return False
+    cls = dex.get_class(KOTLIN_MARKER)
+    if cls is None or cls.interface_type_idxs or cls.fields:
+        return False
+    flags = _I(dex.buf, cls._class_def_off + 4)[0]
+    if flags not in (0x01, 0x11) or dex.get_type(cls.superclass_idx).descriptor != OBJECT:
+        return False
+    found = set()
+    for m in cls.methods:
+        if m.name == '<clinit>':
+            return False
+        if m.name not in ('finallyStart', 'finallyEnd'):
+            continue
+        proto = dex.get_prototype(m.proto_idx)
+        off = m._code_off
+        if (
+            m.name in found or not off or m.access_flags not in (0x09, 0x19)
+            or [t.descriptor for t in proto.parameters_type] != ['I']
+            or dex.get_type(proto.return_type_idx).descriptor != 'V'
+            or _H(dex.buf, off + 2)[0] != 1 or _H(dex.buf, off + 6)[0] != 0
+            or _I(dex.buf, off + 12)[0] != 1 or _H(dex.buf, off + 16)[0] != 0x0e
+        ):
+            return False
+        found.add(m.name)
+    return len(found) == 2
+
+
 def _init_name_index(dex):
     """The index of the string "<init>" (the strings are sorted), or None."""
     low, high = 0, dex.header.strings[1] - 1
@@ -257,6 +290,15 @@ class Constructions:
             self.wanted = {}
 
     # -- what the DEX declares -------------------------------------------------
+
+    def has_empty_finally_markers(self):
+        try:
+            dex = self.dex
+            if dex.get_class(KOTLIN_MARKER) is None and self.app is not None:
+                dex = self.app.defining_dex(KOTLIN_MARKER)
+            return empty_finally_markers(dex)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error):
+            return False  # unavailable or malformed definitions cannot authorize removal
 
     def _read_tables(self):
         dex, buf = self.dex, self.buf

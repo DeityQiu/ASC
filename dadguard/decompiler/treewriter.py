@@ -1770,6 +1770,8 @@ class TreeWriter(Writer):
 
     def write_Sync(self, statement):
         enter = statement.enter
+        if getattr(enter, 'empty_inline_markers', False):
+            self.line('// ASC: omitted empty Kotlin finallyStart/finallyEnd pairs', 'COMMENT')
         if (
             self._whole_sync_kind == 'sync'
             and statement is self._whole_sync_target
