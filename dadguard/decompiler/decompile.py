@@ -2534,10 +2534,23 @@ class DvClass:
                     # class initialization. A declaration initializer of 0
                     # makes it a Java constant and javac erases the getstatic.
                     if (
-                        not interface and descriptor == 'I'
+                        field_token and descriptor == 'I'
                         and field_token[3].get_access_flags() & 0x1000
                         and any(self._method_name(i) == '<clinit>' for i in range(len(self.methods)))
                     ):
+                        if interface:
+                            # A qualified reference is legal during interface
+                            # initialization. It reads the default zero before
+                            # assignment and prevents ConstantValue inlining.
+                            ref = StaticExpression(self.thisclass, descriptor, name)
+                            changed.append(('FIELD', [
+                                ('COMMENT', '    // ASC: read the default zero so uses initialize this interface.\n'),
+                                *tokens[:-1],
+                                ('FIELD_VALUE', ' = '),
+                                ('GET_STATIC', '%s.%s' % (util.get_type(self.thisclass), field_token[1]), ref),
+                                tokens[-1],
+                            ]))
+                            continue
                         changed.append(section)
                         changed.append(('ASC_HELPER', [
                             ('COMMENT', '    // ASC: keep reads of this field active for class initialization.\n'),
@@ -3009,9 +3022,7 @@ class DvClass:
                 ('NEWLINE', '\n'),
                 (
                     'COMMENT',
-                    '    /* not in the DEX: an interface has no static initialiser; '
-                    'this constant has the class below run what the bytecode has '
-                    'as one */\n',
+                    '    // ASC: initialize the holder when the interface is initialized.\n',
                 ),
                 (
                     'HOLDER_FIELD',

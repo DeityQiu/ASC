@@ -12325,6 +12325,63 @@ class RoadmapCoverageTests(unittest.TestCase):
                 subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
                 subprocess.run(['java', '-cp', tmp, 'pkg.Run'], check=True)
 
+    def test_interface_init_trigger_is_not_inlined_at_the_reader(self):
+        """An otherwise unused sget must still run the interface initializer."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        flag = (b'Lpkg/Signal;', b'barrier', b'I')
+        observe = (b'Lpkg/Run;', b'hit', b'V', ())
+
+        def init(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][observe], 0) + b'\x0e\x00'
+
+        def touch(c):
+            return struct.pack('<BBH', 0x60, 0, c['f'][flag]) + b'\x0e\x00'
+
+        dex = _build_custom_dex([
+            {
+                'desc': flag[0], 'access': 0x0601, 'super': b'Ljava/lang/Object;',
+                'sfields': [(b'barrier', b'I', 0x1019), (b'ordinary', b'I', 0x0019)],
+                'directs': [(b'<clinit>', b'V', (), 0x10008, (0, 0, 0, init))],
+            },
+            {
+                'desc': b'Lpkg/Touch;', 'access': 1, 'super': b'Ljava/lang/Object;',
+                'directs': [(b'run', b'V', (), 9, (1, 0, 0, touch))],
+            },
+        ], extra_methods=[observe])
+        handler = AscHandler()
+        signal, refs = handler.getclass_with_metadata(dex, 'Lpkg/Signal;')
+        caller = handler.getclass(dex, 'Lpkg/Touch;')
+        self.assertIn('Signal.barrier', caller)
+        self.assertIn('final int ordinary = 0;', signal)
+        self.assertIn('final int barrier = Signal.barrier;', signal)
+        self.assertEqual(sum(r[2] == 'field' and r[4] == 'barrier' for r in refs), 2)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'Signal.java').write_text(signal, encoding='utf-8')
+                (p / 'Touch.java').write_text(caller, encoding='utf-8')
+                (p / 'Run.java').write_text("""
+                    package pkg;
+                    public class Run {
+                        static int count;
+                        static void hit() { count++; }
+                        public static void main(String[] args) {
+                            if (Signal.ordinary != 0 || count != 0) throw new AssertionError();
+                            Touch.run();
+                            if (count != 1) throw new AssertionError();
+                            Touch.run();
+                            if (Signal.barrier != 0 || count != 1) throw new AssertionError();
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
+                subprocess.run(['java', '-cp', tmp, 'pkg.Run'], check=True)
+
     def test_shared_calls_keep_their_merged_arguments(self):
         """The DEX has one call each, with null and non-null reaching definitions."""
         import struct
