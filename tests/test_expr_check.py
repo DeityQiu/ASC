@@ -170,6 +170,63 @@ class ExprCheckTests(unittest.TestCase):
                 self.assertEqual({s[1] for s in shifts}, expected, shifts)
                 self.assertTrue(all(s[3][0] == 'try_access_shift' for s in shifts), shifts)
 
+    def test_forwarded_unlock_preserves_narrow_before_broad_catch(self):
+        from droidasc.gates.expr_check import scan_dex_method_expr_and_scopes
+
+        owner = b'Lp/ExprProbe;'
+        narrow, broad = b'Ljava/lang/SecurityException;', b'Ljava/lang/RuntimeException;'
+        work = (owner, b'work', b'V', ())
+
+        def guarded(c):
+            outer = [(c['t'][narrow], 9), (c['t'][broad], 11)]
+            code = (
+                b'\x1d\x01'
+                + struct.pack('<BBHH', 0x71, 0, c['m'][work], 0)
+                + b'\x1e\x01\x0e\x00'                              # 4 release, return
+                + b'\x0d\x00\x1e\x01\x27\x00'                      # 6 release, rethrow
+                + b'\x0d\x00\x27\x00'                              # 9 SecurityException
+                + b'\x0d\x00\x0e\x00'                              # 11 RuntimeException
+            )
+            return code, [(0, 1, outer, None), (1, 4, [], 6), (7, 1, [], 6), (8, 1, outer, None)]
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'work', b'V', (), 0x109, None),
+                (b'run', b'V', (b'Ljava/lang/Object;',), 9, (2, 1, 0, guarded)),
+            ],
+        }], extra_methods=[(t, b'<init>', b'V', ()) for t in (narrow, broad)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'classes.dex'
+            path.write_bytes(dex)
+            for shadow in (False, True):
+                body = 'try { work(); } catch (RuntimeException swallowed) {}' if shadow else 'work();'
+                out = _compile_java(root, f"""
+                    package p;
+                    public class ExprProbe {{
+                        static native void work();
+                        static void run(Object lock) {{
+                            try {{ synchronized (lock) {{ {body} }} }}
+                            catch (SecurityException e) {{ throw e; }}
+                            catch (RuntimeException e) {{}}
+                        }}
+                    }}
+                """)
+                model = _load_dex_model(str(path), 'classes.dex')
+                try:
+                    vm, _, cls, _ = model['cls_records'][owner.decode()]
+                    method = next(m for m in cls.methods if m.name == 'run')
+                    scan = scan_dex_method_expr_and_scopes(vm, method)
+                    self.assertEqual(
+                        [ts for (event, ts) in scan['access_handlers'] if event[0] == 'call'],
+                        [(narrow.decode(), broad.decode())],
+                    )
+                    shifts = compare_expr_and_scopes(model, out)['try_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([s[3][0] for s in shifts], ['try_access_shift'] if shadow else [], shifts)
+
     def test_try_coverage_proves_exact_rethrow_and_checks_the_handler_slot(self):
         from droidasc.gates.expr_check import parse_class_expr_and_scopes
 

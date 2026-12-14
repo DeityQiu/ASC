@@ -3488,7 +3488,10 @@ def scan_dex_method_expr_and_scopes(
     # to any outer catch handler covering the rethrow instruction(s).
     synth_cleanup_bis = set()
     catchall_rethrow_outer = {}
-    catchall_rethrow_next_ca = collections.defaultdict(set)
+    # Preserve handler precedence through cleanup chains. Sorting the
+    # descriptors can place RuntimeException before SecurityException,
+    # falsely shadowing a reachable handler.
+    catchall_rethrow_next_ca = collections.defaultdict(dict)
     explicit_throwable_catchalls = set()
     finally_catchalls = set()
     seen_ca_addrs = set()
@@ -3526,38 +3529,38 @@ def scan_dex_method_expr_and_scopes(
                             finally_catchalls.add(h_addr)
                     else:
                         finally_catchalls.add(h_addr)
-                    outer_ts = set()
-                    for ru in rethrow_us:
+                    outer_ts = {}
+                    for ru in sorted(rethrow_us):
                         for ts2, te2, hp2 in tries_list:
                             if ts2 <= ru < te2:
                                 for td2, ha2 in hp2:
                                     if td2 is not None:
-                                        outer_ts.add(td2)
+                                        outer_ts[td2] = None
                                     elif ha2 != h_addr:
-                                        catchall_rethrow_next_ca[h_addr].add(ha2)
+                                        catchall_rethrow_next_ca[h_addr][ha2] = None
                     if outer_ts:
-                        catchall_rethrow_outer[h_addr] = set(outer_ts)
+                        catchall_rethrow_outer[h_addr] = outer_ts
                 else:
                     explicit_throwable_catchalls.add(h_addr)
     for ha_src, next_cas in catchall_rethrow_next_ca.items():
-        cur_ot = catchall_rethrow_outer.setdefault(ha_src, set())
+        cur_ot = catchall_rethrow_outer.setdefault(ha_src, {})
         for ha_dst in next_cas:
             if ha_dst in explicit_throwable_catchalls:
-                cur_ot.add('Ljava/lang/Throwable;')
+                cur_ot['Ljava/lang/Throwable;'] = None
             elif ha_dst in finally_catchalls:
-                cur_ot.add('@FINALLY')
+                cur_ot['@FINALLY'] = None
     for _ in range(4):
         prog = False
         for ha_src, next_cas in catchall_rethrow_next_ca.items():
-            cur_ot = catchall_rethrow_outer.setdefault(ha_src, set())
+            cur_ot = catchall_rethrow_outer.setdefault(ha_src, {})
             for ha_dst in next_cas:
                 add_ot = catchall_rethrow_outer.get(ha_dst, ())
-                if not (set(add_ot) <= cur_ot):
+                if any(t not in cur_ot for t in add_ot):
                     cur_ot.update(add_ot)
                     prog = True
         if not prog:
             break
-    catchall_rethrow_outer = {k: frozenset(v) for k, v in catchall_rethrow_outer.items() if v}
+    catchall_rethrow_outer = {k: tuple(v) for k, v in catchall_rethrow_outer.items() if v}
 
     init_locks = (
         (frozenset({'CONST'}) if is_static else frozenset({'THIS'}),)
@@ -4313,7 +4316,7 @@ def scan_dex_method_expr_and_scopes(
                                 else:
                                     # A pure monitor cleanup only forwards the
                                     # exception. A real finally runs code first.
-                                    handlers.extend(sorted(catchall_rethrow_outer.get(h_addr, ())))
+                                    handlers.extend(catchall_rethrow_outer.get(h_addr, ()))
                     _record_handlers(record_out, access, handlers)
             if record_out is not None and ev_for_scope is not None:
                 if ints is None and not record_out['blk_events'].get(bi):
