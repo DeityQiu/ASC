@@ -805,6 +805,36 @@ def parse_class_file(data: bytes):
         nt = cp[ref[2]]
         return owner, cp[nt[1]][1], cp[nt[2]][1]
 
+    # For an interface without field assignments the generated <clinit>
+    # triggers its holder. Before that call javac may emit self-reads for
+    # R8's unassigned initialization markers. Require the exact instructions.
+    asc_trigger_fields = None
+    asc_done = False
+    if cflags & 0x0200 and ('ASC_INITIALISED', 'Z', 0x19) in decl_fields:
+        for flags, name, desc, code, handlers in raw_methods:
+            if (name, desc) != ('<clinit>', '()V') or flags != 8 or not code or handlers:
+                continue
+            if (
+                len(code) < 7 or (len(code) - 7) % 6 or code[-7::3] != b'\xb8\xb3\xb1'
+                or resolve_ref(struct.unpack_from('>H', code, -6)[0]) != (this_cls + '$AscStatic', 'done', '()Z')
+                or resolve_ref(struct.unpack_from('>H', code, -3)[0]) != (this_cls, 'ASC_INITIALISED', 'Z')
+            ):
+                continue
+            markers = set()
+            for pc in range(0, len(code) - 7, 6):
+                if code[pc:pc + 6:3] != b'\xb2\xb3' or code[pc + 1:pc + 3] != code[pc + 4:pc + 6]:
+                    break
+                owner, field, fd = resolve_ref(struct.unpack_from('>H', code, pc + 1)[0])
+                if owner != this_cls or fd != 'I' or (field, fd, 0x19) not in decl_fields or field in markers:
+                    break
+                markers.add(field)
+            else:
+                asc_trigger_fields = frozenset(markers)
+    elif this_cls.endswith('$AscStatic') and cflags & 0x10 and sup_cls == 'java/lang/Object' and not itfs:
+        asc_done = any(
+            (flags, name, desc, code) == (8, 'done', '()Z', b'\x04\xac') and not handlers
+            for flags, name, desc, code, handlers in raw_methods
+        )
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
     methods = {}
     order_methods = {}
@@ -1162,6 +1192,8 @@ def parse_class_file(data: bytes):
         'order_methods': order_methods,
         'prov_methods': prov_methods,
         'str_info_methods': str_info_methods,
+        'asc_trigger_fields': asc_trigger_fields,
+        'asc_done': asc_done,
     }
 
 
@@ -5931,10 +5963,24 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             else:
                                 cinvs.append((kind, unmap_bin(cowner), cname, unmap_desc(cdesc)))
 
-                expand_cinvs(raw_cinvs, bin_name, lambda_bodies)
                 asc_static_bin = f'{bin_name}$AscStatic'
-                if cmname == '<clinit>' and asc_static_bin in anon_compiled:
-                    as_info = anon_compiled[asc_static_bin]
+                as_info = anon_compiled.get(asc_static_bin) if cmname == '<clinit>' else None
+                marker_fields = cinfo.get('asc_trigger_fields')
+                if (
+                    as_info and as_info.get('asc_done') and ('<clinit>', '()V') in as_info['methods']
+                    and cdef_flags & 0x0200 and marker_fields is not None
+                    and raw_cinvs == [('static', asc_static_bin, 'done', '()Z')]
+                    and not any(util.field_name(f.name) == 'ASC_INITIALISED' for f in cdef.fields)
+                    and marker_fields <= {
+                        util.field_name(f.name) for f in cdef.fields
+                        if f.type.descriptor == 'I' and f.access_flags & 0x1019 == 0x1019
+                    }
+                ):
+                    # Still expand and compare the real initialization body.
+                    m_noise['asc_static_trigger'] += 1
+                else:
+                    expand_cinvs(raw_cinvs, bin_name, lambda_bodies)
+                if as_info:
                     as_si = as_info.get('str_info_methods', {}).get(('<clinit>', '()V'))
                     if as_si is not None:
                         cur_ldc_u16.update(as_si[0])

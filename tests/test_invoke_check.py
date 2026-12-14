@@ -285,6 +285,65 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(indy[5][1], 'Sample')
             self.assertTrue(indy[5][2].startswith('lambda$'))
 
+    def test_interface_holder_only_elides_the_generated_done_trigger(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        run = b'Lp/Run;'
+        touch = (run, b'touch', b'V', ())
+
+        def init(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][touch], 0) + b'\x0e\x00'
+
+        classes = [{
+            'desc': run, 'super': b'Ljava/lang/Object;', 'access': 1,
+            'directs': [(b'touch', b'V', (), 0x109, None), (b'other', b'V', (), 0x109, None)],
+        }]
+        java = ['package p; class Run { static native void touch(); static native void other(); }']
+        for name in ('Exact', 'Marker', 'Regular', 'SideEffect', 'WrongValue', 'RealField', 'ChangedBody', 'ExtraCall'):
+            spec = {
+                'desc': f'Lp/{name};'.encode(), 'access': 0x601, 'super': b'Ljava/lang/Object;',
+                'directs': [(b'<clinit>', b'V', (), 0x10008, (0, 0, 0, init))],
+            }
+            marker = ''
+            if name in ('Marker', 'Regular'):
+                spec['sfields'] = [(b'init', b'I', 0x1019 if name == 'Marker' else 0x19)]
+                marker = f'int init = {name}.init;'
+            if name == 'RealField':
+                spec['sfields'] = [(b'ASC_INITIALISED', b'Z', 0x19)]
+            classes.append(spec)
+            java.append(f"""
+                interface {name} {{
+                    {marker}
+                    boolean ASC_INITIALISED = AscStatic.done(){' & AscStatic.done()' if name == 'ExtraCall' else ''};
+                    final class AscStatic {{
+                        static {{ Run.{'other' if name == 'ChangedBody' else 'touch'}(); }}
+                        static boolean done() {{
+                            {'Run.touch();' if name == 'SideEffect' else ''}
+                            return {'false' if name == 'WrongValue' else 'true'};
+                        }}
+                    }}
+                }}
+            """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'Test.java'
+            src.write_text('\n'.join(java), encoding='utf-8')
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(classes))
+            subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+            model = _load_dex_model(str(dex), 'classes.dex')
+            try:
+                result = compare_invokes(model, root)
+            finally:
+                _reset_util_hooks()
+            diffs = {x[0]: x for x in result['missing_or_extra'] if x[1] == '<clinit>'}
+            self.assertEqual(set(diffs), {
+                'p/SideEffect', 'p/WrongValue', 'p/RealField', 'p/ChangedBody', 'p/ExtraCall', 'p/Regular',
+            }, diffs)
+            self.assertIn('other', str(diffs['p/ChangedBody']))
+            self.assertNotIn('done', str(diffs['p/ChangedBody']))
+
     def test_private_super_bridge_requires_exact_forwarding(self):
         from droidasc.gates.cfg_check import parse_class_cfg
         from droidasc.gates.expr_check import parse_class_expr_and_scopes
