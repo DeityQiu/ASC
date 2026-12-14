@@ -12271,6 +12271,56 @@ class RoadmapCoverageTests(unittest.TestCase):
                 # splitReg(4): v1_pre=9 -> v0=18 -> slot=23 -> v0=46 -> slot_2=9 -> v0=64 -> "64"
                 self.assertEqual(run.stdout, '12:118:64')
 
+    def test_shared_calls_keep_their_merged_arguments(self):
+        """The DEX has one call each, with null and non-null reaching definitions."""
+        import struct
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        obj = b'Ljava/lang/Object;'
+        send = (b'Lpkg/Target;', b'send', b'V', (obj,))
+        wrap = (b'Lpkg/Target;', b'wrap', obj, (obj,))
+        other = (b'Lpkg/Target;', b'other', b'V', ())
+
+        def result(c):
+            return (
+                b'\x12\x00'                        # v0 = null
+                b'\x3d\x01\x07\x00'                # if (p1 <= 0) goto call
+                b'\xd8\x01\x01\xff'                # p1--
+                b'\x3c\x01\xfe\xff'                # if (p1 > 0) repeat
+                b'\x07\x20'                        # v0 = p2
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][wrap], 0)
+                + b'\x0c\x00\x11\x00'              # return wrap(v0)
+            )
+
+        def choose(c):
+            return (
+                b'\x38\x01\x04\x00'                # if (!p1) goto check
+                b'\x07\x30'                        # v0 = p3
+                b'\x28\x08'                        # goto send
+                b'\x39\x02\x06\x00'                # check: if (p2) goto null
+                + struct.pack('<BBHH', 0x71, 0, c['m'][other], 0)
+                + b'\x28\x05'                      # goto done
+                b'\x12\x00'                        # null: v0 = null
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][send], 0)
+                + b'\x0e\x00'                      # done
+            )
+
+        dex = _build_custom_dex([{
+            'desc': b'Lpkg/Shared;', 'access': 0x0001, 'super': obj,
+            'directs': [
+                (b'result', obj, (b'I', obj), 0x0009, (3, 2, 1, result)),
+                (b'choose', b'V', (b'Z', b'Z', obj), 0x0009, (4, 3, 1, choose)),
+            ],
+        }], extra_methods=[send, wrap, other])
+        java = AscHandler().getclass(dex, 'Lpkg/Shared;')
+        for name, call in [('result', 'Target.wrap('), ('choose', 'Target.send(')]:
+            with self.subTest(name=name):
+                body = method(java, name)
+                self.assertEqual(body.count(call), 1, body)
+                self.assertIn('null', body)
+                self.assertNotIn(call + 'null)', body)
+        self.assertEqual(method(java, 'choose').count('Target.other()'), 1)
+
     def test_static_read_stays_once_under_its_handler(self):
         """An sget can initialize its class, fail, or read a volatile value."""
         import shutil

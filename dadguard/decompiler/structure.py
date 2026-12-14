@@ -36,6 +36,7 @@ import os
 import sys
 
 from dadguard.decompiler.instruction import (
+    AssignExpression,
     BaseClass,
     BinaryExpression,
     CastExpression,
@@ -2017,6 +2018,26 @@ def _append_at_falls(body, label, tail):
     body.extend(tail)
 
 
+def _tail_calls(tail):
+    """Keep a shared call and the merge of its operands at one site.
+
+    A call can also be inside a return, a cast or a restored ternary.
+    Copying it splits the incoming definitions between several sites and
+    obscures which paths reach the original instruction.
+    """
+    def calls(expr):
+        if isinstance(expr, InvokeInstruction):
+            return True
+        if isinstance(expr, AssignExpression):
+            return calls(expr.rhs)
+        return any(
+            calls(child) for child in (getattr(expr, 'var_map', None) or {}).values()
+            if child is not expr
+        )
+
+    return any(calls(ins) for item in tail for ins in item.instructions)
+
+
 def _repeat_small_tails(body):
     """
     L: { if (a) { X; if (b) { T; break L; } } v = 0; }
@@ -2046,6 +2067,8 @@ def _repeat_small_tails(body):
                 continue
             points = _fall_points([first], statement.label)
             if points is None or not 0 < points <= 3:
+                continue
+            if points > 1 and _tail_calls(rest):
                 continue
             _append_at_falls(statement.body[:1], statement.label, rest)
             del statement.body[1:]
@@ -2127,6 +2150,8 @@ def _repeat_returns(body):
                 continue
             uses = _count_uses(statement.body, statement.label)
             if not 0 < uses <= 4:
+                continue
+            if (uses > 1 or _completes(statement.body)) and _tail_calls(rest):
                 continue
             movable = all(
                 _harmless(ins) for item in rest for ins in item.instructions
