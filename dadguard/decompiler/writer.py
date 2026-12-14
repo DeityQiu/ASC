@@ -665,6 +665,16 @@ class Writer:
                     finally:
                         self.buffer, self.buffer2 = saved
                     values[name] = text
+            if ins is plan.values_store:
+                self.write_ind()
+                self.write('// ASC: keep the shared enum array.\n', data='COMMENT')
+                self.write_ind()
+                name = field_name(ins.name)
+                self.write(name)
+                self.write_ext(('PUT_STATIC', name, ins))
+                self.write(' = ', data='FIELD_ASSIGN')
+                self.write('%s.values()' % ins.cls, data='GET_STATIC')
+                self.end_ins()
             return
         if getattr(ins, 'silent', False):
             return  # an allocation written with its constructor call
@@ -1913,6 +1923,7 @@ class Writer:
     def visit_get_static(self, cls, name):
         if (
             getattr(self.method, 'enum_rebuilt', False)
+            and not getattr(self.method, 'expose_enum_values', False)
             and name == getattr(self.method, 'enum_values_field', None)
             and cls == get_type(self.method.cls_name)
         ):

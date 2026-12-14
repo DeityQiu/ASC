@@ -723,6 +723,7 @@ class DvMethod:
             self.enum_plan = enums.plan(
                 graph, self.cls_name, *enum,
                 values_field=getattr(self, 'enum_values_field', None),
+                expose_values=getattr(self, 'expose_enum_values', False),
             )
             if self.enum_plan is not None and not enums.settle(
                 self.enum_plan, graph
@@ -1957,6 +1958,7 @@ class DvClass:
             # (names of the constants, {constructor: its extra parameters})
             dvmethod.enum_info = getattr(self, '_enum_info', None)
             dvmethod.enum_values_field = self._enum_values_field()
+            dvmethod.expose_enum_values = self._expose_enum_values
             dvmethod.enum_rebuilt = getattr(self, 'enum_values', None) is not None
         else:
             dvmethod = method
@@ -2134,6 +2136,13 @@ class DvClass:
             if enums.VALUES_FIELD not in names and len(names) == 1:
                 found = names[0]
             self._values_field = found
+            # A public, protected or package-visible array remains addressable
+            # from other classes, including after R8 renamed the field.
+            self._expose_enum_values = any(
+                field.get_name() == found and field.get_descriptor() == wanted
+                and field.get_access_flags() & 0x100a == 0x1008
+                for field in self.fields
+            )
         return found
 
     def _enum_constants(self) -> list[str]:
@@ -2318,7 +2327,10 @@ class DvClass:
                 field.get_access_flags() & 0x4000
             ):
                 continue
-            if is_rebuilt and field.get_name() == self._enum_values_field():
+            if (
+                is_rebuilt and field.get_name() == self._enum_values_field()
+                and not self._expose_enum_values
+            ):
                 continue
             if record is not None and not field.get_access_flags() & 0x8:
                 continue  # a component

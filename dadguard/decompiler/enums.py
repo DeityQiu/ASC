@@ -384,9 +384,13 @@ class Plan:
         self.held = {}  # variable holding a constant -> the constant's name
         self.arrays = set()  # variables holding the array of all constants
         self.enum = None  # descriptor of the enum
+        self.values_store = None  # non-private backing array visible to callers
 
 
-def plan(graph, class_descriptor, names, constructors, methods, values_field=None):
+def plan(
+    graph, class_descriptor, names, constructors, methods,
+    values_field=None, expose_values=False,
+):
     """A Plan, or None if the initialiser does not have the shape.
     values_field: what the field with the array of all constants is
     called where that is not `$VALUES` (an obfuscator renames it)."""
@@ -444,6 +448,10 @@ def plan(graph, class_descriptor, names, constructors, methods, values_field=Non
             continue
         value = ins.var_map.get(ins.rhs)
         if ins.name == values_field:
+            if expose_values:
+                if result.values_store is not None:
+                    return None
+                result.values_store = ins
             result.skip.add(ins)
             if type(value) is Variable:
                 arrays.add(ins.rhs)
@@ -795,7 +803,11 @@ def settle(plan, graph):
         if variable in plan.held:
             found = _Source(StaticExpression(plan.enum, plan.enum, plan.held[variable]))
         elif variable in plan.arrays:
-            found = _Source(Values(plan.enum, '[' + plan.enum, 'values'))
+            if plan.values_store is None:
+                found = _Source(Values(plan.enum, '[' + plan.enum, 'values'))
+            else:
+                # Kotlin's entries must share the published array, not a clone.
+                found = _Source(StaticExpression(plan.enum, '[' + plan.enum, plan.values_store.name))
         elif len(written.get(variable, ())) == 1 and depth < 8:
             ins = written[variable][0]
             value = None
@@ -885,6 +897,11 @@ def settle(plan, graph):
             return False
         if not used:
             continue
+        if (
+            used & plan.arrays and plan.values_store is not None
+            and position[ins] <= position[plan.values_store]
+        ):
+            return False
         if any(source(variable) is None for variable in used):
             return False
         changes.append(ins)

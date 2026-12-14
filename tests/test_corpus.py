@@ -1351,6 +1351,81 @@ class SugarSwitchTests(unittest.TestCase):
 class EnumTests(unittest.TestCase):
     """P5: enum classes written as enums (dadguard/decompiler/enums.py)."""
 
+    def test_non_private_enum_array_remains_shared_with_other_classes(self):
+        """R8 can publish the synthetic array and read it for class initialization."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        e = b'Lpkg/Mode;'
+        arr = b'[' + e
+        base = b'Ljava/lang/Enum;'
+        proto = (b'Ljava/lang/String;', b'I')
+        ctor = (base, b'<init>', b'V', proto)
+        field = (e, b'allModes', arr)
+
+        def init(c):
+            return struct.pack('<BBHH', 0x70, 0x30, c['m'][ctor], 0x210) + b'\x0e\x00'
+
+        def clinit(c):
+            return (
+                struct.pack('<BBH', 0x22, 0, c['t'][e])
+                + struct.pack('<BBH', 0x1a, 1, c['s'][b'ON'])
+                + b'\x12\x02'
+                + struct.pack('<BBHH', 0x70, 0x30, c['m'][(e, *ctor[1:])], 0x210)
+                + struct.pack('<BBH', 0x69, 0, c['f'][(e, b'ON', e)])
+                + struct.pack('<BBHH', 0x24, 0x10, c['t'][arr], 0)
+                + b'\x0c\x01'
+                + struct.pack('<BBH', 0x69, 1, c['f'][field])
+                + struct.pack('<BBH', 0x69, 1, c['f'][(e, b'entries', arr)])
+                + b'\x0e\x00'
+            )
+
+        def read(c):
+            return struct.pack('<BBH', 0x62, 0, c['f'][field]) + b'\x11\x00'
+
+        dex = _build_custom_dex([
+            {
+                'desc': e, 'access': 0x4011, 'super': base,
+                'sfields': [(b'ON', e, 0x4019), (field[1], arr, 0x1019), (b'entries', arr, 0x19)],
+                'directs': [
+                    (b'<init>', b'V', proto, 0x10002, (3, 3, 3, init)),
+                    (b'<clinit>', b'V', (), 0x10008, (3, 0, 3, clinit)),
+                    (b'own', arr, (), 0x9, (1, 0, 0, read)),
+                ],
+            },
+            {
+                'desc': b'Lpkg/Other;', 'access': 0x1, 'super': b'Ljava/lang/Object;',
+                'directs': [(b'get', arr, (), 0x9, (1, 0, 0, read))],
+            },
+        ], extra_methods=[ctor])
+        handler = AscHandler()
+        mode = handler.getclass(dex, 'Lpkg/Mode;')
+        other = handler.getclass(dex, 'Lpkg/Other;')
+        self.assertIn('enum Mode', mode)
+        self.assertIn('allModes = ', mode)
+        self.assertIn('Mode.allModes', other)
+        self.assertEqual(mode.count('.values()'), 1)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'Mode.java').write_text(mode, encoding='utf-8')
+                (p / 'Other.java').write_text(other, encoding='utf-8')
+                (p / 'Check.java').write_text("""
+                    package pkg;
+                    public class Check {
+                        public static void main(String[] args) {
+                            Mode[] a = Other.get();
+                            if (a.length != 1 || a[0] != Mode.ON || a != Mode.entries
+                                || a != Mode.own() || a == Mode.values()) throw new AssertionError();
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
+                subprocess.run(['java', '-cp', tmp, 'pkg.Check'], check=True)
+
     def test_plain_enum(self):
         self.assertEqual(
             decompile('corpus.dex', 'Basics$Color'),

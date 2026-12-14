@@ -358,6 +358,7 @@ def patched_instance_instruction_visit(self, visitor):
 def patched_writer_get_static(self, cls, name, data=None):
     if (
         getattr(self.method, "enum_rebuilt", False)
+        and not getattr(self.method, "expose_enum_values", False)
         and name == getattr(self.method, "enum_values_field", None)
         and cls == dadguard_writer.get_type(self.method.cls_name)
     ):
