@@ -6174,6 +6174,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     has_renames |= canonical != name_c
 
                 def _check_method_order():
+                    prior_order = len(order_shifts)
                     c_order_entry = cinfo.get('order_methods', {}).get((cmname, cmdesc))
                     if c_order_entry is None:
                         return
@@ -6698,6 +6699,50 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if pset is None:
                             return None
                         return frozenset(_norm_prov_atom(a, is_cls_side) for a in pset if a != '_ONE')
+
+                    def ordered_inputs(blocks, sites, is_class):
+                        """Align proven inputs with the raw call sequence before
+                        discarding builder sugar or grouping by signature.
+                        Layout changes across branches are not permutations.
+                        """
+                        calls = iter(site for site in sites if site[0] == 'call')
+                        result = []
+                        for block in blocks:
+                            groups = collections.defaultdict(list)
+                            for ev in block:
+                                if ev[0] != 'call':
+                                    continue
+                                site = next(calls, None)
+                                if site is None or site[:5] != ev:
+                                    return ()  # unreachable code or a synthetic bridge
+                                _, mode, own, name, md, recv, args = site
+                                if name == '<init>':
+                                    continue
+                                if is_class:
+                                    own, md = unmap_bin(own), unmap_desc(md)
+                                else:
+                                    name = util.java_name(name)
+                                groups[(own, name)].append((mode == 'static', md, recv, args))
+                            for (own, name), group in groups.items():
+                                if len(group) < 2:
+                                    continue
+                                seq = []
+                                for static, md, recv, args in group:
+                                    inputs = tuple(
+                                        tuple(sorted(_norm_prov_set(ps, is_class) or (), key=repr))
+                                        for ps in (recv, *args)
+                                    )
+                                    seq.append((own, name, static, md, inputs))
+                                result.append(seq)
+                        return result if next(calls, None) is None else ()
+
+                    if len(order_shifts) == prior_order:
+                        ordered = ordered_inputs(d_blocks_raw, d_prov_raw, False)
+                        if ordered:
+                            paired = ordered_inputs(c_blocks_raw, c_prov_raw, True)
+                            shift = _effect_permutation(ordered, paired)
+                            if shift:
+                                order_shifts.append((bin_name, cmname, cmdesc, ('call_input_order', *shift[1:])))
 
                     d_p_by_sig = collections.defaultdict(list)
                     d_ifield_by_sig = collections.defaultdict(list)

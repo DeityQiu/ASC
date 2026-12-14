@@ -947,6 +947,61 @@ class InvokeCheckTests(unittest.TestCase):
                 self.assertEqual([(s[1], s[3][0]) for s in shifts],
                                  [('run', 'block_effect_order')] if swap else [], shifts)
 
+    def test_repeated_calls_bind_the_receiver_and_argument_order_to_each_path(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner, obj = b'Lp/Pair;', b'Ljava/lang/Object;'
+        sb = b'Ljava/lang/StringBuilder;'
+        emit = (owner, b'emit', b'V', (obj,))
+        use = (owner, b'use', b'V', ())
+        append = (sb, b'append', sb, (obj,))
+
+        def pair(target, op, left, right):
+            def body(c):
+                def call(arg):
+                    size, regs = (1, arg) if target != append else (2, arg << 4)
+                    return struct.pack('<BBHH', op, size << 4, c['m'][target], regs)
+                return call(left) + call(right) + b'\x0e\x00'
+            return body
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': obj,
+            'virtuals': [(b'use', b'V', (), 0x101, None)],
+            'directs': [
+                (b'emit', b'V', (obj,), 0x109, None),
+                (b'args', b'V', (obj, obj), 9, (2, 2, 1, pair(emit, 0x71, 0, 1))),
+                (b'receivers', b'V', (owner, owner), 9, (2, 2, 1, pair(use, 0x6e, 0, 1))),
+                (b'build', b'V', (sb, obj, obj), 9, (3, 3, 2, pair(append, 0x6e, 1, 2))),
+            ],
+        }], extra_methods=[append])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, target = root / 'Pair.java', root / 'classes.dex'
+            target.write_bytes(dex)
+            for swapped in (False, True):
+                x, y = ('b', 'a') if swapped else ('a', 'b')
+                src.write_text(f"""
+                    package p;
+                    public class Pair {{
+                        static native void emit(Object x);
+                        native void use();
+                        static void args(Object a, Object b) {{ emit({x}); emit({y}); }}
+                        static void receivers(Pair a, Pair b) {{ {x}.use(); {y}.use(); }}
+                        static void build(StringBuilder s, Object a, Object b) {{
+                            s.append({x}); s.append({y});
+                        }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_invokes(model, root)['order_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({s[1] for s in shifts}, {'args', 'receivers', 'build'} if swapped else set(), shifts)
+                self.assertTrue(all(s[3][0] == 'call_input_order' for s in shifts), shifts)
+
     def test_evaluation_order_check_catches_call_and_write_swaps(self):
         import hashlib
         import struct
