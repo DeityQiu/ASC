@@ -2000,11 +2000,17 @@ def _entry_pieces(graph, protected):
     ]
 
 
-def _calls(node):
-    """Whether `node` has any invoke or throw expression of its own (including
-    calls propagated into `node`'s condition/switch/expression trees from blocks
-    sharing `node`'s exact catch handlers)."""
-    return _node_has_call_or_throw(node)
+def _can_enter_handler(node, group):
+    """Could enclosing this unprotected node change exception dispatch?"""
+    if _node_has_call_or_throw(node):
+        return True
+    # Reads, casts and integer division can also fail, but not with a
+    # checked exception. Keep the original range for those VM failures.
+    return _node_may_throw(node) and any(
+        not _checked_only(caught)
+        for handler in group.handlers
+        for caught in group.types_of(handler)
+    )
 
 
 def _reaches_over(graph, group):
@@ -2018,7 +2024,7 @@ def _reaches_over(graph, group):
     for node in group.core:
         if node in protected or node in group.handlers:
             continue
-        if hasattr(node, 'sync_enter') or not _calls(node):
+        if hasattr(node, 'sync_enter') or not _can_enter_handler(node, group):
             continue
         if any(
             set(graph.reverse_catch_edges.get(handler, ())) <= group.region

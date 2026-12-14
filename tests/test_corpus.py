@@ -5720,6 +5720,75 @@ class HandlerOrderTests(unittest.TestCase):
                 subprocess.run(['javac', '-d', '.', 'Run.java', 'Shared.java'], cwd=root, check=True)
                 subprocess.run(['java', '-cp', '.', 'pkg.Run'], cwd=root, check=True)
 
+    def test_throwing_reads_between_disjoint_ranges_escape_both_catches(self):
+        """R8 can leave a throwing instruction between two equal ranges."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        touch = (b'Lpkg/Run;', b'touch', b'V', ())
+        field = (b'Lpkg/Fail;', b'value', b'I')
+        text = b'Ljava/lang/String;'
+
+        def ranges(gap, result=b'\x0f\x00', failure=b'\x12\xf0\x0f\x00'):
+            def build(c):
+                call = struct.pack('<BBHH', 0x71, 0, c['m'][touch], 0)
+                code = call + gap(c)
+                second = len(code) // 2
+                code += call + result
+                hp = len(code) // 2
+                return code + b'\x0d\x00' + failure, [(0, 3, [], hp), (second, 3, [], hp)]
+            return build
+
+        read = ranges(lambda c: struct.pack('<BBH', 0x60, 0, c['f'][field]))
+        cast = ranges(lambda c: struct.pack('<BBH', 0x1f, 1, c['t'][text]),
+                      b'\x11\x01', b'\x12\x00\x11\x00')
+        length = ranges(lambda _: b'\x21\x10')
+        dex = _build_custom_dex([{
+            'desc': b'Lpkg/Gap;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'read', b'I', (), 9, (1, 0, 0, read)),
+                (b'cast', text, (b'Ljava/lang/Object;',), 9, (2, 1, 0, cast)),
+                (b'length', b'I', (b'[I',), 9, (2, 1, 0, length)),
+            ],
+        }], extra_fields=[field], extra_methods=[touch])
+        source = AscHandler().getclass(dex, 'Lpkg/Gap;')
+        self.assertNotIn(FAILED_METHOD_MARKER, source)
+        self.assertEqual(source.count('catch (Throwable '), 6, source)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Gap.java').write_text(source, encoding='utf-8')
+                (root / 'Run.java').write_text("""
+                    package pkg;
+                    class Fail {
+                        static int fail() { throw new IllegalArgumentException(); }
+                        static int value = fail();
+                    }
+                    public class Run {
+                        static int count;
+                        static void touch() {
+                            if (--count == 0) throw new IllegalStateException();
+                        }
+                        public static void main(String[] args) {
+                            try { Gap.read(); throw new AssertionError(); }
+                            catch (ExceptionInInitializerError expected) {}
+                            try { Gap.cast(new Object()); throw new AssertionError(); }
+                            catch (ClassCastException expected) {}
+                            try { Gap.length(null); throw new AssertionError(); }
+                            catch (NullPointerException expected) {}
+                            count = 1;
+                            if (Gap.length(null) != -1) throw new AssertionError();
+                            count = 2;
+                            if (Gap.length(new int[2]) != -1) throw new AssertionError();
+                            if (Gap.length(new int[2]) != 2) throw new AssertionError();
+                        }
+                    }
+                """, encoding='utf-8')
+                subprocess.run(['javac', '-d', '.', 'Run.java', 'Gap.java'], cwd=root, check=True)
+                subprocess.run(['java', '-cp', '.', 'pkg.Run'], cwd=root, check=True)
+
     def test_a_handler_starting_with_a_test_keeps_its_place(self):
         body = method(decompile('corpus.dex', 'Flow'), 'closeQuietly')
         self.assertLess(body.index('catch (AssertionError '), body.index('catch (RuntimeException '))
