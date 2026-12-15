@@ -19,10 +19,10 @@ error is still checked through to the end, and more than once where it
 gives up on the way (check_all): its plain count of errors is that of the
 classes it happened to get to.
 
-Read the numbers with two things in mind. Classes that do not parse are
-left out, so whatever refers to them is a "cannot find symbol". And nested
-framework classes are renamed for the run (`Map$Entry` -> `Map.Entry`),
-since ASC still prints the binary name (docs/ROADMAP.md, P4).
+Classes that do not parse are left out, so references to them can yield
+"cannot find symbol". Compile the names emitted by ASC. It distinguishes
+framework members such as Map.Entry from top-level declarations containing
+a literal dollar sign, including ones supplied by the APK.
 """
 import argparse
 import collections
@@ -48,7 +48,11 @@ BATCH = 400
 
 
 def rewrite_nested(source: str) -> str:
-    """Rewrite platform binary '$' names to '.' outside string/char literals and comments."""
+    """Convert old exports that used binary names for framework members.
+
+    For legacy callers only. Modern ASC output already uses source names
+    for members. A remaining '$' may be part of a top-level class name.
+    """
     return NESTED.sub(lambda m: m.group(1).replace('$', '.') if m.group(1) else m.group(0), source)
 
 
@@ -88,6 +92,40 @@ ATTRIBUTED = re.compile(r'^\[attribute (\S+)\]$', re.M)
 CRASH = 'An exception has occurred in the compiler'
 
 
+def platform_sources(files, src):
+    """Top-level platform dollar names referenced by another source file.
+
+    With an SDK member Host.Callback on the class path, javac may ignore an
+    APK's Host$Callback.java on the source path. Even an indirect user can
+    then see a different parent. Name the declaration in every batch. A
+    hit in a comment can only cause an extra explicit input.
+    """
+    names = collections.defaultdict(list)
+    for path in files:
+        if '$' not in Path(path).name:
+            continue
+        rel = Path(path).relative_to(src)
+        if rel.parts[0] in ('android', 'java', 'javax', 'dalvik'):
+            names[rel.stem.encode('utf-8')].append(path)
+    if not names:
+        return []
+    pattern = re.compile(b'|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True)))
+    needed = set()
+    for path in files:
+        source = Path(path).read_bytes()
+        if b'$' in source:
+            for name in set(pattern.findall(source)):
+                needed.update(f for f in names[name] if f != path)
+    return [f for f in files if f in needed]
+
+
+def with_platform(files, declarations):
+    if not declarations:
+        return files
+    named = set(files)
+    return list(files) + [f for f in declarations if f not in named]
+
+
 def check_all(command, files, work, jobs=4):
     """
     javac over all the files, and what it says of each: (the errors as
@@ -116,6 +154,11 @@ def check_all(command, files, work, jobs=4):
             name = name.rpartition('.')[0]
         return by_class.get(name)
 
+    declarations = platform_sources(files, work / 'src')
+    if declarations:
+        # Concurrent checks name the same declarations. Emit no shared classes.
+        command = command + ['--should-stop=ifNoError=FLOW']
+
     def check(number, chunk):
         # (the files of the chunk are named, the rest is found by
         # -sourcepath where one of these needs it: only what is named is
@@ -124,7 +167,7 @@ def check_all(command, files, work, jobs=4):
         listing = work / ('files%d.txt' % number)
         while remaining and runs < 256:
             runs += 1
-            listing.write_text('\n'.join(remaining), encoding='utf-8')
+            listing.write_text('\n'.join(with_platform(remaining, declarations)), encoding='utf-8')
             output = subprocess.run(
                 command + ['-sourcepath', str(work / 'src'), '@%s' % listing],
                 capture_output=True, text=True,
@@ -173,8 +216,8 @@ def check_all(command, files, work, jobs=4):
         return ''.join(kept), gave_up, runs
 
     jobs = max(1, min(jobs, len(files)))
-    size = -(-len(files) // jobs)
-    chunks = [files[start : start + size] for start in range(0, len(files), size)]
+    size = max(1, -(-len(files) // jobs))
+    chunks = [files[i : i + size] for i in range(0, len(files), size)]
     with ThreadPoolExecutor(jobs) as pool:
         found = list(pool.map(check, range(len(chunks)), chunks))
     (work / 'files.txt').write_text('\n'.join(files), encoding='utf-8')
@@ -204,7 +247,6 @@ def _decompile(job):
             source = handler.getclass(buf, name)
         except Exception:
             continue
-        source = rewrite_nested(source)
         # (the file is called what the class is in the source: a name
         # Java does not take is written as another, util.java_name)
         declared = DECLARED.search(source)

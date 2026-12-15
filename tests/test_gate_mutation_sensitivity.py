@@ -29,7 +29,7 @@ from droidasc.gates.mutation_audit import (
     group_shifts_by_top_bin,
     run_16_gates_on_dir,
 )
-from droidasc.gates.semantic_stats import DECLARED, rewrite_nested
+from droidasc.gates.semantic_stats import DECLARED
 
 ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DEX = ROOT / 'tests' / 'corpus' / 'corpus.dex'
@@ -167,7 +167,7 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
         for cname in sorted(list_dex_classes(raw)):
             if handler.member_owner(raw, cname) is not None:
                 continue
-            s = rewrite_nested(handler.getclass(raw, cname))
+            s = handler.getclass(raw, cname)
             dec = DECLARED.search(s)
             pkg_rel = (
                 '/'.join(util.java_name(p) for p in cname[1:-1].rsplit('/', 1)[0].split('/'))

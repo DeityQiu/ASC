@@ -3147,7 +3147,7 @@ def _decompile_share_cfg(job):
     from droidasc.asc_client.apk.dex_reader import list_dex_classes
     from droidasc.asc_client.asc_handler import AscHandler
     from droidasc.asc_client.dex_container import iter_logical_dex_buffers
-    from droidasc.gates.semantic_stats import DECLARED, rewrite_nested
+    from droidasc.gates.semantic_stats import DECLARED
 
     if zipfile.is_zipfile(target):
         with zipfile.ZipFile(target) as zf:
@@ -3177,7 +3177,6 @@ def _decompile_share_cfg(job):
                     source = handler.getclass(buf, name)
                 except Exception:
                     continue
-                source = rewrite_nested(source)
                 declared = DECLARED.search(source)
                 if '/' in name[1:-1]:
                     raw_pkg = name[1:-1].rsplit('/', 1)[0]

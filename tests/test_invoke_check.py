@@ -247,6 +247,157 @@ def _build_probe_dex() -> bytes:
 
 @unittest.skipUnless(_works(JAVAC), 'needs a JDK')
 class InvokeCheckTests(unittest.TestCase):
+    def test_compile_inputs_keep_declared_platform_dollar_parent(self):
+        """A top-level Host$Callback can hide the SDK member from javac."""
+        import struct
+        from unittest.mock import patch
+        import zipfile
+
+        from droidasc import mcp_server
+        from droidasc.gates import cfg_check, invoke_check, semantic_stats
+        from test_corpus import _build_custom_dex
+
+        parent = b'Landroid/fixture/Host$Callback;'
+        obj = b'Ljava/lang/Object;'
+
+        def spec(name, base):
+            init = base, b'<init>', b'V', ()
+            return {
+                'desc': name, 'access': 1, 'super': base,
+                'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, lambda c:
+                    struct.pack('<BBHH', 0x70, 0x10, c['m'][init], 0) + b'\x0e\x00'))],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / 'sdk'
+            sdk.mkdir()
+            host = root / 'Host.java'
+            host.write_text(
+                'package android.fixture;\n'
+                'interface Older { class Callback {} }\n'
+                'public class Host implements Older {\n'
+                '    public static class Callback extends Older.Callback {}\n'
+                '    public static void take(Callback value) {}\n'
+                '}\n', encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(sdk), str(host)], check=True, capture_output=True)
+            for local in (True, False):
+                # With just the SDK, Host.Callback is the real member and must
+                # still resolve. The app case has a separate top-level source.
+                classes = [spec(b'LChild;', parent)]
+                if local:
+                    classes.append(spec(parent, obj))
+                buf = _build_custom_dex(classes, extra_methods=[
+                    (base, b'<init>', b'V', ()) for base in (obj, parent)
+                ])
+                case = root / ('local' if local else 'external')
+                case.mkdir()
+                apk = str(case / 'sample.apk')
+                entry = 'classes.dex'
+                with zipfile.ZipFile(apk, 'w') as zf:
+                    zf.writestr(entry, buf)
+                jobs = [
+                    semantic_stats._decompile((apk, entry, case / 'sem')),
+                    invoke_check._decompile_entry((apk, entry, case / 'calls')),
+                    cfg_check._decompile_share_cfg((apk, [entry], 0, 1, case / 'cfg')),
+                ]
+                text = [
+                    (src / 'src/Child.java').read_text(encoding='utf-8')
+                    for src in (case / 'sem', case / 'calls', case / 'cfg')
+                ]
+                self.assertEqual(text[0], text[1])
+                self.assertEqual(text[1], text[2])
+                compiled = case / 'classes'
+                compiled.mkdir()
+                ordinary = case / 'sem/src/Other.java'
+                ordinary.write_text(
+                    'class Other { void use(Child c) { android.fixture.Host.take(c); } }',
+                    encoding='utf-8',
+                )
+                inputs = jobs[0] + [str(ordinary)]
+                declared = semantic_stats.platform_sources(inputs, case / 'sem/src')
+                self.assertEqual([Path(f).stem for f in declared], ['Host$Callback'] if local else [])
+                # An indirect user of the same type can be in a different
+                # batch, where javac finds Child by source path.
+                errors, lost, _ = semantic_stats.check_all(
+                    [JAVAC, '-cp', str(sdk), '-d', str(case / 'flow'),
+                     '-implicit:none', '-Xprefer:source', '--should-stop=ifError=FLOW',
+                     '-XDdev', '-XDverboseCompilePolicy'],
+                    inputs, case / 'sem', jobs=3,
+                )
+                self.assertFalse(lost)
+                self.assertFalse(errors, errors)
+                if local:
+                    # Force the indirect user into the next generation batch.
+                    for i in range(300 - len(jobs[0])):
+                        path = case / ('sem/src/Pad%d.java' % i)
+                        path.write_text('class Pad%d {}' % i, encoding='utf-8')
+                        inputs.insert(-1, str(path))
+                count, missing = invoke_check.compile_clean_sources(
+                    JAVAC, case / 'sem/src', inputs, sdk, '', compiled, case, jobs=2,
+                )
+                self.assertEqual((count, missing), (len(inputs), []))
+                if local:
+                    # A real error in an explicitly repeated declaration must
+                    # be charged exactly once, to its own batch.
+                    with Path(declared[0]).open('a', encoding='utf-8') as fp:
+                        fp.write('class Bad { int field = "not an int"; }')
+                    errors, lost, _ = semantic_stats.check_all(
+                        [JAVAC, '-cp', str(sdk), '-d', str(case / 'flow'), '-implicit:none',
+                         '-J-Duser.language=en', '-Xprefer:source', '--should-stop=ifError=FLOW'],
+                        jobs[0] + [str(ordinary)], case / 'sem', jobs=3,
+                    )
+                    self.assertFalse(lost)
+                    self.assertEqual([m[0] for m in semantic_stats.ERROR.findall(errors)], declared)
+
+                def superclass(folder):
+                    data = (Path(folder) / 'Child.class').read_bytes()
+                    return invoke_check.parse_class_header(data)[1]
+
+                self.assertEqual(superclass(compiled), 'android/fixture/Host$Callback')
+                self.assertIn('Host$Callback' if local else 'Host.Callback', text[0])
+                # In a single-file build only the SDK exposes a member, so
+                # Host.Callback must resolve to that same binary name.
+                with patch.object(mcp_server, '_find_android_classpath', return_value=str(sdk)), \
+                        patch.object(mcp_server, '_run_class_gates') as gates:
+                    observed = []
+
+                    def capture(_apk, _entry, _name, out, *_args, **_kw):
+                        observed.append(superclass(out))
+                        return {}
+
+                    gates.side_effect = capture
+                    info = mcp_server._verify_java_compile(
+                        text[0], apk_path=apk, dex_entry=entry, class_desc='LChild;',
+                    )
+                    self.assertEqual(info['status'], 'compiled_ok', info.get('diagnostics'))
+                    self.assertEqual(observed, ['android/fixture/Host$Callback'])
+
+
+    def test_only_the_owning_batch_writes_platform_classes(self):
+        from droidasc.gates.invoke_check import generation_output
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'out'
+            src = root / 'src'
+            package = Path('android/fixture')
+            parent = str(src / package / 'Host$Callback.java')
+            # A second top-level name can start with the same binary prefix.
+            child = str(src / package / 'Host$Callback$User.java')
+            (out / package).mkdir(parents=True)
+            original = out / package / 'Host$Callback.class'
+            original.write_bytes(b'from owner')
+            with generation_output([child], [parent, child], src, out) as batch:
+                (batch / package).mkdir(parents=True)
+                for suffix in ('', '$Inside', '$User', '$User$Inside'):
+                    (batch / package / ('Host$Callback%s.class' % suffix)).write_bytes(b'batch')
+            self.assertEqual(original.read_bytes(), b'from owner')
+            self.assertFalse((out / package / 'Host$Callback$Inside.class').exists())
+            for suffix in ('', '$Inside'):
+                produced = out / package / ('Host$Callback$User%s.class' % suffix)
+                self.assertEqual(produced.read_bytes(), b'batch')
     def test_split_params_and_sugar_predicates(self):
         self.assertEqual(
             split_params('(ILjava/lang/String;[J)Ljava/lang/Object;'),

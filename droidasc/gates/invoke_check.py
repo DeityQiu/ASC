@@ -27,6 +27,7 @@ source file:
 import argparse
 import collections
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -49,7 +50,8 @@ from droidasc.gates.semantic_stats import (  # noqa: E402
     ERROR,
     check_all,
     javac,
-    rewrite_nested,
+    platform_sources,
+    with_platform,
 )
 
 _H = struct.Struct('<H').unpack_from
@@ -4141,7 +4143,6 @@ def _decompile_entry(job):
             source = handler.getclass(buf, name)
         except Exception:
             continue
-        source = rewrite_nested(source)
         declared = DECLARED.search(source)
         if '/' in name[1:-1]:
             raw_pkg = name[1:-1].rsplit('/', 1)[0]
@@ -5538,6 +5539,28 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
         zf_stubs.close()
 
 
+@contextmanager
+def generation_output(chunk, declarations, src, out):
+    """Only the owning batch publishes a class, including its inner classes."""
+    extra = set(declarations).difference(chunk)
+    if not extra:
+        yield out
+        return
+    # javac also generates classes for explicitly named dependencies. Do
+    # not race another worker writing those files or count its output here.
+    owners = {str(Path(f).relative_to(src).with_suffix('')): f for f in [*chunk, *extra]}
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        yield Path(tmp)
+        for generated in Path(tmp).rglob('*.class'):
+            rel = generated.relative_to(tmp)
+            owner = str(rel.with_suffix(''))
+            while owner not in owners and '$' in owner:
+                owner = owner.rpartition('$')[0]
+            if owners.get(owner) not in extra:
+                (out / rel).parent.mkdir(exist_ok=True, parents=True)
+                generated.replace(out / rel)
+
+
 def compile_clean_sources(
     compiler: str,
     src_dir: Path,
@@ -5569,6 +5592,7 @@ def compile_clean_sources(
     full_cp = os.pathsep.join(cp_parts)
     chunk_sz = max(300, min(2500, (len(c_files) + max(1, jobs) * 2 - 1) // (max(1, jobs) * 2)))
     chunks = [c_files[i : i + chunk_sz] for i in range(0, len(c_files), chunk_sz)]
+    declarations = platform_sources(c_files, csrc)
 
     by_cls = {}
     for p in c_files:
@@ -5582,12 +5606,16 @@ def compile_clean_sources(
 
     def run_chunk(idx_chunk):
         idx, ch = idx_chunk
+        with generation_output(ch, declarations, csrc, out_dir) as dest:
+            generate(idx, ch, dest)
+
+    def generate(idx, ch, out_dir):
         rem = list(ch)
         runs = 0
         lst = work_dir / f'gen_files_{idx}.txt'
         while rem and runs < 32:
             runs += 1
-            lst.write_text('\n'.join(rem), encoding='utf-8')
+            lst.write_text('\n'.join(with_platform(rem, declarations)), encoding='utf-8')
             r = subprocess.run(
                 [
                     compiler,
@@ -5634,11 +5662,12 @@ def compile_clean_sources(
                 if attrs_all:
                     all_err_fs.add(attrs_all[-1])
             for ef in all_err_fs:
-                if ef and ef.startswith(str(csrc)):
+                if ef and ef.startswith(str(csrc)) and ef not in declarations:
                     Path(ef).unlink(missing_ok=True)
             err_fs = all_err_fs & set(rem)
             if not err_fs and not done:
-                Path(rem[0]).unlink(missing_ok=True)
+                if rem[0] not in declarations:
+                    Path(rem[0]).unlink(missing_ok=True)
                 err_fs.add(rem[0])
             rem = [f for f in rem if f not in done and f not in err_fs and Path(f).exists()]
         lst.unlink(missing_ok=True)
@@ -5654,31 +5683,33 @@ def compile_clean_sources(
     ]
     if still and len(still) <= 64:
         lst = work_dir / 'gen_fallback.txt'
-        lst.write_text('\n'.join(still), encoding='utf-8')
-        subprocess.run(
-            [
-                compiler,
-                '-J-Duser.language=en',
-                '-J-Xmx3g',
-                '-proc:none',
-                '-implicit:none',
-                '-Xprefer:source',
-                '-nowarn',
-                '-encoding',
-                'UTF-8',
-                '--should-stop=ifError=GENERATE',
-                '-XDdev',
-                '-cp',
-                full_cp,
-                '-sourcepath',
-                str(src_dir),
-                '-d',
-                str(out_dir),
-                f'@{lst}',
-            ],
-            capture_output=True,
-            text=True,
-        )
+        explicit = [str(src_dir / Path(f).relative_to(csrc)) for f in declarations]
+        lst.write_text('\n'.join(with_platform(still, explicit)), encoding='utf-8')
+        with generation_output(still, explicit, src_dir, out_dir) as dest:
+            subprocess.run(
+                [
+                    compiler,
+                    '-J-Duser.language=en',
+                    '-J-Xmx3g',
+                    '-proc:none',
+                    '-implicit:none',
+                    '-Xprefer:source',
+                    '-nowarn',
+                    '-encoding',
+                    'UTF-8',
+                    '--should-stop=ifError=GENERATE',
+                    '-XDdev',
+                    '-cp',
+                    full_cp,
+                    '-sourcepath',
+                    str(src_dir),
+                    '-d',
+                    str(dest),
+                    f'@{lst}',
+                ],
+                capture_output=True,
+                text=True,
+            )
         lst.unlink(missing_ok=True)
 
     missing = [
