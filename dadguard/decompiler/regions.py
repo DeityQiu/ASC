@@ -2934,11 +2934,22 @@ def _join_sibling_clauses(graph, idoms, groups):
         if (
             set(clauses) != set(sources)
             or len(sources) != sum(len(p.handlers) for p in parts)
-            or any(hasattr(h, 'sync_enter') or graph.catch_edges.get(h) for h in clauses)
-            or not any(
-                later in sources[h].region
-                for i, h in enumerate(clauses) for later in clauses[i + 1:]
-            )
+            or any(hasattr(h, 'sync_enter') for h in clauses)
+        ):
+            continue
+        # A shared group [A, C] and a local B cannot be nested in
+        # either order to give [A, B, C]. A separate try on B's own
+        # recovery code does not preclude reuniting the three clauses.
+        runs = 1 + sum(
+            sources[left] is not sources[right]
+            for left, right in zip(clauses, clauses[1:])
+        )
+        if runs > len(parts):
+            if any(h in sources for head in clauses for h in graph.catch_edges.get(head, ())):
+                continue
+        elif any(graph.catch_edges.get(h) for h in clauses) or not any(
+            later in sources[h].region
+            for i, h in enumerate(clauses) for later in clauses[i + 1:]
         ):
             continue
         combined = parts[0]

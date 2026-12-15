@@ -6350,6 +6350,81 @@ class HandlerOrderTests(unittest.TestCase):
     """The catch clauses of one try and the nesting of tries sharing nodes
     stay in the order the VM tries their handlers."""
 
+    def test_interleaved_error_handlers_after_splitting_a_shared_range(self):
+        """The narrower error sits between two handlers shared with another call."""
+        import shutil
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        import struct
+
+        catches = [b'Ljava/lang/' + name + b';' for name in (
+            b'NullPointerException', b'OutOfMemoryError', b'Error', b'IllegalStateException',
+        )]
+        functions = [(b'LSteps;', name, b'V', ()) for name in (
+            b'first', b'gap', b'last', b'recover',
+        )]
+
+        def body(c):
+            def call(i):
+                return struct.pack('<HHH', 0x71, c['m'][functions[i]], 0)
+
+            code = (
+                call(0) + call(1) + call(2) + b'\x12\x00\x0f\x00'
+                + b'\x0d\x00\x12\x10\x0f\x00'
+                + b'\x0d\x00' + call(3) + b'\x12\x20\x0f\x00'
+                + b'\x0d\x00\x12\x30\x0f\x00'
+                + b'\x0d\x00\x12\x40\x0f\x00'
+            )
+            h = [(c['t'][t], pc) for t, pc in zip(catches, (11, 14, 20, 23))]
+            return code, [
+                (0, 3, [h[0], h[2]], None),
+                (6, 3, h[:3], None),
+                (14, 4, [h[3]], None),
+            ]
+
+        dex = _build_custom_dex([{
+            'desc': b'LOrdered;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'run', b'I', (), 9, (1, 0, 0, body))],
+        }], extra_methods=functions + [(t, b'<init>', b'V', ()) for t in catches])
+        src = AscHandler().getclass(dex, 'LOrdered;')
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            dispatched = AscHandler().getclass(dex, 'LOrdered;')
+        self.assertIn('Steps.recover()', src)
+        if not (shutil.which('javac') and shutil.which('java')):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Steps.java').write_text("""
+class Steps {
+    static int stage;
+    static final OutOfMemoryError failure = new OutOfMemoryError();
+    static void first() { if (stage == 1) throw failure; }
+    static void gap() { if (stage == 2) throw failure; }
+    static void last() {
+        if (stage == 3 || stage == 4) throw failure;
+        if (stage == 5) throw new AssertionError();
+        if (stage == 6) throw new NullPointerException();
+    }
+    static void recover() { if (stage == 4) throw new IllegalStateException(); }
+    public static void main(String[] args) {
+        int[] expected = {0, 3, -1, 2, 4, 3, 1};
+        for (stage = 0; stage < expected.length; ++stage) {
+            try {
+                int got = Ordered.run();
+                if (expected[stage] != got) throw new AssertionError(stage + " -> " + got);
+            } catch (OutOfMemoryError e) {
+                if (stage != 2 || e != failure) throw e;
+            }
+        }
+    }
+}
+""", encoding='utf-8')
+            for output in (src, dispatched):
+                (root / 'Ordered.java').write_text(output, encoding='utf-8')
+                subprocess.run(['javac', 'Ordered.java', 'Steps.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Steps'], cwd=root, timeout=15, check=True)
+
     def test_adjacent_calls_keep_shared_interrupt_before_distinct_fallbacks(self):
         """Both DEX ranges try the same specific handler before a local catch-all."""
         import shutil
