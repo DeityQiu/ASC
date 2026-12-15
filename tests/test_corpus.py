@@ -2010,6 +2010,131 @@ public class Names {
                 self.assertEqual(result.returncode, 0, result.stderr + src + other)
                 subprocess.check_call(['java', 'pkg.Names'], cwd=root)
 
+    def test_direct_enum_array_slots_preserve_names_sharing_and_early_hook(self):
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        cls, base, obj = b'Lpkg/Policy;', b'Ljava/lang/Enum;', b'Ljava/lang/Object;'
+        array = b'[' + cls
+        enum_init = (base, b'<init>', b'V', (b'Ljava/lang/String;', b'I'))
+        tick = (b'Lpkg/Record;', b'tick', b'V', (b'J',))
+        read = (b'Lpkg/Record;', b'read', b'V', (array,))
+        clone = (array, b'clone', obj, ())
+        names = (b'SPARSE', b'HASH_MAP', b'NONE')
+
+        def init(c):
+            return struct.pack('<BBHH', 0x70, 0x30, c['m'][enum_init], 0x210) + b'\x0e\x00'
+
+        def values(c):
+            return (
+                struct.pack('<BBH', 0x62, 0, c['f'][(cls, b'all', array)])
+                + struct.pack('<BBHH', 0x6e, 0x10, c['m'][clone], 0)
+                + b'\x0c\x00' + struct.pack('<BBH', 0x1f, 0, c['t'][array])
+                + b'\x11\x00'
+            )
+
+        def build(early_read=False, hook=True, mismatch=False, observable=False, duplicate=False):
+            def constructor(c):
+                code = init(c)
+                if observable:
+                    observe = struct.pack('<BBHH', 0x71, 0x10, c['m'][read], 0)
+                    return code[:-2] + b'\x12\x00' + observe + code[-2:]
+                return code
+
+            def clinit(c):
+                code = b''
+                if hook:
+                    code = (struct.pack('<BBq', 0x18, 0, -9876543210)
+                            + struct.pack('<BBHH', 0x71, 0x20, c['m'][tick], 0x10))
+                code += b'\x12\x30' + struct.pack('<BBH', 0x23, 0, c['t'][array])
+                for i, name in enumerate(names):
+                    if duplicate and i == 1:
+                        name = names[0]
+                    code += (
+                        struct.pack('<BBH', 0x22, 1, c['t'][cls])
+                        + struct.pack('<BBH', 0x1a, 2, c['s'][name])
+                        + bytes([0x12, (i << 4) | 3])
+                        + struct.pack('<BBHH', 0x70, 0x30, c['m'][(cls, *enum_init[1:])], 0x321)
+                    )
+                    if i == 1:
+                        code += struct.pack('<BBH', 0x69, 1, c['f'][(cls, b'stored', cls)])
+                    if mismatch and i == 2:
+                        code += b'\x12\x13'  # Overwrite slot 1, leave slot 2 null.
+                    code += b'\x4d\x01\x00\x03'
+                    if early_read and not i:
+                        code += struct.pack('<BBHH', 0x71, 0x10, c['m'][read], 0)
+                return code + struct.pack('<BBH', 0x69, 0, c['f'][(cls, b'all', array)]) + b'\x0e\x00'
+
+            dex = _build_custom_dex([{
+                'desc': cls, 'access': 0x4011, 'super': base, 'extra_strings': list(names),
+                'sfields': [(b'stored', cls, 0x4019), (b'all', array, 0x1019)],
+                'directs': [
+                    (b'<init>', b'V', enum_init[3], 0x10001, (3, 3, 3, constructor)),
+                    (b'<clinit>', b'V', (), 0x10008, (4, 0, 3, clinit)),
+                    (b'values', array, (), 9, (1, 0, 1, values)),
+                ],
+            }], extra_methods=[enum_init, tick, read, clone])
+            return AscHandler().getclass(dex, 'Lpkg/Policy;')
+
+        for mode in ('auto', 'dispatch'):
+            with self.subTest(mode=mode), patch.dict(os.environ, ASC_STRUCTURE=mode):
+                src = build()
+                self.assertIn('HASH_MAP', src, src)
+                self.assertIn('stored = HASH_MAP;', src, src)
+                self.assertEqual(src.count('Record.tick('), 1, src)
+                self.assertIn('asc_values', src, src)
+                if not (shutil.which('javac') and shutil.which('java')):
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'Policy.java').write_text(src, encoding='utf-8')
+                    (root / 'Record.java').write_text("""
+package pkg;
+class Record {
+    static int calls;
+    static boolean fail;
+    static void tick(long x) {
+        if (++calls != 1 || x != -9876543210L || Policy.stored != null ||
+            Policy.all != null || Policy.SPARSE != null) throw new AssertionError();
+        if (fail) throw new IllegalArgumentException();
+    }
+    public static void main(String[] args) {
+        fail = args.length != 0;
+        try {
+            Policy[] copy = Policy.asc_values();
+            if (fail || calls != 1 || copy == Policy.all || copy.length != 3 ||
+                copy[1] != Policy.stored || copy[1].ordinal() != 1 ||
+                !copy[1].name().equals("HASH_MAP") || Policy.valueOf("HASH_MAP") != copy[1] ||
+                copy[0] != Policy.SPARSE || copy[2] != Policy.NONE) throw new AssertionError();
+            Policy.all[0] = null;
+            if (Policy.asc_values()[0] != null || copy[0] == null) throw new AssertionError();
+        } catch (ExceptionInInitializerError error) {
+            if (!fail || calls != 1 || !(error.getCause() instanceof IllegalArgumentException))
+                throw error;
+        }
+    }
+}
+""", encoding='utf-8')
+                    subprocess.run(['javac', '-d', tmp, *sorted(root.glob('*.java'))], check=True)
+                    for args in ([], ['fail']):
+                        subprocess.run(['java', '-cp', tmp, 'pkg.Record', *args], check=True)
+        plain = build(hook=False)
+        self.assertIn('SPARSE, HASH_MAP, NONE;', plain, plain)
+        self.assertNotIn('asc_before', plain, plain)
+        for kwargs in (
+            {'early_read': True}, {'mismatch': True}, {'observable': True}, {'duplicate': True},
+        ):
+            explicit = build(**kwargs)
+            self.assertIn('new Policy[3]', explicit, explicit)
+            self.assertNotIn('stored = HASH_MAP;', explicit, explicit)
+            if kwargs.get('early_read'):
+                self.assertIn('Record.read(', explicit, explicit)
+                self.assertLess(explicit.index('Record.read('), explicit.index('"HASH_MAP"'))
+
     def test_enum_values_keeps_hooks_and_clones_the_exposed_array(self):
         import shutil
         import struct

@@ -42,6 +42,7 @@ from dadguard.decompiler.instruction import (
     MoveExpression,
     NewArrayExpression,
     NewInstance,
+    ReturnInstruction,
     StaticExpression,
     StaticInstruction,
     Variable,
@@ -385,11 +386,13 @@ class Plan:
         self.arrays = set()  # variables holding the array of all constants
         self.enum = None  # descriptor of the enum
         self.values_store = None  # non-private backing array visible to callers
+        self.runtime_names = {}
+        self.before_constants = None
 
 
 def plan(
     graph, class_descriptor, names, constructors, methods,
-    values_field=None, expose_values=False,
+    values_field=None, expose_values=False, fields=(),
 ):
     """A Plan, or None if the initialiser does not have the shape.
     values_field: what the field with the array of all constants is
@@ -610,7 +613,114 @@ def plan(
             return None
     result.arrays = arrays
     result.enum = class_descriptor
+    if result.values_store and any(
+        isinstance(ins, ArrayStoreInstruction) for ins in result.creations
+    ):
+        if len(graph.rpo) != 1 or not _direct_enum_slots(result, instructions, methods, fields):
+            return None
     return result
+
+
+def _direct_enum_slots(plan, code, methods, fields):
+    """Validate an exposed array built by a sequence of plain constructors.
+
+    In an aput of new E(name, ordinal), the array operand is the destination,
+    not a read of the unpublished array by the constructor. Prove the entire
+    sequence, including array size and order, before making this distinction.
+    """
+    signature = '(Ljava/lang/String;I)V'
+    init = methods.get((plan.enum, signature))
+    if (
+        not init or plan.bodies or len(plan.arrays) != 1
+        or sum(owner == plan.enum for owner, _ in methods) != 1
+        or _forwarding(init) != (ENUM, signature, [('param', 0), ('param', 1)])
+        or init.get_code().get_tries()
+        or len(code) < 4 or not isinstance(code[-1], ReturnInstruction)
+        or code[-2] is not plan.values_store
+    ):
+        return False
+    body = list(init.get_instructions())
+    start = init.get_code().get_registers_size() - 3
+    if not (
+        len(body) == 2 and body[0].get_op_value() in (0x70, 0x76)
+        and _call_registers(body[0]) == [start, start + 1, start + 2]
+        and body[1].get_op_value() == 0x0e
+    ):
+        return False
+    code = code[:-2]
+    first = code[0]
+    if isinstance(first, AssignExpression) and first.lhs is None:
+        # A tracing hook must run before even the first constant is visible.
+        call = first.rhs
+        if not (
+            type(call) is InvokeStaticInstruction and call.rtype == 'V'
+            and all(isinstance(call.var_map[n], Constant) for n in call.args)
+        ):
+            return False
+        plan.before_constants = first
+        plan.skip.add(first)
+        code = code[1:]
+    if not code or not isinstance(code[0], AssignExpression):
+        return False
+    allocation = code[0]
+    array = allocation.rhs
+    if not (
+        allocation.lhs == plan.values_store.rhs
+        and isinstance(array, NewArrayExpression) and array.type == '[' + plan.enum
+        and isinstance(array.var_map.get(array.size), Constant)
+        and array.var_map[array.size].get_int_value() == len(plan.order)
+    ):
+        return False
+    occupied = {util.field_name(field.get_name()) for field in fields}
+    i = 1
+    for index, name in enumerate(plan.order):
+        call = plan.calls[name]
+        if key(call.triple[2]) != signature or len(call.args) != 2:
+            return False
+        literal, ordinal = (call.var_map[arg] for arg in call.args)
+        if not (
+            isinstance(literal, Constant) and isinstance(literal.cst, str)
+            and literal.cst.isidentifier() and util.field_name(literal.cst) == literal.cst
+            and isinstance(ordinal, Constant) and ordinal.get_int_value() == index
+        ):
+            return False
+        # A field can have been obfuscated independently of Enum.name().
+        # A trivial constructor cannot observe the later alias assignment.
+        runtime = literal.cst
+        if runtime != util.field_name(name):
+            if runtime in occupied or not any(
+                field.get_name() == name and field.get_descriptor() == plan.enum
+                and field.get_access_flags() & 0x401f == 0x4019 for field in fields
+            ):
+                return False
+        if runtime in plan.runtime_names.values():
+            return False
+        plan.runtime_names[name] = runtime
+        expected = call
+        if i < len(code) and isinstance(code[i], AssignExpression):
+            if i + 2 >= len(code):
+                return False
+            make, put = code[i:i + 2]
+            if not (
+                make.rhs is call and isinstance(put, StaticInstruction)
+                and put.clsdesc == plan.enum and put.name == name
+                and put.rhs == make.lhs
+            ):
+                return False
+            expected = make.var_map[make.lhs]
+            i += 2
+        if i >= len(code):
+            return False
+        store = code[i]
+        if not (
+            isinstance(store, ArrayStoreInstruction) and store.array == allocation.lhs
+            and store.var_map.get(store.rhs) is expected
+            and isinstance(store.var_map.get(store.index), Constant)
+            and store.var_map[store.index].get_int_value() == index
+        ):
+            return False
+        i += 1
+    return i == len(code) and all(ins in plan.skip for ins in code)
 
 
 class Values(StaticExpression):
@@ -753,6 +863,10 @@ def settle(plan, graph):
     uses one (a second array of some of them, a map they are put in)
     reads the constant.
     """
+    if plan.runtime_names:
+        # Every slot and constructor operand has already been checked. Replacing
+        # the array operand here would read the static field before publication.
+        return True
     instructions = [ins for node in graph.rpo for ins in node.get_ins() or ()]
     position = {ins: index for index, ins in enumerate(instructions)}
     written = {}  # variable -> the instructions writing it

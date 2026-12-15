@@ -727,6 +727,7 @@ class DvMethod:
                 graph, self.cls_name, *enum,
                 values_field=getattr(self, 'enum_values_field', None),
                 expose_values=getattr(self, 'expose_enum_values', False),
+                fields=getattr(self, 'enum_fields', ()),
             )
             if self.enum_plan is not None and not enums.settle(
                 self.enum_plan, graph
@@ -1995,6 +1996,8 @@ class DvClass:
             )
             # (names of the constants, {constructor: its extra parameters})
             dvmethod.enum_info = getattr(self, '_enum_info', None)
+            if dvmethod.enum_info and dvmethod.name == '<clinit>':
+                dvmethod.enum_fields = self.fields
             dvmethod.enum_values_field = self._enum_values_field()
             dvmethod.expose_enum_values = self._expose_enum_values
             dvmethod.enum_rebuilt = getattr(self, 'enum_values', None) is not None
@@ -2107,6 +2110,8 @@ class DvClass:
         self.failures = {}
         order = list(range(len(self.methods)))
         self.enum_values = None
+        self.enum_names = {}
+        self.enum_hook = None
         if 'enum' in self.access and self.superclass == 'Ljava/lang/Enum;':
             # the static initialiser first: whether it has the shape of an
             # enum decides how the constructors are written
@@ -2148,6 +2153,10 @@ class DvClass:
                     self.enum_values = getattr(processed, 'enum_values', {})
                     self.enum_bodies = processed.enum_plan.bodies
                     self.enum_order = processed.enum_plan.order
+                    self.enum_names = processed.enum_plan.runtime_names
+                    if processed.enum_plan.before_constants is not None:
+                        self.enum_hook = (self._bridge_name('asc_beforeEnum', 0),
+                                          processed.enum_plan.before_tokens)
 
     def _method_name(self, index):
         method = self.methods[index]
@@ -2238,6 +2247,21 @@ class DvClass:
                     enums.static_name(self.thisclass, 'values', '()' + wanted)
                 )
         return found
+
+    def _enum_hook(self):
+        """Evaluate a leading DEX call before the first enum constructor."""
+        name, call = self.enum_hook
+        return [
+            ('COMMENT', '\n    // ASC: run the original initializer hook before any constant is visible.\n'),
+            ('ASC_ENUM', '    private static int %s()\n    {\n        try {\n            ' % name),
+            *call,
+            ('ASC_ENUM', ';\n            return 0;\n        } catch (%s asc_t) {\n'
+             '            throw asc_rethrow(asc_t);\n        }\n    }\n' %
+             util.get_type('Ljava/lang/Throwable;')),
+            ('COMMENT', '\n    // ASC: accept the hook result and delegate to the DEX constructor.\n'),
+            ('ASC_ENUM', '    private %s(int asc_unused) { this(); }\n' %
+             util.member_name(self.thisclass)),
+        ]
 
     def _enum_constants(self) -> list[str]:
         """
@@ -2379,10 +2403,14 @@ class DvClass:
             bodies = getattr(self, 'enum_bodies', None) if is_rebuilt else None
             def constant(name):
                 # (the token says which field it is: names.py)
-                found = [
-                    ('ENUM_CONSTANT', util.field_name(name), self.thisclass, name)
-                ]
-                if rebuilt.get(name):
+                runtime = self.enum_names.get(name)
+                if runtime is None:
+                    found = [('ENUM_CONSTANT', util.field_name(name), self.thisclass, name)]
+                else:
+                    found = [('ASC_ENUM_NAME', runtime)]
+                if self.enum_hook and name == enum_constants[0]:
+                    found.append(('ENUM_ARGUMENTS', '(%s())' % self.enum_hook[0]))
+                elif rebuilt.get(name):
                     found.append(('ENUM_ARGUMENTS', '(%s)' % rebuilt[name]))
                 return found
 
@@ -2420,6 +2448,18 @@ class DvClass:
             if field.get_name() in enum_constants and (
                 field.get_access_flags() & 0x4000
             ):
+                runtime = self.enum_names.get(field.get_name())
+                shown = util.field_name(field.get_name())
+                if runtime and runtime != shown:
+                    source.append(('FIELD', [
+                        ('COMMENT', '    // ASC: DEX field for the constant named %s.\n' % runtime),
+                        ('FIELD_ACCESS', '    public static final '),
+                        ('FIELD_TYPE', util.get_type(self.thisclass), self.thisclass),
+                        ('SPACE', ' '),
+                        ('NAME_FIELD', shown, util.get_type(self.thisclass), field),
+                        ('FIELD_VALUE', ' = ' + runtime),
+                        ('FIELD_END', ';\n'),
+                    ]))
                 continue
             if (
                 is_rebuilt and field.get_name() == self._enum_values_field()
@@ -2522,6 +2562,8 @@ class DvClass:
         else:
             source.extend(self._missing_constructors(is_rebuilt))
             source.extend(self._unimplemented())
+        if is_rebuilt and self.enum_hook:
+            source.append(('ASC_HELPER', self._enum_hook()))
         for _, tokens in getattr(self, '_super_bridges', {}).values():
             source.append(('ASC_HELPER', tokens))
         source.append(("CLASS_END", [('CLASS_END', '}\n')]))

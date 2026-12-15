@@ -650,6 +650,17 @@ class Writer:
         if plan is not None and ins in plan.skip:
             # how the compiler builds an enum (enums.py): not written; a
             # constant's own constructor arguments go to the class header
+            if ins is plan.before_constants:
+                # Put the original call (including its navigation tokens) in
+                # the first constant's argument helper, before publication.
+                saved = self.buffer, self.buffer2
+                self.buffer, self.buffer2 = [], []
+                try:
+                    ins.rhs.visit(self)
+                    plan.before_tokens = self.buffer2
+                finally:
+                    self.buffer, self.buffer2 = saved
+                return
             c_names = plan.creations.get(ins)
             if isinstance(c_names, str):
                 c_names = (c_names,)
