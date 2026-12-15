@@ -1,192 +1,192 @@
 {
-  "raw_detected": 3570,
+  "raw_detected": 4347,
   "raw_total": 4822,
-  "raw_pct": 74.04,
-  "non_equiv_detected": 3530,
+  "raw_pct": 90.15,
+  "non_equiv_detected": 4300,
   "non_equiv_total": 4758,
-  "non_equiv_pct": 74.19,
+  "non_equiv_pct": 90.37,
   "equivalent_total": 64,
   "per_apk": {
     "Clash": {
-      "raw_detected": 943,
+      "raw_detected": 1189,
       "raw_total": 1331,
-      "raw_pct": 70.85,
-      "non_equiv_detected": 928,
+      "raw_pct": 89.33,
+      "non_equiv_detected": 1170,
       "non_equiv_total": 1300,
-      "non_equiv_pct": 71.38,
+      "non_equiv_pct": 90.0,
       "equiv": 31
     },
     "KernelSU": {
-      "raw_detected": 1017,
+      "raw_detected": 1180,
       "raw_total": 1289,
-      "raw_pct": 78.9,
-      "non_equiv_detected": 1002,
+      "raw_pct": 91.54,
+      "non_equiv_detected": 1165,
       "non_equiv_total": 1269,
-      "non_equiv_pct": 78.96,
+      "non_equiv_pct": 91.8,
       "equiv": 20
     },
     "Postern": {
-      "raw_detected": 733,
+      "raw_detected": 867,
       "raw_total": 946,
-      "raw_pct": 77.48,
-      "non_equiv_detected": 726,
+      "raw_pct": 91.65,
+      "non_equiv_detected": 859,
       "non_equiv_total": 938,
-      "non_equiv_pct": 77.4,
+      "non_equiv_pct": 91.58,
       "equiv": 8
     },
     "MT2_subset": {
-      "raw_detected": 877,
+      "raw_detected": 1111,
       "raw_total": 1256,
-      "raw_pct": 69.82,
-      "non_equiv_detected": 874,
+      "raw_pct": 88.46,
+      "non_equiv_detected": 1106,
       "non_equiv_total": 1251,
-      "non_equiv_pct": 69.86,
+      "non_equiv_pct": 88.41,
       "equiv": 5
     }
   },
   "by_kind": {
     "arith_bit_op": {
       "raw": [
-        391,
+        400,
         438,
-        89.27
+        91.32
       ],
       "non_equiv": [
-        391,
+        400,
         430,
-        90.93
+        93.02
       ]
     },
     "cmp_bound": {
       "raw": [
-        396,
+        442,
         464,
-        85.34
+        95.26
       ],
       "non_equiv": [
-        389,
+        434,
         454,
-        85.68
+        95.59
       ]
     },
     "cmp_eq": {
       "raw": [
-        361,
+        437,
         463,
-        77.97
+        94.38
       ],
       "non_equiv": [
-        361,
+        437,
         463,
-        77.97
+        94.38
       ]
     },
     "cond_negate": {
       "raw": [
-        361,
+        435,
         468,
-        77.14
+        92.95
       ],
       "non_equiv": [
-        361,
+        435,
         468,
-        77.14
+        92.95
       ]
     },
     "delete_assign": {
       "raw": [
-        237,
+        268,
         301,
-        78.74
+        89.04
       ],
       "non_equiv": [
-        237,
+        268,
         301,
-        78.74
+        89.04
       ]
     },
     "int_literal_delta": {
       "raw": [
-        180,
+        441,
         466,
-        38.63
+        94.64
       ],
       "non_equiv": [
-        180,
+        439,
         464,
-        38.79
+        94.61
       ]
     },
     "move_sync": {
       "raw": [
-        182,
+        241,
         247,
-        73.68
+        97.57
       ],
       "non_equiv": [
-        182,
+        241,
         247,
-        73.68
+        97.57
       ]
     },
     "move_try": {
       "raw": [
-        158,
+        194,
         253,
-        62.45
+        76.68
       ],
       "non_equiv": [
-        158,
+        194,
         253,
-        62.45
+        76.68
       ]
     },
     "replace_call_arg": {
       "raw": [
-        355,
+        367,
         446,
-        79.6
+        82.29
       ],
       "non_equiv": [
-        355,
+        367,
         446,
-        79.6
+        82.29
       ]
     },
     "replace_return_val": {
       "raw": [
-        348,
+        363,
         412,
-        84.47
+        88.11
       ],
       "non_equiv": [
-        348,
+        363,
         412,
-        84.47
+        88.11
       ]
     },
     "swap_operands": {
       "raw": [
-        328,
+        393,
         403,
-        81.39
+        97.52
       ],
       "non_equiv": [
-        328,
+        393,
         403,
-        81.39
+        97.52
       ]
     },
     "swap_side_effects": {
       "raw": [
-        273,
+        366,
         461,
-        59.22
+        79.39
       ],
       "non_equiv": [
-        240,
+        329,
         417,
-        57.55
+        78.9
       ]
     }
   }

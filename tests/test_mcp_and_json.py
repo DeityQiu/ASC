@@ -1062,14 +1062,52 @@ class McpAndJsonTests(unittest.TestCase):
         self.assertGreaterEqual(guide_txt.count(raw_2dp), 3, f"Expected >=3 occurrences of {raw_2dp} in AGENT_GUIDE.md")
         self.assertIn(f"`{s['non_equiv_detected']:,} / {s['non_equiv_total']:,}`", guide_txt)
         self.assertIn(f"`{s['raw_detected']:,} / {s['raw_total']:,}`", guide_txt)
-        for apk_k in ("Clash", "KernelSU", "Postern", "MT2_subset"):
-            pa = s["per_apk"][apk_k]
-            self.assertIn(f"`{pa['non_equiv_pct']:.2f}%` (`{pa['non_equiv_detected']:,} / {pa['non_equiv_total']:,}`", guide_txt)
-            self.assertIn(f"`{pa['raw_pct']:.2f}%` (`{pa['raw_detected']:,} / {pa['raw_total']:,}`)", guide_txt)
-        for kind_k, kd in s["by_kind"].items():
-            rd, rt, rp = kd["raw"]
-            nd, nt, np = kd["non_equiv"]
-            self.assertIn(f"(`{kind_k}`): **`{rp:.2f}%`** (`{rd} / {rt}`) raw / **`{np:.2f}%`** (`{nd} / {nt}`", guide_txt)
+        # A whole-file count can pass even when the prose describing
+        # verified results still quotes an earlier run.
+        paragraphs = guide_txt.splitlines()
+        verified, = [line for line in paragraphs if line.startswith('- **`"fidelity": "verified"`')]
+        for prefix in ('Droid ASC decompiles', '| `get_method_source` |', '| `get_class_source` |'):
+            row, = [line for line in paragraphs if line.startswith(prefix)]
+            self.assertIn(ne_2dp, row)
+            self.assertIn(raw_2dp, row)
+        for key in ('raw', 'non_equiv'):
+            found, total = s[key + '_detected'], s[key + '_total']
+            rate = s[key + '_pct']
+            self.assertEqual(rate, round(100 * found / total, 2))
+            self.assertIn(f"`{rate:.2f}%` (`{found:,} / {total:,}`)", verified)
+            for index, suffix in enumerate(('_detected', '_total')):
+                self.assertEqual(sum(row[key + suffix] for row in s['per_apk'].values()),
+                                 s[key + suffix])
+                self.assertEqual(sum(row[key][index] for row in s['by_kind'].values()),
+                                 s[key + suffix])
+        self.assertEqual(s['raw_total'] - s['non_equiv_total'], s['equivalent_total'])
+        for operator in ('int_literal_delta', 'replace_call_arg'):
+            rate = s['by_kind'][operator]['non_equiv'][2]
+            self.assertIn(f"`{rate:.2f}%` for `{operator}`", verified)
+
+        # Verify the figures on the named line. Two operators or APKs can
+        # have the same percentage while differing in the denominator.
+        def check_rate_row(name, raw, filtered):
+            def cell(values):
+                found, total, rate = values
+                self.assertEqual(rate, round(100 * found / total, 2), name)
+                return f"`{rate:.2f}%` (`{found:,} / {total:,}`)"
+
+            row, = [line for line in paragraphs if line.startswith(f"| `{name}` |")]
+            self.assertEqual(
+                [item.strip() for item in row.split("|")[-4:-1]],
+                [str(raw[1] - filtered[1]), cell(raw), cell(filtered)],
+                name,
+            )
+
+        def counts(record, group):
+            return [record[group + suffix] for suffix in ("_detected", "_total", "_pct")]
+
+        self.assertEqual(set(s["per_apk"]), {"Clash", "KernelSU", "Postern", "MT2_subset"})
+        for apk, record in [*s["per_apk"].items(), ("All four", s)]:
+            check_rate_row(apk, counts(record, "raw"), counts(record, "non_equiv"))
+        for operator, record in s["by_kind"].items():
+            check_rate_row(operator, record["raw"], record["non_equiv"])
 
         # 3) _confidence_of / _compact_confidence preserves monitor_breakdown split (structured_shift vs degraded_presence)
         conf_deg = ms._confidence_of(
