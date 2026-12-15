@@ -473,6 +473,61 @@ class InvokeCheckTests(unittest.TestCase):
             )
             subprocess.run([JAVAC, '-d', str(root), '-cp', str(root / 'sample'), str(source)], check=True)
 
+    def test_interface_stubs_keep_default_private_and_abstract_methods_distinct(self):
+        import zipfile
+        from droidasc.gates.invoke_check import build_stubs
+        from test_corpus import _build_custom_dex
+
+        one = (1, 1, 0, lambda _: b'\x12\x10\x0f\x00')
+        specs = [{
+            'desc': b'Lp/Contract;', 'access': 0x601, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'hidden', b'I', (), 2, one)],
+            'virtuals': [(b'value', b'I', (), 1, one), (b'required', b'I', (), 0x401, None)],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(specs))
+            for active, out in ((set(), root / 'stubs.jar'), (None, root / 'stubs')):
+                model = _load_dex_model(str(dex), 'all', active_entries=active)
+                try:
+                    build_stubs(model, out)
+                finally:
+                    _reset_util_hooks()
+                if out.is_dir():
+                    data = (out / 'p/Contract.class').read_bytes()
+                else:
+                    with zipfile.ZipFile(out) as jar:
+                        data = jar.read('p/Contract.class')
+                methods = parse_class_file(data)['methods']
+                self.assertEqual(methods['value', '()I'][0], 1)
+                self.assertEqual(methods['required', '()I'][0], 0x401)
+                self.assertEqual(methods['hidden', '()I'][0], 2)
+            source = root / 'Child.java'
+            source.write_text("""
+import p.Contract;
+class Child implements Contract {
+    public int required() { return Contract.super.value(); }
+    public static void main(String[] args) throws Exception {
+        if (!Contract.class.getMethod("value").isDefault()) throw new AssertionError();
+        if (Contract.class.getMethod("required").isDefault()) throw new AssertionError();
+        if (!java.lang.reflect.Modifier.isPrivate(Contract.class.getDeclaredMethod("hidden").getModifiers()))
+            throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+            cp = str(root / 'stubs.jar')
+            subprocess.run([JAVAC, '-cp', cp, '-d', tmp, str(source)], check=True)
+            if shutil.which('java'):
+                import os
+                subprocess.run(['java', '-cp', tmp + os.pathsep + cp, 'Child'], check=True, timeout=15)
+            source.write_text(
+                'import p.Contract; class Child implements Contract { public int required() {'
+                ' return Contract.super.required(); } }', encoding='utf-8',
+            )
+            bad = subprocess.run([JAVAC, '-cp', cp, '-d', tmp, str(source)], capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+
     def test_private_super_bridge_requires_exact_forwarding(self):
         from droidasc.gates.cfg_check import parse_class_cfg
         from droidasc.gates.expr_check import parse_class_expr_and_scopes

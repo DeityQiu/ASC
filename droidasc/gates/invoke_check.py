@@ -5226,7 +5226,6 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             if mname == '<init>':
                 mflags &= ~(0x0400 | 0x0010 | 0x0008 | 0x0100 | 0x0020)
             elif is_itf and not (mflags & 0x0008):
-                mflags |= 0x0400
                 mflags &= ~(0x0010 | 0x0100 | 0x0020)
             else:
                 mflags &= ~0x0100
@@ -5318,7 +5317,13 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             p_str = ''.join(p.descriptor for p in proto.parameters_type)
             r_str = dex.get_type(proto.return_type_idx).descriptor
             raw_desc = f'({p_str}){r_str}'
-            raw_methods.append((m.name, raw_desc, m.access_flags))
+            flags = m.access_flags
+            # I.super.m() requires a concrete interface method in the stub
+            # even if I is in an unselected DEX. Never invent a default
+            # implementation for a declaration with no code.
+            if is_itf and not (flags & 0x0008) and (is_anno or not m.code_offset):
+                flags |= 0x0400
+            raw_methods.append((m.name, raw_desc, flags))
             if m.name == '<init>':
                 own_inits.add(raw_desc)
 
@@ -5468,7 +5473,9 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             + struct.pack('>H', len(cls_attrs))
             + b''.join(cls_attrs)
         )
-        cls_bytes = b'\xca\xfe\xba\xbe\x00\x00\x00\x34' + cp.pack() + body
+        # Private interface methods need Java 9 class files.
+        major = 53 if is_itf and any(f & 0x0002 for _, _, f in raw_methods) else 52
+        cls_bytes = b'\xca\xfe\xba\xbe\x00\x00' + struct.pack('>H', major) + cp.pack() + body
         if zf_stubs is not None:
             zf_stubs.writestr(this_bin + '.class', cls_bytes)
         else:
