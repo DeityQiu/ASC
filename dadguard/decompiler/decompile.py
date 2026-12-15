@@ -707,6 +707,8 @@ class DvMethod:
         split_variables(graph, self.var_to_name, def_uses, use_defs, self.type)
         dead_code_elimination(graph, def_uses, use_defs)
         register_propagation(graph, def_uses, use_defs)
+        if self.name == '<init>':
+            _discard_unused_receiver_copies(graph, def_uses, use_defs)
         propagate_reaching_nulls(graph, self.var_to_name, def_uses, use_defs)
         # constants now sit where they are used, which is what types them
         type_constants(graph, self.type)
@@ -857,6 +859,41 @@ def _drop_var_declaration(graph, var_key) -> None:
             for v in list(decls):
                 if getattr(v, 'v', None) == var_key:
                     decls.pop(v, None)
+
+
+def _discard_unused_receiver_copies(graph, du, ud):
+    """Do not emit reads of uninitialized this after folding all their uses.
+
+    Inlining v.f into v.accept(v.f) can put the call site in DU twice.
+    Replacing the receiver and the field base consumes both occurrences
+    at once. Only prune an entry copy when no operand still reads it,
+    including uses in other blocks and exception handlers.
+    """
+    entry = graph.entry
+    stop = structure._constructor_call(entry.get_ins() or ())
+    if not stop:
+        return
+    live = None
+    for loc, ins in entry.get_loc_with_ins()[:stop]:
+        if not (
+            type(ins) is MoveExpression
+            and type(ins.var_map.get(ins.lhs)) is Variable
+            and isinstance(ins.get_rhs(), ThisParam)
+        ):
+            continue
+        param = ins.get_rhs().v
+        defs = ud.get((param, loc), ())
+        if not defs or any(d >= 0 for d in defs):
+            continue
+        if live is None:
+            live = {v for op in graph.loc_to_ins.values() for v in op.get_used_vars()}
+        if ins.lhs in live:
+            continue
+        for use in du.pop((ins.lhs, loc), ()):
+            ud.pop((ins.lhs, use), None)
+        for d in ud.pop((param, loc)):
+            du[param, d] = [use for use in du[param, d] if use != loc]
+        graph.remove_ins(loc)
 
 
 def _join_late_constructors(graph, def_uses, use_defs=None) -> None:

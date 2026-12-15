@@ -15490,6 +15490,87 @@ class Trace {
         self.assertNotIn('// monitor-', choice, choice)
         self.assertIn('// monitor-', render(True, branch=True))
 
+    def test_uninitialized_this_copy_used_as_receiver_and_field_base(self):
+        """Inlining the field creates a second read at the same call site."""
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        owner, base = b'LReceiverCopy;', b'LParent;'
+        init = (base, b'<init>', b'V', (b'I',))
+        step = (base, b'step', b'V', (b'I',))
+        use = (base, b'use', b'V', (b'I',))
+        field = (base, b'value', b'I')
+
+        def build(c):
+            return (
+                b'\x07\x20'  # move-object v0, this
+                + struct.pack('<BBHH', 0x76, 2, c['m'][init], 2)
+                + b'\x12\x51'
+                + struct.pack('<BBHH', 0x6e, 0x20, c['m'][step], 0x12)
+                + struct.pack('<BBH', 0x52, 1, c['f'][field])
+                + struct.pack('<BBHH', 0x6e, 0x20, c['m'][use], 0x10)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': base,
+            'directs': [(b'<init>', b'V', init[3], 0x10001, (4, 2, 2, build))],
+        }], extra_methods=[init, step, use], extra_fields=[field])
+        for mode in ('auto', 'dispatch'):
+            with self.subTest(mode=mode), patch.dict(os.environ, ASC_STRUCTURE=mode):
+                src = AscHandler().getclass(dex, 'LReceiverCopy;')
+                self.assertNotIn(' = this;', src, src)
+                self.assertLess(src.index('super('), src.index('.step('), src)
+                self.assertIn('.use(', src, src)
+                self.assertEqual(src.count('.value'), 1, src)
+                if not (shutil.which('javac') and shutil.which('java')):
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'ReceiverCopy.java').write_text(src, encoding='utf-8')
+                    (root / 'Parent.java').write_text("""
+class Parent {
+    int value;
+    Parent(int n) { value = n; }
+    void step(int n) { value = value * 10 + n; }
+    void use(int n) { value += n; }
+    public static void main(String[] args) {
+        if (new ReceiverCopy(2).value != 50) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                    subprocess.run(['javac', '-d', tmp, *sorted(root.glob('*.java'))], check=True)
+                    subprocess.run(['java', '-cp', tmp, 'Parent'], check=True)
+
+    def test_constructor_preserves_this_copy_read_only_by_a_handler(self):
+        from dadguard.decompiler.basic_blocks import StatementBlock
+        from dadguard.decompiler.decompile import _discard_unused_receiver_copies
+        from dadguard.decompiler.graph import Graph
+        from dadguard.decompiler.instruction import (
+            AssignExpression, InvokeInstruction, MoveExpression, ThisParam, Variable,
+        )
+
+        receiver, copy = ThisParam(2, 'LFoo;'), Variable(0)
+        move = MoveExpression(copy, receiver, 'L')
+        init = InvokeInstruction('Base', '<init>', receiver, 'V', [], [],
+                                 ('Base', '<init>', '()V'))
+        graph = Graph()
+        graph.entry = StatementBlock('entry', [move, AssignExpression(None, init)])
+        handler = StatementBlock('handler', [MoveExpression(Variable(1), copy, 'L')])
+        graph.rpo = [graph.entry, handler]
+        graph.catch_edges[graph.entry].append(handler)
+        graph.number_ins()
+        du = {(2, -1): [0, 1], (0, 0): [2]}
+        ud = {(2, 0): [-1], (2, 1): [-1], (0, 2): [0]}
+        _discard_unused_receiver_copies(graph, du, ud)
+        self.assertIs(graph.get_ins_from_loc(0), move)
+        self.assertEqual(du[0, 0], [2])
+        self.assertEqual(ud[0, 2], [0])
+
     def test_null_invoke_receiver_preserves_argument_order_and_dereference(self):
         import os
         import shutil
