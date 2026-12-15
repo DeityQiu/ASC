@@ -34,6 +34,7 @@ still valid Java that does what the bytecode does.
 
 import os
 import sys
+from copy import copy
 
 from dadguard.decompiler.instruction import (
     AssignExpression,
@@ -43,6 +44,7 @@ from dadguard.decompiler.instruction import (
     ConditionalExpression,
     ConditionalZExpression,
     Constant,
+    IRForm,
     InvokeInstruction,
     MonitorExitExpression,
     MoveExceptionExpression,
@@ -1323,14 +1325,66 @@ def _constructor_null_check(ins):
     return isinstance(receiver, Variable) and not isinstance(receiver, ThisParam)
 
 
+class _MessageChoice(IRForm):
+    """One switch arm and a default, both producing a String literal."""
+
+    def __init__(self, key, number, selected, fallback):
+        super().__init__()
+        self.type = 'Ljava/lang/String;'
+        self.key = key
+        self.number = number
+        self.selected = selected
+        self.fallback = fallback
+
+    def get_used_vars(self):
+        return self.key.get_used_vars()
+
+    def visit(self, visitor):
+        visitor.write('switch (', data="SWITCH")
+        self.key.visit(visitor)
+        visitor.write(') { case %d -> ' % self.number, data="CASE_XX")
+        self.selected.visit(visitor)
+        visitor.write('; default -> ', data="CASE_DEFAULT")
+        self.fallback.visit(visitor)
+        visitor.write('; }', data="CASE_END")
+
+
+def _constructor_message(switch, key, arms):
+    """Two calls to the same constructor, differing only in a string literal."""
+    if len(arms) != 2:
+        return None
+    values = {}
+    number = None
+    for (labels, default, _), (head, index) in zip(switch.groups, arms):
+        call = head.instructions[index].rhs
+        if (
+            default in values or len(labels) != (0 if default else 1)
+            or len(call.args) != 1 or call.triple[2] != '(Ljava/lang/String;)V'
+        ):
+            return None
+        arg = call.var_map[call.args[0]]
+        if type(arg) is not Constant or arg.get_type() != 'Ljava/lang/String;':
+            return None
+        values[default] = arg
+        if not default:
+            number = labels[0]
+    if not isinstance(number, int):
+        return None
+    value = _MessageChoice(key, number, values[False], values[True])
+    selected = copy(call)
+    selected.var_map = {**call.var_map, call.args[0]: value}
+    return AssignExpression(None, selected)
+
+
 def lift_constructor_switch(graph, tree):
-    """Pull one identical constructor call out of a switch on a local int.
+    """Pull a common constructor target out of a switch on a local int.
 
     Java cannot initialize this in a case arm. Reading a primitive local
     is inert, and a constructor cannot change its caller's local. Check
     every arm, including the default, before moving any instruction.
     Preserve branch-specific null checks in a separate switch before the
     call. Do not duplicate any expression that computes the selector.
+    Return the source annotation, or False if no transformation applies.
     """
     for pos, switch in enumerate(tree):
         if isinstance(switch, Basic):
@@ -1349,6 +1403,7 @@ def lift_constructor_switch(graph, tree):
             return False
         arms = []
         signature = None
+        select_argument = False
         for _, _, body in switch.groups:
             if not body or not isinstance(body[0], Basic):
                 return False
@@ -1378,12 +1433,18 @@ def lift_constructor_switch(graph, tree):
                 else:
                     return False
             current = call.triple, call.var_map[call.base], args
-            if arms and signature != current:
+            if arms and signature[:2] != current[:2]:
                 return False
+            if arms and signature[2] != args:
+                select_argument = True
             signature = current
             arms.append((head, index))
         first, offset = arms[0]
         common = first.instructions[offset]
+        if select_argument:
+            common = _constructor_message(switch, key, arms)
+            if common is None:
+                return False
         checks = []
         for (values, default, _), (head, index) in zip(switch.groups, arms):
             prefix = []
@@ -1391,10 +1452,24 @@ def lift_constructor_switch(graph, tree):
                 prefix.append(Basic(head.node, head.instructions[:index], cut=True))
             checks.append((values, default, prefix + [Break(None)]))
             head.instructions = head.instructions[index + 1:]
+        # If the only continuation is to return from the constructor,
+        # the argument expression has already consumed the entire switch.
+        if (
+            select_argument and pos == len(tree) - 1
+            and all(
+                len(body) == 1 and len(body[0].instructions) == 1
+                and isinstance(body[0].instructions[0], ReturnInstruction)
+                and body[0].instructions[0].arg is None
+                for _, _, body in switch.groups
+            )
+        ):
+            tree.pop()
         tree.insert(pos, Basic(switch.node, [common], cut=True))
         if any(index for _, index in arms):
             tree.insert(pos, Switch(switch.node, checks))
-        return True
+        if select_argument:
+            return 'switch selects the string argument to a common constructor'
+        return 'identical constructor call in every switch arm'
     return False
 
 

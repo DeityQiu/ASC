@@ -433,6 +433,69 @@ class Parent {
             subprocess.run(['javac', 'Parent.java', 'GuardPair.java'], cwd=root, check=True)
             subprocess.run(['java', 'Parent'], cwd=root, timeout=15, check=True)
 
+    def test_constructor_switch_selects_the_string_argument(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        parent = b'Ljava/lang/IllegalArgumentException;'
+        text = b'Ljava/lang/String;'
+        init = (parent, b'<init>', b'V', (text,))
+        other = (parent, b'<init>', b'V', (text, b'Ljava/lang/Throwable;'))
+
+        def render(mixed):
+            def body(c):
+                def arm(msg):
+                    arg = struct.pack('<BBH', 0x1a, 0, c['s'][msg])
+                    if mixed and msg == b'normal':
+                        return (
+                            arg + b'\x12\x01'
+                            + struct.pack('<BBHH', 0x70, 0x30, c['m'][other], 0x102)
+                            + b'\x0e\x00'
+                        )
+                    return arg + struct.pack('<BBHH', 0x70, 0x20, c['m'][init], 2) + b'\x0e\x00'
+
+                default, selected = arm(b'normal'), arm(b'selected')
+                end = 3 + (len(default) + len(selected)) // 2
+                return (
+                    struct.pack('<BBi', 0x2c, 3, end + end % 2)
+                    + default + selected + b'\x00\x00' * (end % 2)
+                    + struct.pack('<HHii', 0x0200, 1, -2, 3 + len(default) // 2)
+                )
+
+            dex = _build_custom_dex([{
+                'desc': b'LReason;', 'access': 1, 'super': parent,
+                'extra_strings': [b'normal', b'selected'],
+                'directs': [(b'<init>', b'V', (b'I',), 0x10001, (4, 2, 3, body))],
+            }], extra_methods=[init, other])
+            return AscHandler().getclass(dex, 'LReason;')
+
+        src = render(False)
+        self.assertEqual(src.count('super('), 1, src)
+        self.assertIn('// ASC: switch selects', src)
+        self.assertEqual(src.count('switch ('), 1, src)
+        self.assertIn('super(switch (', src)
+        self.assertIn('case -2 -> "selected"', src)
+        mixed = render(True)
+        self.assertNotIn('// ASC: switch selects', mixed)
+        self.assertEqual(mixed.count('super('), 2, mixed)
+        if not shutil.which('javac') or not shutil.which('java'):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Reason.java').write_text(src, encoding='utf-8')
+            (root / 'Probe.java').write_text("""
+class Probe {
+    public static void main(String[] args) {
+        if (!"selected".equals(new Reason(-2).getMessage())) throw new AssertionError();
+        if (!"normal".equals(new Reason(2).getMessage())) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+            subprocess.run(['javac', 'Reason.java', 'Probe.java'], cwd=root, check=True)
+            subprocess.run(['java', 'Probe'], cwd=root, timeout=15, check=True)
+
     def test_branch_local_null_check_before_common_super(self):
         import struct
         import subprocess

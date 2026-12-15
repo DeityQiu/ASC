@@ -891,7 +891,7 @@ class TreeWriter(Writer):
     def _write_body(self):
         tree = self.tree
         if self.shared_constructor:
-            self.line('// ASC: identical constructor call in every switch arm', "COMMENT")
+            self.line('// ASC: ' + self.shared_constructor, "COMMENT")
         if getattr(self.graph, 'try_covers_more', False):
             self.line(
                 '// ASC: a try block here also covers code the bytecode does not protect',
