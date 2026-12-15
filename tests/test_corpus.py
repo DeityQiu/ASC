@@ -15490,6 +15490,76 @@ class Trace {
         self.assertNotIn('// monitor-', choice, choice)
         self.assertIn('// monitor-', render(True, branch=True))
 
+    def test_null_invoke_receiver_preserves_argument_order_and_dereference(self):
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        obj, string = b'Ljava/lang/Object;', b'Ljava/lang/String;'
+        hash_code = (obj, b'hashCode', b'I', ())
+        char_at = (string, b'charAt', b'C', (b'I',))
+        length = (string, b'length', b'I', ())
+        argument = (b'LProbe;', b'arg', b'I', ())
+
+        def single(c, method=hash_code):
+            load = (b'\x12\x00' if method == hash_code
+                    else struct.pack('<BBH', 0x1a, 0, c['s'][b'null']))
+            invoke = struct.pack('<BBHH', 0x6e, 0x10, c['m'][method], 0)
+            return load + invoke + b'\x0a\x01\x0f\x01'
+
+        def with_arg(c):
+            return (
+                b'\x12\x00'
+                + struct.pack('<BBHH', 0x71, 0, c['m'][argument], 0) + b'\x0a\x01'
+                + struct.pack('<BBHH', 0x74, 2, c['m'][char_at], 0) + b'\x0a\x01\x0f\x01'
+            )
+
+        dex = _build_custom_dex([{
+            'desc': b'LReceiver;', 'access': 1, 'super': obj, 'extra_strings': [b'null'],
+            'directs': [
+                (b'plain', b'I', (), 9, (2, 0, 1, single)),
+                (b'indexed', b'C', (), 9, (2, 0, 2, with_arg)),
+                (b'text', b'I', (), 9, (2, 0, 1, lambda c: single(c, length))),
+            ],
+        }], extra_methods=[hash_code, char_at, length, argument])
+        for mode in ('auto', 'dispatch'):
+            with self.subTest(mode=mode), patch.dict(os.environ, ASC_STRUCTURE=mode):
+                src = AscHandler().getclass(dex, 'LReceiver;')
+                self.assertNotIn('null.', src, src)
+                self.assertIn('"null"', src, src)
+                if mode == 'auto':
+                    self.assertIn('ASC: typed null receiver', src, src)
+                if not (shutil.which('javac') and shutil.which('java')):
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'Receiver.java').write_text(src, encoding='utf-8')
+                    (root / 'Probe.java').write_text("""
+class Probe {
+    static int calls;
+    static int arg() {
+        if (++calls == 2) throw new IllegalStateException();
+        return 1;
+    }
+    public static void main(String[] args) {
+        if (Receiver.text() != 4) throw new AssertionError();
+        try { Receiver.plain(); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        try { Receiver.indexed(); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        if (calls != 1) throw new AssertionError();
+        try { Receiver.indexed(); throw new AssertionError(); }
+        catch (IllegalStateException expected) { }
+        if (calls != 2) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                    subprocess.run(['javac', 'Receiver.java', 'Probe.java'], cwd=root, check=True)
+                    subprocess.run(['java', '-cp', str(root), 'Probe'], cwd=root, check=True)
+
     def test_synchronized_reacquisition_keeps_each_guarded_store_with_its_handler(self):
         import os
         import shutil

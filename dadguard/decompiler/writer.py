@@ -46,6 +46,7 @@ from dadguard.decompiler.instruction import (
     NewArrayExpression,
     NewInstance,
     Param,
+    RawConstant,
     ReturnInstruction,
     StringConcatExpression,
     TernaryExpression,
@@ -1333,6 +1334,18 @@ class Writer:
                 self.visit_base_class(shown_itf, data=itf_qual)
                 self.write('.super')
                 self.write_ext(('SUPER_QUALIFIER', '.super'))
+            elif (
+                name != '<init>'
+                and isinstance(base, RawConstant)
+                and base.cst == 'null'
+                and base.get_type()
+                and base.get_type()[0] in 'L['
+            ):
+                # Resolve the call on its declared owner. Keep the real invoke
+                # so its arguments still run before the null check.
+                owner = base.get_type()
+                self.write('/* ASC: typed null receiver */ ', data="COMMENT_NOTE")
+                self.visit_check_cast(base, get_type(owner), owner)
             elif self._erased_field_store(base, name, args, invokeInstr):
                 self.write('/* ASC: erased store */ ', data="COMMENT_NOTE")
                 self.write('((%s) ' % get_type(base.ftype), data="CAST")
