@@ -34,6 +34,79 @@ def _compile_java(tmp: Path, code: str) -> Path:
 
 
 class ExprCheckTests(unittest.TestCase):
+    def test_suppressed_exception_is_observable_with_a_more_specific_receiver(self):
+        """DEX names Throwable. javac can name the exception subclass."""
+        obj = b'Ljava/lang/Object;'
+        error = b'Ljava/lang/Throwable;'
+        io = b'Ljava/io/IOException;'
+        owner = b'Lp/ExprProbe;'
+        add = (error, b'addSuppressed', b'V', (error,))
+        touch = (owner, b'touch', b'V', ())
+
+        def call(c):
+            return struct.pack('<BBHH', 0x6e, 0x20, c['m'][add], 0x32)
+
+        def locked(c):
+            code = b'\x1d\x01' + call(c) + b'\x1e\x01\x0e\x00\x0d\x00\x1e\x01\x27\x00'
+            return code, [(1, 4, [], 6), (7, 1, [], 6)]
+
+        def guarded(c):
+            before = struct.pack('<BBHH', 0x71, 0, c['m'][touch], 0)
+            return before + call(c) + b'\x0e\x00\x0d\x00\x0e\x00', [(0, 6, [], 7)]
+
+        def branch(c):
+            return b'\x38\x01\x05\x00' + call(c) + b'\x0e\x00'
+
+        cases = [
+            (locked, obj, b'inside', b'outside'),
+            (guarded, obj, b'covered', b'uncovered'),
+            (branch, b'Z', b'positive', b'negative'),
+        ]
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': obj,
+            'directs': [(*touch[1:], 0x109, None)] + [
+                (name, b'V', (arg, receiver, error), 9, (4, 3, 2, fn))
+                for fn, arg, same, changed in cases
+                for name, receiver in ((same, io), (changed, io), (changed + b'Base', error))
+            ],
+        }], extra_methods=[add])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'classes.dex').write_bytes(dex)
+            classes = _compile_java(path, """
+package p;
+import java.io.IOException;
+class ExprProbe {
+    static native void touch();
+    static void inside(Object o, IOException a, Throwable b) { synchronized (o) { a.addSuppressed(b); } }
+    static void outside(Object o, IOException a, Throwable b) { synchronized (o) {} a.addSuppressed(b); }
+    static void outsideBase(Object o, Throwable a, Throwable b) { synchronized (o) {} a.addSuppressed(b); }
+    static void covered(Object o, IOException a, Throwable b) {
+        try { touch(); a.addSuppressed(b); } catch (Throwable t) {}
+    }
+    static void uncovered(Object o, IOException a, Throwable b) {
+        try { touch(); } catch (Throwable t) { return; }
+        a.addSuppressed(b);
+    }
+    static void uncoveredBase(Object o, Throwable a, Throwable b) {
+        try { touch(); } catch (Throwable t) { return; }
+        a.addSuppressed(b);
+    }
+    static void positive(boolean f, IOException a, Throwable b) { if (f) a.addSuppressed(b); }
+    static void negativeBase(boolean f, Throwable a, Throwable b) { if (!f) a.addSuppressed(b); }
+    static void negative(boolean f, IOException a, Throwable b) { if (!f) a.addSuppressed(b); }
+}
+""")
+            model = _load_dex_model(str(path / 'classes.dex'), 'all')
+            try:
+                result = compare_expr_and_scopes(model, classes)
+            finally:
+                _reset_util_hooks()
+        for gate, name in [('monitor', 'outside'), ('try', 'uncovered'), ('polarity', 'negative')]:
+            with self.subTest(gate=gate):
+                shifts = result[gate + '_shifts']
+                self.assertEqual({s[1] for s in shifts}, {name, name + 'Base'}, shifts)
+
     def test_custom_enum_values_is_an_observable_branch_and_lock_event(self):
         owner = b'Lp/Mode;'
         obj = b'Ljava/lang/Object;'

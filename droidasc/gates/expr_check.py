@@ -5646,6 +5646,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     ud = unmap_desc(d) if is_cls_side else d
                     if is_boxing(uo, n, ud) or (uo in _UNBOX_NUMBER_OWNERS and (n, ud) in _UNBOX_NUMBER_METHODS):
                         return None
+                    # Keep addSuppressed as a real mutation of the receiver.
+                    # DEX can name Throwable while javac names its subclass.
+                    # Both must reach the same call event below.
                     if (uo, n, ud) in (
                         ('java/lang/Integer', 'compare', '(II)I'),
                         ('java/lang/Long', 'compare', '(JJ)I'),
@@ -5655,7 +5658,6 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         ('java/util/Objects', 'requireNonNull', '(Ljava/lang/Object;)Ljava/lang/Object;'),
                         ('java/lang/Class', 'getName', '()Ljava/lang/String;'),
                         ('java/lang/Class', 'forName', '(Ljava/lang/String;)Ljava/lang/Class;'),
-                        ('java/lang/Throwable', 'addSuppressed', '(Ljava/lang/Throwable;)V'),
                     ) or (n == 'getClass' and ud == '()Ljava/lang/Class;'):
                         return None
                     if (
