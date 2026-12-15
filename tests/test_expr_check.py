@@ -158,6 +158,61 @@ class ExprProbe {
                 self.assertEqual({s[1] for s in shifts}, expected, shifts)
                 self.assertTrue(all(s[3][0] == 'monitor_access_shift' for s in shifts), shifts)
 
+    def test_try_redundant_subtype_needs_the_same_target_at_every_occurrence(self):
+        owner = b'Lp/ExprProbe;'
+        touch = (owner, b'touch', b'V', ())
+        child = b'Ljava/lang/IllegalArgumentException;'
+        parent = b'Ljava/lang/Exception;'
+        middle = b'Ljava/lang/RuntimeException;'
+        unrelated = b'Ljava/lang/Error;'
+
+        def method(first, second):
+            def body(c):
+                call = struct.pack('<BBHH', 0x71, 0, c['m'][touch], 0)
+                code = call + call + b'\x12\x00\x0f\x00\x0d\x00\x12\x10\x0f\x00'
+                if any(dst == 11 for _, dst in first + second):
+                    code += b'\x0d\x00\x12\x20\x0f\x00'
+                return code, [
+                    (pc, 3, [(c['t'][typ], dst) for typ, dst in handlers], None)
+                    for pc, handlers in ((0, first), (3, second))
+                ]
+            return body
+
+        shared = [(child, 8), (parent, 8)]
+        split = [(child, 11), (parent, 8)]
+        broad = [(parent, 8)]
+        cases = {
+            'same': (shared, broad),
+            'different': (split, broad),
+            'oneDifferent': (shared, split),
+            'unrelated': ([(unrelated, 8), (parent, 8)], broad),
+            'interrupted': ([(child, 8), (middle, 11), (parent, 8)], [(middle, 11), (parent, 8)]),
+        }
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'touch', b'V', (), 0x109, None)] + [
+                (name.encode(), b'I', (), 9, (1, 0, 0, method(*ranges)))
+                for name, ranges in cases.items()
+            ],
+        }], extra_methods=[(t, b'<init>', b'V', ()) for t in (child, parent, middle, unrelated)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            df = root / 'classes.dex'
+            df.write_bytes(dex)
+            methods = []
+            for name in cases:
+                prior = 'catch (RuntimeException e) { return 2; }' if name == 'interrupted' else ''
+                methods.append(f'static int {name}() {{ try {{ touch(); touch(); return 0; }} '
+                               + prior + ' catch (Exception e) { return 1; } }')
+            cls_dir = _compile_java(root, 'package p; public class ExprProbe { static native void touch(); '
+                                    + ' '.join(methods) + ' }')
+            model = _load_dex_model(str(df), 'classes.dex')
+            try:
+                shifts = compare_expr_and_scopes(model, cls_dir)['try_shifts']
+            finally:
+                _reset_util_hooks()
+        self.assertEqual({x[1] for x in shifts}, set(cases) - {'same'}, shifts)
+
     def test_try_preserves_read_failures_and_repeated_call_coverage(self):
         owner, npe = b'Lp/ExprProbe;', b'Ljava/lang/NullPointerException;'
         touch = (owner, b'touch', b'V', ())

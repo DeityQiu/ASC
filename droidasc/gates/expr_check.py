@@ -3088,6 +3088,25 @@ def _empty_method_scan():
     }
 
 
+def _redundant_catch_type(routes, missing, retained, is_subtype):
+    """A subtype can disappear only if its immediate fallback does the same work."""
+    seen = False
+    for row in routes:
+        for i, (typ, handler) in enumerate(row):
+            if typ != missing:
+                continue
+            if i + 1 == len(row):
+                return False
+            parent, other = row[i + 1]
+            if (
+                other != handler or parent not in retained
+                or not is_subtype(missing, parent)
+            ):
+                return False
+            seen = True
+    return seen
+
+
 def scan_dex_method_expr_and_scopes(
     dex, method, synth_methods=frozenset(), const_sfield_fn=None, *, integer_uses=None, static_read_key=None,
 ):
@@ -4412,6 +4431,8 @@ def scan_dex_method_expr_and_scopes(
             hb_e for _, _, hps_e in tries_list for _, ha_e in hps_e if (hb_e := find_block(ha_e)) is not None
         ),
     }
+    # Preserve the landing pads and the order within each DEX try range.
+    out['catch_routes'] = tuple(h_pairs for _, _, h_pairs in tries_list)
     for _, _, h_pairs in tries_list:
         for tdesc, h_addr in h_pairs:
             if tdesc is not None:
@@ -5673,6 +5694,14 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
                     d_spec = d_ct_raw - {'Ljava/lang/Throwable;'}
                     c_spec = c_ct_raw - {'Ljava/lang/Throwable;'}
+                    # javac rejects multi-catch alternatives related by
+                    # subclassing. Require the same target on every route,
+                    # with no intervening filter, and a surviving parent.
+                    for absent in d_spec - c_spec:
+                        if _redundant_catch_type(
+                            dm_scan.get('catch_routes', ()), absent, d_spec & c_spec, is_sub_desc
+                        ):
+                            d_spec.remove(absent)
                     d_has_any = ('Ljava/lang/Throwable;' in d_ct_raw) or dm_scan.get('has_finally_catchall', False)
                     c_has_any = ('Ljava/lang/Throwable;' in c_ct_raw) or eff_c.get('has_finally_catchall', False)
 
