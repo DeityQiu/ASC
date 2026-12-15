@@ -34,6 +34,56 @@ def _compile_java(tmp: Path, code: str) -> Path:
 
 
 class ExprCheckTests(unittest.TestCase):
+    def test_custom_enum_values_is_an_observable_branch_and_lock_event(self):
+        owner = b'Lp/Mode;'
+        obj = b'Ljava/lang/Object;'
+        hook = (b'Lp/Trace;', b'tick', b'V', ())
+        values = (owner, b'values', b'[' + owner, ())
+
+        def body(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][hook], 0) + b'\x12\x00\x11\x00'
+
+        def choice(c):
+            call = struct.pack('<BBHH', 0x71, 0, c['m'][values], 0)
+            return b'\x38\x00\x05\x00' + call + b'\x0e\x00'
+
+        def held(c):
+            call = struct.pack('<BBHH', 0x71, 0, c['m'][values], 0)
+            code = b'\x1d\x01' + call + b'\x1e\x01\x0e\x00\x0d\x00\x1e\x01\x27\x00'
+            return code, [(1, 4, [], 6), (7, 1, [], 6)]
+
+        dex = _build_custom_dex([
+            {'desc': owner, 'access': 0x4011, 'super': b'Ljava/lang/Enum;',
+             'directs': [(*values[1:], 9, (1, 0, 0, body))]},
+            {'desc': b'Lp/ExprProbe;', 'access': 1, 'super': obj,
+             'directs': [(name, b'V', (b'Z',), 9, (1, 1, 0, choice))
+                         for name in (b'good', b'flip', b'bypass')] +
+                        [(name, b'V', (obj,), 9, (2, 1, 0, held))
+                         for name in (b'inside', b'outside')]},
+        ], extra_methods=[hook])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'classes.dex').write_bytes(dex)
+            classes = _compile_java(path, """
+package p;
+class Trace { static native void tick(); }
+enum Mode { A; static Mode[] asc_values() { Trace.tick(); return null; } }
+class ExprProbe {
+    static void good(boolean b) { if (b) Mode.asc_values(); }
+    static void flip(boolean b) { if (!b) Mode.asc_values(); }
+    static void bypass(boolean b) { if (b) Mode.values(); }
+    static void inside(Object lock) { synchronized (lock) { Mode.asc_values(); } }
+    static void outside(Object lock) { synchronized (lock) { } Mode.asc_values(); }
+}
+""")
+            model = _load_dex_model(str(path / 'classes.dex'), 'all')
+            try:
+                result = compare_expr_and_scopes(model, classes)
+            finally:
+                _reset_util_hooks()
+        self.assertEqual({r[1] for r in result['polarity_shifts']}, {'flip', 'bypass'})
+        self.assertEqual({r[1] for r in result['monitor_shifts']}, {'outside'})
+
     def test_corpus_dex_passes_all_five_new_gates_with_zero_shifts(self):
         res = run_expr_check(str(CORPUS_DEX), jobs=1)
         self.assertGreaterEqual(res['stats']['compared_methods'], 190)

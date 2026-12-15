@@ -5603,7 +5603,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         return None
                     if (
                         (n == 'ordinal' and ud == '()I' and is_enum_owner(uo))
-                        or (n == 'values' and ud == f'()[L{uo};' and is_enum_owner(uo))
+                        # Only javac's default enum lookup is scaffolding.
+                        # A preserved DEX implementation can call user code.
+                        or (
+                            n == 'values' and ud == f'()[L{uo};' and is_enum_owner(uo)
+                            and (is_cls_side or resolve_dex_method_name(uo, n, ud, True) == n)
+                        )
                         or (n == 'clone' and ud == '()Ljava/lang/Object;' and uo.startswith('[L') and uo.endswith(';') and is_enum_owner(uo[2:-1]))
                     ):
                         return None
