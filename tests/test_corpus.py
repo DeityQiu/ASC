@@ -6362,36 +6362,46 @@ class HandlerOrderTests(unittest.TestCase):
         take = (b'LQueue;', b'take', b'V', ())
         run = (b'LQueue;', b'execute', b'V', ())
 
-        def body(c):
+        flag = (b'LQueue;', b'flag', b'I', ())
+
+        def body(c, conditional=False):
             def call(q):
                 return struct.pack('<HHH', 0x71, c['m'][q], 0)
 
+            # When the second try includes a branch, its two protected
+            # blocks still have the same priority and fallback address.
+            check = call(flag) + b'\x0a\x00\x38\x00\x05\x00' if conditional else b''
             code = (
-                call(take) + call(run) + b'\x12\x00\x0f\x00'
+                call(take) + check + call(run) + b'\x12\x00\x0f\x00'
                 + b'\x0d\x00\x12\xf0\x0f\x00'
                 + b'\x0d\x00\x12\xe0\x0f\x00'
                 + b'\x0d\x00\x12\x10\x0f\x00'
             )
-            return code, [(0, 3, [(c['t'][interrupted], 14)], 8),
-                          (3, 3, [(c['t'][interrupted], 14)], 11)]
+            start = 8 + len(check) // 2
+            first = [(c['t'][interrupted], start + 6)]
+            return code, [(0, 3, first, start), (3, start - 5, first, start + 3)]
 
         dex = _build_custom_dex([{
             'desc': b'LDrain;', 'access': 1, 'super': b'Ljava/lang/Object;',
-            'directs': [(b'run', b'I', (), 9, (1, 0, 0, body))],
-        }], extra_methods=[take, run, (interrupted, b'<init>', b'V', ())])
+            'directs': [
+                (b'run', b'I', (), 9, (1, 0, 0, body)),
+                (b'branch', b'I', (), 9, (1, 0, 0, lambda c: body(c, True))),
+            ],
+        }], extra_methods=[take, run, flag, (interrupted, b'<init>', b'V', ())])
         src = AscHandler().getclass(dex, 'LDrain;')
         with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
             dispatched = AscHandler().getclass(dex, 'LDrain;')
         if not (shutil.which('javac') and shutil.which('java')):
             self.assertEqual(re.findall(r'catch \((InterruptedException|Throwable) ', src),
-                             ['InterruptedException', 'Throwable'] * 2, src)
+                             ['InterruptedException', 'Throwable'] * 4, src)
             return
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'Queue.java').write_text("""
 class Queue {
     static int at, calls;
-    static boolean interrupt;
+    static boolean interrupt, skip;
+    static int flag() { return skip ? 0 : 1; }
     static void step() throws InterruptedException {
         if (++calls != at) return;
         if (interrupt) throw new InterruptedException();
@@ -6408,8 +6418,15 @@ class Queue {
                 int expected = at == 0 ? 0 : interrupt ? 1 : -at;
                 if (answer != expected || calls != (at == 0 ? 2 : at))
                     throw new AssertionError(at + "/" + interrupt + " -> " + answer);
+                calls = 0;
+                if (Drain.branch() != expected || calls != (at == 0 ? 2 : at))
+                    throw new AssertionError("branch " + at + "/" + interrupt);
             }
         }
+        skip = true;
+        at = 2;
+        calls = 0;
+        if (Drain.branch() != 0 || calls != 1) throw new AssertionError("skipped call");
     }
 }
 """, encoding='utf-8')

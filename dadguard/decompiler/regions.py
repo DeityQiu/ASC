@@ -2888,21 +2888,22 @@ def _split_overlapping(graph, idoms, groups):
     return kept
 
 
-def _join_single_site_clauses(graph, idoms, groups):
-    # Splitting a shared handler can leave several groups for the same
-    # instruction. Growing the earlier group over a later catch head
-    # would put the later catch on the *inside*, reversing DEX priority.
-    # Reassemble sibling clauses before computing overlaps. An outer try
-    # that also protects the inner handler must remain separate.
-    sites = {}
+def _join_sibling_clauses(graph, idoms, groups):
+    # Splitting a shared handler can leave several groups covering the
+    # same instructions. Growing the earlier group over a later catch head
+    # would put the later catch on the inside, reversing DEX priority.
+    # An outer try that also protects the inner handler stays separate.
+    ranges = {}
     for group in groups:
-        if len(group.protected) == 1:
-            sites.setdefault(group.protected[0], []).append(group)
+        ranges.setdefault(frozenset(group.protected), []).append(group)
     removed = set()
-    for site, parts in sites.items():
+    for parts in ranges.values():
         if len(parts) < 2:
             continue
-        clauses = list(graph.catch_edges.get(site, ()))
+        protected = parts[0].protected
+        clauses = list(graph.catch_edges.get(protected[0], ()))
+        if any(graph.catch_edges.get(n) != clauses for n in protected[1:]):
+            continue
         sources = {h: part for part in parts for h in part.handlers}
         if (
             set(clauses) != set(sources)
@@ -2930,7 +2931,7 @@ def _separate(graph, idoms, groups):
     there) and is where the second one starts, so the two overlap, which
     blocks cannot. The first then ends where the second begins.
     """
-    _join_single_site_clauses(graph, idoms, groups)
+    _join_sibling_clauses(graph, idoms, groups)
     blocked = {id(group): set() for group in groups}
     by_node = {}
     for idx, g in enumerate(groups):
