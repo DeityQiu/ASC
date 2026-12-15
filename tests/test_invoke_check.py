@@ -3801,6 +3801,122 @@ class Child implements Contract {
             flagged = {m_n for _, m_n, _, _, _ in bad_res['provenance_shifts']}
             self.assertEqual(flagged, {'mComputed', 'mFields', 'mCalls', 'mSameOrd', 'mTwoLogs'})
 
+    def test_integer_add_zero_keeps_the_original_call_argument(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/Offset;'
+        sink = owner, b'sink', b'V', (b'I',)
+        # v2=x and v3=y. The first two additions have literal operands.
+        # The others read a zero register (on either side, including /2addr).
+        add = {
+            'small': b'\xd8\x00\x02\x00',
+            'wideLiteral': b'\xd0\x20\x00\x00',
+            'pair': b'\x12\x01\x90\x00\x01\x02',
+            'inPlace': b'\x12\x00\xb0\x20',
+            'merged': b'\xd8\x00\x02\x00',
+        }
+
+        as_float = owner, b'sinkFloat', b'V', (b'F',)
+
+        def body(ops, dest=sink):
+            return lambda c: ops + struct.pack('<BBHH', 0x71, 0x10, c['m'][dest], 0) + b'\x0e\x00'
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'sink', b'V', (b'I',), 0x109, None),
+                (b'sinkFloat', b'V', (b'F',), 0x109, None),
+                (b'signed', b'V', (b'F',), 9, (1, 1, 1, body(b'', as_float))),
+            ] + [
+                (name.encode(), b'V', (b'I', b'I'), 9, (4, 2, 1, body(code)))
+                for name, code in add.items()
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'Offset.java'
+            target = root / 'classes.dex'
+            target.write_bytes(dex)
+            for expressions, changed in (
+                (('x + 0', 'x + 0', '0 + x', 'x', 'x + 0'), False),
+                (('y + 0', 'x + 1', 'x + y', 'x + (y == 0 ? 0 : 1)', 'x + (y < 0 ? 0 : y)'), True),
+            ):
+                methods = [
+                    f'static void {name}(int x, int y) {{ sink({expr}); }}'
+                    for name, expr in zip(add, expressions)
+                ]
+                # Adding +0.0f changes the sign of -0.0f.
+                methods.append('static native void sinkFloat(float a);')
+                arg = 'x + 0.0f' if changed else 'x'
+                methods.append(f'static void signed(float x) {{ sinkFloat({arg}); }}')
+                source.write_text(
+                    'package p; public class Offset { static native void sink(int a);\n'
+                    + '\n'.join(methods) + '\n}\n', encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(source)], check=True)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    result = compare_invokes(model, root)
+                finally:
+                    _reset_util_hooks()
+                shifts = result['provenance_shifts']
+                self.assertEqual({r[1] for r in shifts}, (set(add) | {'signed'}) if changed else set(), shifts)
+
+    def test_zero_initialized_loop_counter_is_not_the_current_input(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/Counter;'
+        read = owner, b'read', b'I', ()
+        sink = owner, b'sink', b'V', (b'I',)
+
+        def loop(c):
+            return (
+                b'\x12\x00'                                    # 0 total = 0
+                + struct.pack('<BBHH', 0x71, 0, c['m'][read], 0)
+                + b'\x0a\x01\x3a\x01\x07\x00'                  # 4 n = read(), 5 if n < 0 goto 12
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 1)
+                + b'\xb0\x10\x28\xf6\x0e\x00'                  # 10 total += n, 11 goto 1, 12 return
+            )
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'read', b'I', (), 0x109, None),
+                (b'sink', b'V', (b'I',), 0x109, None),
+                (b'loop', b'V', (), 9, (2, 0, 1, loop)),
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'Counter.java'
+            target = root / 'classes.dex'
+            target.write_bytes(dex)
+            for arg in ('n', 'total'):
+                source.write_text(f"""
+                    package p;
+                    public class Counter {{
+                        static native int read();
+                        static native void sink(int n);
+                        static void loop() {{
+                            int total = 0;
+                            while (true) {{
+                                int n = read();
+                                if (n < 0) return;
+                                sink({arg});
+                                total += n;
+                            }}
+                        }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(source)], check=True)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_invokes(model, root)['provenance_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([r[1] for r in shifts], ['loop'] if arg == 'total' else [], shifts)
+
     def test_long_bitwise_not_and_const_expr_subhead_with_counterexamples(self):
         """Gate 3 matches DEX `not-long` (`~x`) against javac `ldc2_w -1L; lxor` and DEX un-folded `(0 + 1)` index against `buf[1]`, while rejecting `x ^ 2L` and `buf[dynIdx]`."""
         import struct

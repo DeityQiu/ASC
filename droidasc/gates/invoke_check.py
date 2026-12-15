@@ -1969,7 +1969,15 @@ def _compute_jvm_call_provenance(
                         r_neg1 = r_neg1 or (ci_i[2] == -1)
                         r_neg = r_neg or (ci_i[2] < 0)
                 _c_only_j = frozenset({'CONST', 'NULL_ZERO', '_ONE'})
-                if op == 0x82 and '_ONE' in (r_p or ()) and l_p and not (l_p <= _c_only_j):
+                # A loop counter also looks like a singleton zero before
+                # the first back edge. Require a literal in this block.
+                if op == 0x60 and r_is_z and prev_op == 0x03 and l_p:  # x + iconst_0
+                    stk.append(l_p)
+                elif (op == 0x60 and l_is_z and r_p and idx_in_b >= 2
+                      and b_ins[idx_in_b - 2][2] == 0x03
+                      and (prev_op == 0x15 or 0x1A <= prev_op <= 0x1D)):  # iconst_0 + iload
+                    stk.append(r_p)
+                elif op == 0x82 and '_ONE' in (r_p or ()) and l_p and not (l_p <= _c_only_j):
                     stk.append(l_p)
                 elif op == 0x82 and '_ONE' in (l_p or ()) and r_p and not (r_p <= _c_only_j):
                     stk.append(r_p)
@@ -3025,15 +3033,21 @@ def scan_dex_method_provenance(
         last_res = in_res
         b_ins = block_insns[bi]
         d_cmp_regs = {}
+        # Only literal definitions in this block can justify add-int by
+        # zero. Do not propagate a provisional zero across a loop edge.
+        local_zeros = set()
 
         def _clear_flags(reg_idx):
+            local_zeros.discard(reg_idx)
             cur_ones.discard(reg_idx)
             cur_neg1.discard(reg_idx)
             cur_negs.discard(reg_idx)
 
         def _set_int_flags(reg_idx, val: int, wide: bool = False):
             _clear_flags(reg_idx)
-            if val == 1:
+            if val == 0 and not wide:
+                local_zeros.add(reg_idx)
+            elif val == 1:
                 cur_ones.add(reg_idx)
             elif val == -1:
                 cur_neg1.add(reg_idx)
@@ -3362,6 +3376,10 @@ def scan_dex_method_provenance(
                     uop_d = {0x7B: 'I_NEG', 0x7C: 'I_NOT', 0x7D: 'L_NEG', 0x7E: 'L_NOT', 0x7F: 'F_NEG', 0x80: 'D_NEG'}[op]
                     ca_u = _make_computed_atom(uop_d, src_p)
                     p = frozenset({ca_u, 'CONST_EXPR'}) if _is_cexpr_prov(src_p) else frozenset({ca_u})
+                elif op == 0xB0 and b in local_zeros and cur_regs.get(a):
+                    p = cur_regs[a]
+                elif op == 0xB0 and a in local_zeros and cur_regs.get(b):
+                    p = cur_regs[b]
                 elif op == 0xB7 and b in cur_ones and cur_regs.get(a) and not (cur_regs.get(a) <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
                     p = cur_regs.get(a)
                 elif op == 0xB7 and a in cur_ones and cur_regs.get(b) and not (cur_regs.get(b) <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
@@ -3425,7 +3443,11 @@ def scan_dex_method_provenance(
                         op_nm_3r = _PROV_DEX_BIN_TABLE[op - 0x90]
                         b_z = pb == frozenset({'NULL_ZERO'})
                         c_z = pc_r == frozenset({'NULL_ZERO'})
-                        if op == 0x97 and rc_i in cur_ones and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                        if op == 0x90 and rc_i in local_zeros and pb:
+                            p = pb
+                        elif op == 0x90 and rb_i in local_zeros and pc_r:
+                            p = pc_r
+                        elif op == 0x97 and rc_i in cur_ones and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
                             p = pb
                         elif op == 0x97 and rb_i in cur_ones and pc_r and not (pc_r <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
                             p = pc_r
