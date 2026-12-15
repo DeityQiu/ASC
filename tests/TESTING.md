@@ -46,6 +46,27 @@ storage measurements or a guarantee on arbitrary hardware. CI runs both Python
 3.11 and 3.12, including real-DEX checks. Reports and stdout/stderr are uploaded
 from `artifacts/startup/` and `artifacts/reference/` even when a gate fails.
 
+## Exception table checks
+
+With `javac` and `java` on PATH, run this separate check after changing try
+regions or catch ordering.
+
+```sh
+python tests/exception_routes.py
+python tests/exception_routes.py --exhaustive
+```
+
+Each generated DEX method makes three calls. A handler can call a fourth
+method for recovery. The Python reference picks the first matching clause
+at each failing call, including the recovery call itself. The Java probe
+checks the call sequence and either the return value or the type of the
+escaping exception in normal and dispatch mode.
+
+The default covers 920 layouts with the same outer filters, 154 with
+reused handler addresses and a fixed sample of 1,920 with different outer
+filters. `--exhaustive` enumerates every asymmetric combination in this
+fixture. It does not try to enumerate all legal DEX exception tables.
+
 ## Practical-regression comparison
 
 ```sh
