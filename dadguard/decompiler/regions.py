@@ -2197,6 +2197,75 @@ def _dominates(idoms, dom, node):
     return False
 
 
+def split_retry_calls(graph):
+    """Isolate a hook called by a catch-all which also catches that hook.
+
+    Both incoming paths need to bind the exception. Giving the exceptional
+    back edge its own entry makes the call a normal loop header and keeps
+    the latest thrown value available to the rest of the handler.
+    """
+    from copy import copy
+
+    changed = False
+    for handler in list(graph.reverse_catch_edges):
+        if len(graph.reverse_catch_edges[handler]) < 2:
+            continue
+        head = handler.get_ins()
+        if (
+            not head or not isinstance(head[0], MoveExceptionExpression)
+            or (handler.catch_types or [handler.catch_type]) != ['Ljava/lang/Throwable;']
+            or getattr(handler, 'sync_retry', False)
+            or graph.preds(handler)
+        ):
+            continue
+        binding = head[0]
+        site, body = handler, head[1:]
+        if not body:
+            out = graph.sucs(handler)
+            if len(out) != 1 or set(graph.all_preds(out[0])) != {handler}:
+                continue
+            site = out[0]
+            body = site.get_ins() or ()
+        if len(body) != 1 or not isinstance(body[0], AssignExpression):
+            continue
+        call = body[0].rhs
+        if (
+            body[0].lhs is not None or type(call) is not InvokeStaticInstruction
+            or call.triple[2] != '(Ljava/lang/Throwable;)V'
+            or tuple(call.args) != (binding.ref,)
+            or not isinstance(call.var_map.get(binding.ref), Variable)
+            or list(graph.catch_edges.get(site, ())) != [handler]
+        ):
+            continue
+
+        def entry(suffix, move):
+            stub = StatementBlock('%s-%s' % (handler.name, suffix), [move])
+            stub.in_catch = True
+            stub.catch_type = handler.catch_type
+            stub.catch_types = list(handler.catch_types)
+            graph.add_node(stub)
+            graph.add_edge(stub, site)
+            return stub
+
+        # A distinct binding instruction assigns the same live register.
+        site.retry_call = body[0]
+        retry = entry('retry', copy(binding))
+        graph.replace_catch_edge(site, handler, retry)
+        if site is handler:
+            # The protected range can start before move-exception itself.
+            first = entry('caught', head.pop(0))
+            for pred in list(graph.reverse_catch_edges[handler]):
+                graph.replace_catch_edge(pred, handler, first)
+            del graph.reverse_catch_edges[handler]
+            redirect_sync_handler(graph, handler, first)
+            handler.in_catch = False
+            handler.catch_types = []
+            handler.catch_type = None
+        changed = True
+    if changed:
+        graph.compute_rpo()
+
+
 def drop_self_protection(graph, idoms):
     """
     Remove the exception edges that lead from a catch block back to its own

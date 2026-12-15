@@ -1264,6 +1264,8 @@ class TreeWriter(Writer):
                 # (an initialiser block has no return)
                 self.line('break %s;' % self.leave, "BREAK")
                 continue
+            if ins is getattr(statement.node, 'retry_call', None):
+                self.line('// ASC: retry this call with the new exception if it throws', "COMMENT")
             self.statement(ins)
 
     def _unlock_after(self, instructions, position):

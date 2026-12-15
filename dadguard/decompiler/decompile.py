@@ -83,6 +83,7 @@ from dadguard.decompiler.regions import (
     drop_self_protection,
     drop_unreachable_catches,
     split_outer_catch_heads,
+    split_retry_calls,
 )
 from dadguard.decompiler.writer import Writer, _MADE_UP, string as java_string
 from dadguard.decompiler.treewriter import TreeWriter
@@ -756,6 +757,7 @@ class DvMethod:
         # it is tested. There is nothing after that: a method neither can
         # say fails, and is shown as one that failed.
         self.tree_refused = None
+        split_retry_calls(graph)
         idoms = graph.immediate_dominators()
         drop_self_protection(graph, idoms)
         drop_unreachable_catches(graph)

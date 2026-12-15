@@ -6901,6 +6901,87 @@ class HandlerOrderTests(unittest.TestCase):
     """The catch clauses of one try and the nesting of tries sharing nodes
     stay in the order the VM tries their handlers."""
 
+    def test_a_catch_all_retries_its_own_callback_with_the_new_exception(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        calls = [
+            (b'LHook;', name, b'V', (b'Ljava/lang/Throwable;',) if name == b'error' else ())
+            for name in (b'go', b'error', b'finish')
+        ]
+
+        def method(layout):
+            def emit(c):
+                def call(i):
+                    return struct.pack('<HHH', 0x1071 if i == 1 else 0x71, c['m'][calls[i]], 0)
+
+                # go(); return; move-exception v0; [goto]; error(v0); finish(); throw v0
+                head = call(0) + b'\x0e\x00\x0d\x00'
+                ranges = [(0, 3, [], 4)]
+                if layout == 'jump':
+                    head += b'\x28\x01'
+                if layout == 'same':
+                    ranges = [(0, 8, [], 4)]
+                elif layout != 'outside':
+                    ranges.append((len(head) // 2, 3, [], 4))
+                return head + call(1) + call(2) + b'\x27\x00', ranges
+            return emit
+
+        dex = _build_custom_dex([{
+            'desc': b'LRetry;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(n.encode(), b'V', (), 9, (1, 0, 1, method(n)))
+                        for n in ('inside', 'same', 'jump', 'outside')],
+        }], extra_methods=calls)
+        for mode in ('auto', 'dispatch'):
+            with self.subTest(mode=mode), patch.dict(os.environ, {'ASC_STRUCTURE': mode}):
+                source = AscHandler().getclass(dex, 'LRetry;')
+                if not shutil.which('javac') or not shutil.which('java'):
+                    self.assertEqual(source.count('// ASC: retry'), 3)
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    Path(tmp, 'Retry.java').write_text(source, encoding='utf-8')
+                    Path(tmp, 'Hook.java').write_text("""
+class Hook {
+    static final RuntimeException first = new RuntimeException();
+    static final Error second = new Error();
+    static final RuntimeException third = new RuntimeException();
+    static final Error cleanup = new Error();
+    static int attempts, finished;
+    static boolean failCleanup;
+    static void go() { throw first; }
+    static void error(Throwable t) {
+        switch (++attempts) {
+        case 1: if (t != first) throw new AssertionError(); throw second;
+        case 2: if (t != second) throw new AssertionError(); throw third;
+        case 3: if (t != third) throw new AssertionError(); break;
+        default: throw new AssertionError();
+        }
+    }
+    static void finish() { finished++; if (failCleanup) throw cleanup; }
+    static void check(Runnable task, boolean retry, boolean fail) {
+        attempts = finished = 0;
+        failCleanup = fail;
+        Throwable result = null;
+        try { task.run(); } catch (Throwable t) { result = t; }
+        if (result != (retry ? (fail ? cleanup : third) : second)
+                || attempts != (retry ? 3 : 1) || finished != (retry ? 1 : 0))
+            throw new AssertionError(attempts + "/" + finished + "/" + result);
+    }
+    public static void main(String[] args) {
+        check(Retry::inside, true, false);
+        check(Retry::jump, true, false);
+        check(Retry::same, true, true);
+        check(Retry::outside, false, false);
+    }
+}
+""", encoding='utf-8')
+                    subprocess.run(['javac', 'Hook.java', 'Retry.java'], cwd=tmp, check=True)
+                    subprocess.run(['java', '-cp', '.', 'Hook'], cwd=tmp, check=True, timeout=15)
+                self.assertEqual(source.count('// ASC: retry'), 3)
+
     def test_interleaved_error_handlers_after_splitting_a_shared_range(self):
         """The narrower error sits between two handlers shared with another call."""
         import shutil
