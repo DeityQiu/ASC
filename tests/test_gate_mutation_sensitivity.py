@@ -70,6 +70,22 @@ LOCKED_DETECTED_MUTATIONS = frozenset({
     'swap_side_effects:corpus/Flow:<init>:this.tag = "h"; | ((Flow.Base) this).tag = p2;=>((Flow.Base) this).tag = p2; | this.tag = "h";',
 })
 
+# Positions are zero-based within an identical key, in generator order
+# before shuffling. A line can contain several occurrences of the same op.
+# These are the 36 sites behind the 33 keys in the original seeded sample.
+_LOCKED_POSITIONS = {
+    'cmp_eq:corpus/Flow:closeQuietly:===>!=': (2, 3),
+    'int_literal_delta:corpus/Control:switchInIf:5=>6': (0, 1),
+    'int_literal_delta:corpus/Control:stateful:1=>2': (1,),
+    'arith_bit_op:corpus/Basics:math:+=>-': (4, 6),
+    'arith_bit_op:corpus/Control:cached:+=>-': (3,),
+}
+LOCKED_SITES = frozenset(
+    (key, occurrence)
+    for key in LOCKED_DETECTED_MUTATIONS
+    for occurrence in _LOCKED_POSITIONS.get(key, (0,))
+)
+
 _BATCH_DRIVER_JAVA = """\
 import java.io.File;
 import java.nio.file.Files;
@@ -110,6 +126,25 @@ def _find_java(javac_bin: str) -> str:
     if not found:
         raise RuntimeError('java not found')
     return found
+
+
+def _corpus_candidates(src_by_rel, seed, per_kind_cap):
+    """Keep the seeded sample and independently exercise the locked sites."""
+    pools = {kind: [] for kind in MUTATION_KINDS}
+    counts = collections.Counter()
+    for path in sorted(src_by_rel):
+        for c in generate_mutations_for_source(src_by_rel[path]):
+            key = f'{c.kind}:{path}:{c.method_name}:{c.before_snippet}=>{c.after_snippet}'
+            site = (key, counts[key])
+            counts[key] += 1
+            pools[c.kind].append((site, path, c))
+
+    rng = random.Random(seed)
+    for pool in pools.values():
+        rng.shuffle(pool)
+        for i, (site, path, candidate) in enumerate(pool):
+            if i < per_kind_cap or site in LOCKED_SITES:
+                yield site, path, candidate
 
 
 def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> dict:
@@ -154,18 +189,7 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
             text=True,
         )
 
-        rng = random.Random(seed)
-        selected = []
-        for kind in MUTATION_KINDS:
-            pool = []
-            for rel_no_ext in sorted(src_by_rel):
-                for c in generate_mutations_for_source(src_by_rel[rel_no_ext]):
-                    if c.kind == kind:
-                        pool.append((rel_no_ext, c))
-            rng.shuffle(pool)
-            for rel_no_ext, c in pool[:per_kind_cap]:
-                mkey = f'{kind}:{rel_no_ext}:{c.method_name}:{c.before_snippet}=>{c.after_snippet}'
-                selected.append((mkey, rel_no_ext, c))
+        selected = list(_corpus_candidates(src_by_rel, seed, per_kind_cap))
 
         drv_java = drv_dir / 'BatchMutCompiler.java'
         drv_java.write_text(_BATCH_DRIVER_JAVA, encoding='utf-8')
@@ -173,13 +197,13 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
 
         jobs_lines = []
         mut_meta = {}
-        for idx, (mkey, rel_no_ext, mut) in enumerate(selected):
+        for idx, (site, rel_no_ext, mut) in enumerate(selected):
             m_src_f = tp / f'm_{idx:03d}_src' / f'{rel_no_ext}.java'
             m_out_d = tp / f'm_{idx:03d}_cls'
             m_src_f.parent.mkdir(parents=True, exist_ok=True)
             m_src_f.write_text(apply_mutation(src_by_rel[rel_no_ext], mut), encoding='utf-8')
             jobs_lines.append(f'{idx}\t{m_out_d}\t{m_src_f}')
-            mut_meta[idx] = (mkey, rel_no_ext, mut, m_out_d)
+            mut_meta[idx] = (site, rel_no_ext, mut, m_out_d)
 
         jobs_txt = tp / 'jobs.txt'
         jobs_txt.write_text('\n'.join(jobs_lines), encoding='utf-8')
@@ -218,8 +242,8 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
         base_raw = run_16_gates_on_dir(model, base_cls, str(base_cls))
         base_by_top = group_shifts_by_top_bin(base_raw, dex_desc_of_bin, bin_name_of)
 
-        detected_keys = set()
-        compiled_keys = set()
+        detected_sites = set()
+        compiled_sites = set()
         detected_count = 0
         by_kind = collections.Counter()
         det_by_kind = collections.Counter()
@@ -237,8 +261,8 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
             m_by_top = group_shifts_by_top_bin(m_raw, dex_desc_of_bin, bin_name_of)
 
             for idx in b_items:
-                mkey, rel_no_ext, mut, _ = mut_meta[idx]
-                compiled_keys.add(mkey)
+                site, rel_no_ext, mut, _ = mut_meta[idx]
+                compiled_sites.add(site)
                 by_kind[mut.kind] += 1
                 b_map = base_by_top.get(rel_no_ext, {})
                 m_map = m_by_top.get(rel_no_ext, {})
@@ -250,7 +274,7 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
                         break
                 if hit:
                     detected_count += 1
-                    detected_keys.add(mkey)
+                    detected_sites.add(site)
                     det_by_kind[mut.kind] += 1
 
         return {
@@ -258,12 +282,28 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
             'detected_count': detected_count,
             'compiled_by_kind': dict(by_kind),
             'detected_by_kind': dict(det_by_kind),
-            'compiled_keys': compiled_keys,
-            'detected_keys': detected_keys,
+            'compiled_sites': compiled_sites,
+            'detected_sites': detected_sites,
+            'compiled_keys': {key for key, _ in compiled_sites},
+            'detected_keys': {key for key, _ in detected_sites},
         }
 
 
 class GateMutationSensitivityTests(unittest.TestCase):
+    def test_locked_sites_survive_new_literals_and_duplicate_snippets(self):
+        path = 'corpus/Control'
+        src = {path: 'class Control { int stateful(int x) { return x + 1 + 1 + 1; } }'}
+        key = 'int_literal_delta:corpus/Control:stateful:1=>2'
+        fixed = list(_corpus_candidates(src, seed=0, per_kind_cap=0))
+        self.assertEqual([(k, f) for k, f, _ in fixed], [((key, 1), path)])
+        self.assertEqual(fixed[0][2].start, src[path].index('1', src[path].index('1') + 1))
+
+        src['a/Extra'] = 'class Extra { int g(int x) { return x + 1 + 2 + 3; } }'
+        for seed in (0, 1, 20261208):
+            chosen = list(_corpus_candidates(src, seed, per_kind_cap=3))
+            self.assertEqual(chosen.count(fixed[0]), 1)
+            self.assertTrue(any(f == 'a/Extra' for _, f, _ in chosen))
+
     def test_dollar_names_use_the_longest_source_owner_in_the_manifest(self):
         # A.java, A$Api.java and A$Api$V2.java are separate compilation units.
         owners = frozenset({'p/A', 'p/A$Api', 'p/A$Api$V2', 'p/$Bridge', 'p$/B'})
@@ -313,7 +353,10 @@ class GateMutationSensitivityTests(unittest.TestCase):
             self.assertGreaterEqual(res['compiled_by_kind'].get(kind, 0), 1, f'No compiled mutations for {kind}')
         # Total detected count must never drop below the locked 34/58 baseline
         self.assertGreaterEqual(res['detected_count'], 34, res)
-        # Every locked mutation still present in the compiled corpus must remain detected
+        self.assertEqual(len(LOCKED_SITES), 36)
+        self.assertEqual(LOCKED_SITES - res['compiled_sites'], set(), 'Missing locked mutation sites')
+        self.assertEqual(LOCKED_SITES - res['detected_sites'], set(), 'Undetected locked mutation sites')
+        # Keep the original key-based check too.
         active_locked = LOCKED_DETECTED_MUTATIONS & res['compiled_keys']
         self.assertGreaterEqual(len(active_locked), 30)
         missing = sorted(active_locked - res['detected_keys'])
