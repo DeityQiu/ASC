@@ -6360,32 +6360,39 @@ class HandlerOrderTests(unittest.TestCase):
 
         catches = [b'Ljava/lang/' + name + b';' for name in (
             b'NullPointerException', b'OutOfMemoryError', b'Error', b'IllegalStateException',
+            b'ArithmeticException',
         )]
         functions = [(b'LSteps;', name, b'V', ()) for name in (
-            b'first', b'gap', b'last', b'recover',
+            b'first', b'gap', b'last', b'recover', b'inner',
         )]
 
-        def body(c):
+        def body(c, nested=False):
             def call(i):
                 return struct.pack('<HHH', 0x71, c['m'][functions[i]], 0)
 
+            extra = call(4) if nested else b''
             code = (
-                call(0) + call(1) + call(2) + b'\x12\x00\x0f\x00'
+                call(0) + call(1) + call(2) + extra + b'\x12\x00\x0f\x00'
                 + b'\x0d\x00\x12\x10\x0f\x00'
                 + b'\x0d\x00' + call(3) + b'\x12\x20\x0f\x00'
                 + b'\x0d\x00\x12\x30\x0f\x00'
                 + b'\x0d\x00\x12\x40\x0f\x00'
             )
-            h = [(c['t'][t], pc) for t, pc in zip(catches, (11, 14, 20, 23))]
-            return code, [
-                (0, 3, [h[0], h[2]], None),
-                (6, 3, h[:3], None),
-                (14, 4, [h[3]], None),
-            ]
+            shift = len(extra) // 2
+            h = [(c['t'][t], pc + shift) for t, pc in zip(catches, (11, 14, 20, 23, 26))]
+            regions = [(0, 3, [h[0], h[2]], None), (6, 3, h[:3], None)]
+            if nested:
+                code += b'\x0d\x00\x12\x50\x0f\x00'
+                regions.append((9, 3, [h[4]] + h[:3], None))
+            regions.append((14 + shift, 4, [h[3]], None))
+            return code, regions
 
         dex = _build_custom_dex([{
             'desc': b'LOrdered;', 'access': 1, 'super': b'Ljava/lang/Object;',
-            'directs': [(b'run', b'I', (), 9, (1, 0, 0, body))],
+            'directs': [
+                (b'run', b'I', (), 9, (1, 0, 0, body)),
+                (b'nested', b'I', (), 9, (1, 0, 0, lambda c: body(c, True))),
+            ],
         }], extra_methods=functions + [(t, b'<init>', b'V', ()) for t in catches])
         src = AscHandler().getclass(dex, 'LOrdered;')
         with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
@@ -6406,8 +6413,18 @@ class Steps {
         if (stage == 5) throw new AssertionError();
         if (stage == 6) throw new NullPointerException();
     }
+    static void inner() {
+        if (stage == 7) throw new ArithmeticException();
+        if (stage == 8) throw failure;
+        if (stage == 9) throw new AssertionError();
+    }
     static void recover() { if (stage == 4) throw new IllegalStateException(); }
     public static void main(String[] args) {
+        for (stage = 7; stage < 10; stage++) {
+            int answer = Ordered.nested();
+            if (answer != (stage == 7 ? 5 : stage == 8 ? 2 : 3))
+                throw new AssertionError("inner " + stage + " -> " + answer);
+        }
         int[] expected = {0, 3, -1, 2, 4, 3, 1};
         for (stage = 0; stage < expected.length; ++stage) {
             try {

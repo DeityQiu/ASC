@@ -2927,13 +2927,16 @@ def _join_sibling_clauses(graph, idoms, groups):
         if len(parts) < 2:
             continue
         protected = parts[0].protected
-        clauses = list(graph.catch_edges.get(protected[0], ()))
-        if any(graph.catch_edges.get(n) != clauses for n in protected[1:]):
-            continue
         sources = {h: part for part in parts for h in part.handlers}
+        size = len(sources)
+        # A nested try may prepend local handlers to the outer sequence.
+        # Require the entire outer suffix, in the same order everywhere.
+        sequences = [graph.catch_edges.get(n, []) for n in protected]
+        clauses = list(sequences[0][-size:])
         if (
             set(clauses) != set(sources)
-            or len(sources) != sum(len(p.handlers) for p in parts)
+            or size != sum(len(p.handlers) for p in parts)
+            or any(seq[-size:] != clauses for seq in sequences[1:])
             or any(hasattr(h, 'sync_enter') for h in clauses)
         ):
             continue
@@ -2947,9 +2950,13 @@ def _join_sibling_clauses(graph, idoms, groups):
         if runs > len(parts):
             if any(h in sources for head in clauses for h in graph.catch_edges.get(head, ())):
                 continue
-        elif any(graph.catch_edges.get(h) for h in clauses) or not any(
-            later in sources[h].region
-            for i, h in enumerate(clauses) for later in clauses[i + 1:]
+        elif (
+            any(len(seq) != size for seq in sequences)
+            or any(graph.catch_edges.get(h) for h in clauses)
+            or not any(
+                later in sources[h].region
+                for i, h in enumerate(clauses) for later in clauses[i + 1:]
+            )
         ):
             continue
         combined = parts[0]
