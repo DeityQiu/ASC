@@ -27,9 +27,12 @@ _DECLARED_TYPE_RE = re.compile(
     r"(?m)^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|final\s+|static\s+|strictfp\s+)*"
     r"(?:class|interface|@interface|enum)\s+([A-Za-z_$][\w$]*)\b"
 )
-_NESTED_PLATFORM_RE = re.compile(
+_JAVA_LITERAL_OR_COMMENT_RE = re.compile(
     r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/'
-    r"|(?<![\w.$])((?:android|java|javax|dalvik)\.[\w.]*[A-Z]\w*(?:\$[A-Z]\w*)+)(?![\w$])"
+)
+_NESTED_PLATFORM_RE = re.compile(
+    _JAVA_LITERAL_OR_COMMENT_RE.pattern
+    + r"|(?<![\w.$])((?:android|java|javax|dalvik)\.[\w.]*[A-Z]\w*(?:\$[A-Z]\w*)+)(?![\w$])"
 )
 _ANDROID_IMPORT_RE = re.compile(r"(?m)^\s*import\s+(?:static\s+)?(?:android|dalvik)\.")
 
@@ -149,6 +152,15 @@ _MUTATION_BASELINE_SUMMARY = _load_mutation_baseline_summary()
 _MUT_NE_PCT_1DP = f"{_MUTATION_BASELINE_SUMMARY['non_equiv_pct']:.1f}%"
 
 
+def _has_unstructured_locks(source: str) -> bool:
+    if "// monitor-" not in source:
+        return False
+    return any(
+        match[0].startswith(("// monitor-enter(", "// monitor-exit("))
+        for match in _JAVA_LITERAL_OR_COMMENT_RE.finditer(source)
+    )
+
+
 def _compute_fidelity(conf: dict) -> str:
     """Compute truthful tiered fidelity: 'verified', 'clean_unverified', 'synthetic', 'degraded', or 'failed'.
 
@@ -158,6 +170,10 @@ def _compute_fidelity(conf: dict) -> str:
     """
     if not conf.get("decompiled_cleanly", True):
         return "failed"
+    # A monitor left as a comment has no executable counterpart, even
+    # when a surrounding state machine compiles and all checks pass.
+    if conf.get("has_unstructured_locks"):
+        return "degraded"
     if (
         conf.get("omitted_in_source")
         or conf.get("has_asc_synthetic")
@@ -192,9 +208,7 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
         "// ASC: a try block here also covers code the bytecode does not protect"
         in text
     )
-    has_unstructured_locks = (
-        "// monitor-enter(" in text or "// monitor-exit(" in text
-    )
+    has_unstructured_locks = _has_unstructured_locks(text)
     has_pre_super_statements = (
         "// ASC: bytecode runs statement(s) before " in text
     )
@@ -579,9 +593,7 @@ def _run_class_gates(
                 if edesc is None or edesc == class_desc:
                     per_method.setdefault(mkey, Counter())[k] += 1
 
-    has_unstructured_src = bool(
-        full_source and ("// monitor-enter(" in full_source or "// monitor-exit(" in full_source)
-    )
+    has_unstructured_src = bool(full_source and _has_unstructured_locks(full_source))
     mon_structured = 0
     mon_degraded = 0
     for entry in buckets["monitor"]:

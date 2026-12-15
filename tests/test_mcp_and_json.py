@@ -1039,6 +1039,38 @@ class McpAndJsonTests(unittest.TestCase):
             m_full["source"].splitlines()[:10],
         )
 
+    def test_unstructured_monitors_are_degraded_even_with_a_clean_compile(self):
+        from droidasc import mcp_server as ms
+
+        clean = {"status": "compiled_ok", "gate_status": "verified_zero_shifts", "has_gate_shifts": False}
+        for snippet in (
+            "void f() { // monitor-enter(v0)\n}",
+            "synchronized (a) {}\n// ASC: second release in DEX.\n// monitor-exit(a)\n",
+        ):
+            for result in (None, clean):
+                with self.subTest(snippet=snippet, result=result):
+                    info = ms._confidence_of(snippet, result)
+                    self.assertEqual(info["fidelity"], "degraded")
+                    self.assertTrue(info["has_unstructured_locks"])
+                    small = ms._compact_confidence(info, include_positive=True)
+                    self.assertTrue(small["has_unstructured_locks"])
+                    self.assertNotIn("fidelity", small)
+
+        for snippet in (
+            'return "// monitor-exit(v0)";',
+            r'return "embedded \" // monitor-enter(v0)";',
+            '/* quoted // monitor-exit(x) */ synchronized (x) {}',
+            'synchronized (x) {} // example: // monitor-enter(x)',
+        ):
+            with self.subTest(snippet=snippet):
+                info = ms._confidence_of(snippet, clean)
+                self.assertFalse(info["has_unstructured_locks"])
+                self.assertEqual(info["fidelity"], "verified")
+        synthetic = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}")
+        self.assertEqual(synthetic["fidelity"], "synthetic")
+        failed = ms._confidence_of("// ASC: decompile failed\n// monitor-exit(v0)")
+        self.assertEqual(failed["fidelity"], "failed")
+
     def test_mutation_disclosure_synced_with_baseline_summary_and_monitor_breakdown(self):
         from droidasc import mcp_server as ms
 
