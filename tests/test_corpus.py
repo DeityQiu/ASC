@@ -6280,14 +6280,21 @@ class HandlerOrderTests(unittest.TestCase):
             'desc': b'LCancel;', 'access': 1, 'super': b'Ljava/lang/Object;',
             'directs': [(b'run', b'I', (b'I',), 9, (3, 1, 1, body))],
         }], extra_methods=[pick, fail, (special, b'<init>', b'V', ()), (broad, b'<init>', b'V', ())])
+        from unittest.mock import patch
         src = AscHandler().getclass(dex, 'LCancel;')
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            dispatched = AscHandler().getclass(dex, 'LCancel;')
+        self.assertIn('asc_pc', dispatched)
+        # The first filter is shared by two ranges. The broader ones
+        # each have one predecessor, which does not grant them priority.
+        self.assertEqual(re.findall(r'instanceof (CancellationException|Exception)\)', dispatched),
+                         ['CancellationException', 'Exception'] * 2, dispatched)
         self.assertEqual(re.findall(r'catch \((CancellationException|Exception) ', src),
                          ['CancellationException', 'Exception'] * 2, src)
         if not (shutil.which('javac') and shutil.which('java')):
             return
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / 'Cancel.java').write_text(src, encoding='utf-8')
             (root / 'Probe.java').write_text("""
 import java.util.concurrent.CancellationException;
 class Probe {
@@ -6307,8 +6314,10 @@ class Probe {
     }
 }
 """, encoding='utf-8')
-            subprocess.run(['javac', 'Cancel.java', 'Probe.java'], cwd=root, check=True)
-            subprocess.run(['java', 'Probe'], cwd=root, timeout=15, check=True)
+            for output in (src, dispatched):
+                (root / 'Cancel.java').write_text(output, encoding='utf-8')
+                subprocess.run(['javac', 'Cancel.java', 'Probe.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Probe'], cwd=root, timeout=15, check=True)
 
     def test_shared_handler_does_not_widen_the_catch_at_another_range(self):
         """The same catch target handles different exceptions at each PC."""

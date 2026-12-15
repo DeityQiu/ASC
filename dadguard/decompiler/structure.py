@@ -1600,15 +1600,10 @@ def dispatch(graph, constructor=False):
             if sucs:
                 body.append(jump(sucs[0]))
         routes = []
-        # The VM takes the first clause that fits: those of the innermost
-        # try, which protects the fewest nodes, come first. (The edges of
-        # one try are in the order of its clauses; those of different
-        # tries are in no order.)
-        handlers = sorted(
-            graph.catch_edges.get(node, ()),
-            key=lambda handler: len(graph.reverse_catch_edges.get(handler, ())),
-        )
-        for handler in handlers:
+        # At each instruction the DEX already lists handlers in VM order.
+        # A shared first clause can protect more nodes than the broader
+        # fallback at this site. Sorting by coverage reverses the filters.
+        for handler in graph.catch_edges.get(node, ()):
             if hasattr(handler, 'sync_enter'):
                 continue
             routes.append(route(handler, machine))
