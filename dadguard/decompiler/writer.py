@@ -206,6 +206,8 @@ class Writer:
         # (position in each buffer, indentation), see statement()
         self.statement_slot = None
         self.capture_names = set()
+        self.static_qualifiers = getattr(method, 'static_qualifiers', ())
+        self.register_aliases = {}
         self.lambda_parameters = 0
         self.skip = False
 
@@ -869,7 +871,12 @@ class Writer:
         self.write('\n%s{\n' % self.space())
         self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
         self.inc_ind()
+        body = len(self.buffer), len(self.buffer2)
         self._write_body()
+        if self.register_aliases:
+            note = self.space() + '// ASC: renamed registers to avoid shadowing static access\n'
+            self.buffer.insert(body[0], note)
+            self.buffer2.insert(body[1], ('COMMENT', note))
         self.dec_ind()
         self.write('%s}\n' % self.space())
         self.write_ext(('METHOD_END', '%s}\n' % self.space()))
@@ -976,8 +983,22 @@ class Writer:
         self.main_buffer[slot[1]] = text
         self.main_buffer2[slot[2]] = ('DECLARATION', text)
 
+    def _register_name(self, name):
+        if name not in getattr(self, 'static_qualifiers', ()):
+            return name
+        if name not in self.register_aliases:
+            candidate = name + '_asc'
+            suffix = 1
+            while (candidate in self.static_qualifiers or candidate in util._roots
+                   or candidate in util._local_names or candidate in self.capture_names):
+                suffix += 1
+                candidate = '%s_asc%d' % (name, suffix)
+            self.register_aliases[name] = candidate
+            self.capture_names.add(candidate)
+        return self.register_aliases[name]
+
     def var_name(self, var):
-        return getattr(var, 'debug_name', None) or ('v%s' % var.name)
+        return getattr(var, 'debug_name', None) or self._register_name('v%s' % var.name)
 
     def visit_decl(self, var):
         if not var.declared:
@@ -1051,7 +1072,7 @@ class Writer:
         return dict(shown_pairs)
 
     def param_name(self, param):
-        return getattr(self, 'param_names', {}).get(param) or 'p%s' % param
+        return getattr(self, 'param_names', {}).get(param) or self._register_name('p%s' % param)
 
     def visit_param(self, param, data=None):
         name = self.param_name(param)

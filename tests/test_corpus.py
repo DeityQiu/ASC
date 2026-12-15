@@ -10722,6 +10722,80 @@ class RoadmapCoverageTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_fallback_registers_do_not_shadow_static_qualifiers(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        # The result of first must survive second. Neither the local nor the
+        # unrelated parameter may hide the package of a later static access.
+        first = (b'Lv0/Api;', b'first', b'I', ())
+        second = (b'Lv0/Api;', b'second', b'V', ())
+        shared = (b'Lp0/Api;', b'shared', b'I')
+        extra = (b'Lv0_asc/Api;', b'extra', b'I')
+
+        def calls(c):
+            return (
+                struct.pack('<BBHH', 0x71, 0, c['m'][first], 0)
+                + b'\x0a\x00'
+                + struct.pack('<BBHH', 0x71, 0, c['m'][second], 0)
+                + struct.pack('<BBH', 0x67, 0, c['f'][extra])
+                + b'\x0f\x00'
+            )
+
+        def put(c):
+            return struct.pack('<BBH', 0x67, 0, c['f'][shared]) + b'\x0e\x00'
+
+        def get(c):
+            return struct.pack('<BBH', 0x60, 0, c['f'][shared]) + b'\x0f\x00'
+
+        dex = _build_custom_dex([{
+            'desc': b'LShadow;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'extra_strings': [b'v0.Api.second() p0.Api.shared'],
+            'directs': [
+                (b'calls', b'I', (), 9, (1, 0, 0, calls)),
+                (b'put', b'V', (b'I',), 9, (1, 1, 0, put)),
+                (b'get', b'I', (b'I',), 9, (1, 1, 0, get)),
+                (b'identity', b'I', (b'I',), 9, (1, 1, 0, lambda c: b'\x0f\x00')),
+                (b'text', b'Ljava/lang/String;', (), 9, (1, 0, 0, lambda c:
+                    struct.pack('<BBH', 0x1a, 0, c['s'][b'v0.Api.second() p0.Api.shared']) + b'\x11\x00')),
+            ],
+        }], extra_methods=[first, second], extra_fields=[shared, extra])
+        for mode in ('', 'dispatch'):
+            with patch.dict(os.environ, {'ASC_STRUCTURE': mode}):
+                src = AscHandler().getclass(dex, 'LShadow;')
+            self.assertNotRegex(src, r'\bint (?:v0|v0_asc)\b')
+            self.assertNotRegex(src, r'\b(?:put|get)\(int p0\)')
+            self.assertIn('identity(int p0)', src)
+            self.assertIn('"v0.Api.second() p0.Api.shared"', src)
+            self.assertEqual(src.count('// ASC: renamed registers'), 3, src)
+            if not (shutil.which('java') and shutil.which('javac')):
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for pkg, body in (
+                    ('v0', 'public static int first() { return 41; } public static void second() {}'),
+                    ('p0', 'public static int shared;'),
+                    ('v0_asc', 'public static int extra;'),
+                ):
+                    (root / pkg).mkdir()
+                    (root / pkg / 'Api.java').write_text(
+                        'package %s; public class Api { %s }' % (pkg, body), encoding='utf-8')
+                (root / 'Shadow.java').write_text(src, encoding='utf-8')
+                (root / 'Check.java').write_text("""
+class Check {
+    public static void main(String[] args) throws Throwable {
+        Shadow.put(17);
+        if (Shadow.get(9) != 17 || Shadow.calls() != 41 || v0_asc.Api.extra != 41)
+            throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Shadow.java', 'Check.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Check'], cwd=root, check=True, timeout=15)
+
     def test_inherited_member_type_and_inherited_field_shadowing_jls_6_5_2(self):
         """JLS §6.5.2: inherited member types shadow root_descriptor, and inherited fields shadow member classes."""
         import shutil

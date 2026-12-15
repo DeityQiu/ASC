@@ -55,6 +55,7 @@ from dadguard.decompiler.instruction import (
     AssignExpression,
     BaseClass,
     InvokeInstruction,
+    InvokeStaticInstruction,
     IRForm,
     MoveExceptionExpression,
     MoveExpression,
@@ -262,6 +263,23 @@ def _clean_debug_ident(raw, forbidden) -> Union[str, None]:
     ):
         return None
     return shown
+
+
+def _static_qualifiers(graph):
+    """Expression names start with a variable if one is in scope (JLS 6.5.2).
+
+    Inspect the flat IR before propagation nests static accesses. Only the
+    heads actually referenced by this method can shadow a register name.
+    """
+    heads = set()
+    for node in graph.rpo:
+        for ins in node.get_ins():
+            op = ins.rhs if isinstance(ins, AssignExpression) else ins
+            if type(op) in (InvokeStaticInstruction, StaticExpression, StaticInstruction):
+                head = op.cls.partition('.')[0]
+                if head.startswith(('p', 'v')) and head[1:2].isdigit():
+                    heads.add(head)
+    return heads
 
 
 def _assign_debug_names(dvmethod: DvMethod, graph=None, tree=None) -> None:
@@ -695,6 +713,7 @@ class DvMethod:
         # Construct the CFG
         reset_node_ids()
         graph = construct(self.start_block, self.var_to_name, self.exceptions)
+        self.static_qualifiers = _static_qualifiers(graph)
         graph.declaring_class = self.cls_name
         graph.return_type = self.type
         graph.generic_return = bool(
