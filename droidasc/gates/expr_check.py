@@ -1117,11 +1117,12 @@ def _scan_jvm_method(
             if types:
                 filtered[hp] = types
 
-    def forwarded_types(hp):
-        """Prove that a cleanup forwards the original throwable to a typed
-        catch. A copied finally can surround just the final rethrow. Every
-        normal path must rethrow the unmodified handler slot, and no path
-        may swallow it, loop or substitute a different exception.
+    def rethrow_exits(hp):
+        """Find typed handlers reached by the original throwable.
+
+        A synchronized exit or cleanup can rethrow to another cleanup.
+        Loop iterations are internal to a cleanup if every normal exit
+        rethrows the unmodified handler slot and no block is trapped.
         """
         first = find_block(hp)
         if first is None or not block_insns[first]:
@@ -1129,41 +1130,69 @@ def _scan_jvm_method(
         slot = _jvm_store_slot_of(block_insns[first][0])
         if slot is None:
             return ()
-        memo = {}
 
-        def visit(bi):
-            if bi in memo:
-                return memo[bi]
-            if len(memo) >= 32:
-                return frozenset()
-            memo[bi] = frozenset()
+        pending = [first]
+        visited = set()
+        predecessors = collections.defaultdict(set)
+        exits = set()
+        routes = []
+        while pending:
+            bi = pending.pop()
+            if bi in visited:
+                continue
+            if len(visited) >= 32:
+                return ()
+            visited.add(bi)
             insns = block_insns[bi]
             for pc, _, op, _, _, _ in insns[int(bi == first):]:
                 if slot in _jvm_insn_local_use_def(code_bytes, pc, op)[1]:
-                    return memo[bi]
+                    return ()
             if insns and insns[-1][2] == 0xBF:
                 if len(insns) < 2 or _jvm_load_slot_of(insns[-2]) != slot:
-                    return memo[bi]
+                    return ()
                 pc = insns[-1][0]
                 reached = set()
+                outer = None
                 for sp, ep, target, ct in exc_table:
                     if sp <= pc < ep:
                         if not ct or cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;':
+                            outer = target
                             break
                         if target != hp:
                             reached.add(cls_desc_from_cp(ct))
-                memo[bi] = frozenset(reached)
-            elif norm_succs[bi]:
-                memo[bi] = frozenset.intersection(*(visit(nxt) for nxt in norm_succs[bi]))
-            return memo[bi]
-
-        return visit(first)
+                routes.append((frozenset(reached), outer))
+                exits.add(bi)
+            else:
+                for nxt in norm_succs[bi]:
+                    if nxt == first:
+                        return ()  # would overwrite the handler slot
+                    predecessors[nxt].add(bi)
+                    pending.append(nxt)
+        # A return or closed loop is a path for which forwarding is unproved.
+        pending = list(exits)
+        while pending:
+            for pred in predecessors[pending.pop()] - exits:
+                exits.add(pred)
+                pending.append(pred)
+        return routes if exits == visited else ()
 
     forwarded = {}
+
     if any(ct and cls_desc_from_cp(ct) != 'Ljava/lang/Throwable;' for _, _, _, ct in exc_table):
-        for _, _, hp, ct in exc_table:
-            if hp not in forwarded and (not ct or cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;'):
-                forwarded[hp] = forwarded_types(hp)
+        handlers = {hp for _, _, hp, ct in exc_table if not ct or cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;'}
+        routes = {hp: rethrow_exits(hp) for hp in handlers}
+        # Start with no inferred coverage. Each pass proves one more
+        # level of nesting. A cycle alone cannot establish a route.
+        for _ in range(min(8, len(handlers))):
+            result = {
+                hp: frozenset.intersection(*(
+                    reached | forwarded.get(outer, frozenset()) for reached, outer in exits
+                )) if exits else frozenset()
+                for hp, exits in routes.items()
+            }
+            if result == forwarded:
+                break
+            forwarded = result
 
     # Identify pure `*return`, `(*load slot | *const); [i2b/i2c/i2s]; [aload mon; monitorexit]*; *return` blocks
     # and close backward over `goto` trampolines, `*store slot -> *load slot` joins, and `monitorexit` blocks.
@@ -2170,6 +2199,7 @@ def _scan_jvm_method(
                 record_out['blk_events'][bi].append(ev_for_scope)
                 if locks:
                     record_out['locked_events'].append(ev_for_scope)
+                can_forward = True
                 for sp, ep, hp, ct in exc_table:
                     if sp <= pc < ep:
                         if ct != 0:
@@ -2177,8 +2207,13 @@ def _scan_jvm_method(
                                 record_out['try_events'][caught].append(ev_for_scope)
                         elif hp in finally_handler_hps:
                             record_out['finally_events'].append(ev_for_scope)
-                        for outer in forwarded.get(hp, ()):
-                            record_out['try_events'][outer].append(ev_for_scope)
+                        if (can_forward and hp in forwarded
+                                and (not ct or cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;')):
+                            for outer in forwarded[hp]:
+                                record_out['try_events'][outer].append(ev_for_scope)
+                            # Any further catch-all is reachable only via
+                            # this one's rethrow, not directly from pc.
+                            can_forward = False
 
             if record_out is None and idx_in_b == len(b_ins) - 1:
                 if const_taken_bi is not None:

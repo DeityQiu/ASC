@@ -594,6 +594,71 @@ class ExprProbe {
                 events = methods[name]['try_events'].get('Ljava/lang/IllegalArgumentException;', ())
                 self.assertEqual(any(e[0] == 'call' and e[3] == 'work' for e in events), name == 'forwarded', name)
 
+    def test_forwarding_through_nested_cleanup_with_a_loop_checks_every_exit(self):
+        from droidasc.gates.expr_check import parse_class_expr_and_scopes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            classes = _compile_java(Path(tmp), """
+                package p;
+                public class ExprProbe {
+                    static native void work();
+                    static native void cleanup();
+                    static void nested(Object lock, int n) throws Throwable {
+                        try {
+                            synchronized (lock) { work(); }
+                        } catch (Throwable t) {
+                            try {
+                                while (n-- > 0) cleanup();
+                                throw t;
+                            } catch (IllegalArgumentException done) {}
+                        }
+                    }
+                    static void wrapped(int n) throws Throwable {
+                        try {
+                            try { work(); } catch (Throwable t) { cleanup(); throw t; }
+                        } catch (Throwable t) {
+                            try {
+                                while (n-- > 0) cleanup();
+                                throw t;
+                            } catch (IllegalArgumentException done) {}
+                        }
+                    }
+                    static void returns(int n) throws Throwable {
+                        try { work(); } catch (Throwable t) {
+                            while (n-- > 0) { if (n == 2) return; cleanup(); }
+                            try { throw t; } catch (IllegalArgumentException done) {}
+                        }
+                    }
+                    static void replaces(int n, Throwable other) throws Throwable {
+                        try { work(); } catch (Throwable t) {
+                            while (n-- > 0) { cleanup(); t = other; }
+                            try { throw t; } catch (IllegalArgumentException done) {}
+                        }
+                    }
+                    static void escapes(int n) throws Throwable {
+                        try { work(); } catch (Throwable t) {
+                            if (n < 0) throw t;
+                            while (n-- > 0) cleanup();
+                            try { throw t; } catch (IllegalArgumentException done) {}
+                        }
+                    }
+                    static void substitutes(Throwable other) throws Throwable {
+                        try {
+                            try { work(); } catch (Throwable t) { throw other; }
+                        } catch (Throwable t) {
+                            try { throw t; } catch (IllegalArgumentException done) {}
+                        }
+                    }
+                }
+            """)
+            info = parse_class_expr_and_scopes((classes / 'p' / 'ExprProbe.class').read_bytes())
+            routed = {
+                name for (name, _), scan in info['methods'].items()
+                for ev in scan['try_events'].get('Ljava/lang/IllegalArgumentException;', ())
+                if ev[0] == 'call' and ev[3] == 'work'
+            }
+            self.assertEqual(routed, {'nested', 'wrapped'})
+
     def test_try_access_distinguishes_real_calls_from_min_and_concat_lowering(self):
         owner = b'Lp/ExprProbe;'
         sb = b'Ljava/lang/StringBuilder;'
