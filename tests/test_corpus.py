@@ -15121,6 +15121,49 @@ class Run {
                 subprocess.run(['javac', 'LockedAbort.java', 'Run.java'], cwd=root, check=True)
                 subprocess.run(['java', 'Run'], cwd=root, timeout=15, check=True)
 
+    def test_redundant_release_entry_with_a_live_move_and_post_unlock_hook(self):
+        import struct
+
+        obj = b'Ljava/lang/Object;'
+        work = (b'LProbe;', b'work', b'V', (obj,))
+        after = (b'LProbe;', b'after', b'V', (obj, b'I'))
+        caught = (b'LProbe;', b'caught', b'I', (b'I', b'Ljava/lang/Throwable;'))
+
+        def render(may_throw):
+            def body(c):
+                def invoke(target, args):
+                    return struct.pack('<BBHH', 0x71, len(target[3]) << 4, c['m'][target], args)
+
+                extra = invoke(work, 3) if may_throw else b''
+                delta = len(extra) // 2
+                code = (
+                    b'\x12\xf0\x12\x52\x1d\x03'        # v0 = -1, v2 = 5, enter v3
+                    + invoke(work, 3) + extra
+                    + b'\x1e\x03\x0f\x00'              # 6: exit v3, return v0
+                    + b'\x0d\x01\x1e\x03'              # 8: catch v1, shared release
+                    + invoke(after, 0x03) + b'\x27\x01'
+                    + b'\x0d\x01' + invoke(caught, 0x10) + b'\x0a\x00\x0f\x00'
+                    + b'\x0d\x01\x01\x20\x28\xf3'     # 20: catch v1, v0 = v2, goto 9
+                )
+                return code, [
+                    (3, 3, [], 8 + delta), (6, 1 + delta, [], 20 + delta),
+                    (10 + delta, 4, [], 14 + delta),
+                ]
+
+            dex = _build_custom_dex([{
+                'desc': b'LExtra;', 'access': 1, 'super': obj,
+                'directs': [(b'run', b'I', (obj,), 9, (4, 1, 2, body))],
+            }], extra_methods=[work, after, caught])
+            return AscHandler().getclass(dex, 'LExtra;')
+
+        src = render(False)
+        self.assertIn('synchronized (', src, src)
+        self.assertNotIn('// monitor-', src, src)
+        self.assertEqual(src.count('Probe.after('), 1, src)
+        self.assertEqual(src.count('Probe.caught('), 1, src)
+        # A second work call makes the alternate move observable.
+        self.assertIn('// monitor-', render(True))
+
     def test_post_unlock_hook_keeps_the_value_read_by_an_outer_catch(self):
         import shutil
         import struct

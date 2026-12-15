@@ -494,7 +494,7 @@ def _conditional_release(graph, handler):
     return None
 
 
-def _monitor_handler(graph, handler):
+def _monitor_handler(graph, handler, *, require_exits=None):
     """
     (lock register, chain nodes, what else it does) if handler unlocks and
     rethrows. What else: None for nothing (mostly), 'locked' for
@@ -569,7 +569,24 @@ def _monitor_handler(graph, handler):
         for other in others:
             _, other_moved = _stub_moves(other)
             if any(ins.lhs in read for ins in other_moved):
-                return None, None, None, ()
+                # A second entry may protect only the normal release. Its
+                # moves have no effect iff that is the very release paired
+                # with this acquisition. Defer that proof to the region walk.
+                incoming = graph.reverse_catch_edges.get(other, ())
+                if (
+                    not keep_after or require_exits is None or not incoming
+                    or graph.reverse_edges.get(other)
+                ):
+                    return None, None, None, ()
+                for pred in incoming:
+                    ops = pred.get_ins()
+                    if (
+                        len(ops) != 1 or not isinstance(ops[0], MonitorExitExpression)
+                        or _lock_id_set(ops[0]) != _lock_id_set(unlock)
+                        or len(_lock_id_set(unlock)) != 1
+                    ):
+                        return None, None, None, ()
+                    require_exits.add(ops[0])
         before = [ins for ins in before if ins not in moved]
         after = [ins for ins in after if ins not in moved]
         if others and before:
@@ -1468,9 +1485,13 @@ def mark_synchronized(graph):
     for handler in handlers:
         if handler not in graph.reverse_catch_edges:
             continue  # part of a chain that is already gone
-        register, chain, between, beside = _monitor_handler(graph, handler)
+        require_exits = set()
+        register, chain, between, beside = _monitor_handler(
+            graph, handler, require_exits=require_exits
+        )
         live_stubs = ()
         if register is None:
+            require_exits.clear()
             register, chain, between, beside, live_stubs = (
                 _monitor_handler_with_live_stubs(graph, handler)
             )
@@ -1966,6 +1987,10 @@ def mark_synchronized(graph):
         if (
             not markers
             or not (base_protected <= (claimed | released))
+            or (require_exits and not require_exits <= {
+                op for site, exits in matched_exits_by_site if site is not None
+                for node, op in exits.items() if node in claimed
+            })
             or (((claimed - allowed_locked) | released) - protected_set)
         ):
             # not the shape of a synchronized block; leave it as it is
