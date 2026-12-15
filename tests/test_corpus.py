@@ -14579,9 +14579,12 @@ class Trace {
         work = (b'LCheck;', b'work', b'I', (lock,))
         after = (b'LCheck;', b'after', b'V', (lock,))
 
-        def render(extra, separate=True):
+        def render(extra, separate=True, branch=False):
             def body(c):
                 step = struct.pack('<BBHH', 0x71, 0x10, c['m'][after], 1)
+                # A detached assignment + test under the same catch-all.
+                # The actual returns are both outside the protected range.
+                choice = b'\x12\x20\x38\x01\x03\x00\x0f\x00\x0f\x00'
                 code = (
                     b'\x1d\x01'
                     + struct.pack('<BBHH', 0x71, 0x10, c['m'][work], 1)
@@ -14589,12 +14592,13 @@ class Trace {
                     + (b'\x28\x01' if separate else b'')             # split the tail
                     + step                                            # outside lock
                     + (step if extra else b'')
-                    + b'\x0f\x00'                                     # protected return
+                    + (choice if branch else b'\x0f\x00')
                     + b'\x0d\x00\x1e\x01\x27\x00'
                 )
                 start = 10 if separate else 9
-                target = start + (4 if extra else 1)
-                return code, [(1, 4, [], target), (start, target - start, [], target)]
+                target = start + (3 if extra else 0) + (5 if branch else 1)
+                end = target - (2 if branch else 0)
+                return code, [(1, 4, [], target), (start, end - start, [], target)]
 
             dex = _build_custom_dex([{
                 'desc': b'LDetached;', 'access': 1, 'super': lock,
@@ -14609,6 +14613,10 @@ class Trace {
         self.assertIn('}', src[src.index('Check.work('):src.index('Check.after(')], src)
         self.assertIn('// monitor-', render(True))
         self.assertIn('// monitor-', render(True, separate=False))
+        choice = render(False, branch=True)
+        self.assertIn('synchronized (', choice, choice)
+        self.assertNotIn('// monitor-', choice, choice)
+        self.assertIn('// monitor-', render(True, branch=True))
 
     def test_synchronized_exit_guard_after_a_throwing_lock_read_still_acquires(self):
         import os

@@ -1953,15 +1953,14 @@ def mark_synchronized(graph):
             claimed.update(region)
             matched_exits_by_site.append((site, site_exits))
             markers.append((site, region, split_site_tail))
-        # A try span may also include a detached return after unprotected
-        # code. It has no exceptional edge to the handler and is unreachable
-        # while locked. Do not expand the lock over the intervening code.
+        # Disjoint ranges can share the exceptional release. A detached
+        # return, local assignment or test cannot enter that handler if
+        # none of its instructions can throw. Keep it outside the lock.
         for tail in base_protected - claimed - released - locked_reach:
             ins = tail.get_ins()
             if (
-                len(ins) == 1 and isinstance(ins[0], ReturnInstruction)
-                and never_throws(ins[0]) and not graph.sucs(tail)
-                and not graph.reverse_catch_edges.get(tail)
+                ins and not graph.reverse_catch_edges.get(tail)
+                and all(never_throws(i) for i in ins)
             ):
                 released.add(tail)
         if (
