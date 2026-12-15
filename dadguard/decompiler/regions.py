@@ -2000,6 +2000,11 @@ def mark_synchronized(graph):
                     # taken again where it is already held: nothing happens
                     again.append(site)
                 continue
+            if len(sites) > 1 and base_protected.isdisjoint(region):
+                # A guard after reacquiring the same monitor can lead to a
+                # different protected range. Its nonthrowing prefix alone
+                # is no evidence for pairing it with this handler.
+                continue
             if split_site_tail and site in region:
                 allowed_locked.add(site)
             for lnp in locked_non_prot:

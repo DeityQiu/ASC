@@ -15490,6 +15490,99 @@ class Trace {
         self.assertNotIn('// monitor-', choice, choice)
         self.assertIn('// monitor-', render(True, branch=True))
 
+    def test_synchronized_reacquisition_keeps_each_guarded_store_with_its_handler(self):
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        obj = b'Ljava/lang/Object;'
+        hooks = [(b'LProbe;', name, b'V', (obj,)) for name in (b'first', b'gap', b'left', b'right')]
+        fields = [(owner, b'value', b'I') for owner in (b'LPositive;', b'LNegative;', b'LZero;')]
+
+        def run(c):
+            def call(i):
+                return struct.pack('<BBHH', 0x71, 0x10, c['m'][hooks[i]], 1)
+
+            def store(i):
+                return struct.pack('<BBH', 0x67, 2, c['f'][fields[i]])
+
+            # Release, a call, reacquisition and the first test share a block.
+            # Both tests and all stores must run with the lock held.
+            code = (
+                b'\x1d\x01' + call(0) + b'\x1e\x01' + call(1)       # 0..7
+                + b'\x1d\x01\x38\x02\x0a\x00\x3a\x02\x05\x00'        # 8 enter, 9 -> 19, 11 -> 16
+                + store(0) + b'\x28\x06' + store(1) + b'\x28\x03'    # 13, 16
+                + store(2) + b'\x1e\x01\x0e\x00'                     # 19, 21 release
+                + b'\x0d\x00\x1e\x01' + call(2) + b'\x27\x00'        # 23
+                + b'\x0d\x00\x1e\x01' + call(3) + b'\x27\x00'        # 29
+            )
+            return code, [(1, 3, [], 23), (13, 8, [], 29)]
+
+        dex = _build_custom_dex([{
+            'desc': b'LAgain;', 'access': 1, 'super': obj,
+            'directs': [(b'run', b'V', (obj, b'I'), 9, (3, 2, 1, run))],
+        }], extra_fields=fields, extra_methods=hooks)
+        for mode in ('auto', 'dispatch'):
+            with self.subTest(mode=mode), patch.dict(os.environ, ASC_STRUCTURE=mode):
+                src = AscHandler().getclass(dex, 'LAgain;')
+                self.assertNotIn('// monitor-', src, src)
+                self.assertGreaterEqual(src.count('synchronized ('), 2, src)
+                if not (shutil.which('javac') and shutil.which('java')):
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'Again.java').write_text(src, encoding='utf-8')
+                    (root / 'Probe.java').write_text("""
+class Positive { static int value = Probe.initial(); }
+class Negative { static int value = Probe.initial(); }
+class Zero { static int value = Probe.initial(); }
+class Probe {
+    static final Object lock = new Object();
+    static int entered, gaps, stores, left, right, fail;
+    static void check(boolean b) { if (!b) throw new AssertionError(); }
+    static int initial() {
+        check(Thread.holdsLock(lock));
+        stores++;
+        if (fail == 3) throw new IllegalStateException();
+        return 99;
+    }
+    static void first(Object o) {
+        check(Thread.holdsLock(o));
+        entered++;
+        if (fail == 1) throw new IllegalStateException();
+    }
+    static void gap(Object o) {
+        check(!Thread.holdsLock(o));
+        gaps++;
+        if (fail == 2) throw new IllegalStateException();
+    }
+    static void left(Object o) { check(!Thread.holdsLock(o)); left++; }
+    static void right(Object o) { check(!Thread.holdsLock(o)); right++; }
+    public static void main(String[] args) {
+        for (fail = 1; fail <= 2; fail++) {
+            try { Again.run(lock, 1); throw new AssertionError(); }
+            catch (IllegalStateException expected) { }
+            check(left == 1 && right == 0 && stores == 0);
+        }
+        try { Again.run(lock, 0); throw new AssertionError(); }
+        catch (ExceptionInInitializerError expected) { }
+        check(left == 1 && right == 1 && stores == 1);
+        fail = 0;
+        Again.run(lock, 12);
+        Again.run(lock, -4);
+        check(Positive.value == 12 && Negative.value == -4 && stores == 3);
+        check(!Thread.holdsLock(lock) && entered == 5 && gaps == 4);
+    }
+}
+""", encoding='utf-8')
+                    subprocess.run(['javac', 'Again.java', 'Probe.java'], cwd=root, check=True)
+                    result = subprocess.run(['java', 'Probe'], cwd=root, capture_output=True,
+                                            text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr + src)
+
     def test_synchronized_exit_guard_after_a_throwing_lock_read_still_acquires(self):
         import os
         import shutil
