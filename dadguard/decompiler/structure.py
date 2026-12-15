@@ -45,9 +45,11 @@ from dadguard.decompiler.instruction import (
     ConditionalZExpression,
     Constant,
     IRForm,
+    InstanceInstruction,
     InvokeInstruction,
     MonitorExitExpression,
     MoveExceptionExpression,
+    Param,
     RawConstant,
     ReturnInstruction,
     SwitchExpression,
@@ -1471,6 +1473,100 @@ def lift_constructor_switch(graph, tree):
             return 'switch selects the string argument to a common constructor'
         return 'identical constructor call in every switch arm'
     return False
+
+
+def _terminal_constructor(body, graph, entry):
+    """Find one unprotected call followed by an optional field store and return."""
+    if not body or not all(isinstance(part, Basic) and not part.cut for part in body):
+        return None
+    if set(graph.reverse_edges.get(body[0].node, ())) != {entry}:
+        return None
+    if any(_constructor_call(part.instructions) is not None for part in body[:-1]):
+        return None
+    end = body[-1].instructions
+    index = _constructor_call(end)
+    if index is None or not isinstance(end[index], AssignExpression) or end[index].lhs is not None:
+        return None
+    call = end[index].rhs
+    base = call.var_map[call.base]
+    if call.triple[0] == base.type[1:-1] or not call.args or len(call.args) != len(call.ptype):
+        return None
+    tail = end[index + 1:]
+    if (
+        len(tail) not in (1, 2)
+        or not isinstance(tail[-1], ReturnInstruction) or tail[-1].arg is not None
+    ):
+        return None
+    store = None
+    if len(tail) == 2:
+        ins = tail[0]
+        if not isinstance(ins, InstanceInstruction) or ins.var_map[ins.lhs] is not base:
+            return None
+        value = ins.var_map[ins.rhs]
+        if type(value) is not Param:
+            return None
+        store = ins.clsdesc, ins.name, ins.atype, value
+    args = [call.var_map[r] for r in call.args]
+    for arg, formal in zip(args, call.ptype):
+        if isinstance(arg, ThisParam) or base.v in arg.get_used_vars():
+            return None
+        actual = arg.get_type()
+        if actual != formal and not (
+            actual and actual.startswith(('L', '[')) and formal.startswith(('L', '['))
+        ):
+            return None
+    return (call.triple, base, store), call, index, args, tail
+
+
+def lift_terminal_arguments(graph, tree):
+    """Compute arguments on the selected path. Never replay the selector.
+
+    Branches may contain their own evaluations, including a ternary folded
+    into a synthetic basic node. Keep every one of those in its original
+    branch. The only shared continuation allowed here is a call to the
+    same superclass constructor, an identical optional store and return.
+    """
+    if not tree or not isinstance(tree[-1], Switch) or any(graph.catch_edges.values()):
+        return ()
+    if any(
+        not isinstance(s, Basic) or _constructor_call(s.instructions) is not None
+        for s in tree[:-1]
+    ):
+        return ()
+    switch = tree[-1]
+    if (
+        switch.subject is not None or len(switch.groups) < 2
+        or not isinstance(switch.node.get_ins()[-1], SwitchExpression)
+    ):
+        return ()
+    if sum(bool(default) for _, default, _ in switch.groups) != 1:
+        return ()
+    arms = []
+    for _, _, body in switch.groups:
+        arm = _terminal_constructor(body, graph, switch.node)
+        if arm is None or (arms and arms[0][0] != arm[0]):
+            return ()
+        arms.append(arm)
+
+    _, call, _, _, tail = arms[0]
+    slots = [Variable('asc_arg%d' % i) for i in range(len(call.ptype))]
+    for (_, _, body), (_, _, index, args, _) in zip(switch.groups, arms):
+        last = body[-1]
+        body[-1] = Basic(last.node, last.instructions[:index] + [
+            AssignExpression(slot, arg) for slot, arg in zip(slots, args)
+        ], cut=True)
+        body.append(Break(None))
+
+    # AssignExpression inferred each argument's type. Use the actual DEX
+    # parameter types so javac selects the same overload even for nulls.
+    for slot, formal in zip(slots, call.ptype):
+        slot.type = formal
+        slot.debug_name = slot.v
+    common = copy(call)
+    common.args = [slot.v for slot in slots]
+    common.var_map = {call.base: call.var_map[call.base], **dict(zip(common.args, slots))}
+    tree.append(Basic(switch.node, [AssignExpression(None, common)] + tail))
+    return slots
 
 
 def dispatch(graph, constructor=False):

@@ -172,10 +172,12 @@ class TreeWriter(Writer):
     def __init__(self, graph, method, tree, caught):
         super().__init__(graph, method)
         self.tree = tree
-        self.shared_constructor = (
-            method.name == '<init>' and not getattr(method, 'enum_rebuilt', False)
-            and structure.lift_constructor_switch(graph, tree)
-        )
+        self.shared_constructor = False
+        self.constructor_slots = ()
+        if method.name == '<init>' and not getattr(method, 'enum_rebuilt', False):
+            self.shared_constructor = structure.lift_constructor_switch(graph, tree)
+            if not self.shared_constructor:
+                self.constructor_slots = structure.lift_terminal_arguments(graph, tree)
         self.caught = caught
         self.reassigned_catch_vars = set()
         self.catch_clause_types = {}
@@ -890,6 +892,11 @@ class TreeWriter(Writer):
 
     def _write_body(self):
         tree = self.tree
+        if self.constructor_slots:
+            self.line('// ASC: switch computes arguments for a common superclass constructor', "COMMENT")
+            for slot in self.constructor_slots:
+                slot.visit_decl(self)
+                slot.declared = True
         if self.shared_constructor:
             self.line('// ASC: ' + self.shared_constructor, "COMMENT")
         if getattr(self.graph, 'try_covers_more', False):

@@ -376,6 +376,87 @@ def _has_flexible_constructors():
 class JavaSyntaxTests(unittest.TestCase):
     """P3: the output has to be Java, not a dump of DEX flags."""
 
+    def test_constructor_switch_evaluates_arguments_before_super(self):
+        import struct
+        import subprocess
+        import tempfile
+
+        owner, parent, obj = b'LArmValues;', b'LParent;', b'Ljava/lang/Object;'
+        init = (parent, b'<init>', b'V', (obj, obj))
+        text = b'Ljava/lang/String;'
+        left = (parent, b'left', text, (obj,))
+        right = (parent, b'right', text, (obj,))
+        target = (owner, b'savedValue', obj)
+
+        def render(other_tail=False):
+            def body(c):
+                def arm(first, second, stored):
+                    def arg(fn, src, dest):
+                        invoke = struct.pack('<BBHH', 0x71, 0x10, c['m'][fn], src)
+                        return invoke + bytes([0x0c, dest])
+
+                    return (
+                        arg(left, first, 0) + arg(right, second, 1)
+                        + struct.pack('<BBHH', 0x70, 0x30, c['m'][init], 0x102)
+                        + struct.pack('<BBH', 0x5b, 0x20 | stored, c['f'][target])
+                        + b'\x0e\x00'
+                    )
+
+                default, selected = arm(3, 4, 3), arm(4, 3, 4 if other_tail else 3)
+                end = 3 + (len(default) + len(selected)) // 2
+                return (
+                    struct.pack('<BBi', 0x2c, 5, end + end % 2)
+                    + default + selected + b'\x00\x00' * (end % 2)
+                    + struct.pack('<HHii', 0x0200, 1, 7, 3 + len(default) // 2)
+                )
+
+            dex = _build_custom_dex([{
+                'desc': owner, 'access': 1, 'super': parent,
+                'ifields': [(b'savedValue', obj, 1)],
+                'directs': [(b'<init>', b'V', (obj, obj, b'I'), 0x10001, (6, 4, 3, body))],
+            }], extra_methods=[init, left, right])
+            return AscHandler().getclass(dex, 'LArmValues;')
+
+        src = render()
+        self.assertEqual(len(re.findall(r'(?m)^\s*super\(', src)), 1, src)
+        self.assertIn('// ASC: switch computes', src)
+        self.assertEqual(src.count('switch ('), 1, src)
+        self.assertLess(src.rindex('.right('), src.index('super(asc_arg0, asc_arg1)'))
+        self.assertLess(src.index('super(asc_arg0, asc_arg1)'), src.index('this.savedValue ='))
+        changed = render(other_tail=True)
+        self.assertNotIn('switch computes', changed)
+        self.assertEqual(changed.count('this.savedValue ='), 2)
+        if not _has_flexible_constructors():
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'ArmValues.java').write_text(src, encoding='utf-8')
+            (root / 'Parent.java').write_text("""
+class Parent {
+    static String trace = "";
+    static String left(Object a) { trace += "L" + a; return (String) a; }
+    static String right(Object a) {
+        trace += "R" + a;
+        if (a == null) throw new IllegalArgumentException();
+        return (String) a;
+    }
+    Parent(String a, String b) { throw new AssertionError("wrong overload"); }
+    Parent(Object a, Object b) {
+        if (((ArmValues) this).savedValue != null) throw new AssertionError();
+        trace += "P" + a + b;
+    }
+    public static void main(String[] args) {
+        if (!"a".equals(new ArmValues("a", "b", 7).savedValue)) throw new AssertionError();
+        if (!"c".equals(new ArmValues("c", "d", 0).savedValue)) throw new AssertionError();
+        try { new ArmValues(null, "e", 7); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) { }
+        if (!"LbRaPbaLcRdPcdLeRnull".equals(trace)) throw new AssertionError(trace);
+    }
+}
+""", encoding='utf-8')
+            subprocess.run(['javac', 'Parent.java', 'ArmValues.java'], cwd=root, check=True)
+            subprocess.run(['java', 'Parent'], cwd=root, timeout=15, check=True)
+
     def test_constructor_switch_keeps_both_checks_before_super(self):
         import struct
         import subprocess
