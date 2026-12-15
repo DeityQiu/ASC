@@ -5141,6 +5141,45 @@ class ExprProbe {
                 {'sbToStringFlip', 'nonSbObjToString'},
             )
 
+    def test_gate16_refines_only_the_checked_slot_at_a_shared_areturn(self):
+        owner, obj, string = b'Lp/ExprProbe;', b'Ljava/lang/Object;', b'Ljava/lang/String;'
+        make = (owner, b'make', string, (obj,))
+
+        def call_or_cast(c):
+            return (
+                b'\x38\x01\x07\x00'  # null p goes to the cast
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][make], 1)
+                + b'\x0c\x00\x11\x00'
+                + struct.pack('<BBH', 0x1F, 1, c['t'][string]) + b'\x11\x01'
+            )
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': obj,
+            'directs': [(b'make', string, (obj,), 0x109, None)] + [
+                (name, string, (obj, obj), 9, (3, 2, 1, call_or_cast))
+                for name in (b'same', b'wrong', b'flipped')
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            df = root / 'classes.dex'
+            df.write_bytes(dex)
+            cls_dir = _compile_java(root, """
+                package p;
+                public class ExprProbe {
+                    static native String make(Object p);
+                    static String same(Object p, Object q) { return p != null ? make(p) : (String) p; }
+                    static String wrong(Object p, Object q) { return p != null ? make(p) : (String) q; }
+                    static String flipped(Object p, Object q) { return p == null ? make(p) : (String) p; }
+                }
+            """)
+            model = _load_dex_model(str(df), 'classes.dex')
+            try:
+                shifts = compare_expr_and_scopes(model, cls_dir)['polarity_shifts']
+            finally:
+                _reset_util_hooks()
+        self.assertEqual({x[1] for x in shifts}, {'wrong', 'flipped'}, shifts)
+
     def test_gate16_checkcast_return_slot_null_refinement_and_flip_counterexample(self):
         # BouncyCastle / SpongyCastle `ASN1*.getInstance(Object p0)` pattern:
         # DEX returns `const/4 0` on `p0 == null` and `(String) p0` on `p0 instanceof String`;

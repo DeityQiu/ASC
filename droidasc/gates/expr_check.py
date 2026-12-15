@@ -2216,6 +2216,15 @@ def _scan_jvm_method(
                             v_loc_jr = cur_loc.get(l_sl_jr, (frozenset({'COMPUTED'}), None))
                             ret_it_jr = (rcat_jr, v_loc_jr[0], v_loc_jr[1])
                         if ret_it_jr is not None:
+                            # A ternary can put ARETURN in a shared successor
+                            # after ALOAD v, CHECKCAST on one incoming edge.
+                            # Carry the slot, not just the merged value source,
+                            # so only the tested local can refine to null.
+                            if (
+                                rop_jr == 0xB0 and l_sl_jr is None and len(b_ins) == 2
+                                and b_ins[1][2] == 0xC0
+                            ):
+                                l_sl_jr = _jvm_load_slot_of(b_ins[0])
                             record_out['edge_ret'][(bi, nxt_jr)] = ret_it_jr
                             if isinstance(l_sl_jr, int):
                                 record_out['edge_ret_var'][(bi, nxt_jr)] = l_sl_jr
