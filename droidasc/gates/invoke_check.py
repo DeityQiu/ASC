@@ -2471,6 +2471,141 @@ def scan_dex_method_order(dex, method):
     return blocks
 
 
+def _dex_insn_use_def(buf, ipos: int, op: int, regs_size: int):
+    b1 = buf[ipos + 1]
+    if op == 0x00 or op == 0x0E or (0x28 <= op <= 0x2A):
+        return (), ()
+    if op in (0x01, 0x07, 0x20, 0x21, 0x23):
+        return (b1 >> 4,), (b1 & 0xF,)
+    if op == 0x04:
+        a, b = b1 & 0xF, b1 >> 4
+        return (b, b + 1), (a, a + 1)
+    if op in (0x02, 0x08):
+        return (_H(buf, ipos + 2)[0],), (b1,)
+    if op == 0x05:
+        b = _H(buf, ipos + 2)[0]
+        return (b, b + 1), (b1, b1 + 1)
+    if op in (0x03, 0x09):
+        return (_H(buf, ipos + 4)[0],), (_H(buf, ipos + 2)[0],)
+    if op == 0x06:
+        a, b = _H(buf, ipos + 2)[0], _H(buf, ipos + 4)[0]
+        return (b, b + 1), (a, a + 1)
+    if op in (0x0A, 0x0C, 0x0D, 0x13, 0x14, 0x15, 0x1A, 0x1B, 0x1C, 0x22):
+        return (), (b1,)
+    if op in (0x0B, 0x16, 0x17, 0x18, 0x19):
+        return (), (b1, b1 + 1)
+    if op == 0x12:
+        return (), (b1 & 0xF,)
+    if op in (0x0F, 0x11, 0x1D, 0x1E, 0x1F, 0x26, 0x27, 0x2B, 0x2C) or (0x38 <= op <= 0x3D):
+        return (b1,), ()
+    if op == 0x10:
+        return (b1, b1 + 1), ()
+    if 0x2D <= op <= 0x31:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        return ((b, c) if op in (0x2D, 0x2E) else (b, b + 1, c, c + 1)), (b1,)
+    if 0x32 <= op <= 0x37:
+        return (b1 & 0xF, b1 >> 4), ()
+    if 0x44 <= op <= 0x4A:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        return (b, c), ((b1, b1 + 1) if op == 0x45 else (b1,))
+    if 0x4B <= op <= 0x51:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        return ((b1, b1 + 1, b, c) if op == 0x4C else (b1, b, c)), ()
+    if 0x52 <= op <= 0x58:
+        a, b = b1 & 0xF, b1 >> 4
+        return (b,), ((a, a + 1) if op == 0x53 else (a,))
+    if 0x59 <= op <= 0x5F:
+        a, b = b1 & 0xF, b1 >> 4
+        return ((a, a + 1, b) if op == 0x5A else (a, b)), ()
+    if 0x60 <= op <= 0x66:
+        return (), ((b1, b1 + 1) if op == 0x61 else (b1,))
+    if 0x67 <= op <= 0x6D:
+        return ((b1, b1 + 1) if op == 0x68 else (b1,)), ()
+    if op in (0x24, 0x6E, 0x6F, 0x70, 0x71, 0x72):
+        argc, g, w = (b1 >> 4) & 0xF, b1 & 0xF, _H(buf, ipos + 4)[0]
+        return tuple([w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, (w >> 12) & 0xF, g][:argc]), ()
+    if op in (0x25, 0x74, 0x75, 0x76, 0x77, 0x78):
+        c0 = _H(buf, ipos + 4)[0]
+        return tuple(range(c0, c0 + b1)), ()
+    if 0x7B <= op <= 0x8F:
+        a, b = b1 & 0xF, b1 >> 4
+        u_r = (b, b + 1) if op in (0x7D, 0x7E, 0x80, 0x84, 0x85, 0x86, 0x8A, 0x8B, 0x8C) else (b,)
+        d_r = (a, a + 1) if op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B) else (a,)
+        return u_r, d_r
+    if 0x90 <= op <= 0xAF:
+        b, c = buf[ipos + 2], buf[ipos + 3]
+        is_w = (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF)
+        u_r = (b, b + 1, c) if op in (0xA3, 0xA4, 0xA5) else ((b, b + 1, c, c + 1) if is_w else (b, c))
+        return u_r, ((b1, b1 + 1) if is_w else (b1,))
+    if 0xB0 <= op <= 0xCF:
+        a, c = b1 & 0xF, b1 >> 4
+        is_w = (0xBB <= op <= 0xC5) or (0xCB <= op <= 0xCF)
+        u_r = (a, a + 1, c) if op in (0xC3, 0xC4, 0xC5) else ((a, a + 1, c, c + 1) if is_w else (a, c))
+        return u_r, ((a, a + 1) if is_w else (a,))
+    if 0xD0 <= op <= 0xD7:
+        return (b1 >> 4,), (b1 & 0xF,)
+    if 0xD8 <= op <= 0xE2:
+        return (buf[ipos + 2],), (b1,)
+    return tuple(range(regs_size)), ()
+
+
+def _dex_bit_assignment(buf, ins):
+    ip, op = ins[2:4]
+    if op == 0x12:
+        return buf[ip + 1] >> 4, buf[ip + 1] & 0xF
+    if op in (0x13, 0x14):
+        return (_h if op == 0x13 else _i)(buf, ip + 2)[0], buf[ip + 1]
+    return None
+
+
+def _dex_reaching_bit(buf, blocks, preds, handlers, sources, reg):
+    """Trace a copied flag back to a single bit on every incoming path."""
+    todo = [(p, reg) for p in sources]
+    seen = set()
+    bit = None
+    while todo:
+        bi, r = todo.pop()
+        if (bi, r) in seen:
+            continue
+        if len(seen) >= 96:
+            return None
+        seen.add((bi, r))
+        for ins in reversed(blocks[bi]):
+            ip, op = ins[2:4]
+            if op > 0xE2:
+                return None
+            uses, defs = _dex_insn_use_def(buf, ip, op, 0)
+            if r not in defs:
+                continue
+            if 0x01 <= op <= 0x03:
+                r = uses[0]
+                continue
+            pair = _dex_bit_assignment(buf, ins)
+            if not pair or pair[0] not in (0, 1) or bit is not None and pair[0] != bit:
+                return None
+            bit = pair[0]
+            break
+        else:
+            # An exceptional edge may leave before the block's last write.
+            if bi == 0 or (not preds[bi] and bi not in handlers):
+                return None
+            for start, stop in handlers.get(bi, ()):
+                if start is None:
+                    return None
+                # A handler can see any pre-throw state in its region.
+                # Admit only flags untouched throughout the protected range.
+                for src in range(start, len(blocks)):
+                    if not blocks[src] or blocks[src][0][0] >= stop:
+                        break
+                    for ins in blocks[src]:
+                        ip, op = ins[2:4]
+                        if op > 0xE2 or r in _dex_insn_use_def(buf, ip, op, 0)[1]:
+                            return None
+                    todo.append((src, r))
+            todo.extend((p, r) for p in preds[bi])
+    return bit
+
+
 def scan_dex_method_provenance(
     dex, method, synth_methods: frozenset = frozenset(), emitted_names=None,
 ):
@@ -2682,20 +2817,6 @@ def scan_dex_method_provenance(
     d_blk_ends_cond = {}
     d_bool_sole_succ = {}
 
-    def _dex_bool_const(ins_t):
-        ip_x, op_x = ins_t[2], ins_t[3]
-        if op_x == 0x12:
-            ra = buf[ip_x + 1] & 0xF
-            lv = (buf[ip_x + 1] >> 4) & 0xF
-            if lv in (0, 1):
-                return (lv, ra)
-        elif op_x == 0x13:
-            ra = buf[ip_x + 1]
-            lv = _h(buf, ip_x + 2)[0]
-            if lv in (0, 1):
-                return (lv, ra)
-        return None
-
     for bi_d, bins_d in enumerate(block_insns):
         if not bins_d:
             continue
@@ -2711,11 +2832,43 @@ def scan_dex_method_provenance(
                 d_norm_succs[bi_d].add(fb_d)
                 d_norm_preds[fb_d].add(bi_d)
         d_blk_ends_cond[bi_d] = 0x32 <= l_op <= 0x3D
-        if bi_d != 0 and len(d_norm_succs[bi_d]) == 1:
-            bc0 = _dex_bool_const(bins_d[0])
-            if bc0 is not None:
-                if len(bins_d) == 1 or (len(bins_d) == 2 and l_op in (0x28, 0x29, 0x2A)):
-                    d_bool_sole_succ[bi_d] = (bc0[0], next(iter(d_norm_succs[bi_d])), bc0[1])
+
+    d_handlers = collections.defaultdict(list)
+    for ts, te, handlers in tries_list:
+        for _, addr in handlers:
+            d_handlers[find_block(addr)].append((find_block(ts), te))
+    # An empty goto often links a short-circuit test to a shared flag arm.
+    # Contract only in this normal-edge view, never in the VM simulation.
+    for bi_d, bins_d in enumerate(block_insns):
+        if (not bi_d or bi_d in d_handlers or len(bins_d) != 1
+                or not 0x28 <= bins_d[0][3] <= 0x2A or len(d_norm_succs[bi_d]) != 1):
+            continue
+        target = next(iter(d_norm_succs[bi_d]))
+        if target == bi_d:
+            continue
+        d_norm_preds[target].discard(bi_d)
+        for pred in d_norm_preds[bi_d]:
+            d_norm_succs[pred].discard(bi_d)
+            d_norm_succs[pred].add(target)
+            d_norm_preds[target].add(pred)
+        d_norm_succs[bi_d].clear()
+
+    for bi_d, bins_d in enumerate(block_insns):
+        if not bi_d or bi_d in d_handlers or len(d_norm_succs[bi_d]) != 1:
+            continue
+        if len(bins_d) != 1 and not (len(bins_d) == 2 and 0x28 <= bins_d[-1][3] <= 0x2A):
+            continue
+        if not d_norm_preds[bi_d] or not all(d_blk_ends_cond[p] for p in d_norm_preds[bi_d]):
+            continue
+        first_d = bins_d[0]
+        if first_d[3] in (0x01, 0x02, 0x03):
+            uses, defs = _dex_insn_use_def(buf, first_d[2], first_d[3], regs_size)
+            value = _dex_reaching_bit(buf, block_insns, d_norm_preds, d_handlers, d_norm_preds[bi_d], uses[0])
+            pair = (value, defs[0])
+        else:
+            pair = _dex_bit_assignment(buf, first_d)
+        if pair and pair[0] in (0, 1):
+            d_bool_sole_succ[bi_d] = (pair[0], next(iter(d_norm_succs[bi_d])), pair[1])
 
     def _d_collect_cond_chain(seed_ps, term_s):
         cset = set(seed_ps)
@@ -2751,6 +2904,15 @@ def scan_dex_method_provenance(
                 d_cond_feeds_arms[cb].add(b1)
         elif len(arms_d[0]) + len(arms_d[1]) == 1:
             b_arm = (arms_d[0] or arms_d[1])[0]
+            if block_insns[b_arm][0][3] in (0x01, 0x02, 0x03):
+                # A move with no explicit opposite arm can also be an
+                # ordinary conditional assignment. Prove the skipped value.
+                other = d_norm_preds[j_d] - {b_arm}
+                if not other or j_d in d_handlers:
+                    continue
+                bit = _dex_reaching_bit(buf, block_insns, d_norm_preds, d_handlers, other, reg_d)
+                if bit != 1 - d_bool_sole_succ[b_arm][0]:
+                    continue
             if all(j_d in d_norm_succs[p] or d_norm_succs[p] <= (d_norm_preds[b_arm] | {b_arm, j_d}) for p in d_norm_preds[b_arm]):
                 fc = _d_collect_cond_chain(d_norm_preds[b_arm], {b_arm, j_d})
                 d_bool_arm_conds[b_arm] = fc
@@ -2862,6 +3024,13 @@ def scan_dex_method_provenance(
                         if arm_bi in in_states and arm_bi not in in_work:
                             in_work.add(arm_bi)
                             work.append(arm_bi)
+            elif idx_in_b == 0 and bi in d_bool_arm_conds:
+                value, _, a = d_bool_sole_succ[bi]
+                sources = frozenset().union(*(d_cond_prov_of_blk.get(cb, ()) for cb in d_bool_arm_conds[bi]))
+                non_lit = sources - {'NULL_ZERO', 'CONST'}
+                fallback = {'NULL_ZERO' if value == 0 else 'CONST'}
+                cur_regs[a] = _widen_prov_set(frozenset(non_lit or sources or fallback))
+                _clear_flags(a)
             elif op in (0x01, 0x04, 0x07):
                 a = buf[ipos + 1] & 0xF
                 b = (buf[ipos + 1] >> 4) & 0xF
@@ -2910,28 +3079,16 @@ def scan_dex_method_provenance(
                 a = buf[ipos + 1] & 0xF
                 lit = (buf[ipos + 1] >> 4) & 0xF
                 s_lit = _b(buf, ipos + 1)[0] >> 4
-                if idx_in_b == 0 and lit in (0, 1) and bi in d_bool_arm_conds:
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
-                    non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    cur_regs[a] = _widen_prov_set(frozenset(non_lit or u_cp or ({'NULL_ZERO'} if lit == 0 else {'CONST'})))
-                    _clear_flags(a)
-                else:
-                    cur_regs[a] = frozenset({'NULL_ZERO' if lit == 0 else 'CONST'})
-                    _set_int_flags(a, s_lit)
+                cur_regs[a] = frozenset({'NULL_ZERO' if lit == 0 else 'CONST'})
+                _set_int_flags(a, s_lit)
             elif op in (0x13, 0x15):
                 a = buf[ipos + 1]
                 v = _h(buf, ipos + 2)[0]
-                if op == 0x13 and idx_in_b == 0 and v in (0, 1) and bi in d_bool_arm_conds:
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[bi]))
-                    non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    cur_regs[a] = _widen_prov_set(frozenset(non_lit or u_cp or ({'NULL_ZERO'} if v == 0 else {'CONST'})))
-                    _clear_flags(a)
+                cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                if op == 0x13:
+                    _set_int_flags(a, v)
                 else:
-                    cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
-                    if op == 0x13:
-                        _set_int_flags(a, v)
-                    else:
-                        _clear_flags(a)
+                    _clear_flags(a)
             elif op == 0x14:
                 a = buf[ipos + 1]
                 v = _i(buf, ipos + 2)[0]
@@ -7170,8 +7327,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             return None
                         if not is_ref_slot and (
                             (
-                                'NULL_ZERO' in pc_set
-                                and 'CONST' in pc_set
+                                pc_set == {'NULL_ZERO', 'CONST'}
                                 and any(
                                     _atom_cat(a) in _PROV_FINE_CATS
                                     or (isinstance(a, tuple) and a[0] == 'PARAM')
@@ -7179,8 +7335,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 )
                             )
                             or (
-                                'NULL_ZERO' in pd_set
-                                and 'CONST' in pd_set
+                                pd_set == {'NULL_ZERO', 'CONST'}
                                 and any(
                                     _atom_cat(a) in _PROV_FINE_CATS
                                     or (isinstance(a, tuple) and a[0] == 'PARAM')

@@ -46,6 +46,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _atoms_match_norm,
     _decompile_entry,
     _desc_slots,
+    _dex_insn_use_def,
     _effect_permutation,
     _elided_unlock_markers,
     _fmt_prov_atom,
@@ -2824,84 +2825,6 @@ def _prune_dead_noop_jvm_conds(out: dict, block_insns: list, code_bytes, cp, exc
         if vcond_p:
             for cbi_p in collapsed_bis:
                 vcond_p.pop(cbi_p, None)
-
-
-def _dex_insn_use_def(buf, ipos: int, op: int, regs_size: int):
-    b1 = buf[ipos + 1]
-    if op == 0x00 or op == 0x0E or (0x28 <= op <= 0x2A):
-        return (), ()
-    if op in (0x01, 0x07, 0x20, 0x21, 0x23):
-        return (b1 >> 4,), (b1 & 0xF,)
-    if op == 0x04:
-        a, b = b1 & 0xF, b1 >> 4
-        return (b, b + 1), (a, a + 1)
-    if op in (0x02, 0x08):
-        return (_H(buf, ipos + 2)[0],), (b1,)
-    if op == 0x05:
-        b = _H(buf, ipos + 2)[0]
-        return (b, b + 1), (b1, b1 + 1)
-    if op in (0x03, 0x09):
-        return (_H(buf, ipos + 4)[0],), (_H(buf, ipos + 2)[0],)
-    if op == 0x06:
-        a, b = _H(buf, ipos + 2)[0], _H(buf, ipos + 4)[0]
-        return (b, b + 1), (a, a + 1)
-    if op in (0x0A, 0x0C, 0x0D, 0x13, 0x14, 0x15, 0x1A, 0x1B, 0x1C, 0x22):
-        return (), (b1,)
-    if op in (0x0B, 0x16, 0x17, 0x18, 0x19):
-        return (), (b1, b1 + 1)
-    if op == 0x12:
-        return (), (b1 & 0xF,)
-    if op in (0x0F, 0x11, 0x1D, 0x1E, 0x1F, 0x26, 0x27, 0x2B, 0x2C) or (0x38 <= op <= 0x3D):
-        return (b1,), ()
-    if op == 0x10:
-        return (b1, b1 + 1), ()
-    if 0x2D <= op <= 0x31:
-        b, c = buf[ipos + 2], buf[ipos + 3]
-        return ((b, c) if op in (0x2D, 0x2E) else (b, b + 1, c, c + 1)), (b1,)
-    if 0x32 <= op <= 0x37:
-        return (b1 & 0xF, b1 >> 4), ()
-    if 0x44 <= op <= 0x4A:
-        b, c = buf[ipos + 2], buf[ipos + 3]
-        return (b, c), ((b1, b1 + 1) if op == 0x45 else (b1,))
-    if 0x4B <= op <= 0x51:
-        b, c = buf[ipos + 2], buf[ipos + 3]
-        return ((b1, b1 + 1, b, c) if op == 0x4C else (b1, b, c)), ()
-    if 0x52 <= op <= 0x58:
-        a, b = b1 & 0xF, b1 >> 4
-        return (b,), ((a, a + 1) if op == 0x53 else (a,))
-    if 0x59 <= op <= 0x5F:
-        a, b = b1 & 0xF, b1 >> 4
-        return ((a, a + 1, b) if op == 0x5A else (a, b)), ()
-    if 0x60 <= op <= 0x66:
-        return (), ((b1, b1 + 1) if op == 0x61 else (b1,))
-    if 0x67 <= op <= 0x6D:
-        return ((b1, b1 + 1) if op == 0x68 else (b1,)), ()
-    if op in (0x24, 0x6E, 0x6F, 0x70, 0x71, 0x72):
-        argc, g, w = (b1 >> 4) & 0xF, b1 & 0xF, _H(buf, ipos + 4)[0]
-        return tuple([w & 0xF, (w >> 4) & 0xF, (w >> 8) & 0xF, (w >> 12) & 0xF, g][:argc]), ()
-    if op in (0x25, 0x74, 0x75, 0x76, 0x77, 0x78):
-        c0 = _H(buf, ipos + 4)[0]
-        return tuple(range(c0, c0 + b1)), ()
-    if 0x7B <= op <= 0x8F:
-        a, b = b1 & 0xF, b1 >> 4
-        u_r = (b, b + 1) if op in (0x7D, 0x7E, 0x80, 0x84, 0x85, 0x86, 0x8A, 0x8B, 0x8C) else (b,)
-        d_r = (a, a + 1) if op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B) else (a,)
-        return u_r, d_r
-    if 0x90 <= op <= 0xAF:
-        b, c = buf[ipos + 2], buf[ipos + 3]
-        is_w = (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF)
-        u_r = (b, b + 1, c) if op in (0xA3, 0xA4, 0xA5) else ((b, b + 1, c, c + 1) if is_w else (b, c))
-        return u_r, ((b1, b1 + 1) if is_w else (b1,))
-    if 0xB0 <= op <= 0xCF:
-        a, c = b1 & 0xF, b1 >> 4
-        is_w = (0xBB <= op <= 0xC5) or (0xCB <= op <= 0xCF)
-        u_r = (a, a + 1, c) if op in (0xC3, 0xC4, 0xC5) else ((a, a + 1, c, c + 1) if is_w else (a, c))
-        return u_r, ((a, a + 1) if is_w else (a,))
-    if 0xD0 <= op <= 0xD7:
-        return (b1 >> 4,), (b1 & 0xF,)
-    if 0xD8 <= op <= 0xE2:
-        return (buf[ipos + 2],), (b1,)
-    return tuple(range(regs_size)), ()
 
 
 def _is_pure_nonthrowing_dex_op(op: int) -> bool:

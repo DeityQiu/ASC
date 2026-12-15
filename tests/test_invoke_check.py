@@ -3013,6 +3013,70 @@ class InvokeCheckTests(unittest.TestCase):
                     _reset_util_hooks()
                 self.assertEqual([r[1] for r in result['provenance_shifts']], expected)
 
+    def test_handler_can_only_reuse_a_flag_preserved_throughout_the_try(self):
+        from droidasc.gates.invoke_check import _dex_reaching_bit
+
+        # v0 = 1; try { sget vX, field; } catch (...) { ... }
+        blocks = [[(0, 1, 0, 0x12)], [(1, 3, 2, 0x60)], [(3, 4, 6, 0x0D)]]
+        preds = {0: set(), 1: {0}, 2: set()}
+        for dst, expected in [(3, 1), (0, None)]:
+            buf = bytes((0x12, 0x10, 0x60, dst, 0, 0, 0x0D, 1))
+            bit = _dex_reaching_bit(buf, blocks, preds, {2: [(1, 3)]}, {2}, 0)
+            self.assertEqual(bit, expected)
+
+    def test_copied_boolean_arms_require_the_same_reaching_bit_on_every_path(self):
+        import struct
+        from tests.test_corpus import _build_custom_dex
+
+        cls = b'Lp/Flags;'
+        obj = b'Ljava/lang/Object;'
+        sink = (b'consume', b'V', (b'Z',))
+
+        def body(mode):
+            def code(c):
+                # v0 = 0, v1 = 1. The operand of the first arm can instead
+                # be a parameter, including via just one of its predecessors.
+                prefix = b'\x12\x00\x12\x11'
+                if mode == 'rewrite':
+                    prefix += b'\x01\x41'
+                if mode == 'merge':
+                    prefix += b'\x38\x05\x03\x00\x01\x41'
+                tail = struct.pack('<BBHH', 0x71, 0x10, c['m'][(cls, *sink)], 2)
+                return (
+                    prefix
+                    + (b'\x39\x03\x03\x00\x28\x04' if mode == 'jump' else b'\x38\x03\x05\x00')
+                    + b'\x02\x02\x01\x00'       # move/from16 v2, v1
+                    + b'\x28\x02\x01\x02'       # goto :join; move v2, v0
+                    + b'\xdf\x02\x02\x01'       # xor-int/lit8 v2, v2, 1
+                    + tail + b'\x0e\x00'
+                )
+            return code
+
+        variants = ('bits', 'jump', 'rewrite', 'merge')
+        dex = _build_custom_dex([{
+            'desc': cls, 'access': 1, 'super': obj,
+            'directs': [(*sink, 0x109, None)] + [
+                (name.encode(), b'V', (b'Z', b'Z', b'Z'), 9, (6, 3, 1, body(name)))
+                for name in variants
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            for pred, expected in [('a', {'rewrite', 'merge'}), ('c', set(variants))]:
+                src = root / 'Flags.java'
+                src.write_text('package p; class Flags { static native void consume(boolean arg);'
+                               + ''.join('static void %s(boolean a, boolean b, boolean c) { consume(!%s); }'
+                                         % (method, pred) for method in variants) + '}', encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    result = compare_invokes(model, root)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({r[1] for r in result['provenance_shifts']}, expected)
+
     def test_definition_site_provenance_and_bipartite_multi_call_arg_matching(self):
         import struct
         from tests.test_corpus import _build_custom_dex
