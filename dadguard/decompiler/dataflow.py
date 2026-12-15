@@ -218,6 +218,92 @@ def update_chain(graph, loc, du, ud):
                     graph.remove_ins(def_loc)
 
 
+def _keep_literal_loads(graph, du, ud):
+    """A protected move copies an already resolved reference.
+
+    Inlining const-class or const-string at that move puts resolution
+    inside the handler. It also introduces an exceptional path on which
+    the destination looks unassigned. Follow copies before propagation
+    can replace their right hand sides.
+    """
+    if not graph.catch_edges:
+        return
+
+    def object_move(loc):
+        ins = graph.get_ins_from_loc(loc)
+        return type(ins) is MoveExpression and ins.kind == 'L'
+
+    def protect_sources(defs):
+        # Visit each definition once, including intermediate copies.
+        # Keep every load in place even if different values can arrive.
+        pending = list(defs)
+        seen, sources = set(), set()
+        while pending:
+            loc = pending.pop()
+            if loc in seen:
+                continue
+            seen.add(loc)
+            ins = graph.get_ins_from_loc(loc)
+            if object_move(loc):
+                earlier = ud.get((ins.rhs, loc))
+                if earlier:
+                    pending.extend(earlier)
+                    continue
+            elif (
+                type(ins) is AssignExpression and type(ins.rhs) is Constant
+                and ins.rhs.type in ('Ljava/lang/Class;', 'Ljava/lang/String;')
+            ):
+                ins._no_prop = True
+                sources.add(loc)
+                continue
+            sources.add(None)
+        if len(sources) == 1:
+            return sources.pop()
+
+    unique = None
+    for (var, use), defs in list(ud.items()):
+        if len(defs) < 2 or not any(
+            object_move(d) and graph.catch_edges.get(graph.get_node_from_loc(d)) for d in defs
+        ):
+            continue
+        root = protect_sources(defs)
+        if root is None or not all(object_move(d) for d in defs):
+            continue
+        # All paths copied the same load. Use its local at the join
+        # only if no other instruction or parameter can write it.
+        load = graph.get_ins_from_loc(root)
+        key = load.lhs
+        source = load.var_map[key]
+        if type(source) is not Variable or getattr(source, 'param_init', None) is not None:
+            continue
+        if unique is None:
+            unique = {}
+            for i, instr in graph.loc_to_ins.items():
+                reg = instr.get_lhs()
+                unique[reg] = i if reg not in unique else None
+        if unique.get(key) != root or key == var:
+            continue
+        if any(graph.get_ins_from_loc(d).var_map[var].get_type() != source.get_type() for d in defs):
+            continue
+        read = graph.get_ins_from_loc(use)
+        if read is None or key == read.get_lhs() or var not in read.get_used_vars():
+            continue
+        read.replace(var, source)
+        remaining = read.get_used_vars()
+        if key not in remaining:
+            continue
+        if var not in remaining:
+            del ud[var, use]
+            for d in defs:
+                uses = du[var, d]
+                uses.remove(use)
+                if not uses:
+                    del du[var, d]
+        if use not in du[key, root]:
+            du[key, root].append(use)
+        ud[key, use] = [root]
+
+
 def dead_code_elimination(graph, du, ud):
     """
     Run a dead code elimination pass.
@@ -225,6 +311,7 @@ def dead_code_elimination(graph, du, ud):
     we update the DU & UD chains of its variables to check for further dead
     instructions.
     """
+    _keep_literal_loads(graph, du, ud)
     for node in graph.rpo:
         for i, ins in list(node.get_loc_with_ins()):
             if graph.get_ins_from_loc(i) is None:

@@ -17950,6 +17950,93 @@ class CheckLocks {
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'ok')
 
+    def test_literal_copies_join_after_a_protected_move(self):
+        """A move into a try cannot move resolution or the string load there."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        obj = b'Ljava/lang/Object;'
+        string = b'Ljava/lang/String;'
+        cls = b'Ljava/lang/Class;'
+        trigger = (b'Lp/Effect;', b'touch', b'V', (b'I',))
+        hidden = b'Lp/Hidden;'
+
+        def body(value_type, different=False):
+            def instructions(c):
+                if value_type == cls:
+                    value = struct.pack('<BBH', 0x1c, 1, c['t'][hidden])
+                else:
+                    value = struct.pack('<BBH', 0x1a, 1, c['s'][b'tag'])
+                alternate = (struct.pack('<BBH', 0x1a, 0, c['s'][b'other'])
+                             if different else b'\x07\x10')
+                handler = 12 + len(alternate) // 2
+                code = (
+                    value                                         # 0: resolve before either branch
+                    + struct.pack('<BBh', 0x3a, 4, handler)         # 2: negative -> return null
+                    + struct.pack('<BBh', 0x38, 4, 7)               # 4: zero -> alternate
+                    + b'\x07\x10'                                  # 6: v0 = v1
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][trigger], 4)
+                    + struct.pack('<Bb', 0x28, handler + 1 - 10)    # 10: goto shared return
+                    + alternate + b'\x28\x02'                       # 11: v0 = v1 or "other"
+                    + b'\x0d\x03'                                  # exception from touch
+                    + b'\x11\x00'                                  # return v0
+                    + b'\x12\x00\x11\x00'                          # return null
+                )
+                return code, [(6, 4, [], handler)]
+            return instructions
+
+        dex = _build_custom_dex([{
+            'desc': b'Lp/Copy;', 'access': 1, 'super': obj,
+            'directs': [
+                (b'lookup', cls, (b'I',), 9, (5, 1, 1, body(cls))),
+                (b'tag', string, (b'I',), 9, (5, 1, 1, body(string))),
+                (b'other', string, (b'I',), 9, (5, 1, 1, body(string, True))),
+            ],
+        }], extra_methods=[trigger, (hidden, b'<init>', b'V', ())])
+        src = AscHandler().getclass(dex, 'Lp/Copy;')
+        self.assertEqual(src.count('Hidden.class'), 1, src)
+        self.assertNotIn('= null;', src.split('public static String other')[0], src)
+        self.assertNotIn('= null;', src.split('public static String tag')[-1], src)
+        if not shutil.which('javac') or not shutil.which('java'):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / 'Copy.java').write_text(src, encoding='utf-8')
+            (p / 'Run.java').write_text("""
+                package p;
+                class Hidden {}
+                class Effect {
+                    static int count;
+                    static void touch(int mode) {
+                        count++;
+                        if (mode == 2) throw new IllegalStateException();
+                    }
+                }
+                public class Run {
+                    public static void main(String[] args) {
+                        if (args.length != 0) {
+                            try { Copy.lookup(-1); throw new AssertionError(); }
+                            catch (NoClassDefFoundError expected) { return; }
+                        }
+                        if (Copy.lookup(-1) != null || Copy.tag(-1) != null) throw new AssertionError();
+                        for (int i = 0; i < 3; ++i) {
+                            if (Copy.lookup(i) != Hidden.class || Copy.tag(i) != "tag") throw new AssertionError();
+                            if (Copy.other(i) != (i == 0 ? "other" : "tag")) throw new AssertionError();
+                        }
+                        if (Effect.count != 6) throw new AssertionError();
+                    }
+                }
+            """, encoding='utf-8')
+            for cmd in (['javac', '-d', '.', 'Copy.java', 'Run.java'],
+                        ['java', '-cp', '.', 'p.Run'], ['java', '-cp', '.', 'p.Run', 'absent']):
+                if cmd[-1] == 'absent':
+                    (p / 'p' / 'Hidden.class').unlink()
+                result = subprocess.run(cmd, cwd=p, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr + '\n' + src)
+
     def test_multi_branch_param_copy_propagates_without_spurious_null_local(self):
         from pathlib import Path
         import shutil
