@@ -1487,6 +1487,90 @@ def _mark_caught_method(graph):
             graph.add_catch_edge(node, marker)
 
 
+def _split_released_hooks(graph):
+    """A try can cover a normal return hook *after* monitor-exit.
+
+    Keep the original exceptional edge from the locked prefix. If the
+    callback itself fails, the same handler attempts a second release.
+    Its two entries bind the same register and share the hook and rethrow.
+    """
+    from dadguard.decompiler.basic_blocks import ReturnBlock, ThrowBlock
+
+    def static_hook(ins):
+        return (
+            isinstance(ins, AssignExpression) and ins.lhs is None
+            and type(ins.rhs) is InvokeStaticInstruction
+        )
+
+    changed = False
+    for handler, protected in list(graph.reverse_catch_edges.items()):
+        ops = handler.get_ins()
+        if (
+            not protected or not handler.type.is_throw or len(ops) != 4
+            or graph.reverse_edges.get(handler) or graph.all_sucs(handler)
+            or (handler.catch_types or [handler.catch_type]) != ['Ljava/lang/Throwable;']
+        ):
+            continue
+        bind, exit_op, hook, rethrow = ops
+        sites = getattr(exit_op, 'released_by', ())
+        if not (
+            sites and isinstance(bind, MoveExceptionExpression)
+            and isinstance(exit_op, MonitorExitExpression) and exit_op.matched
+            and isinstance(rethrow, ThrowExpression) and rethrow.ref == bind.ref
+            and static_hook(hook)
+        ):
+            continue
+        extra = None
+        for node in protected:
+            body = node.get_ins()
+            if (
+                not node.type.is_return or len(body) < 3 or graph.sucs(node)
+                or not isinstance(body[-1], ReturnInstruction)
+                or not static_hook(body[-2])
+                or not isinstance(body[-3], MonitorExitExpression)
+                or not body[-3].matched or body[-3].ref != exit_op.ref
+                or not getattr(body[-3], 'matched_sites', set()).intersection(sites)
+            ):
+                continue
+            edges = graph.catch_edges[node]
+            if (
+                len(edges) != 2 or edges[-1] is not handler
+                or getattr(edges[0], 'sync_site', None) not in sites
+            ):
+                continue
+            if extra is None:
+                # Preserve one copy of the exceptional callback. The
+                # original entry releases by leaving synchronized. The
+                # second has no such acquisition to discharge.
+                tail = ThrowBlock('%s-rethrow' % handler.name, ops[2:])
+                tail.in_catch = True
+                del ops[2:]
+                handler.type.is_throw = False
+                handler.type.is_stmt = True
+                again = MonitorExitExpression(exit_op.var_map[exit_op.ref])
+                again.extra_release = True
+                extra = StatementBlock('%s-again' % handler.name, [
+                    MoveExceptionExpression(bind.var_map[bind.ref], bind.type), again,
+                ])
+                extra.in_catch = True
+                extra.catch_type = handler.catch_type
+                extra.catch_types = list(handler.catch_types)
+                graph.add_node(tail)
+                graph.add_node(extra)
+                graph.add_edge(handler, tail)
+                graph.add_edge(extra, tail)
+            after = ReturnBlock('%s-after' % node.name, body[-2:])
+            del body[-2:]
+            node.type.is_return = False
+            node.type.is_stmt = True
+            graph.add_node(after)
+            graph.add_edge(node, after)
+            graph.add_catch_edge(after, extra)
+            changed = True
+    if changed:
+        graph.compute_rpo()
+
+
 def mark_synchronized(graph):
     """
     Replace the unlock-and-rethrow handlers by synchronized markers.
@@ -2196,6 +2280,7 @@ def mark_synchronized(graph):
         if split_any_here:
             graph.compute_rpo()
     _mark_caught_method(graph)
+    _split_released_hooks(graph)
 
 
 # -- try regions -------------------------------------------------------------

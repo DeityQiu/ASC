@@ -1264,6 +1264,19 @@ class TreeWriter(Writer):
                 # (an initialiser block has no return)
                 self.line('break %s;' % self.leave, "BREAK")
                 continue
+            if getattr(ins, 'extra_release', False):
+                # A callback failed after the method had already unlocked.
+                # Preserve failure when unowned. Java does not allow us to
+                # give up a separate acquisition made by the caller.
+                self.line('// ASC: second release in DEX. Java cannot release a caller-held lock here.',
+                          "COMMENT")
+                self.write('%sif (!java.lang.Thread.holdsLock(' % self.space(), data="IF")
+                ins.var_map[ins.ref].visit(self)
+                self.write(')) {\n', data="IF_TRUE")
+                self.inc_ind()
+                self.line('throw new java.lang.IllegalMonitorStateException();', "THROW")
+                self.dec_ind()
+                self.line('}', "IF_END")
             if ins is getattr(statement.node, 'retry_call', None):
                 self.line('// ASC: retry this call with the new exception if it throws', "COMMENT")
             self.statement(ins)

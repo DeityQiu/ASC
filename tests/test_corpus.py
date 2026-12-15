@@ -15876,6 +15876,98 @@ class Trace {
                 self.assertEqual(result.returncode, 0, result.stderr + src)
                 subprocess.check_call(['java', 'Trace'], cwd=root)
 
+    def test_synchronized_same_block_callback_observes_the_released_lock(self):
+        """The normal callback has an exceptional edge back to the unlock."""
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        lock = b'Ljava/lang/Object;'
+        work = (b'LProbe;', b'work', b'V', (lock,))
+        after = (b'LProbe;', b'after', b'V', (lock,))
+
+        def render(covered, mode):
+            def body(c):
+                def call(target):
+                    return struct.pack('<BBHH', 0x71, 0x10, c['m'][target], 1)
+
+                end = b'\x1e\x01' + call(after) + b'\x0e\x00'
+                cleanup = b'\x0d\x00\x1e\x01' + call(after) + b'\x27\x00'
+                enter = b'\x1d\x01'
+                if not covered:
+                    return enter + call(work) + end + cleanup, [(1, 4, [], 9)]
+                # Two protected returns. Either callback can take the
+                # second release edge. Keep just one exceptional callback.
+                branch = b'\x39\x02\x0a\x00'    # 1 if-nez v2 -> 11
+                return enter + branch + call(work) + end * 2 + cleanup, [(1, 15, [], 16)]
+
+            dex = _build_custom_dex([{
+                'desc': b'LPostRelease;', 'access': 1, 'super': lock,
+                'directs': [(b'go', b'V', (lock, b'Z'), 9, (3, 2, 1, body))],
+            }], extra_methods=[work, after])
+            with patch.dict(os.environ, ASC_STRUCTURE=mode):
+                return AscHandler().getclass(dex, 'LPostRelease;')
+
+        for mode in ('auto', 'dispatch'):
+            for covered in (True, False):
+                with self.subTest(mode=mode, covered=covered):
+                    src = render(covered, mode)
+                    self.assertIn('synchronized (', src, src)
+                    self.assertNotIn('// monitor-enter', src, src)
+                    if shutil.which('javac') and shutil.which('java'):
+                        with tempfile.TemporaryDirectory() as tmp:
+                            root = Path(tmp)
+                            (root / 'PostRelease.java').write_text(src, encoding='utf-8')
+                            (root / 'Probe.java').write_text("""
+class Probe {
+    static final Error body = new Error(), hook = new Error();
+    static int calls;
+    static boolean failBody, failHook;
+    static void work(Object lock) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError("body");
+        if (failBody) throw body;
+    }
+    static void after(Object lock) {
+        calls++;
+        if (Thread.holdsLock(lock)) throw new AssertionError("still locked");
+        if (failHook) throw hook;
+    }
+    public static void main(String[] args) {
+        boolean protectedHook = Boolean.parseBoolean(args[0]);
+        Object lock = new Object();
+        for (int i = 0; i < 4; i++) {
+            failBody = (i & 1) != 0;
+            failHook = (i & 2) != 0;
+            Throwable failure = null;
+            try { PostRelease.go(lock, false); } catch (Throwable x) { failure = x; }
+            if (calls != i + 1 || Thread.holdsLock(lock)) throw new AssertionError();
+            if (protectedHook && i == 2) {
+                if (!(failure instanceof IllegalMonitorStateException)) throw new AssertionError(failure);
+            } else if (failure != (failHook ? hook : failBody ? body : null)) {
+                throw new AssertionError(failure);
+            }
+        }
+        if (protectedHook) {
+            failHook = false;
+            PostRelease.go(lock, true);
+        }
+        try { PostRelease.go(null, false); throw new AssertionError(); }
+        catch (NullPointerException expected) {}
+        if (calls != (protectedHook ? 5 : 4)) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                            for cmd in (['javac', '--release', '17', 'PostRelease.java', 'Probe.java'],
+                                        ['java', 'Probe', str(covered)]):
+                                res = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                                self.assertEqual(res.returncode, 0, res.stderr + src)
+                    self.assertEqual(src.count('Probe.after('), 2 + int(covered), src)
+                    self.assertEqual(src.count('// monitor-exit'), int(covered), src)
+                    self.assertEqual('// ASC: second release' in src, covered, src)
+
     def test_synchronized_try_tail_may_include_a_released_return(self):
         """A detached return cannot jump to the unlock-and-rethrow handler."""
         import struct
