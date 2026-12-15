@@ -2005,6 +2005,7 @@ def evaluate_benchmark_at_git_ref(
     bench_dir: Path,
     cp: str,
     max_batches: Optional[int] = None,
+    workers: int = 8,
 ) -> dict:
     """Evaluate `bench_dir` using `droidasc/gates` & `dadguard` extracted from `git_ref` (e.g. `0da8687`)."""
     with tempfile.TemporaryDirectory(prefix=f'asc_mut_ref_{git_ref}_') as tmp:
@@ -2026,6 +2027,7 @@ def evaluate_benchmark_at_git_ref(
             'eval',
             '--bench-dir', str(bench_dir),
             '--classpath', cp,
+            '--workers', str(workers),
             '--out', str(out_json),
         ]
         if max_batches:
@@ -2144,7 +2146,15 @@ def main():
     p_chk.add_argument('--classpath', type=str, required=True)
     p_chk.add_argument('--max-batches', type=int, default=None)
 
+    for cmd in (p_eval, p_chk):
+        cmd.add_argument(
+            '--workers', type=int, default=8,
+            help='Maximum concurrent evaluation batches (default 8). Use 1 to run serially.',
+        )
+
     args = ap.parse_args()
+    if args.cmd in ('eval', 'check-regression') and args.workers < 1:
+        ap.error('--workers must be a positive integer')
 
     def compare(base: dict, head: dict, label: str) -> dict:
         try:
@@ -2169,6 +2179,7 @@ def main():
             bench_dir=args.bench_dir,
             cp=args.classpath,
             max_batches=args.max_batches,
+            workers=args.workers,
         )
         payload = head_res
         if args.compare_git_ref:
@@ -2177,6 +2188,7 @@ def main():
                 bench_dir=args.bench_dir,
                 cp=args.classpath,
                 max_batches=args.max_batches,
+                workers=args.workers,
             )
             diff = compare(ref_res, head_res, args.compare_git_ref)
             payload = {
@@ -2208,6 +2220,7 @@ def main():
             bench_dir=args.bench_dir,
             cp=args.classpath,
             max_batches=args.max_batches,
+            workers=args.workers,
         )
         diff = compare(base_res, head_res, 'LOCKED')
         print(

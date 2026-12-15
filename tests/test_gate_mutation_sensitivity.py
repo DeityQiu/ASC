@@ -291,6 +291,44 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
 
 
 class GateMutationSensitivityTests(unittest.TestCase):
+    def test_limit_mutation_workers_for_both_sides_of_a_comparison(self):
+        import contextlib
+        import io
+        import json
+        from unittest.mock import patch
+        from droidasc.gates import mutation_audit as audit
+
+        item = dict(id=0, kind='int_literal_delta', top_bin='pkg/C', method_name='f', line=1,
+                    before='2', after='3', detected=False, equivalent_reason=None)
+        report = dict(apk='test.apk', results=[item], total_mutations=1,
+                      detected_mutations=0, overall_detection_rate_pct=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = str(Path(tmp) / 'eval.json')
+            parameters = ['--bench-dir', tmp, '--classpath', tmp, '--workers', '1']
+            compare = ['audit', 'eval', *parameters, '--out', output, '--compare-git-ref', 'HEAD']
+            check = ['audit', 'check-regression', *parameters, '--baseline-eval', output]
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                patch.object(audit, 'evaluate_compiled_mutation_benchmark', return_value=report) as run,
+                patch.object(audit, 'evaluate_benchmark_at_git_ref', return_value=report) as ref,
+            ):
+                with patch('sys.argv', compare):
+                    audit.main()
+                self.assertEqual(json.loads(Path(output).read_text())['head'], report)
+                self.assertEqual(ref.call_args.kwargs['workers'], 1)
+                with patch('sys.argv', check):
+                    audit.main()
+                self.assertEqual([call.kwargs['workers'] for call in run.call_args_list], [1, 1])
+                for limit in ('0', '-1'):
+                    with (
+                        patch('sys.argv', check + ['--workers', limit]),
+                        contextlib.redirect_stderr(io.StringIO()),
+                        self.assertRaises(SystemExit) as error,
+                    ):
+                        audit.main()
+                    self.assertEqual(error.exception.code, 2)
+                self.assertEqual(run.call_count, 2)
+
     def test_mutation_comparison_matches_sites_before_counting_losses(self):
         def sample(mid, detected):
             return dict(id=mid, kind='int_literal_delta', top_bin='p/Test', method_name='f',
