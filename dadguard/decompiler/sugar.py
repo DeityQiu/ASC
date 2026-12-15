@@ -1935,6 +1935,14 @@ def _ok_ternary_pair(expr_a, expr_b, expected, generic_target=False):
         return False
     if known.is_a(ta, expected) is not True or known.is_a(tb, expected) is not True:
         return False
+    if expected == 'Ljava/lang/Object;' and all(
+        isinstance(arm, InvokeInstruction) and arm.name == '<init>'
+        for arm in (expr_a, expr_b)
+    ):
+        # javac resolves both allocation hierarchies to classify a conditional.
+        # Independent assignments/returns to Object need no missing ancestor.
+        if known.is_a(ta, tb) is None or known.is_a(tb, ta) is None:
+            return False
     return (
         expected == 'Ljava/lang/Object;'
         or known.is_a(ta, tb) is True

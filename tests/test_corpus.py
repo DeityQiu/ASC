@@ -1829,6 +1829,77 @@ class Tracker {
         self.assertIn('if (v0_4 == 1 /* ASC: map entry for corpus.Flow.Dir.S */) { return 10; }', body)
         self.assertIn('if (v0_4 == 3 /* ASC: map entry for corpus.Flow.Dir.N */) { return 30; } return 0;', body)
 
+    def test_constructor_choice_with_an_unresolved_parent_keeps_the_branches(self):
+        """Selecting an Object need not compare the two allocation types."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj, left, right = b'Ljava/lang/Object;', b'LCaseA;', b'LCaseB;'
+
+        def init(owner):
+            return owner, b'<init>', b'V', ()
+
+        def make(c):
+            def arm(owner):
+                return (
+                    struct.pack('<BBH', 0x22, 0, c['t'][owner])
+                    + struct.pack('<BBHH', 0x70, 0x10, c['m'][init(owner)], 0)
+                )
+            return b'\x38\x01\x08\x00' + arm(left) + b'\x28\x06' + arm(right) + b'\x11\x00'
+
+        def build(parents):
+            classes = [{
+                'desc': b'LFactory;', 'super': obj, 'access': 1,
+                'directs': [(b'choose', obj, (b'Z',), 9, (2, 1, 1, make))],
+            }]
+            for child, base in zip((left, right), parents):
+                def constructor(c, parent=base):
+                    return struct.pack('<BBHH', 0x70, 0x10, c['m'][init(parent)], 0) + b'\x0e\x00'
+
+                classes.append({
+                    'desc': child, 'access': 0x11, 'super': base,
+                    'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, constructor))],
+                })
+            dex = _build_custom_dex(classes, extra_methods=[init(n) for n in sorted(set(parents))])
+            return AscHandler().getclass(dex, 'LFactory;')
+
+        src = build([b'LAbsentA;', b'LAbsentB;'])
+        self.assertIn(' ? new ', build([obj, obj]))
+        self.assertEqual(src.count('new Case'), 2, src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                libs = root / 'libs'
+                libs.mkdir()
+                (root / 'Run.java').write_text("""
+class AbsentA {}
+class AbsentB {}
+final class CaseA extends AbsentA { CaseA() { Run.calls += 1; } }
+final class CaseB extends AbsentB { CaseB() { Run.calls += 2; } }
+class Run {
+    static int calls;
+    public static void main(String[] args) throws Exception {
+        var method = Class.forName("Factory").getMethod("choose", boolean.class);
+        if (!(method.invoke(null, true) instanceof CaseA) || calls != 1) throw new AssertionError();
+        if (!(method.invoke(null, false) instanceof CaseB) || calls != 3) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                (root / 'Factory.java').write_text(src, encoding='utf-8')
+                subprocess.run(['javac', 'Run.java'], cwd=root, check=True)
+                for name in ('AbsentA.class', 'AbsentB.class'):
+                    (root / name).rename(libs / name)
+                result = subprocess.run(
+                    ['javac', '-cp', '.', 'Factory.java'], cwd=root, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr + src)
+                for file in libs.glob('*.class'):
+                    file.rename(root / file.name)
+                subprocess.run(['java', '-cp', '.', 'Run'], cwd=root, check=True)
+        self.assertNotIn(' ? new ', src, src)
+
     def test_ternary_expressions_and_asc_sugar_toggle(self):
         from unittest import mock
 
