@@ -14222,6 +14222,87 @@ class RoadmapCoverageTests(unittest.TestCase):
                 for fail in ('true', 'false'):
                     subprocess.run(['java', '-Dfail=' + fail, '-cp', tmp, 'pkg.Run'], check=True)
 
+    def test_invoke_super_uses_the_interfaces_own_default_on_the_actual_receiver(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        itf = b'Lpkg/Contract;'
+        pair = (b'I', b'I')
+        obj = b'Ljava/lang/Object;'
+
+        def call(op, name, result, args, words, tail):
+            def build(c):
+                idx = c['m'][(itf, name, result, args)]
+                if op == 0x75:
+                    return struct.pack('<BBHH', op, words, idx, 0) + tail
+                regs = (0, 0, 0x10, 0x210)[words]
+                return struct.pack('<BBHH', op, words << 4, idx, regs) + tail
+            return build
+
+        read = call(0x6f, b'value', b'I', pair, 3, b'\x0a\x00\x0f\x00')
+        # value(a,b) = delta(a) - b, with a virtual call on the original receiver.
+        value = call(0x72, b'delta', b'I', (b'I',), 2, b'\x0a\x01\x91\x01\x01\x02\x0f\x01')
+        capture = call(0x72, b'capture', b'V', (b'J',), 3, b'\x0e\x00')
+        store = call(0x75, b'store', b'V', (b'J',), 3, b'\x0e\x00')
+        ref = call(0x6f, b'value', obj, (obj,), 2, b'\x0c\x00\x11\x00')
+        dex = _build_custom_dex([{
+            'desc': itf, 'access': 0x601, 'super': obj,
+            'directs': [
+                (b'access$value$jd', b'I', (itf,) + pair, 0x1009, (3, 3, 3, read)),
+                (b'write', b'V', (itf, b'J'), 9, (3, 3, 3, store)),
+                (b'read', obj, (itf, obj), 9, (2, 2, 2, ref)),
+            ],
+            'virtuals': [
+                (b'asc_default$0', b'I', (), 1, (1, 1, 0, lambda _: b'\x12\x50\x0f\x00')),
+                (b'capture', b'V', (b'J',), 0x401, None),
+                (b'delta', b'I', (b'I',), 0x401, None),
+                (b'forward', b'I', pair, 1, (3, 3, 3, read)),
+                (b'store', b'V', (b'J',), 1, (3, 3, 3, capture)),
+                (b'value', b'I', pair, 1, (3, 3, 2, value)),
+                (b'value', obj, (obj,), 1, (2, 2, 0, lambda _: b'\x11\x01')),
+            ],
+        }])
+        source, refs = AscHandler().getclass_with_metadata(dex, itf.decode())
+        self.assertNotIn('super.', source)
+        self.assertIn('// ASC:', source)
+        self.assertEqual(source.count('private int asc_default$'), 1)
+        self.assertEqual(source.count('private void asc_default$'), 1)
+        self.assertEqual(sum(1 for r in refs if r[4] == 'value' and r[6]), 2)
+        calls = [source[r[0]:r[1]] for r in refs if r[4] == 'value' and not r[6]]
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(set(calls)), 2)
+        self.assertNotIn('asc_default$0', calls)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Contract.java').write_text(source)
+                (root / 'Run.java').write_text("""
+                    package pkg;
+                    class Run implements Contract {
+                        int count;
+                        long saved;
+                        public int delta(int a) { ++count; return a + 12; }
+                        public void capture(long l) { saved = l; }
+                        public void store(long l) { throw new AssertionError(); }
+                        public int value(int a, int b) { return 99; }
+                        public Object value(Object v) { return null; }
+                        public static void main(String[] args) {
+                            Run x = new Run();
+                            if (Contract.access$value$jd(x, 8, 3) != 17 || x.forward(4, 7) != 9
+                                    || x.count != 2 || x.value(8, 3) != 99 || x.asc_default$0() != 5
+                                    || Contract.read(x, x) != x) throw new AssertionError();
+                            Contract.write(x, 5000000000L);
+                            if (x.saved != 5000000000L) throw new AssertionError();
+                            try { Contract.read(null, x); throw new AssertionError(); }
+                            catch (NullPointerException ok) {}
+                        }
+                    }
+                """)
+                subprocess.run(['javac', '-d', tmp, *sorted(root.glob('*.java'))], check=True)
+                subprocess.run(['java', '-cp', tmp, 'pkg.Run'], check=True)
+
     def test_invoke_super_preserves_foreign_receiver_and_nonvirtual_dispatch(self):
         import shutil
         import struct

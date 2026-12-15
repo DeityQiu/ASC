@@ -1296,7 +1296,10 @@ class Writer:
         elif not own_static:
             if getattr(invokeInstr, 'super_recv_reg', None) is not None:
                 recv = invokeInstr.var_map[invokeInstr.super_recv_reg]
-                if not isinstance(recv, ThisParam):
+                if not isinstance(recv, ThisParam) or (
+                    getattr(self.method, 'in_interface', False)
+                    and self.method.cls_name == 'L%s;' % invokeInstr.triple[0]
+                ):
                     bridge_receiver = recv
             itf_qual = None
             if (

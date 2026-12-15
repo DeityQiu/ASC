@@ -1970,26 +1970,76 @@ class DvClass:
         finally:
             del dvmethod.super_bridge
 
+    def _bridge_name(self, prefix, index):
+        if not hasattr(self, '_bridge_names'):
+            self._bridge_names = set(self._declared_names().values())
+            self._bridge_names.update(
+                util.java_name(self._method_name(i)) for i in range(len(self.methods))
+            )
+        while prefix + str(index) in self._bridge_names:
+            index += 1
+        name = prefix + str(index)
+        self._bridge_names.add(name)
+        return name
+
+    @staticmethod
+    def _share_default_body(method, tokens, name):
+        """Leave the public signature virtual. Share its body without dispatch.
+
+        Keep both parts in the original METHOD section so a reader retrieving
+        just this DEX method still sees the implementation and its references.
+        """
+        kinds = [t[0] for t in tokens]
+        if 'PROTOTYPE_ACCESS' not in kinds or 'METHOD_START' not in kinds:
+            return tokens
+        start = kinds.index('PROTOTYPE_ACCESS') + 1
+        end = kinds.index('METHOD_START') + 1
+        header = tokens[start:end]
+        args = ', '.join(t[1] for t in header if t[0] == 'NAME_ARG')
+        result = '' if method.type == 'V' else 'return '
+        wrapper = [
+            ('COMMENT', '        // ASC: invoke-super must bypass overrides of this default.\n'),
+            ('ASC_DEFAULT', '        %sthis.%s(%s);\n    }\n\n    private ' % (result, name, args)),
+        ]
+        # Retain generic types, checked exceptions and parameter names. The
+        # original prototype is the only DEX declaration in this section.
+        private = [
+            ('ASC_DEFAULT', name) if t[0] == 'NAME_METHOD_PROTOTYPE' else t
+            for t in header if t[0] not in ('ANNOTATION', 'COMMENT_RENAMED')
+        ]
+        return tokens[:end] + wrapper + private + tokens[end:]
+
     def _super_bridge(self, call, qualifier, shown):
         """Run invokespecial on the DEX receiver, even when it is not this.
 
         A private instance method cannot be overridden. Its own this is the
         receiver supplied by the caller, and its super is still lexical.
         """
-        bridges = self.__dict__.setdefault('_super_bridges', {})
         key = tuple(call.triple)
+        if 'interface' in self.access and key[0] == self.thisclass[1:-1]:
+            # Kotlin's static access$...$jd calls a default in this very
+            # interface. Neither Parent.super nor a virtual call denotes it.
+            defaults = self.__dict__.setdefault('_default_bodies', {})
+            if key in defaults:
+                return defaults[key]
+            for method in self.methods:
+                encoded = method.method if isinstance(method, DvMethod) else method
+                if encoded.get_triple() != key:
+                    continue
+                flags = encoded.get_access_flags()
+                # Public instance method with an implementation in this DEX.
+                if (
+                    flags & 0x0001
+                    and not flags & (0x0002 | 0x0008 | 0x0100 | 0x0400)
+                    and encoded.get_code()
+                ):
+                    defaults[key] = self._bridge_name('asc_default$', len(defaults))
+                    return defaults[key]
+                break
+        bridges = self.__dict__.setdefault('_super_bridges', {})
         if key in bridges:
             return bridges[key][0]
-        if not bridges:
-            self._bridge_names = set(self._declared_names().values())
-            self._bridge_names.update(
-                util.java_name(self._method_name(i)) for i in range(len(self.methods))
-            )
-        index = len(bridges)
-        while 'asc_super$%d' % index in self._bridge_names:
-            index += 1
-        name = 'asc_super$%d' % index
-        self._bridge_names.add(name)
+        name = self._bridge_name('asc_super$', len(bridges))
         args = ['p%d' % i for i in range(len(call.ptype))]
         params = ', '.join('%s %s' % (util.get_type(t), a) for t, a in zip(call.ptype, args))
         target = qualifier or self.superclass
@@ -2405,6 +2455,7 @@ class DvClass:
             source.append(('FIELD', tokens))
 
         failures = self.failures or {}
+        defaults = getattr(self, '_default_bodies', None)
         for idx, method in enumerate(self.methods):
             if idx in failures:
                 source.append(
@@ -2422,7 +2473,10 @@ class DvClass:
                     continue
                 if record is not None and self._record_generated(method):
                     continue
-                source.append(("METHOD", method.get_source_ext()))
+                tokens = method.get_source_ext()
+                if defaults and method.triple in defaults:
+                    tokens = self._share_default_body(method, tokens, defaults[method.triple])
+                source.append(("METHOD", tokens))
         if 'interface' in self.access:
             source = self._interface_initialiser(source)
         source = self._default_values(source)
