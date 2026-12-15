@@ -2022,6 +2022,71 @@ class SugarSwitchTests(unittest.TestCase):
         self.assertIn('switch (p2.hashCode()) {', body)
 
 
+def _direct_slots_dex(early_read=False, hook=True, mismatch=False, observable=False, duplicate=False):
+    """An exposed DEX enum array whose one real field is named stored."""
+    import struct
+
+    cls, base, obj = b'Lpkg/Policy;', b'Ljava/lang/Enum;', b'Ljava/lang/Object;'
+    array = b'[' + cls
+    enum_init = (base, b'<init>', b'V', (b'Ljava/lang/String;', b'I'))
+    tick = (b'Lpkg/Record;', b'tick', b'V', (b'J',))
+    read = (b'Lpkg/Record;', b'read', b'V', (array,))
+    clone = (array, b'clone', obj, ())
+    names = (b'SPARSE', b'HASH_MAP', b'NONE')
+
+    def init(c):
+        return struct.pack('<BBHH', 0x70, 0x30, c['m'][enum_init], 0x210) + b'\x0e\x00'
+
+    def values(c):
+        return (
+            struct.pack('<BBH', 0x62, 0, c['f'][(cls, b'all', array)])
+            + struct.pack('<BBHH', 0x6e, 0x10, c['m'][clone], 0)
+            + b'\x0c\x00' + struct.pack('<BBH', 0x1f, 0, c['t'][array])
+            + b'\x11\x00'
+        )
+
+    def constructor(c):
+        code = init(c)
+        if observable:
+            observe = struct.pack('<BBHH', 0x71, 0x10, c['m'][read], 0)
+            return code[:-2] + b'\x12\x00' + observe + code[-2:]
+        return code
+
+    def clinit(c):
+        code = b''
+        if hook:
+            code = (struct.pack('<BBq', 0x18, 0, -9876543210)
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][tick], 0x10))
+        code += b'\x12\x30' + struct.pack('<BBH', 0x23, 0, c['t'][array])
+        for i, name in enumerate(names):
+            if duplicate and i == 1:
+                name = names[0]
+            code += (
+                struct.pack('<BBH', 0x22, 1, c['t'][cls])
+                + struct.pack('<BBH', 0x1a, 2, c['s'][name])
+                + bytes([0x12, (i << 4) | 3])
+                + struct.pack('<BBHH', 0x70, 0x30, c['m'][(cls, *enum_init[1:])], 0x321)
+            )
+            if i == 1:
+                code += struct.pack('<BBH', 0x69, 1, c['f'][(cls, b'stored', cls)])
+            if mismatch and i == 2:
+                code += b'\x12\x13'  # Overwrite slot 1, leave slot 2 null.
+            code += b'\x4d\x01\x00\x03'
+            if early_read and not i:
+                code += struct.pack('<BBHH', 0x71, 0x10, c['m'][read], 0)
+        return code + struct.pack('<BBH', 0x69, 0, c['f'][(cls, b'all', array)]) + b'\x0e\x00'
+
+    return _build_custom_dex([{
+        'desc': cls, 'access': 0x4011, 'super': base, 'extra_strings': list(names),
+        'sfields': [(b'stored', cls, 0x4019), (b'all', array, 0x1019)],
+        'directs': [
+            (b'<init>', b'V', enum_init[3], 0x10001, (3, 3, 3, constructor)),
+            (b'<clinit>', b'V', (), 0x10008, (4, 0, 3, clinit)),
+            (b'values', array, (), 9, (1, 0, 1, values)),
+        ],
+    }], extra_methods=[enum_init, tick, read, clone])
+
+
 class EnumTests(unittest.TestCase):
     """P5: enum classes written as enums (dadguard/decompiler/enums.py)."""
 
@@ -2127,75 +2192,72 @@ public class Names {
                 self.assertEqual(result.returncode, 0, result.stderr + src + other)
                 subprocess.check_call(['java', 'pkg.Names'], cwd=root)
 
+    def test_enum_annotations_use_constants_instead_of_obfuscated_field_aliases(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from dadguard.decompiler import util
+        from droidasc.asc_client.siblings import Siblings
+        from droidasc.asc_core.utils import decompiler
+
+        owner = 'Lpkg/Policy;'
+        value = SimpleNamespace(
+            get_value_type=lambda: decompiler.dadguard_dex.VALUE_ENUM,
+            get_value=lambda: (owner, owner, 'stored'),
+        )
+
+        def literal(raw, sibling=False):
+            handler = AscHandler()
+            if sibling:
+                caller = _build_custom_dex([dict(
+                    desc=b'Lpkg/Caller;', super=b'Ljava/lang/Object;', access=1,
+                )], extra_fields=[(owner.encode(), b'stored', owner.encode())])
+                known = handler._constructions(caller)
+                known.app = Siblings([lambda: [caller], lambda: [raw]])
+            else:
+                known = handler._constructions(raw)
+            # Ask for the annotation before decompiling the enum class.
+            with patch.object(util, 'constructions', known):
+                return decompiler._format_annotation_value(value)
+
+        raw = _direct_slots_dex(hook=False)
+        rendered = literal(raw)
+        self.assertEqual(rendered, 'pkg.Policy.HASH_MAP')
+        self.assertEqual(literal(raw, sibling=True), rendered)
+        self.assertEqual(literal(_direct_slots_dex()), rendered)
+        for variant in ('mismatch', 'observable', 'duplicate', 'early_read'):
+            self.assertEqual(literal(_direct_slots_dex(**{variant: True})), 'pkg.Policy.stored')
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                src = AscHandler().getclass(raw, owner)
+                (path / 'Policy.java').write_text(src, encoding='utf-8')
+                (path / 'Cache.java').write_text("""
+package pkg;
+@interface Cache { Policy value() default %s; }
+class Probe {
+    public static void main(String[] args) throws Exception {
+        Object val = Cache.class.getDeclaredMethod("value").getDefaultValue();
+        if (val != Policy.stored || val != Policy.HASH_MAP) throw new AssertionError();
+    }
+}
+""" % rendered, encoding='utf-8')
+                subprocess.run(['javac', '--release', '17', '-d', tmp, 'Policy.java', 'Cache.java'],
+                               cwd=path, check=True)
+                subprocess.run(['java', '-cp', tmp, 'pkg.Probe'], check=True)
+
     def test_direct_enum_array_slots_preserve_names_sharing_and_early_hook(self):
         import os
         import shutil
-        import struct
         import subprocess
         import tempfile
         from unittest.mock import patch
 
-        cls, base, obj = b'Lpkg/Policy;', b'Ljava/lang/Enum;', b'Ljava/lang/Object;'
-        array = b'[' + cls
-        enum_init = (base, b'<init>', b'V', (b'Ljava/lang/String;', b'I'))
-        tick = (b'Lpkg/Record;', b'tick', b'V', (b'J',))
-        read = (b'Lpkg/Record;', b'read', b'V', (array,))
-        clone = (array, b'clone', obj, ())
-        names = (b'SPARSE', b'HASH_MAP', b'NONE')
-
-        def init(c):
-            return struct.pack('<BBHH', 0x70, 0x30, c['m'][enum_init], 0x210) + b'\x0e\x00'
-
-        def values(c):
-            return (
-                struct.pack('<BBH', 0x62, 0, c['f'][(cls, b'all', array)])
-                + struct.pack('<BBHH', 0x6e, 0x10, c['m'][clone], 0)
-                + b'\x0c\x00' + struct.pack('<BBH', 0x1f, 0, c['t'][array])
-                + b'\x11\x00'
-            )
-
-        def build(early_read=False, hook=True, mismatch=False, observable=False, duplicate=False):
-            def constructor(c):
-                code = init(c)
-                if observable:
-                    observe = struct.pack('<BBHH', 0x71, 0x10, c['m'][read], 0)
-                    return code[:-2] + b'\x12\x00' + observe + code[-2:]
-                return code
-
-            def clinit(c):
-                code = b''
-                if hook:
-                    code = (struct.pack('<BBq', 0x18, 0, -9876543210)
-                            + struct.pack('<BBHH', 0x71, 0x20, c['m'][tick], 0x10))
-                code += b'\x12\x30' + struct.pack('<BBH', 0x23, 0, c['t'][array])
-                for i, name in enumerate(names):
-                    if duplicate and i == 1:
-                        name = names[0]
-                    code += (
-                        struct.pack('<BBH', 0x22, 1, c['t'][cls])
-                        + struct.pack('<BBH', 0x1a, 2, c['s'][name])
-                        + bytes([0x12, (i << 4) | 3])
-                        + struct.pack('<BBHH', 0x70, 0x30, c['m'][(cls, *enum_init[1:])], 0x321)
-                    )
-                    if i == 1:
-                        code += struct.pack('<BBH', 0x69, 1, c['f'][(cls, b'stored', cls)])
-                    if mismatch and i == 2:
-                        code += b'\x12\x13'  # Overwrite slot 1, leave slot 2 null.
-                    code += b'\x4d\x01\x00\x03'
-                    if early_read and not i:
-                        code += struct.pack('<BBHH', 0x71, 0x10, c['m'][read], 0)
-                return code + struct.pack('<BBH', 0x69, 0, c['f'][(cls, b'all', array)]) + b'\x0e\x00'
-
-            dex = _build_custom_dex([{
-                'desc': cls, 'access': 0x4011, 'super': base, 'extra_strings': list(names),
-                'sfields': [(b'stored', cls, 0x4019), (b'all', array, 0x1019)],
-                'directs': [
-                    (b'<init>', b'V', enum_init[3], 0x10001, (3, 3, 3, constructor)),
-                    (b'<clinit>', b'V', (), 0x10008, (4, 0, 3, clinit)),
-                    (b'values', array, (), 9, (1, 0, 1, values)),
-                ],
-            }], extra_methods=[enum_init, tick, read, clone])
-            return AscHandler().getclass(dex, 'Lpkg/Policy;')
+        def build(**kwargs):
+            return AscHandler().getclass(_direct_slots_dex(**kwargs), 'Lpkg/Policy;')
 
         for mode in ('auto', 'dispatch'):
             with self.subTest(mode=mode), patch.dict(os.environ, ASC_STRUCTURE=mode):

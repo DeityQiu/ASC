@@ -552,6 +552,53 @@ class Constructions:
             return ctor.class_idx == cls_idx and ctor.name == '<init>'
         return False
 
+    def enum_constant_names(self, owner):
+        """DEX fields of directly stored enum constants mapped to Enum.name().
+
+        Java requires a real enum constant in an annotation. A field alias
+        with the same value isn't sufficient. Use the initializer's full
+        proof, including slot order and absence of intervening observations.
+        """
+        cache = self.__dict__.setdefault('_enum_constant_names', {})
+        if owner in cache:
+            return cache[owner]
+        # An annotation on the enum itself may refer back to this class.
+        cache[owner] = {}
+        try:
+            dex = self.dex
+            if dex.get_class(owner) is None and self.app is not None:
+                dex = self.app.defining_dex(owner)
+            cls = dex.get_class(owner) if dex is not None else None
+            if (
+                cls is None or not (_I(dex.buf, cls._class_def_off + 4)[0] & 0x4000)
+                or not any(f.access_flags & 0x401f == 0x4019 and f.type.descriptor == owner
+                           for f in cls.fields)
+                or not any(f.access_flags & 8 and f.type.descriptor == '[' + owner
+                           for f in cls.fields)
+            ):
+                return {}
+            # _direct_enum_slots requires a two-instruction constructor
+            # (invoke-direct and return-void, four code units) and an
+            # aput-object for each declared constant plus at least one
+            # fieldless slot. Counting aligned bytes gives an upper bound.
+            if not any(m.name == '<init>' and len(m.bytecode) == 8 for m in cls.methods):
+                return {}
+            fields = {f.name for f in cls.fields if f.access_flags & 0x4000}
+            if not any(m.name == '<clinit>' and m.bytecode[::2].count(0x4d) > len(fields)
+                       for m in cls.methods):
+                return {}
+            from droidasc.asc_core.core.dex.dex_manager import DexManager
+            from droidasc.asc_core.utils.decompiler import _decompile_class
+
+            raw = DexManager(memoryview(dex.buf), debug=False).extract_and_rebuild(owner)
+            parsed = _decompile_class(raw, owner, enum_initializer_only=True)
+            if parsed is not None and parsed.enum_values is not None:
+                cache[owner] = dict(parsed.enum_names)
+        except Exception:
+            # A missing or undecodable sibling is not evidence of a rename.
+            pass
+        return cache[owner]
+
     def has_custom_enum_method(self, owner, name):
         dex = self.dex
         if dex.get_class(owner) is None and self.app is not None:

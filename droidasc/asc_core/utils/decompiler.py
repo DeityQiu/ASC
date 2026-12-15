@@ -59,14 +59,12 @@ def _format_annotation_value(value):
         return dadguard_writer.string(str(raw_value))
     if value_type == dadguard_dex.VALUE_ENUM:
         # raw_value is the field reference [class, type, name]
-        return "%s.%s" % (
-            _format_annotation_type(str(raw_value[0])),
-            dadguard_util.field_name(
-                dadguard_util.field_alias(
-                    str(raw_value[0]), str(raw_value[2]), str(raw_value[1])
-                )
-            ),
-        )
+        owner, kind, field = map(str, raw_value)
+        constants = getattr(dadguard_util.constructions, 'enum_constant_names', None)
+        name = constants(owner).get(field) if constants and owner == kind else None
+        if name is None:
+            name = dadguard_util.field_name(dadguard_util.field_alias(owner, field, kind))
+        return "%s.%s" % (_format_annotation_type(owner), name)
     if value_type == dadguard_dex.VALUE_CHAR:
         return dadguard_util.java_char_literal(raw_value)
     if value_type == dadguard_dex.VALUE_LONG:
@@ -466,7 +464,7 @@ class LazyAnalysis:
             self.methods[method] = ma
         return self.methods[method]
 
-def _decompile_class(dex_bytes: bytearray, dalvik_class_fmt: str):
+def _decompile_class(dex_bytes: bytearray, dalvik_class_fmt: str, *, enum_initializer_only=False):
     """
     Take DEX bytes and a target class format, decompile it using dadguard DAD
     and return the source code.
@@ -487,7 +485,7 @@ def _decompile_class(dex_bytes: bytearray, dalvik_class_fmt: str):
         dadguard_util.set_current_scope(pkg, (dadguard_util.member_name(dalvik_class_fmt),))
     try:
         c = decompile.DvClass(target_class, dx)
-        c.process()
+        c.process(enum_initializer_only=enum_initializer_only)
         return c
     finally:
         if own_scope:

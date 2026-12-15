@@ -2105,7 +2105,7 @@ class DvClass:
         bridges[key] = (name, tokens)
         return name
 
-    def process(self) -> None:
+    def process(self, *, enum_initializer_only=False) -> None:
         # A method that cannot be decompiled must stay visible: record why it
         # failed so get_source can emit a marker and its bytecode instead of
         # silently dropping it from the class.
@@ -2142,6 +2142,8 @@ class DvClass:
                             methods[owner, enums.key(method.get_descriptor())] = method
                 self._enum_info = (self._enum_constants(), constructors, methods)
             order.sort(key=lambda i: self._method_name(i) != '<clinit>')
+        if enum_initializer_only:
+            order = [i for i in order if self._method_name(i) == '<clinit>']
         for i in order:
             method = self.methods[i]
             encoded = method.method if isinstance(method, DvMethod) else method
