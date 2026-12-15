@@ -291,6 +291,8 @@ def _reads_or_may_throw(expr) -> bool:
         return True
     if isinstance(expr, CheckCastExpression) and expr.has_side_effect():
         return True
+    if isinstance(expr, BinaryExpression) and expr.op == 'instanceof':
+        return True
     v_m = getattr(expr, 'var_map', None) or {}
     if (
         isinstance(expr, BinaryExpression)
@@ -478,6 +480,7 @@ def _own_effect_loc(expr, src_locs, default=_INF_LOC) -> int:
             ),
         )
         or (isinstance(expr, CheckCastExpression) and expr.has_side_effect())
+        or (isinstance(expr, BinaryExpression) and expr.op == 'instanceof')
         or (
             isinstance(expr, BinaryExpression)
             and expr.op in ('/', '%')

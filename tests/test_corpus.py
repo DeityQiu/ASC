@@ -14885,6 +14885,55 @@ class RetryProbe {
         self.assertEqual(src.count('synchronized ('), 2, src)
         self.assertEqual(src.count('Probe.closed('), 1, src)
 
+    def test_unused_instanceof_still_resolves_its_type_under_the_original_catch(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        obj, text = b'Ljava/lang/Object;', b'Ljava/lang/String;'
+        missing = b'LOptionalType;'
+        error = b'Ljava/lang/NoClassDefFoundError;'
+
+        def body(c):
+            code = (
+                struct.pack('<BBH', 0x20, 0x10, c['t'][text])
+                + b'\x39\x00\x04\x00'                              # String skips the second test
+                + struct.pack('<BBH', 0x20, 0x10, c['t'][missing])   # 4: overwritten result
+                + b'\x12\x50\x0f\x00'                              # 6: return 5
+                + b'\x0d\x00\x12\x30\x0f\x00'                     # 8: return 3
+            )
+            return code, [(4, 2, [(c['t'][error], 8)], None)]
+
+        dex = _build_custom_dex([{
+            'desc': b'LTypeProbe;', 'access': 1, 'super': obj,
+            'directs': [(b'run', b'I', (obj,), 9, (2, 1, 0, body))],
+        }], extra_methods=[(missing, b'unused', text, (error,))])
+        for mode in ('', 'dispatch'):
+            with patch.dict(os.environ, {'ASC_STRUCTURE': mode}):
+                src = AscHandler().getclass(dex, 'LTypeProbe;')
+            self.assertIn('instanceof OptionalType', src, src)
+            self.assertIn('NoClassDefFoundError', src, src)
+            if not (shutil.which('java') and shutil.which('javac')):
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'TypeProbe.java').write_text(src, encoding='utf-8')
+                (root / 'Check.java').write_text("""
+class OptionalType {}
+class Check {
+    public static void main(String[] args) {
+        if (TypeProbe.run("") != 5) throw new AssertionError("took the wrong arm");
+        if (TypeProbe.run(new Object()) != (args.length == 0 ? 5 : 3)) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'TypeProbe.java', 'Check.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Check'], cwd=root, check=True, timeout=15)
+                (root / 'OptionalType.class').rename(root / 'OptionalType.unavailable')
+                subprocess.run(['java', 'Check', 'missing'], cwd=root, check=True, timeout=15)
+
     def test_synchronized_handler_cycle_never_puts_an_outer_release_first(self):
         import shutil
         import struct

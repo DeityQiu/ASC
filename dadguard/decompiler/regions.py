@@ -112,6 +112,10 @@ def may_throw(ins):
         if not isinstance(var_map.get(ins.arg), ThisParam):
             return True
     elif isinstance(ins, BinaryExpression):
+        # Resolution of the target class can fail even if the boolean
+        # result is overwritten before any read.
+        if ins.op == 'instanceof':
+            return True
         if ins.op in ('/', '%') and ins.type not in ('F', 'D'):
             divisor = var_map.get(ins.arg2)
             if not (type(divisor) is Constant and divisor.cst2 not in (0, None)):
@@ -147,6 +151,8 @@ def never_throws(ins):
     if isinstance(ins, AssignExpression):
         return never_throws(ins.rhs)
     if isinstance(ins, BinaryExpression):
+        if ins.op == 'instanceof':
+            return False
         if ins.op in ('/', '%') and ins.type not in ('F', 'D'):
             divisor = (getattr(ins, 'var_map', None) or {}).get(ins.arg2)
             if not (type(divisor) is Constant and divisor.cst2 not in (0, None)):
