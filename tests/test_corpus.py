@@ -6610,10 +6610,28 @@ class Probe {
                 ranges.append((12, 3, outside, None))
             return code, ranges
 
+        def unused(c, covered=False):
+            # An unused exception needs no move-exception. The first
+            # instruction of the handler is the recovery call itself.
+            def call(i):
+                return struct.pack('<HHH', 0x71, c['m'][functions[i]], 0)
+
+            code = (
+                call(1) + call(2) + b'\x12\x00\x0f\x00'
+                + call(3) + b'\x12\xe0\x0f\x00'
+                + b'\x0d\x00\x12\xf0\x0f\x00'
+            )
+            ranges = [(0, 3, [(c['t'][narrow], 8)], 13), (3, 3, [], 13)]
+            if covered:
+                ranges.append((8, 3, [], 13))
+            return code, ranges
+
         dex = _build_custom_dex([{
             'desc': b'LCoverage;', 'access': 1, 'super': b'Ljava/lang/Object;',
             'directs': [
                 (b'open', b'I', (), 9, (1, 0, 0, body)),
+                (b'unused', b'I', (), 9, (1, 0, 0, unused)),
+                (b'guarded', b'I', (), 9, (1, 0, 0, lambda c: unused(c, True))),
                 (b'covered', b'I', (), 9, (1, 0, 0, lambda c: body(c, True))),
                 (b'typed', b'I', (), 9, (1, 0, 0, lambda c: body(c, True, True))),
             ],
@@ -6632,11 +6650,11 @@ class Probe {
     static final RuntimeException error = new IllegalStateException();
     static void first() { if (fail == 1) throw error; }
     static void read() {
-        if (fail == 5) throw new NullPointerException();
+        if (fail == 5 || fail == 6) throw new NullPointerException();
         if (fail == 2 || fail == 4) throw error;
     }
     static void last() { if (fail == 3) throw error; }
-    static void recover() { if (fail == 4) throw error; }
+    static void recover() { if (fail == 4 || fail == 6) throw error; }
     public static void main(String[] args) {
         for (fail = 0; fail < 4; ++fail) {
             int expected = fail == 0 ? 0 : fail == 2 ? -2 : -1;
@@ -6652,7 +6670,17 @@ class Probe {
         }
         fail = 5;
         if (Coverage.typed() != -2) throw new AssertionError("missing narrow catch");
+        if (Coverage.unused() != -2 || Coverage.guarded() != -2) throw new AssertionError();
+        fail = 6;
+        if (Coverage.guarded() != -1) throw new AssertionError("guarded recovery");
+        try {
+            Coverage.unused();
+            throw new AssertionError("unused exception extended the catch");
+        } catch (RuntimeException e) {
+            if (e != error) throw e;
+        }
         fail = 2;
+        if (Coverage.unused() != -1) throw new AssertionError("fallback");
         try {
             Coverage.typed();
             throw new AssertionError("read was covered by a broader exception");

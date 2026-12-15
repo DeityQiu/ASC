@@ -2361,11 +2361,12 @@ def drop_unreachable_catches(graph):
 
 
 def split_outer_catch_heads(graph):
-    """Split `[move-exception]` into a dedicated head block when a catch
-    handler contains throwing body statements and is reached from a block
-    that also carries another handler not protecting this handler, so
-    `structure.region_code` binds the caught exception without writing the
-    handler body inside an enclosing `try` that did not protect it."""
+    """Isolate the exception binding from an unprotected throwing body.
+
+    A sibling clause on the same instruction need not cover this handler.
+    Keep only the binding in the enclosing try. With no move-exception,
+    use an empty head and an ordinary edge to the original body.
+    """
     changed = False
     for handler in list(graph.reverse_catch_edges):
         if hasattr(handler, 'sync_enter'):
@@ -2374,13 +2375,10 @@ def split_outer_catch_heads(graph):
         if not protected:
             continue
         instructions = handler.get_ins()
-        if not (
-            instructions
-            and len(instructions) > 1
-            and isinstance(instructions[0], MoveExceptionExpression)
-        ):
+        if not instructions:
             continue
-        if not any(may_throw(ins) for ins in instructions[1:]):
+        binding = isinstance(instructions[0], MoveExceptionExpression)
+        if not any(may_throw(ins) for ins in instructions[int(binding):]):
             continue
         own_catches = set(graph.catch_edges.get(handler) or ())
         needs_split = any(
@@ -2392,8 +2390,8 @@ def split_outer_catch_heads(graph):
         )
         if not needs_split:
             continue
-        move_exc = instructions.pop(0)
-        head = StatementBlock('%s-catchhead' % handler.name, [move_exc])
+        first = [instructions.pop(0)] if binding else []
+        head = StatementBlock('%s-catchhead' % handler.name, first)
         head.in_catch = True
         head.catch_type = handler.catch_type
         head.catch_types = list(handler.catch_types)
