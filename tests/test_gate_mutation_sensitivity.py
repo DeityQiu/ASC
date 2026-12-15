@@ -25,6 +25,7 @@ from droidasc.gates.mutation_audit import (
     _find_javac,
     apply_mutation,
     classify_equivalent_mutation,
+    compare_two_evaluations,
     generate_mutations_for_source,
     group_shifts_by_top_bin,
     run_16_gates_on_dir,
@@ -290,6 +291,51 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
 
 
 class GateMutationSensitivityTests(unittest.TestCase):
+    def test_mutation_comparison_matches_sites_before_counting_losses(self):
+        def sample(mid, detected):
+            return dict(id=mid, kind='int_literal_delta', top_bin='p/Test', method_name='f',
+                        line=mid + 2, before='1', after='2', equivalent_reason=None,
+                        detected=detected, gates=['const'] if detected else [],
+                        raw_lists=['operand_shifts'] if detected else [])
+
+        def report(*items):
+            return dict(apk='example.apk', results=list(items), total_mutations=len(items),
+                        detected_mutations=sum(row['detected'] for row in items),
+                        overall_detection_rate_pct=50.0)
+
+        left, right = sample(4, True), sample(8, False)
+        locked = report(left, right)
+        self.assertEqual(compare_two_evaluations(locked, report(right, left))['regressed_count'], 0)
+        same_score = compare_two_evaluations(locked, report(sample(8, True), sample(4, False)))
+        self.assertEqual([r['id'] for r in same_score['regressed']], [4])
+        self.assertEqual([r['id'] for r in same_score['gained']], [8])
+
+        for key, value in (
+            ('kind', 'arith_bit_op'), ('line', 19), ('method_name', 'g'),
+            ('top_bin', 'q/Other'), ('before', '3'), ('after', '4'),
+            ('equivalent_reason', 'equiv_add_sub_zero'),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                compare_two_evaluations(locked, report(dict(left, **{key: value}), right))
+
+        for message, edited in (
+            ('APK', dict(locked, apk='another.apk')),
+            ('duplicate', report(left, right, right)),
+            ('no mutations', report()),
+            ('invalid', report(dict(left, id='4'), right)),
+            ('invalid', report(dict(left, detected=1), right)),
+            ('equivalent_reason', report({k: v for k, v in left.items() if k != 'equivalent_reason'}, right)),
+            ('IDs', report(left, right, sample(9, False))),
+            ('IDs', report(left)),
+            ('IDs', report(left, sample(9, False))),
+            ('total_mutations', dict(locked, total_mutations=3)),
+            ('detected_mutations', dict(locked, detected_mutations=2)),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                compare_two_evaluations(locked, edited)
+            with self.subTest(base=message), self.assertRaisesRegex(ValueError, message):
+                compare_two_evaluations(edited, locked)
+
     def test_locked_sites_survive_new_literals_and_duplicate_snippets(self):
         path = 'corpus/Control'
         src = {path: 'class Control { int stateful(int x) { return x + 1 + 1 + 1; } }'}

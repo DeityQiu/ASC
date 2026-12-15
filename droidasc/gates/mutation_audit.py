@@ -2038,13 +2038,43 @@ def evaluate_benchmark_at_git_ref(
         return json.loads(out_json.read_text(encoding='utf-8'))
 
 
+def _evaluation_rows(evaluation: dict, label: str) -> Dict[int, dict]:
+    """Keep a reused ID from silently replacing a locked result."""
+    rows = {}
+    for row in evaluation['results']:
+        mid = row['id']
+        if type(mid) is not int or type(row['detected']) is not bool:
+            raise ValueError(f'{label} has an invalid mutation ID or detection value')
+        if mid in rows:
+            raise ValueError(f'{label} has duplicate mutation ID {mid}')
+        rows[mid] = row
+    if not rows:
+        raise ValueError(f'{label} contains no mutations')
+    if len(rows) != evaluation['total_mutations']:
+        raise ValueError(f'{label} total_mutations does not match its results')
+    if sum(r['detected'] for r in rows.values()) != evaluation['detected_mutations']:
+        raise ValueError(f'{label} detected_mutations does not match its results')
+    return rows
+
+
 def compare_two_evaluations(base_eval: dict, head_eval: dict, base_label: str = 'base', head_label: str = 'HEAD') -> dict:
-    base_by_id = {r['id']: r for r in base_eval['results']}
-    head_by_id = {r['id']: r for r in head_eval['results']}
+    if base_eval['apk'] != head_eval['apk']:
+        raise ValueError(f"Different APKs {base_eval['apk']!r} and {head_eval['apk']!r}")
+    base_by_id = _evaluation_rows(base_eval, base_label)
+    head_by_id = _evaluation_rows(head_eval, head_label)
+    if base_by_id.keys() != head_by_id.keys():
+        missing = sorted(base_by_id.keys() - head_by_id.keys())
+        extra = sorted(head_by_id.keys() - base_by_id.keys())
+        raise ValueError(f'Mutation IDs differ, missing {missing[:5]}, extra {extra[:5]}')
     regressed: List[dict] = []
     gained: List[dict] = []
     for mid, br in sorted(base_by_id.items()):
         hr = head_by_id[mid]
+        # The same numeric ID in a rebuilt benchmark may describe a different
+        # edit. Check the location, contents and both denominators together.
+        for field in ('kind', 'top_bin', 'method_name', 'line', 'before', 'after', 'equivalent_reason'):
+            if field not in br or field not in hr or br[field] != hr[field]:
+                raise ValueError(f'Mutation {mid} has a missing or different {field}')
         if br['detected'] and not hr['detected']:
             regressed.append(
                 {
@@ -2115,6 +2145,13 @@ def main():
     p_chk.add_argument('--max-batches', type=int, default=None)
 
     args = ap.parse_args()
+
+    def compare(base: dict, head: dict, label: str) -> dict:
+        try:
+            return compare_two_evaluations(base, head, base_label=label, head_label='HEAD')
+        except ValueError as exc:
+            ap.error(str(exc))
+
     if args.cmd == 'build':
         build_compiled_mutation_benchmark(
             apk_path=args.apk,
@@ -2141,7 +2178,7 @@ def main():
                 cp=args.classpath,
                 max_batches=args.max_batches,
             )
-            diff = compare_two_evaluations(ref_res, head_res, base_label=args.compare_git_ref, head_label='HEAD')
+            diff = compare(ref_res, head_res, args.compare_git_ref)
             payload = {
                 'head': head_res,
                 'base_ref': args.compare_git_ref,
@@ -2172,7 +2209,7 @@ def main():
             cp=args.classpath,
             max_batches=args.max_batches,
         )
-        diff = compare_two_evaluations(base_res, head_res, base_label='LOCKED', head_label='HEAD')
+        diff = compare(base_res, head_res, 'LOCKED')
         print(
             f"[{head_res['apk']}] LOCKED: {base_res['detected_mutations']}/{base_res['total_mutations']} -> "
             f"HEAD: {head_res['detected_mutations']}/{head_res['total_mutations']} | "
