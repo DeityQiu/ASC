@@ -1481,19 +1481,71 @@ class Tracker {
         )
         self.assertNotIn('closeFinally', body)
 
+    def test_ordinal_comparison_during_enum_initialization_does_not_read_an_unset_constant(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        jars = sorted(Path('~/.cache/asc-tools').expanduser().glob('r8*.jar'))
+        if not (jars and shutil.which('java') and shutil.which('javac')):
+            self.skipTest('requires java, javac and D8')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run(*cmd):
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return p.stdout
+
+            java = root / 'Phase.java'
+            java.write_text("""
+                public enum Phase {
+                    FIRST, SECOND;
+                    public final int code;
+                    Phase() { code = choose(this); }
+                    static int choose(Phase current) {
+                        int index = current.ordinal();
+                        if (index == 0) return 11;
+                        if (index == 1) return 12;
+                        return 0;
+                    }
+                    static boolean later(Phase current) { return current.ordinal() == 1; }
+                }
+            """)
+            run('javac', '--release', '17', 'Phase.java')
+            run('java', '-cp', str(jars[-1]), 'com.android.tools.r8.D8', '--min-api', '26',
+                '--output', '.', 'Phase.class')
+            src = AscHandler().getclass((root / 'classes.dex').read_bytes(), 'LPhase;')
+            java.write_text(src)
+            (root / 'Run.java').write_text("""
+                class Run {
+                    public static void main(String[] args) {
+                        System.out.print(Phase.FIRST.code + "/" + Phase.SECOND.code);
+                        if (!Phase.later(Phase.SECOND)) throw new AssertionError();
+                        try { Phase.later(null); throw new AssertionError(); }
+                        catch (NullPointerException expected) {}
+                    }
+                }
+            """)
+            run('javac', '--release', '17', 'Phase.java', 'Run.java')
+            self.assertEqual(run('java', '-cp', '.', 'Run'), '11/12')
+            self.assertNotIn('FIRST.ordinal()', src)
+            self.assertNotIn('SECOND.ordinal()', src)
+
     def test_enum_ordinals_are_named(self):
         # the switch became ifs over the ordinal: the constants get their names
         body = squeeze(flow('dir'))
-        self.assertIn('int v0_0 = p1.ordinal(); if (v0_0 == Flow.Dir.N.ordinal()) { return "n"; }', body)
-        self.assertIn('if (v0_0 == Flow.Dir.UP.ordinal()) { return "u"; } return "?";', body)
-        self.assertIn('v0_0 == Basics.Color.BLUE.ordinal()', basics('enumsw'))
+        self.assertIn('int v0_0 = p1.ordinal(); if (v0_0 == 0 /* ASC: corpus.Flow.Dir.N */) { return "n"; }', body)
+        self.assertIn('if (v0_0 == 4 /* ASC: corpus.Flow.Dir.UP */) { return "u"; } return "?";', body)
+        self.assertIn('v0_0 == 2 /* ASC: corpus.Basics.Color.BLUE */', basics('enumsw'))
 
     def test_switch_map_numbers_are_translated(self):
         # Maps.MAP[d.ordinal()] == 1 is d == Dir.S: the map is read from
         # the initialiser of the class that fills it
         body = squeeze(flow('mapped'))
-        self.assertIn('int v0_4 = p1.ordinal(); if (v0_4 == Flow.Dir.S.ordinal()) { return 10; }', body)
-        self.assertIn('if (v0_4 == Flow.Dir.N.ordinal()) { return 30; } return 0;', body)
+        self.assertIn('int v0_4 = p1.ordinal(); if (v0_4 == 2 /* ASC: corpus.Flow.Dir.S */) { return 10; }', body)
+        self.assertIn('if (v0_4 == 0 /* ASC: corpus.Flow.Dir.N */) { return 30; } return 0;', body)
         self.assertNotIn('Maps.MAP', body)
 
     def test_ternary_expressions_and_asc_sugar_toggle(self):

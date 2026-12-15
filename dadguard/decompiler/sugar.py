@@ -1608,11 +1608,12 @@ class EnumLabel:
 
 
 class EnumOrdinal(IRForm):
-    """``Type.NAME.ordinal()`` where the bytecode has the number."""
+    """A numeric comparison with an explanatory enum constant name."""
 
-    def __init__(self, descriptor, name):
+    def __init__(self, number, descriptor, name):
         super().__init__()
-        self.field = StaticExpression(descriptor, descriptor, name)
+        self.number = number
+        self.label = '%s.%s' % (util.get_type(descriptor), field_name(name))
         self.v = 'ordinal of %s.%s' % (descriptor, name)
         self.type = 'I'
 
@@ -1623,8 +1624,21 @@ class EnumOrdinal(IRForm):
         pass
 
     def visit(self, visitor):
-        self.field.visit(visitor)
-        visitor.write('.ordinal()', data="ENUM_ORDINAL")
+        visitor.write(str(self.number), data="ENUM_ORDINAL")
+        visitor.write(' /* ASC: %s */' % self.label, data="COMMENT_NOTE")
+
+
+def _ordinal_label(table, value, mapped):
+    # During enum initialization, even the current instance's static
+    # field may still be null. Never introduce a read or an ordinal call.
+    descriptor, name = table[value]
+    if mapped:
+        names = enums.ordinals_of(descriptor) or {}
+        numbers = [num for num, constant in names.items() if constant == name]
+        if len(numbers) != 1:
+            return None
+        value = numbers[0]
+    return EnumOrdinal(value, descriptor, name)
 
 
 def _selector(form):
@@ -1724,7 +1738,7 @@ def _enum_switch(root, body, position):
 
 def _enum_comparisons(root):
     """
-    int n = e.ordinal();  if (n == 2)   ->   if (n == Color.BLUE.ordinal())
+    int n = e.ordinal();  if (n == 2)   ->   if (n == 2 /* ASC: Color.BLUE */)
 
     for a number that is only ever compared: what is left of a switch the
     compiler turned into ifs. (Not `e == Color.BLUE`: e.ordinal() fails on
@@ -1781,9 +1795,12 @@ def _enum_comparisons(root):
     for key, (setter, (subject, table, call)) in candidates.items():
         if key in spoiled or len(readings[key]) != uses[key] or not readings[key]:
             continue
+        labels = {v: _ordinal_label(table, v, setter.rhs is not call) for _, _, v in readings[key]}
+        if any(label is None for label in labels.values()):
+            continue
         variable = setter.var_map[key]
         for node, form, value in readings[key]:
-            label = EnumOrdinal(*table[value])
+            label = labels[value]
             if isinstance(form, ConditionalZExpression):
                 node.ins[-1] = ConditionalExpression(form.op, variable, label)
             elif type(form.var_map.get(form.arg1)) is Variable:
@@ -1812,7 +1829,7 @@ def _comparison(op, left, right):
 
 def _direct_enum_comparisons(root):
     """
-    if (Map[e.ordinal()] == 1)  ->  if (e.ordinal() == Color.RED.ordinal())
+    if (Map[e.ordinal()] == 1)  ->  if (e.ordinal() == 0 /* ASC: Color.RED */)
     if (e.ordinal() == 0)       ->  the same
     """
     changed = False
@@ -1839,7 +1856,10 @@ def _direct_enum_comparisons(root):
         found = _selector(tested)
         if found is None or type(value) is not int or value not in found[1]:
             continue
-        node.ins[-1] = _comparison(form.op, found[2], EnumOrdinal(*found[1][value]))
+        label = _ordinal_label(found[1], value, tested is not found[2])
+        if label is None:
+            continue
+        node.ins[-1] = _comparison(form.op, found[2], label)
         changed = True
     return changed
 
