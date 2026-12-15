@@ -2954,6 +2954,65 @@ class InvokeCheckTests(unittest.TestCase):
                     _reset_util_hooks()
                 self.assertEqual({r[1] for r in result['provenance_shifts']}, shifts)
 
+    def test_retained_bridge_uses_one_spelling_across_concrete_receivers(self):
+        import struct
+        from tests.test_corpus import _build_custom_dex
+
+        obj = b'Ljava/lang/Object;'
+        base, left, right, reader = (b'Lp/' + n + b';' for n in (b'Base', b'Left', b'Right', b'Reader'))
+        read = (b'read', obj, ())
+        sink = (b'consume', b'V', (obj,))
+
+        def code(c):
+            def call(owner, reg, dest):
+                return struct.pack('<BBHHBB', 0x6e, 0x10, c['m'][(owner, *read)], reg, 0x0c, dest)
+
+            return (
+                call(base, 2, 0) + call(base, 3, 1)
+                + call(reader, 4, 0) + call(reader, 4, 1)
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][(reader, *sink)], 1)
+                + b'\x0e\x00'
+            )
+
+        dex = _build_custom_dex([
+            {'desc': base, 'access': 1, 'super': obj, 'virtuals': [(*read, 0x1141, None)]},
+            {'desc': left, 'access': 1, 'super': base},
+            {'desc': right, 'access': 1, 'super': base},
+            {'desc': reader, 'access': 1, 'super': obj, 'virtuals': [(*read, 0x101, None)],
+             'directs': [(*sink, 0x109, None),
+                         (b'run', b'V', (left, right, reader), 9, (5, 3, 1, code))]},
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            for value, expected in [('second', []), ('first', ['run'])]:
+                src = root / 'Reader.java'
+                src.write_text("""
+                    package p;
+                    class Base { public native Object read(); }
+                    class Left extends Base {}
+                    class Right extends Base {}
+                    class Reader {
+                        public native Object read();
+                        static native void consume(Object x);
+                        static void run(Left l, Right r, Reader x) {
+                            l.read();
+                            r.read();
+                            Object first = x.read();
+                            Object second = x.read();
+                            consume(VALUE);
+                        }
+                    }
+                """.replace('VALUE', value), encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(dex_file), 'classes.dex')
+                try:
+                    result = compare_invokes(model, root)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([r[1] for r in result['provenance_shifts']], expected)
+
     def test_definition_site_provenance_and_bipartite_multi_call_arg_matching(self):
         import struct
         from tests.test_corpus import _build_custom_dex

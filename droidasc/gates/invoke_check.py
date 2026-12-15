@@ -6910,11 +6910,16 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             (co, cn) for co, cn in emitted_calls.get((dispatch, shown, dd), ())
                             if co == do or (dispatch == 'virt' and same_hierarchy(co, do))
                         }
-                        if len(candidates) == 1:
-                            co, cn = next(iter(candidates))
+                        # javac names the static receiver type at invokevirtual.
+                        # Several subtypes can reference the same retained bridge.
+                        # Ordinals of virtual calls depend on the spelling, not
+                        # the receiver owner. Never guess across distinct names.
+                        spellings = {cn for _, cn in candidates}
+                        if len(spellings) == 1:
+                            cn = next(iter(spellings))
                             emitted_names[key] = cn
                             if cn != shown:
-                                matched_twins.add((co, cn, dd))
+                                matched_twins.update((co, cn, dd) for co, _ in candidates)
                     d_prov_raw = scan_dex_method_provenance(
                         dex, dm, synth_methods=dex_synth_methods, emitted_names=emitted_names,
                     )
