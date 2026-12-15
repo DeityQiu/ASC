@@ -46,7 +46,9 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _atoms_match_norm,
     _decompile_entry,
     _desc_slots,
+    _dex_bit_assignment,
     _dex_insn_use_def,
+    _dex_reaching_bit,
     _effect_permutation,
     _elided_unlock_markers,
     _fmt_prov_atom,
@@ -3263,51 +3265,6 @@ def scan_dex_method_expr_and_scopes(
     d_blk_ends_cond = {}
     d_bool_sole_succ = {}
 
-    blk0_bool_regs = {}
-    if block_insns and block_insns[0]:
-        for _, _, ip0, op0, _, _ in block_insns[0]:
-            if op0 == 0x12:
-                ra0 = buf[ip0 + 1] & 0xF
-                lv0 = _b(buf, ip0 + 1)[0] >> 4
-                if lv0 in (0, 1):
-                    blk0_bool_regs[ra0] = lv0
-                else:
-                    blk0_bool_regs.pop(ra0, None)
-            elif op0 == 0x13:
-                ra0 = buf[ip0 + 1]
-                lv0 = _h(buf, ip0 + 2)[0]
-                if lv0 in (0, 1):
-                    blk0_bool_regs[ra0] = lv0
-                else:
-                    blk0_bool_regs.pop(ra0, None)
-            elif op0 in (0x01, 0x0A, 0x0C, 0x0D) or (0x52 <= op0 <= 0x58) or (0x60 <= op0 <= 0x66):
-                ra0 = (buf[ip0 + 1] & 0xF) if (op0 == 0x01 or 0x52 <= op0 <= 0x58) else buf[ip0 + 1]
-                blk0_bool_regs.pop(ra0, None)
-
-    def _dex_bool_const(ins_t):
-        ip_x, op_x = ins_t[2], ins_t[3]
-        if op_x == 0x12:
-            ra = buf[ip_x + 1] & 0xF
-            lv = (buf[ip_x + 1] >> 4) & 0xF
-            if lv in (0, 1):
-                return (lv, ra)
-        elif op_x == 0x13:
-            ra = buf[ip_x + 1]
-            lv = _h(buf, ip_x + 2)[0]
-            if lv in (0, 1):
-                return (lv, ra)
-        elif op_x == 0x01:
-            ra = buf[ip_x + 1] & 0xF
-            rb = (buf[ip_x + 1] >> 4) & 0xF
-            if rb in blk0_bool_regs:
-                return (blk0_bool_regs[rb], ra)
-        elif op_x == 0x02:
-            ra = buf[ip_x + 1]
-            rb = _H(buf, ip_x + 2)[0]
-            if rb in blk0_bool_regs:
-                return (blk0_bool_regs[rb], ra)
-        return None
-
     for bi_d, bins_d in enumerate(block_insns):
         if not bins_d:
             continue
@@ -3323,17 +3280,48 @@ def scan_dex_method_expr_and_scopes(
                 d_norm_succs[bi_d].add(fb_d)
                 d_norm_preds[fb_d].add(bi_d)
         d_blk_ends_cond[bi_d] = 0x32 <= l_op <= 0x3D
-        if bi_d != 0:
-            body_ins_d = bins_d[:-1] if (len(bins_d) >= 2 and l_op in (0x28, 0x29, 0x2A)) else bins_d
-            if len(d_norm_succs[bi_d]) == 1 and 1 <= len(body_ins_d) <= 4:
-                bcs_d = [_dex_bool_const(ins_t) for ins_t in body_ins_d]
-                if all(x is not None for x in bcs_d):
-                    j_succ_d = next(iter(d_norm_succs[bi_d]))
-                    d_bool_sole_succ[bi_d] = [(cv_x, j_succ_d, ra_x) for cv_x, ra_x in bcs_d]
-            elif len(bins_d) == 2 and l_op == 0x0F:
-                bc0 = _dex_bool_const(bins_d[0])
-                if bc0 is not None and buf[bins_d[1][2] + 1] == bc0[1]:
-                    d_bool_sole_succ[bi_d] = [(bc0[0], 'RET', bc0[1])]
+
+    copied_bits = {}
+    d_handlers = collections.defaultdict(list)
+    for ts, te, hs in tries_list:
+        for _, addr in hs:
+            d_handlers[find_block(addr)].append((find_block(ts), te))
+    for bi_d, bins_d in enumerate(block_insns):
+        if not bi_d or not bins_d or bi_d in d_handlers:
+            continue
+        last = bins_d[-1][3]
+        body = bins_d[:-1] if last in (0x28, 0x29, 0x2A, 0x0F) else bins_d
+        if last == 0x0F and len(body) == 1:
+            target = 'RET'
+        elif len(d_norm_succs[bi_d]) == 1 and 1 <= len(body) <= 4:
+            target = next(iter(d_norm_succs[bi_d]))
+        else:
+            continue
+        bits = {}
+        copies = set()
+        for ins in body:
+            ip, op = ins[2:4]
+            if 0x01 <= op <= 0x03:
+                uses, defs = _dex_insn_use_def(buf, ip, op, regs_size)
+                reg = defs[0]
+                bit = bits.get(uses[0])
+                if bit is None:
+                    bit = _dex_reaching_bit(buf, block_insns, d_norm_preds, d_handlers, d_norm_preds[bi_d], uses[0])
+                copies.add(reg)
+            else:
+                pair = _dex_bit_assignment(buf, ins)
+                if not pair:
+                    break
+                bit, reg = pair
+            if bit not in (0, 1) or reg in bits:
+                break
+            bits[reg] = bit
+        else:
+            if target == 'RET' and buf[bins_d[-1][2] + 1] not in bits:
+                continue
+            d_bool_sole_succ[bi_d] = [(val, target, dst) for dst, val in bits.items()]
+            for dst in copies:
+                copied_bits[bi_d, dst] = bits[dst]
 
     has_switch_loop = False
     for sw_u in switch_us:
@@ -3427,6 +3415,13 @@ def scan_dex_method_expr_and_scopes(
             # Exclude `return-object` (`0x11`): `const/4 r, 0` feeding `return-object` is `null`, never boolean!
             is_ref_ret_join = isinstance(j_d, int) and len(block_insns[j_d]) == 1 and block_insns[j_d][0][3] == 0x11
             ep_arm = d_ep_of_arm[b_arm]
+            if (b_arm, reg_d) in copied_bits:
+                other = d_norm_preds[j_d] - {b_arm}
+                if not other or j_d in d_handlers:
+                    continue
+                previous = _dex_reaching_bit(buf, block_insns, d_norm_preds, d_handlers, other, reg_d)
+                if previous != 1 - copied_bits[b_arm, reg_d]:
+                    continue
             if not is_ref_ret_join and all(d_blk_ends_cond.get(p, False) for p in ep_arm) and all(
                 j_d in _d_eff_succs(p) or _d_eff_succs(p) <= (ep_arm | {b_arm, j_d}) for p in ep_arm
             ):
@@ -3434,6 +3429,15 @@ def scan_dex_method_expr_and_scopes(
                 d_bool_arm_conds[(b_arm, reg_d)] = fc
                 for cb in fc:
                     d_cond_feeds_arms[cb].add(b_arm)
+
+    # Carry only the assignments selected by a proven materialization.
+    # Direct constants and all three widths of move have identical semantics.
+    bit_sites = {
+        ins[2]: (dst, val, d_bool_arm_conds[block, dst])
+        for block, entries in d_bool_sole_succ.items()
+        for ins, (val, _, dst) in zip(block_insns[block], entries)
+        if (block, dst) in d_bool_arm_conds
+    }
 
     def _dex_move_dst_src(ins_t):
         ip_m, op_m = ins_t[2], ins_t[3]
@@ -3803,54 +3807,21 @@ def scan_dex_method_expr_and_scopes(
                     record_out['monitor_underflow'] = True
             elif op == 0x27:
                 ev_for_scope = ('athrow',)
-            elif op in (0x01, 0x04, 0x07):
-                a = buf[ipos + 1] & 0xF
-                b = (buf[ipos + 1] >> 4) & 0xF
-                if (
-                    op == 0x01
-                    and b in blk0_bool_regs
-                    and (bi, a) in d_bool_arm_conds
-                    and (m_ret_desc == 'Z' or bi not in dex_bool_ret_lit_of_blk)
-                ):
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
-                    non_lit = u_cp - _CONST_ONLY_PROV
-                    if non_lit:
-                        bv0_c = blk0_bool_regs[b]
-                        base_dz = frozenset(non_lit) | (
-                            {'NULL_ZERO' if bv0_c == 0 else 'CONST'} if (m_ret_desc == 'Z' and bi in dex_bool_ret_lit_of_blk) else set()
-                        )
-                        cur_regs[a] = (_widen_prov_set(base_dz), 'Z_VAL')
-                    else:
-                        bv0 = blk0_bool_regs[b]
-                        cur_regs[a] = (frozenset({'NULL_ZERO' if bv0 == 0 else 'CONST'}), _lit_i(bv0))
+            elif ipos in bit_sites and (m_ret_desc == 'Z' or bi not in dex_bool_ret_lit_of_blk):
+                a, bit, conditions = bit_sites[ipos]
+                sources = frozenset().union(*(d_cond_prov_of_blk.get(cb, ()) for cb in conditions))
+                non_lit = sources - _CONST_ONLY_PROV
+                literal = frozenset({'NULL_ZERO' if bit == 0 else 'CONST'})
+                if non_lit:
+                    if bi in dex_bool_ret_lit_of_blk:
+                        non_lit |= literal
+                    cur_regs[a] = (_widen_prov_set(non_lit), 'Z_VAL')
                 else:
-                    cur_regs[a] = get_r(b)
-                if op == 0x04:
-                    cur_regs[a + 1] = cur_regs.get(b + 1, cur_regs[a])
-            elif op in (0x02, 0x05, 0x08):
-                a = buf[ipos + 1]
-                b = _H(buf, ipos + 2)[0]
-                if op == 0x02 and b in blk0_bool_regs and (bi, a) in d_bool_arm_conds:
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
-                    non_lit = u_cp - _CONST_ONLY_PROV
-                    if non_lit:
-                        bv0_c = blk0_bool_regs[b]
-                        base_dz = frozenset(non_lit) | (
-                            {'NULL_ZERO' if bv0_c == 0 else 'CONST'} if (m_ret_desc == 'Z' and bi in dex_bool_ret_lit_of_blk) else set()
-                        )
-                        cur_regs[a] = (_widen_prov_set(base_dz), 'Z_VAL')
-                    else:
-                        bv0 = blk0_bool_regs[b]
-                        cur_regs[a] = (frozenset({'NULL_ZERO' if bv0 == 0 else 'CONST'}), _lit_i(bv0))
-                else:
-                    cur_regs[a] = get_r(b)
-                if op == 0x05:
-                    cur_regs[a + 1] = cur_regs.get(b + 1, cur_regs[a])
-            elif op in (0x03, 0x06, 0x09):
-                a = _H(buf, ipos + 2)[0]
-                b = _H(buf, ipos + 4)[0]
+                    cur_regs[a] = (literal, _lit_i(bit))
+            elif 0x01 <= op <= 0x09:
+                a, b = _dex_move_dst_src(b_ins[idx_in_b])
                 cur_regs[a] = get_r(b)
-                if op == 0x06:
+                if op in (0x04, 0x05, 0x06):
                     cur_regs[a + 1] = cur_regs.get(b + 1, cur_regs[a])
             elif op in (0x0A, 0x0B, 0x0C):
                 a = buf[ipos + 1]
@@ -3862,35 +3833,12 @@ def scan_dex_method_expr_and_scopes(
                 cur_regs[buf[ipos + 1]] = (frozenset({'CAUGHT_EXC'}), None)
             elif op == 0x12:
                 a = buf[ipos + 1] & 0xF
-                s_lit = _b(buf, ipos + 1)[0] >> 4
-                u_lit = (buf[ipos + 1] >> 4) & 0xF
-                if u_lit in (0, 1) and (bi, a) in d_bool_arm_conds and (m_ret_desc == 'Z' or bi not in dex_bool_ret_lit_of_blk):
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
-                    non_lit = u_cp - _CONST_ONLY_PROV
-                    if non_lit:
-                        base_du = frozenset(non_lit) | (
-                            {'NULL_ZERO' if u_lit == 0 else 'CONST'} if (m_ret_desc == 'Z' and bi in dex_bool_ret_lit_of_blk) else set()
-                        )
-                        cur_regs[a] = (_widen_prov_set(base_du), 'Z_VAL')
-                    else:
-                        cur_regs[a] = (frozenset({'NULL_ZERO' if u_lit == 0 else 'CONST'}), _lit_i(u_lit))
-                else:
-                    cur_regs[a] = (frozenset({'NULL_ZERO' if s_lit == 0 else 'CONST'}), _lit_i(s_lit))
+                v = _b(buf, ipos + 1)[0] >> 4
+                cur_regs[a] = (frozenset({'NULL_ZERO' if v == 0 else 'CONST'}), _lit_i(v))
             elif op == 0x13:
                 a = buf[ipos + 1]
                 v = _h(buf, ipos + 2)[0]
-                if v in (0, 1) and (bi, a) in d_bool_arm_conds and (m_ret_desc == 'Z' or bi not in dex_bool_ret_lit_of_blk):
-                    u_cp = frozenset().union(*(d_cond_prov_of_blk.get(cb, frozenset()) for cb in d_bool_arm_conds[(bi, a)]))
-                    non_lit = u_cp - _CONST_ONLY_PROV
-                    if non_lit:
-                        base_dv = frozenset(non_lit) | (
-                            {'NULL_ZERO' if v == 0 else 'CONST'} if (m_ret_desc == 'Z' and bi in dex_bool_ret_lit_of_blk) else set()
-                        )
-                        cur_regs[a] = (_widen_prov_set(base_dv), 'Z_VAL')
-                    else:
-                        cur_regs[a] = (frozenset({'NULL_ZERO' if v == 0 else 'CONST'}), _lit_i(v))
-                else:
-                    cur_regs[a] = (frozenset({'NULL_ZERO' if v == 0 else 'CONST'}), _lit_i(v))
+                cur_regs[a] = (frozenset({'NULL_ZERO' if v == 0 else 'CONST'}), _lit_i(v))
             elif op == 0x15:
                 a = buf[ipos + 1]
                 vh = _H(buf, ipos + 2)[0]

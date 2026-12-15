@@ -5840,6 +5840,48 @@ class ExprProbe {
             self.assertEqual({m for _, m, _, _ in bad2['array_shifts']}, {'twoAputs'})
             self.assertEqual(bad2['array_shifts'][0][3][0], 'array_multiset_shift')
 
+    def test_boxed_flag_uses_the_reaching_definition_at_the_move(self):
+        box = b'Ljava/lang/Boolean;'
+        wrap = (box, b'valueOf', box, (b'Z',))
+
+        def body(stale):
+            def code(c):
+                # v0 defaults to false. v1 is set after the first block,
+                # or an entry constant is overwritten by the second argument.
+                return (
+                    b'\x12\x00' + (b'\x12\x11' if stale else b'')
+                    + b'\x38\x03\x03\x00\x00\x00'
+                    + (b'\x01\x31' if stale else b'\x12\x11')
+                    + b'\x39\x02\x03\x00\x01\x10'
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][wrap], 0)
+                    + b'\x0c\x00\x11\x00'
+                )
+            return code
+
+        dex = _build_custom_dex([{
+            'desc': b'Lp/ExprProbe;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(name, box, (b'Z', b'Z'), 9, (4, 2, 1, body(stale)))
+                        for name, stale in ((b'kept', False), (b'reused', True))],
+        }], extra_methods=[wrap])
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+            for pred, expected in [('a', {'reused'}), ('b', {'kept', 'reused'})]:
+                out = _compile_java(work / pred, """
+                    package p;
+                    class ExprProbe {
+                        static Boolean kept(boolean a, boolean b) { return !PRED; }
+                        static Boolean reused(boolean a, boolean b) { return !a; }
+                    }
+                """.replace('PRED', pred))
+                model = _load_dex_model(str(dp), 'classes.dex')
+                try:
+                    checks = compare_expr_and_scopes(model, out)
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({r[1] for r in checks['return_shifts']}, expected)
+
     def test_boolean_to_int01_return_and_negative_counterexamples(self):
         """Gate 13 matches Dalvik `return boolCall()` in an `int` method against Java `return boolCall() ? 1 : 0;`, while catching predicate swaps and `int` parameter substitution."""
 
