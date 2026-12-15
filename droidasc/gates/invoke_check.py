@@ -2904,15 +2904,15 @@ def scan_dex_method_provenance(
                 d_cond_feeds_arms[cb].add(b1)
         elif len(arms_d[0]) + len(arms_d[1]) == 1:
             b_arm = (arms_d[0] or arms_d[1])[0]
-            if block_insns[b_arm][0][3] in (0x01, 0x02, 0x03):
-                # A move with no explicit opposite arm can also be an
-                # ordinary conditional assignment. Prove the skipped value.
-                other = d_norm_preds[j_d] - {b_arm}
-                if not other or j_d in d_handlers:
-                    continue
-                bit = _dex_reaching_bit(buf, block_insns, d_norm_preds, d_handlers, other, reg_d)
-                if bit != 1 - d_bool_sole_succ[b_arm][0]:
-                    continue
+            # A single zero store can null out a reference. Treat it as
+            # a flag only when the skipped path already supplies the
+            # opposite bit, including after an empty goto is contracted.
+            other = d_norm_preds[j_d] - {b_arm}
+            if not other or j_d in d_handlers:
+                continue
+            bit = _dex_reaching_bit(buf, block_insns, d_norm_preds, d_handlers, other, reg_d)
+            if bit != 1 - d_bool_sole_succ[b_arm][0]:
+                continue
             if all(j_d in d_norm_succs[p] or d_norm_succs[p] <= (d_norm_preds[b_arm] | {b_arm, j_d}) for p in d_norm_preds[b_arm]):
                 fc = _d_collect_cond_chain(d_norm_preds[b_arm], {b_arm, j_d})
                 d_bool_arm_conds[b_arm] = fc

@@ -3024,6 +3024,56 @@ class InvokeCheckTests(unittest.TestCase):
             bit = _dex_reaching_bit(buf, blocks, preds, {2: [(1, 3)]}, {2}, 0)
             self.assertEqual(bit, expected)
 
+    def test_conditional_null_assignment_is_not_a_boolean_arm(self):
+        import struct
+        from tests.test_corpus import _build_custom_dex
+
+        owner = b'Lp/Flags;'
+        obj = b'Ljava/lang/Object;'
+        sink = (b'consume', b'V', (obj,))
+
+        def body(c):
+            # Skip a single zero store using a goto, as in Clash
+            # MenuItemWrapperICS.setActionProvider. The previous value
+            # is a reference unrelated to the object being tested.
+            return (b'\x38\x01\x03\x00\x28\x02\x12\x00'
+                    + struct.pack('<BBHH', 0x71, 0x10, c['m'][(owner, *sink)], 0)
+                    + b'\x0e\x00')
+
+        names = ('same', 'dropped', 'other', 'tested')
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': obj,
+            'directs': [(*sink, 0x109, None)] + [
+                (name.encode(), b'V', (obj, obj, obj), 9, (3, 3, 1, body))
+                for name in names
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex_file = root / 'classes.dex'
+            dex_file.write_bytes(dex)
+            src = root / 'Flags.java'
+            src.write_text("""
+                package p;
+                class Flags {
+                    static native void consume(Object arg);
+                    static void same(Object a, Object b, Object c) {
+                        if (b == null) a = null;
+                        consume(a);
+                    }
+                    static void dropped(Object a, Object b, Object c) { consume(null); }
+                    static void other(Object a, Object b, Object c) { consume(c); }
+                    static void tested(Object a, Object b, Object c) { consume(b); }
+                }
+            """, encoding='utf-8')
+            subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+            model = _load_dex_model(str(dex_file), 'classes.dex')
+            try:
+                result = compare_invokes(model, root)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({r[1] for r in result['provenance_shifts']}, {'dropped', 'other', 'tested'})
+
     def test_copied_boolean_arms_require_the_same_reaching_bit_on_every_path(self):
         import struct
         from tests.test_corpus import _build_custom_dex
