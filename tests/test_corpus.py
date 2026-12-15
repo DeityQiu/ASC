@@ -17541,6 +17541,84 @@ class Pulse {
                 subprocess.run(['javac', 'SplitCleanup.java', 'Pulse.java'], cwd=root, check=True)
                 subprocess.run(['java', 'Pulse'], cwd=root, timeout=15, check=True)
 
+    def test_exceptional_unlock_rethrows_to_outer_cleanup_after_token_copy(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        work = (b'LPulse;', b'work', b'V', (obj,))
+        report = (b'LPulse;', b'report', b'V', (obj, obj))
+
+        def build(gap):
+            def body(c):
+                call = struct.pack('<BBHH', 0x71, 0x10, c['m'][work], 2)
+                code = (
+                    b'\x12\x01\x1d\x02'                    # null v1; enter v2
+                    + call + b'\x1e\x02\x0e\x00'          # normal release
+                    + b'\x0d\x00\x07\x31\x28\x01'         # 7: v1 = v3 before exceptional exit
+                    + (call if gap else b'')
+                    + b'\x1e\x02\x27\x00'                 # release; rethrow
+                    + b'\x0d\x00\x28\x03'                 # outer: token already set
+                    + b'\x0d\x00\x07\x31'                 # failed entry: also copy token
+                    + struct.pack('<BBHH', 0x71, 0x20, c['m'][report], 0x12)
+                    + b'\x27\x00'
+                )
+                outer = 12 + (3 if gap else 0)
+                return code, [
+                    (1, 1, [], outer + 2), (2, 3, [], 7), (5, 1, [], outer + 2),
+                    (7, 3, [], 7), (outer - 2, 2, [], outer),
+                ]
+            return body
+
+        def render(gap):
+            data = _build_custom_dex([{
+                'desc': b'LCopyToken;', 'access': 1, 'super': obj,
+                'directs': [(b'call', b'V', (obj, obj), 9, (4, 2, 2, build(gap)))],
+            }], extra_methods=[work, report])
+            return AscHandler().getclass(data, 'LCopyToken;')
+
+        self.assertIn('// monitor-', render(True))
+        source = render(False)
+        self.assertNotIn('// monitor-', source)
+        self.assertIn('synchronized (', source)
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'CopyToken.java').write_text(source, encoding='utf-8')
+            (root / 'Pulse.java').write_text("""
+class Pulse {
+    static final RuntimeException failure = new RuntimeException();
+    static final Object token = new Object();
+    static boolean fail;
+    static int reports;
+    static void work(Object lock) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError();
+        if (fail) throw failure;
+    }
+    static void report(Object lock, Object value) {
+        if (value != token || (lock != null && Thread.holdsLock(lock))) throw new AssertionError();
+        ++reports;
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        CopyToken.call(lock, token);
+        if (reports != 0 || Thread.holdsLock(lock)) throw new AssertionError();
+        fail = true;
+        try { CopyToken.call(lock, token); throw new AssertionError(); }
+        catch (RuntimeException ex) { if (ex != failure || reports != 1) throw new AssertionError(); }
+        try { CopyToken.call(null, token); throw new AssertionError(); }
+        catch (NullPointerException ex) { if (reports != 2) throw new AssertionError(); }
+    }
+}
+""", encoding='utf-8')
+            proc = subprocess.run(['javac', 'CopyToken.java', 'Pulse.java'], cwd=root,
+                                  text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr + source)
+            subprocess.run(['java', 'Pulse'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_preserves_outer_sync_after_catch_outside_lock(self):
         import shutil
         import struct

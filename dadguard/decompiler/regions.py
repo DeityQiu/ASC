@@ -1668,11 +1668,16 @@ def mark_synchronized(graph):
                 # If the hook throws, the very same handler must see
                 # the new exception while the monitor is still held.
                 handler.sync_retry = True
-                released_throws = {
-                    n for n in chain if len(n.get_ins()) == 2
-                    and isinstance(n.get_ins()[0], MonitorExitExpression)
-                    and isinstance(n.get_ins()[1], ThrowExpression)
-                }
+            # A nonthrowing prefix (e.g. preserving a trace token) also
+            # retains the catch. Its final release/rethrow reaches any
+            # outer cleanup after the lock has been released.
+            released_throws = {
+                n for n in chain
+                if (retry_blocks or graph.catch_edges.get(n))
+                and len(n.get_ins()) == 2
+                and isinstance(n.get_ins()[0], MonitorExitExpression)
+                and isinstance(n.get_ins()[1], ThrowExpression)
+            }
         if between:
             # the handler stays, as a catch block
             further = []
@@ -2216,16 +2221,21 @@ def mark_synchronized(graph):
             marker.sync_enter = enter
             marker.sync_site = eff_site
             # Removing an otherwise empty acquisition block also removes
-            # its exception edges. Preserve the first matching handler for
-            # a null monitor when it also protects the released body.
+            # its exception edges. Keep the first matching handler for a
+            # null monitor when cleanup is reached via a released throw.
             marker.sync_acquire = set()
             for catcher in graph.catch_edges.get(site, ()):
                 if hasattr(catcher, 'sync_enter'):
                     continue
                 types = catcher.catch_types or [catcher.catch_type]
                 if any(t in _NPE_CATCH_TYPES for t in types):
-                    if catcher in further or (
-                        outside and any(catcher in graph.catch_edges.get(n, ()) for n in kept_outside_nodes)
+                    # A released rethrow and a failed acquisition can
+                    # use separate catch entries into shared cleanup.
+                    # The latter must execute its own register copies.
+                    if (
+                        catcher in further or (released_throws and not retry_blocks)
+                        or (outside and any(catcher in graph.catch_edges.get(n, ())
+                                            for n in kept_outside_nodes))
                     ):
                         # Preserve values at acquisition, not just the route
                         # to the outer catch shared with a released throw.
