@@ -49,6 +49,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _load_dex_model,
     _read_dex_inputs,
     _reset_util_hooks,
+    _shared_defaults,
     build_stubs,
     check_all,
     compile_clean_sources,
@@ -523,14 +524,16 @@ def parse_class_consts(data: bytes):
         mname = cp[mname_idx][1]
         mdesc = cp[mdesc_idx][1]
         code_bytes = None
+        handler_count = 0
         for _ in range(ac):
             aname_idx, al = struct.unpack_from('>HI', data, pos)
             pos += 6
             if cp[aname_idx][1] == 'Code':
                 code_len = struct.unpack_from('>I', data, pos + 4)[0]
                 code_bytes = data[pos + 8 : pos + 8 + code_len]
+                handler_count = struct.unpack_from('>H', data, pos + 8 + code_len)[0]
             pos += al
-        raw_methods.append((mflags, mname, mdesc, code_bytes))
+        raw_methods.append((mflags, mname, mdesc, code_bytes, handler_count))
 
     bsms = []
     cls_ac = struct.unpack_from('>H', data, pos)[0]
@@ -556,8 +559,11 @@ def parse_class_consts(data: bytes):
         nt = cp[ref[2]]
         return owner, cp[nt[1]][1], cp[nt[2]][1]
 
+    defaults = {}
+    if cflags & 0x0200 and b'asc_default$' in data:
+        defaults = _shared_defaults(raw_methods, this_cls, resolve_ref)
     methods = {}
-    for mflags, mname, mdesc, code_bytes in raw_methods:
+    for mflags, mname, mdesc, code_bytes, _ in raw_methods:
         consts = []
         calls = []
         if code_bytes is not None:
@@ -637,8 +643,10 @@ def parse_class_consts(data: bytes):
                     pc = base + 8 + 8 * npairs
                 elif op in (0xB6, 0xB7, 0xB8, 0xB9):
                     idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
-                    owner, name, desc_m = resolve_ref(idx)
-                    calls.append(('call', owner, name, desc_m))
+                    ref = resolve_ref(idx)
+                    if defaults and op in (0xB7, 0xB9):
+                        ref = defaults.get(ref, ref)
+                    calls.append(('call', *ref))
                     pc += 5 if op == 0xB9 else 3
                 elif op == 0xBA:
                     idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]

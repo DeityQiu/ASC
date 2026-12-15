@@ -49,6 +49,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _load_dex_model,
     _read_dex_inputs,
     _reset_util_hooks,
+    _shared_defaults,
     build_stubs,
     check_all,
     compile_clean_sources,
@@ -303,6 +304,9 @@ def parse_class_fields_and_types(data: bytes):
         cname = cp[cp[cls_idx][1]][1]
         return cname if cname.startswith('[') else f'L{cname};'
 
+    defaults = {}
+    if cflags & 0x0200 and b'asc_default$' in data:
+        defaults = _shared_defaults(raw_methods, this_cls, resolve_ref)
     methods = {}
     null_casts_by_method = {}
     for mflags, mname, mdesc, code_bytes, exc_handler_pcs in raw_methods:
@@ -420,8 +424,10 @@ def parse_class_fields_and_types(data: bytes):
                             tops.append(('const_class', c_str if c_str.startswith('[') else f'L{c_str};'))
                 elif op in (0xB6, 0xB7, 0xB8, 0xB9):
                     idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
-                    owner, cname, cdesc = resolve_ref(idx)
-                    calls.append(('call', owner, cname, cdesc))
+                    ref = resolve_ref(idx)
+                    if defaults and op in (0xB7, 0xB9):
+                        ref = defaults.get(ref, ref)
+                    calls.append(('call', *ref))
                     pc += 5 if op == 0xB9 else 3
                 elif op == 0xBA:
                     idx = struct.unpack_from('>H', code_bytes, pc + 1)[0]

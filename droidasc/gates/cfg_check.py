@@ -46,6 +46,7 @@ from droidasc.gates.invoke_check import (
     _load_dex_model,
     _read_dex_inputs,
     _reset_util_hooks,
+    _shared_defaults,
     _super_bridge_targets,
     build_stubs,
     compile_clean_sources,
@@ -238,6 +239,8 @@ def parse_class_cfg(data: bytes):
         return owner, cp[nt[1]][1], cp[nt[2]][1]
 
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
+    if cflags & 0x0200 and b'asc_default$' in data:
+        bridges.update(_shared_defaults(raw_methods, this_cls, resolve_ref))
     methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         if code_bytes is None:

@@ -130,6 +130,72 @@ def _desc_slots(desc: str):
     return arg_s, ret_s
 
 
+def _forward_target(code, desc, resolve_ref, *, interface=False):
+    """Exactly this, the ordered parameter loads, one call and its return."""
+    params, ret = split_params(desc)
+    loads = bytearray([0x2A])
+    slot = 1
+    # iload, lload, fload, dload, aload (also the xreturn order).
+    kinds = {'J': 1, 'F': 2, 'D': 3, 'L': 4, '[': 4, 'V': 5}
+    for param in params:
+        kind = kinds.get(param[0], 0)
+        if slot <= 3:
+            loads.append(0x1A + 4 * kind + slot)
+        elif slot <= 255:
+            loads.extend((0x15 + kind, slot))
+        else:
+            return None
+        slot += 2 if param in ('J', 'D') else 1
+    if slot > 255 or not code.startswith(loads):
+        return None
+    tail = code[len(loads):]
+    # Java 9/10 use invokespecial for private interface methods. Newer
+    # compilers can use invokeinterface, with an exact slot count and zero.
+    if len(tail) == 6 and interface and tail[0] == 0xB9:
+        if tail[3] != slot or tail[4]:
+            return None
+    elif len(tail) != 4 or tail[0] != 0xB7:
+        return None
+    if tail[-1] != 0xAC + kinds.get(ret[0], 0):
+        return None
+    target = resolve_ref(struct.unpack_from('>H', tail, 1)[0])
+    return target if target[2] == desc else None
+
+
+def _shared_defaults(raw_methods, this_cls, resolve_ref):
+    """Reattach the private implementation to its unique public default.
+
+    Only the exact entry thunk disappears. Its callee's entire Code attribute,
+    including all exceptional paths, is checked under the original DEX name.
+    A direct call of the private method bypasses overrides, a call of the
+    public default still dispatches virtually.
+    """
+    private = {
+        (this_cls, name, desc): (flags, code, handlers)
+        for flags, name, desc, code, handlers in raw_methods
+        if flags in (0x02, 0x82) and code and name.startswith('asc_default$')
+        and name[len('asc_default$'):].isascii() and name[len('asc_default$'):].isdigit()
+    }
+    candidates = collections.defaultdict(list)
+    if private:
+        for index, (flags, name, desc, code, handlers) in enumerate(raw_methods):
+            if flags not in (0x01, 0x81) or not code or handlers:
+                continue
+            ref = _forward_target(code, desc, resolve_ref, interface=True)
+            if ref in private and (private[ref][0] & 0x80) == (flags & 0x80):
+                candidates[ref].append(index)
+    bridges = {}
+    for ref, entries in candidates.items():
+        if len(entries) != 1:
+            continue
+        index = entries[0]
+        flags, name, desc, _, _ = raw_methods[index]
+        _, code, handlers = private[ref]
+        raw_methods[index] = (flags, name, desc, code, handlers)
+        bridges[ref] = (this_cls, name, desc)
+    return bridges
+
+
 def _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref):
     """Recognize private, exact forwards of the receiver and every argument.
 
@@ -144,27 +210,11 @@ def _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref):
             continue
         if not name[len('asc_super$'):].isdigit():
             continue
-        params, ret = split_params(desc)
-        loads = bytearray([0x2A])
-        slot = 1
-        # iload, lload, fload, dload, aload (also the xreturn order).
-        kinds = {'J': 1, 'F': 2, 'D': 3, 'L': 4, '[': 4, 'V': 5}
-        for param in params:
-            kind = kinds.get(param[0], 0)
-            if slot <= 3:
-                loads.append(0x1A + 4 * kind + slot)
-            elif slot <= 255:
-                loads.extend((0x15 + kind, slot))
-            else:
-                break
-            slot += 2 if param in ('J', 'D') else 1
-        if slot > 255 or len(code) != len(loads) + 4 or not code.startswith(loads):
+        target = _forward_target(code, desc, resolve_ref)
+        if target is None:
             continue
-        if code[-4] != 0xB7 or code[-1] != 0xAC + kinds.get(ret[0], 0):
-            continue
-        target = resolve_ref(struct.unpack_from('>H', code, len(loads) + 1)[0])
-        owner, method, proto = target
-        if (owner == sup_cls or owner in itfs) and method != '<init>' and proto == desc:
+        owner, method, _ = target
+        if (owner == sup_cls or owner in itfs) and method != '<init>':
             bridges[(this_cls, name, desc)] = target
     return bridges
 
@@ -172,7 +222,7 @@ def _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref):
 def _jvm_call(op, ref, bridges):
     # Only the symbolic callee changes. Scan the real caller's operands,
     # execution order and protected regions at the original instruction.
-    if bridges and op in (0xB6, 0xB7) and ref in bridges:
+    if bridges and op in (0xB6, 0xB7, 0xB9) and ref in bridges:
         return ('special', *bridges[ref])
     return (('virtual', 'special', 'static', 'interface')[op - 0xB6], *ref)
 
@@ -850,6 +900,8 @@ def parse_class_file(data: bytes):
             for flags, name, desc, code, handlers in raw_methods
         )
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
+    if cflags & 0x0200 and b'asc_default$' in data:
+        bridges.update(_shared_defaults(raw_methods, this_cls, resolve_ref))
     methods = {}
     order_methods = {}
     boolean_runs = {}

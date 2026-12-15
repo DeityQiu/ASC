@@ -65,6 +65,7 @@ from droidasc.gates.invoke_check import (  # noqa: E402
     _read_dex_inputs,
     _read_uleb_fast,
     _reset_util_hooks,
+    _shared_defaults,
     _super_bridge_targets,
     _widen_prov_set,
     build_stubs,
@@ -641,6 +642,8 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_ret
         return cname if cname.startswith('[') else f'L{cname};'
 
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
+    if cflags & 0x0200 and b'asc_default$' in data:
+        bridges.update(_shared_defaults(raw_methods, this_cls, resolve_ref))
     wrappers, rethrow_targets = _rethrow_wrappers(
         raw_methods, this_cls, resolve_ref, cls_desc_from_cp, nest_host, nest_members, proven_rethrows
     )

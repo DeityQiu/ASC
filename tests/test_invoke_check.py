@@ -528,6 +528,156 @@ class Child implements Contract {
             bad = subprocess.run([JAVAC, '-cp', cp, '-d', tmp, str(source)], capture_output=True)
             self.assertNotEqual(bad.returncode, 0)
 
+    def test_shared_default_requires_exact_private_forwarding_in_all_readers(self):
+        from droidasc.gates.cfg_check import parse_class_cfg
+        from droidasc.gates.const_check import parse_class_consts
+        from droidasc.gates.expr_check import parse_class_expr_and_scopes
+        from droidasc.gates.field_type_check import parse_class_fields_and_types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'Contract.java'
+            src.write_text("""
+                class Probe { static int number; }
+                interface Parent { default int f(int i) { return i; } }
+                interface Contract extends Parent {
+                    int hook(int x);
+                    private int asc_default$0(int a, int b) {
+                        try { return hook(a) + Probe.number - b; }
+                        catch (IllegalArgumentException ex) { return 5; }
+                    }
+                    default int value(int a, int b) { return this.asc_default$0(a, b); }
+                    static int direct(Contract c, int a, int b) { return c.asc_default$0(a, b); }
+                    static int virtual(Contract c, int a, int b) { return c.value(a, b); }
+                    private void asc_default$1(long l, double d, Object... o) { hook(o.length); }
+                    default void wide(long l, double d, Object... o) { asc_default$1(l, d, o); }
+                    private int asc_super$0(int i) { return Parent.super.f(i); }
+                    static int parent(Contract c, int i) { return c.asc_super$0(i); }
+                    private int asc_default$2(int a, int b) { return a; }
+                    default int swap(int a, int b) { return asc_default$2(b, a); }
+                    private int asc_default$3(int a, int b) { return b; }
+                    default int side(int a, int b) { hook(a); return asc_default$3(a, b); }
+                    private int asc_default$4(int a, int b) { return a; }
+                    default int caught(int a, int b) {
+                        try { return asc_default$4(a, b); } catch (Exception e) { return 0; }
+                    }
+                    default int asc_default$5(int a, int b) { return a; }
+                    default int dynamic(int a, int b) { return asc_default$5(a, b); }
+                    private int asc_default$6(int a, int b) { return a; }
+                    default int alias(int a, int b) { return asc_default$6(a, b); }
+                    default int second(int a, int b) { return asc_default$6(a, b); }
+                    private int asc_default$x(int a, int b) { return b; }
+                    default int ordinary(int a, int b) { return asc_default$x(a, b); }
+                }
+            """, encoding='utf-8')
+            subprocess.run([JAVAC, '-d', tmp, str(src)], check=True)
+            data = (Path(tmp) / 'Contract.class').read_bytes()
+        parsed = parse_class_file(data)
+        cfg = parse_class_cfg(data)['methods']
+        expr = parse_class_expr_and_scopes(data)['methods']
+        fields = parse_class_fields_and_types(data)['methods']
+        consts = parse_class_consts(data)['methods']
+        value = ('value', '(II)I')
+        direct = ('direct', '(LContract;II)I')
+        target = ('special', 'Contract', *value)
+        hook = ('interface', 'Contract', 'hook', '(I)I')
+        for key, call in ((value, hook), (direct, target)):
+            self.assertEqual(parsed['methods'][key][1], [call])
+            self.assertEqual(expr[key]['calls'], [call])
+            self.assertIn(('call', *call), cfg[key]['blocks_events'][0])
+            for table in (fields, consts):
+                self.assertEqual(table[key][-1], [('call', *call[1:])])
+        self.assertIn(('sget', 'Probe', 'number', 'I'), fields[value][1])
+        self.assertIn(('I', 5, 'const'), consts[value][1])
+        self.assertEqual(parsed['prov_methods'][direct][0][5], {('PARAM', 0)})
+        methods = parsed['methods']
+        self.assertEqual(methods['virtual', direct[1]][1], [('interface', 'Contract', *value)])
+        self.assertEqual(methods['wide', '(JD[Ljava/lang/Object;)V'][1], [hook])
+        self.assertEqual(methods['parent', '(LContract;I)I'][1], [('special', 'Parent', 'f', '(I)I')])
+        for name, suffix in [('swap', '2'), ('side', '3'), ('caught', '4'), ('dynamic', '5'),
+                             ('alias', '6'), ('second', '6'), ('ordinary', 'x')]:
+            key = (name, value[1])
+            for calls in (methods[key][1], expr[key]['calls']):
+                self.assertEqual(calls[-1][2], 'asc_default$' + suffix, name)
+
+    def test_private_interface_forwarder_checks_slots_owner_and_return(self):
+        from droidasc.gates.invoke_check import _shared_defaults
+
+        # long consumes two slots. invokeinterface's count includes this.
+        sig = '(JII)I'
+        helper = (2, 'asc_default$1', sig, b'\x1d\xac', ())
+        target = ('I', helper[1], sig)
+        loads = b'\x2a\x1f\x1d\x15\x04'
+        call = b'\xb9\x00\x01\x05\x00\xac'
+
+        def check(code, ref=target, handlers=()):
+            raw = [helper, (1, 'value', sig, code, handlers)]
+            return _shared_defaults(raw, 'I', lambda _: ref)
+
+        expected = {target: ('I', 'value', sig)}
+        self.assertEqual(check(loads + call), expected)
+        self.assertEqual(check(loads + b'\xb7\x00\x01\xac'), expected)
+        self.assertFalse(check(loads + call, ('Other', *target[1:])))
+        self.assertFalse(check(loads + call, (*target[:2], '(III)I')))
+        self.assertFalse(check(loads + call, handlers=((0, 2, 3, 0),)))
+        for bad in (b'\xb9\x00\x01\x04\x00\xac', b'\xb9\x00\x01\x05\x01\xac',
+                    b'\xb6\x00\x01\xac', b'\xb7\x00\x01\xb0', call + b'\x00'):
+            self.assertFalse(check(loads + bad))
+
+    def test_shared_default_still_detects_virtual_dispatch_body_and_argument_changes(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        specs = []
+        sources = ['package p;']
+        for label in ('Good', 'Virtual', 'Changed', 'Reverse'):
+            owner = ('Lp/' + label + ';').encode()
+
+            def body(c, itf=owner):
+                idx = c['m'][(itf, b'hook', b'I', (b'I',))]
+                return struct.pack('<BBHH', 0x72, 0x20, idx, 0x10) + b'\x0a\x01\x0f\x01'
+
+            def direct(c, itf=owner):
+                idx = c['m'][(itf, b'value', b'I', (b'I', b'I'))]
+                return struct.pack('<BBHH', 0x6f, 0x30, idx, 0x210) + b'\x0a\x00\x0f\x00'
+
+            specs.append({
+                'desc': owner, 'access': 0x601, 'super': b'Ljava/lang/Object;',
+                'directs': [(b'direct', b'I', (owner, b'I', b'I'), 9, (3, 3, 3, direct))],
+                'virtuals': [(b'hook', b'I', (b'I',), 0x401, None),
+                             (b'other', b'I', (b'I',), 0x401, None),
+                             (b'value', b'I', (b'I', b'I'), 1, (3, 3, 2, body))],
+            })
+            impl = 'other' if label == 'Changed' else 'hook'
+            call = 'value' if label == 'Virtual' else 'asc_default$0'
+            args = 'b, a' if label == 'Reverse' else 'a, b'
+            sources.append(f"""
+                interface {label} {{
+                    int hook(int a);
+                    int other(int a);
+                    default int value(int a, int b) {{ return asc_default$0(a, b); }}
+                    private int asc_default$0(int a, int b) {{ return {impl}(a); }}
+                    static int direct({label} c, int a, int b) {{ return c.{call}({args}); }}
+                }}
+            """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'Test.java'
+            src.write_text('\n'.join(sources), encoding='utf-8')
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(specs))
+            subprocess.run([JAVAC, '-d', tmp, str(src)], check=True)
+            model = _load_dex_model(str(dex), 'all')
+            try:
+                result = compare_invokes(model, root)
+            finally:
+                _reset_util_hooks()
+        mismatch = {(row[0], row[1]) for row in result['missing_or_extra']}
+        self.assertEqual(mismatch, {('p/Changed', 'value')}, result['missing_or_extra'])
+        dispatch = {(row[0], row[1]) for row in result['overload_shifts']}
+        self.assertEqual(dispatch, {('p/Virtual', 'direct')}, result['overload_shifts'])
+        provenance = {(row[0], row[1]) for row in result['provenance_shifts']}
+        self.assertEqual(provenance, {('p/Reverse', 'direct')}, result['provenance_shifts'])
+
     def test_private_super_bridge_requires_exact_forwarding(self):
         from droidasc.gates.cfg_check import parse_class_cfg
         from droidasc.gates.expr_check import parse_class_expr_and_scopes
