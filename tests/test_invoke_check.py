@@ -249,6 +249,7 @@ def _build_probe_dex() -> bytes:
 class InvokeCheckTests(unittest.TestCase):
     def test_compile_inputs_keep_declared_platform_dollar_parent(self):
         """A top-level Host$Callback can hide the SDK member from javac."""
+        import os
         import struct
         from unittest.mock import patch
         import zipfile
@@ -277,7 +278,7 @@ class InvokeCheckTests(unittest.TestCase):
                 'package android.fixture;\n'
                 'interface Older { class Callback {} }\n'
                 'public class Host implements Older {\n'
-                '    public static class Callback extends Older.Callback {}\n'
+                '    public static class Callback extends Older.Callback { public static class Deep {} }\n'
                 '    public static void take(Callback value) {}\n'
                 '}\n', encoding='utf-8',
             )
@@ -357,23 +358,48 @@ class InvokeCheckTests(unittest.TestCase):
 
                 self.assertEqual(superclass(compiled), 'android/fixture/Host$Callback')
                 self.assertIn('Host$Callback' if local else 'Host.Callback', text[0])
-                # In a single-file build only the SDK exposes a member, so
-                # Host.Callback must resolve to that same binary name.
-                with patch.object(mcp_server, '_find_android_classpath', return_value=str(sdk)), \
-                        patch.object(mcp_server, '_run_class_gates') as gates:
+
+                def verify_single(classpath):
                     observed = []
 
                     def capture(_apk, _entry, _name, out, *_args, **_kw):
                         observed.append(superclass(out))
                         return {}
 
-                    gates.side_effect = capture
-                    info = mcp_server._verify_java_compile(
-                        text[0], apk_path=apk, dex_entry=entry, class_desc='LChild;',
-                    )
+                    with patch.object(mcp_server, '_find_android_classpath', return_value=str(classpath)), \
+                            patch.object(mcp_server, '_run_class_gates', side_effect=capture):
+                        info = mcp_server._verify_java_compile(
+                            text[0], apk_path=apk, dex_entry=entry, class_desc='LChild;',
+                        )
                     self.assertEqual(info['status'], 'compiled_ok', info.get('diagnostics'))
                     self.assertEqual(observed, ['android/fixture/Host$Callback'])
 
+                verify_single(sdk)
+                if local:
+                    # In an older SDK only Older declares Callback. Host.Callback
+                    # would compile and silently resolve to a different class.
+                    old = case / 'old'
+                    host.write_text(
+                        'package android.fixture;\n'
+                        'interface Older { class Callback {} }\n'
+                        'public class Host implements Older {}\n', encoding='utf-8',
+                    )
+                    subprocess.run([JAVAC, '-d', str(old), str(host)], check=True, capture_output=True)
+                    jar = case / 'old.jar'
+                    with zipfile.ZipFile(jar, 'w') as zf:
+                        for path in old.rglob('*.class'):
+                            zf.write(path, path.relative_to(old))
+                        # A matching filename alone does not prove membership.
+                        binary = Path('android/fixture/Host$Callback.class')
+                        zf.write(compiled / binary, binary)
+                    verify_single(jar)
+                    rewrite = mcp_server._rewrite_nested_platform_names
+                    token = 'android.fixture.Host$Callback$Deep'
+                    source = f'{token} value; String s = "{token}"; // {token}'
+                    expected = source.replace(token, 'android.fixture.Host.Callback.Deep', 1)
+                    self.assertEqual(rewrite(source, os.pathsep.join(map(str, [sdk, jar]))), expected)
+                    self.assertEqual(rewrite(source, os.pathsep.join(map(str, [jar, sdk]))), source)
+                    self.assertEqual(rewrite(source, ''), source)
 
     def test_only_the_owning_batch_writes_platform_classes(self):
         from droidasc.gates.invoke_check import generation_output

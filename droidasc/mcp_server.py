@@ -2,6 +2,7 @@
 
 import bisect
 from collections import Counter, OrderedDict
+from contextlib import nullcontext
 import difflib
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,11 +34,61 @@ _NESTED_PLATFORM_RE = re.compile(
 _ANDROID_IMPORT_RE = re.compile(r"(?m)^\s*import\s+(?:static\s+)?(?:android|dalvik)\.")
 
 
-def _rewrite_nested_platform_names(source: str) -> str:
-    """Rewrite platform binary '$' nested names (e.g. Map$Entry) to '.' outside literals/comments."""
+def _platform_members(classpath: str, owners: set) -> dict:
+    """Read InnerClasses from the first definition of each SDK class."""
+    from droidasc.gates.invoke_check import parse_class_header
+
+    pending = {name.replace(".", "/") + ".class": name for name in owners}
+    members = {}
+    for part in classpath.split(os.pathsep):
+        if not part or not pending:
+            continue
+        path = Path(part)
+        try:
+            with (nullcontext(path) if path.is_dir() else zipfile.ZipFile(path)) as entry:
+                for key in list(pending):
+                    try:
+                        data = (entry / key).read_bytes() if isinstance(entry, Path) else entry.read(key)
+                    except (FileNotFoundError, KeyError):
+                        continue
+                    owner = pending.pop(key)
+                    declared = set()
+                    header = parse_class_header(data, declared_members=declared)
+                    if header and header[0] == owner.replace(".", "/"):
+                        members[owner] = declared
+        except (OSError, zipfile.BadZipFile, struct.error, IndexError, TypeError, ValueError):
+            # Keep literal names if membership cannot be established.
+            continue
+    return members
+
+
+def _rewrite_nested_platform_names(source: str, classpath: str) -> str:
+    """Use a dotted name only for members actually declared by their SDK owner."""
+    if not classpath or "$" not in source:
+        return source
+    candidates = {m[1] for m in _NESTED_PLATFORM_RE.finditer(source) if m[1]}
+    if not candidates:
+        return source
+    chains = {}
+    owners = set()
+    for name in candidates:
+        outer, *parts = name.split("$")
+        chain = []
+        for part in parts:
+            owners.add(outer)
+            chain.append((outer, part))
+            outer += "$" + part
+        chains[name] = chain
+    members = _platform_members(classpath, owners)
+    confirmed = {
+        name for name, chain in chains.items()
+        if all(part in members.get(owner, ()) for owner, part in chain)
+    }
     return _NESTED_PLATFORM_RE.sub(
-        lambda m: m.group(1).replace("$", ".") if m.group(1) else m.group(0), source
+        lambda m: m[1].replace("$", ".") if m[1] in confirmed else m[0], source
     )
+
+
 _LIBRARY_PREFIXES = (
     "android.",
     "androidx.",
@@ -583,13 +635,13 @@ def _verify_java_compile(
             "has_gate_shifts": None,
         }
 
-    src_to_compile = _rewrite_nested_platform_names(full_source)
+    cp = _find_android_classpath()
+    src_to_compile = _rewrite_nested_platform_names(full_source, cp)
     pkg_match = re.search(r"(?m)^\s*package\s+([A-Za-z0-9_.$]+)\s*;", src_to_compile)
     pkg_rel = pkg_match.group(1).replace(".", "/") if pkg_match else ""
     cls_match = _DECLARED_TYPE_RE.search(src_to_compile)
     short_name = cls_match.group(1) if cls_match else "Decompiled"
 
-    cp = _find_android_classpath()
     try_full_compile = bool(cp or apk_path)
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / pkg_rel / f"{short_name}.java"

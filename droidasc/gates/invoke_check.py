@@ -634,8 +634,8 @@ class _ConstantPool:
         return struct.pack('>H', len(self.items)) + b''.join(self.items[1:])
 
 
-def parse_class_header(data: bytes):
-    """Fast constant-pool + class header parser returning (this, super, interfaces, methods)."""
+def parse_class_header(data: bytes, *, declared_members=None):
+    """Read the class header and optionally collect directly declared member type names."""
     if data[:4] != b'\xca\xfe\xba\xbe':
         return None
     pos = 8
@@ -726,6 +726,21 @@ def parse_class_header(data: bytes):
                         if m_own == sup_cls and isinstance(nt, tuple) and cp[nt[1]] == '<init>' and cp[nt[2]] == '()V':
                             empty_zero_init = True
             pos += 4 + al
+    if declared_members is not None:
+        # A binary filename with a dollar sign need not name a member.
+        attributes = struct.unpack_from('>H', data, pos)[0]
+        pos += 2
+        for _ in range(attributes):
+            name_idx, size = struct.unpack_from('>HI', data, pos)
+            pos += 6
+            if cp[name_idx] == 'InnerClasses' and size >= 2:
+                count = struct.unpack_from('>H', data, pos)[0]
+                if size == 2 + 8 * count:
+                    for k in range(count):
+                        inner, outer, short = struct.unpack_from('>HHH', data, pos + 2 + 8 * k)
+                        if outer == this_idx and short and cp[cp[inner]] == this_cls + '$' + cp[short]:
+                            declared_members.add(cp[short])
+            pos += size
     if not has_any_init and (cflags & 0x0200) == 0:
         empty_zero_init = True
     return this_cls, sup_cls, tuple(itfs), tuple(methods), tuple(fields), cflags, empty_zero_init, field_cstrs
