@@ -1813,8 +1813,13 @@ def _compute_jvm_call_provenance(
         cur_loc = dict(in_loc)
         cur_ords = dict(in_ords.get(bi, ()))
         stk = list(in_stk)
+        # An iconst_0 may remain below the arguments to another call.
+        # Track its slot only while the literal stays on this block's stack.
+        zero_slots = set()
 
         def pop1():
+            if zero_slots:
+                zero_slots.discard(len(stk) - 1)
             return stk.pop() if stk else None
 
         def pop2_wide():
@@ -1860,6 +1865,8 @@ def _compute_jvm_call_provenance(
                     non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
                     stk.append(_widen_prov_set(frozenset(non_lit or u_cp or {'NULL_ZERO'})))
                 else:
+                    if op == 0x03:
+                        zero_slots.add(len(stk))
                     stk.append(frozenset({'NULL_ZERO'}))
             elif op in (0x09, 0x0E):
                 z = frozenset({'NULL_ZERO'})
@@ -1967,8 +1974,12 @@ def _compute_jvm_call_provenance(
                 stk.extend((t2, t1, t4, t3, t2, t1))
             elif op == 0x5F:
                 if len(stk) >= 2:
+                    zero_slots.discard(len(stk) - 1)
+                    zero_slots.discard(len(stk) - 2)
                     stk[-1], stk[-2] = stk[-2], stk[-1]
             elif op in _PROV_JVM_BIN_INT:
+                right_zero = op == 0x60 and len(stk) - 1 in zero_slots
+                left_zero = op == 0x60 and len(stk) - 2 in zero_slots
                 r_p = pop1()
                 l_p = pop1()
                 op_nm_j = _PROV_JVM_BIN_INT[op]
@@ -1986,13 +1997,9 @@ def _compute_jvm_call_provenance(
                         r_neg1 = r_neg1 or (ci_i[2] == -1)
                         r_neg = r_neg or (ci_i[2] < 0)
                 _c_only_j = frozenset({'CONST', 'NULL_ZERO', '_ONE'})
-                # A loop counter also looks like a singleton zero before
-                # the first back edge. Require a literal in this block.
-                if op == 0x60 and r_is_z and prev_op == 0x03 and l_p:  # x + iconst_0
+                if right_zero and l_p:
                     stk.append(l_p)
-                elif (op == 0x60 and l_is_z and r_p and idx_in_b >= 2
-                      and b_ins[idx_in_b - 2][2] == 0x03
-                      and (prev_op == 0x15 or 0x1A <= prev_op <= 0x1D)):  # iconst_0 + iload
+                elif left_zero and r_p:
                     stk.append(r_p)
                 elif op == 0x82 and '_ONE' in (r_p or ()) and l_p and not (l_p <= _c_only_j):
                     stk.append(l_p)
@@ -2114,6 +2121,7 @@ def _compute_jvm_call_provenance(
                 pop2_wide()
             elif op in (0xBF, 0xA9):
                 stk.clear()
+                zero_slots.clear()
             elif op == 0xBB:
                 stk.append(frozenset({'NEW'}))
             elif op in (0xBC, 0xBD):
@@ -2654,19 +2662,24 @@ def _dex_bit_assignment(buf, ins):
     return None
 
 
-def _dex_reaching_bit(buf, blocks, preds, handlers, sources, reg):
-    """Trace a copied flag back to a single bit on every incoming path."""
-    todo = [(p, reg) for p in sources]
+def _dex_reaching_bit(buf, blocks, preds, handlers, sources, reg, *, before=None):
+    """Trace a copied bit at a use (or at block exit) on every incoming path."""
+    todo = [(p, reg, before) for p in sources]
     seen = set()
     bit = None
     while todo:
-        bi, r = todo.pop()
-        if (bi, r) in seen:
+        bi, r, stop = todo.pop()
+        # A back edge must visit the full block, including writes at
+        # or after the use. Its state differs from the initial prefix.
+        if (bi, r, stop) in seen:
             continue
         if len(seen) >= 96:
             return None
-        seen.add((bi, r))
-        for ins in reversed(blocks[bi]):
+        seen.add((bi, r, stop))
+        block = blocks[bi]
+        end = len(block) if stop is None else stop
+        for i in range(end - 1, -1, -1):
+            ins = block[i]
             ip, op = ins[2:4]
             if op > 0xE2:
                 return None
@@ -2697,8 +2710,8 @@ def _dex_reaching_bit(buf, blocks, preds, handlers, sources, reg):
                         ip, op = ins[2:4]
                         if op > 0xE2 or r in _dex_insn_use_def(buf, ip, op, 0)[1]:
                             return None
-                    todo.append((src, r))
-            todo.extend((p, r) for p in preds[bi])
+                    todo.append((src, r, None))
+            todo.extend((p, r, None) for p in preds[bi])
     return bit
 
 
@@ -3052,21 +3065,22 @@ def scan_dex_method_provenance(
         last_res = in_res
         b_ins = block_insns[bi]
         d_cmp_regs = {}
-        # Only literal definitions in this block can justify add-int by
-        # zero. Do not propagate a provisional zero across a loop edge.
-        local_zeros = set()
+
+        def _zero_operand(reg):
+            # A singleton zero can be provisional until a loop back edge
+            # reaches this block. Check all definitions at the use itself.
+            return cur_regs.get(reg) == {'NULL_ZERO'} and _dex_reaching_bit(
+                buf, block_insns, d_norm_preds, d_handlers, (bi,), reg, before=idx_in_b
+            ) == 0
 
         def _clear_flags(reg_idx):
-            local_zeros.discard(reg_idx)
             cur_ones.discard(reg_idx)
             cur_neg1.discard(reg_idx)
             cur_negs.discard(reg_idx)
 
         def _set_int_flags(reg_idx, val: int, wide: bool = False):
             _clear_flags(reg_idx)
-            if val == 0 and not wide:
-                local_zeros.add(reg_idx)
-            elif val == 1:
+            if val == 1:
                 cur_ones.add(reg_idx)
             elif val == -1:
                 cur_neg1.add(reg_idx)
@@ -3397,9 +3411,9 @@ def scan_dex_method_provenance(
                     uop_d = {0x7B: 'I_NEG', 0x7C: 'I_NOT', 0x7D: 'L_NEG', 0x7E: 'L_NOT', 0x7F: 'F_NEG', 0x80: 'D_NEG'}[op]
                     ca_u = _make_computed_atom(uop_d, src_p)
                     p = frozenset({ca_u, 'CONST_EXPR'}) if _is_cexpr_prov(src_p) else frozenset({ca_u})
-                elif op == 0xB0 and b in local_zeros and cur_regs.get(a):
+                elif op == 0xB0 and _zero_operand(b) and cur_regs.get(a):
                     p = cur_regs[a]
-                elif op == 0xB0 and a in local_zeros and cur_regs.get(b):
+                elif op == 0xB0 and _zero_operand(a) and cur_regs.get(b):
                     p = cur_regs[b]
                 elif op == 0xB7 and b in cur_ones and cur_regs.get(a) and not (cur_regs.get(a) <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
                     p = cur_regs.get(a)
@@ -3464,9 +3478,9 @@ def scan_dex_method_provenance(
                         op_nm_3r = _PROV_DEX_BIN_TABLE[op - 0x90]
                         b_z = pb == frozenset({'NULL_ZERO'})
                         c_z = pc_r == frozenset({'NULL_ZERO'})
-                        if op == 0x90 and rc_i in local_zeros and pb:
+                        if op == 0x90 and _zero_operand(rc_i) and pb:
                             p = pb
-                        elif op == 0x90 and rb_i in local_zeros and pc_r:
+                        elif op == 0x90 and _zero_operand(rb_i) and pc_r:
                             p = pc_r
                         elif op == 0x97 and rc_i in cur_ones and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
                             p = pb

@@ -3862,6 +3862,98 @@ class Child implements Contract {
                 shifts = result['provenance_shifts']
                 self.assertEqual({r[1] for r in shifts}, (set(add) | {'signed'}) if changed else set(), shifts)
 
+    def test_add_zero_requires_a_literal_on_every_incoming_edge(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/JoinOffset;'
+        sink = owner, b'sink', b'V', (b'I',)
+
+        # v2=x and v3=y. Both v0 and v1 are zero before the branch.
+        # One arm skips the move into v0, the other copies either 0 or y.
+        def code(src, add):
+            return lambda c: (
+                b'\x12\x00\x12\x01\x38\x03\x03\x00'
+                + bytes((0x01, src << 4)) + add
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 0) + b'\x0e\x00'
+            )
+
+        cases = {
+            'pair': code(1, b'\x90\x00\x02\x00'),
+            'update': code(1, b'\xb0\x20'),
+            'changed': code(3, b'\x90\x00\x02\x00'),
+            'changedUpdate': code(3, b'\xb0\x20'),
+        }
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'sink', b'V', (b'I',), 0x109, None)] + [
+                (name.encode(), b'V', (b'I', b'I'), 9, (4, 2, 1, body))
+                for name, body in cases.items()
+            ],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'classes.dex'
+            path.write_bytes(dex)
+            java = root / 'JoinOffset.java'
+            java.write_text(
+                'package p; public class JoinOffset { static native void sink(int a);\n'
+                + '\n'.join(f'static void {name}(int x, int y) {{ sink(x); }}' for name in cases)
+                + '\n}\n', encoding='utf-8')
+            subprocess.run([JAVAC, '-d', str(root), str(java)], check=True)
+            model = _load_dex_model(str(path), 'classes.dex')
+            try:
+                shifts = compare_invokes(model, root)['provenance_shifts']
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({r[1] for r in shifts}, {'changed', 'changedUpdate'}, shifts)
+
+    def test_left_zero_must_still_be_on_the_stack_after_a_call(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/StackOffset;'
+        top = owner, b'top', b'I', (b'I', b'I')
+        sink = owner, b'sink', b'V', (b'I',)
+
+        def body(c):
+            return (
+                b'\x12\x00\x28\x01'  # v0 = 0 in the preceding block
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][top], 0x32)
+                + b'\x0a\x01\xb0\x10'  # v1 = top(x, y), v0 += v1
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 0) + b'\x0e\x00'
+            )
+
+        calls = {
+            'nested': 'sink(0 + top(x, y));',
+            'nonzero': 'sink(1 + top(x, y));',
+            'reused': 'int z = 0; z = y; sink(z + top(x, y));',
+        }
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'top', b'I', (b'I', b'I'), 0x109, None),
+                (b'sink', b'V', (b'I',), 0x109, None),
+            ] + [(name.encode(), b'V', (b'I', b'I'), 9, (4, 2, 2, body)) for name in calls],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'classes.dex'
+            path.write_bytes(dex)
+            src = root / 'StackOffset.java'
+            src.write_text(
+                'package p; public class StackOffset { static native int top(int x, int y);\n'
+                'static native void sink(int a);\n'
+                + '\n'.join(f'static void {name}(int x, int y) {{ {call} }}' for name, call in calls.items())
+                + '\n}\n', encoding='utf-8')
+            subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+            model = _load_dex_model(str(path), 'classes.dex')
+            try:
+                shifts = compare_invokes(model, root)['provenance_shifts']
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({r[1] for r in shifts}, {'nonzero', 'reused'}, shifts)
+
     def test_zero_initialized_loop_counter_is_not_the_current_input(self):
         import struct
         from test_corpus import _build_custom_dex
