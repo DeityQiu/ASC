@@ -6589,11 +6589,12 @@ class Probe {
         from unittest.mock import patch
 
         broad = b'Ljava/lang/Exception;'
+        narrow = b'Ljava/lang/NullPointerException;'
         functions = [(b'LProbe;', name, b'V', ()) for name in (
             b'first', b'read', b'last', b'recover',
         )]
 
-        def body(c, covered=False):
+        def body(c, covered=False, typed=False):
             def call(i):
                 return struct.pack('<HHH', 0x71, c['m'][functions[i]], 0)
 
@@ -6603,7 +6604,8 @@ class Probe {
                 + b'\x0d\x00\x12\xf0\x0f\x00'
             )
             outside = [(c['t'][broad], 17)]
-            ranges = [(0, 3, outside, None), (3, 3, [], 11), (6, 3, outside, None)]
+            read = (3, 3, [(c['t'][narrow], 11)], None) if typed else (3, 3, [], 11)
+            ranges = [(0, 3, outside, None), read, (6, 3, outside, None)]
             if covered:
                 ranges.append((12, 3, outside, None))
             return code, ranges
@@ -6613,8 +6615,9 @@ class Probe {
             'directs': [
                 (b'open', b'I', (), 9, (1, 0, 0, body)),
                 (b'covered', b'I', (), 9, (1, 0, 0, lambda c: body(c, True))),
+                (b'typed', b'I', (), 9, (1, 0, 0, lambda c: body(c, True, True))),
             ],
-        }], extra_methods=functions + [(broad, b'<init>', b'V', ())])
+        }], extra_methods=functions + [(t, b'<init>', b'V', ()) for t in (broad, narrow)])
         src = AscHandler().getclass(dex, 'LCoverage;')
         with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
             dispatched = AscHandler().getclass(dex, 'LCoverage;')
@@ -6628,7 +6631,10 @@ class Probe {
     static int fail;
     static final RuntimeException error = new IllegalStateException();
     static void first() { if (fail == 1) throw error; }
-    static void read() { if (fail == 2 || fail == 4) throw error; }
+    static void read() {
+        if (fail == 5) throw new NullPointerException();
+        if (fail == 2 || fail == 4) throw error;
+    }
     static void last() { if (fail == 3) throw error; }
     static void recover() { if (fail == 4) throw error; }
     public static void main(String[] args) {
@@ -6641,6 +6647,15 @@ class Probe {
         try {
             Coverage.open();
             throw new AssertionError("recovery was incorrectly covered");
+        } catch (RuntimeException e) {
+            if (e != error) throw e;
+        }
+        fail = 5;
+        if (Coverage.typed() != -2) throw new AssertionError("missing narrow catch");
+        fail = 2;
+        try {
+            Coverage.typed();
+            throw new AssertionError("read was covered by a broader exception");
         } catch (RuntimeException e) {
             if (e != error) throw e;
         }

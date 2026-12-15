@@ -2657,12 +2657,28 @@ def _reaches_over(graph, group):
             continue
         if hasattr(node, 'sync_enter') or not _can_enter_handler(node, group):
             continue
-        if any(
-            set(graph.reverse_catch_edges.get(handler, ())) <= group.region
-            for handler in graph.catch_edges.get(node, ())
-        ):
+        # The presence of a nested handler is insufficient. It must
+        # intercept every exception that the new enclosing try would
+        # otherwise swallow. A monitor cleanup rethrows, so it supplies
+        # no such protection.
+        covered = set()
+        for inner in graph.catch_edges.get(node, ()):
+            if hasattr(inner, 'sync_enter'):
+                continue
+            if set(graph.reverse_catch_edges.get(inner, ())) <= group.region:
+                covered.update(inner.catch_types or [inner.catch_type])
+        if None in covered or 'Ljava/lang/Throwable;' in covered:
             continue
-        return True
+        known = util.constructions
+        if not all(
+            caught in covered or (
+                caught and known is not None
+                and any(known.is_a(caught, t) is True for t in covered)
+            )
+            for handler in group.handlers
+            for caught in group.types_of(handler)
+        ):
+            return True
     return False
 
 
