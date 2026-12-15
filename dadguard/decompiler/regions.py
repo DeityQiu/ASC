@@ -351,6 +351,43 @@ def _handler_chain(graph, handler):
         node = sucs[0]
 
 
+def _join_exception_moves(graph):
+    """Merge move-only arms just before a shared exceptional release.
+
+    Several catch entries can end in separate chains of register copies.
+    Move each chain onto its own handlers so _handler_chain can check
+    every way into the release, including the lock and rethrow operands.
+    """
+    changed = False
+    for tail in list(graph.nodes):
+        body = tail.get_ins()
+        if not body or not isinstance(body[0], MonitorExitExpression):
+            continue
+        preds = list(graph.reverse_edges.get(tail, ()))
+        if len(preds) < 2:
+            continue
+        for node in preds:
+            moves = node.get_ins()
+            heads = list(graph.reverse_edges.get(node, ()))
+            if (
+                node is graph.entry or not heads or not moves or graph.sucs(node) != [tail]
+                or graph.reverse_catch_edges.get(node)
+                or not all(type(ins) is MoveExpression for ins in moves)
+                or not all(
+                    _stub(graph, head, node) and not graph.reverse_edges.get(head)
+                    for head in heads
+                )
+            ):
+                continue
+            for head in heads:
+                head.get_ins().extend(_clone_stub_reg_write(ins) for ins in moves)
+                graph.add_edge(head, tail)
+            graph.remove_node(node)
+            changed = True
+    if changed:
+        graph.compute_rpo()
+
+
 def _stub_moves(stub):
     """(held register -> Variable, non-exception register writes) of a _stub."""
     ins_list = stub.get_ins()
@@ -1403,6 +1440,7 @@ def mark_synchronized(graph):
     A marker is an empty-bodied handler node holding the monitor-enter
     instruction; it is recognised by its ``sync_enter``.
     """
+    _join_exception_moves(graph)
     _assign_lock_ids(graph)
     _fold_empty_unlock_markers(graph)
     raw_handlers = [

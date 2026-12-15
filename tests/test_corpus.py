@@ -15067,6 +15067,79 @@ class Pulse {
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '1', src)
 
+    def test_synchronized_parallel_move_chains_before_the_same_exceptional_release(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        exc = b'Ljava/lang/Throwable;'
+        hit = (b'LTracker;', b'hit', b'V', (obj,))
+
+        def build(mode):
+            def body(c):
+                invoke = struct.pack('<BBHH', 0x71, 0x10, c['m'][hit], 3)
+                tail = b'\x07\x12'  # v2 = v1
+                if mode == 'replace':
+                    tail = b'\x07\x42'  # rethrow unrelated parameter
+                if mode == 'lock':
+                    tail += b'\x07\x13'  # v3 = v1
+                if mode == 'call':
+                    tail += invoke
+                code = (
+                    b'\x1d\x03\x38\x05\x05\x00'
+                    + invoke + invoke
+                    + b'\x1e\x03\x0e\x00'
+                    + b'\x0d\x00\x28\x03'                          # 11 first catch, goto 15
+                    + b'\x0d\x01\x28\x03'                          # 13 second catch, goto 17
+                    + b'\x07\x02'                                  # 15 v2 = v0
+                    + bytes([0x28, 1 + len(tail) // 2])             # 16 goto shared release
+                    + tail + b'\x1e\x03\x27\x02'
+                )
+                return code, [(3, 3, [], 11), (6, 3, [], 13)]
+            dex = _build_custom_dex([{
+                'desc': b'LShared;', 'access': 1, 'super': obj,
+                'directs': [(b'go', b'V', (obj, exc, b'Z'), 9, (6, 3, 1, body))],
+            }], extra_methods=[hit])
+            return AscHandler().getclass(dex, 'LShared;')
+
+        for mode in ('lock', 'replace', 'call'):
+            src = build(mode)
+            self.assertIn('// monitor-', src, mode)
+        src = build('valid')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertEqual(src.count('synchronized ('), 1, src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Shared.java').write_text(src, encoding='utf-8')
+                (root / 'Tracker.java').write_text("""
+class Tracker {
+    static int calls, stop;
+    static final IllegalStateException failure = new IllegalStateException();
+    static void hit(Object lock) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError();
+        if (++calls == stop) throw failure;
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        for (stop = 0; stop < 3; stop++) {
+            calls = 0;
+            try {
+                Shared.go(lock, new IllegalArgumentException(), true);
+                if (stop != 0 || calls != 2) throw new AssertionError();
+            } catch (IllegalStateException e) {
+                if (e != failure || calls != stop) throw new AssertionError();
+            }
+            if (Thread.holdsLock(lock)) throw new AssertionError();
+        }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Tracker.java', 'Shared.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Tracker'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_resolves_disjoint_branch_locks_sharing_unlock_tail(self):
         import shutil
         import struct
