@@ -14934,6 +14934,71 @@ class Check {
                 (root / 'OptionalType.class').rename(root / 'OptionalType.unavailable')
                 subprocess.run(['java', 'Check', 'missing'], cwd=root, check=True, timeout=15)
 
+    def test_preheader_call_is_not_repeated_by_a_loop_header(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        tick = (b'LCounter;', b'tick', b'I', ())
+        use = (b'LCounter;', b'use', b'Z', (b'I',))
+        pair = (b'LCounter;', b'pair', b'Z', (b'I', b'I'))
+
+        def body(c):
+            return (
+                struct.pack('<BBHH', 0x71, 0, c['m'][tick], 0) + b'\x0a\x00'
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][use], 0) + b'\x0a\x01'
+                + b'\x39\x01\xfc\xff\x0e\x00'  # 8: if-nez v1, 4
+            )
+
+        def local(c):
+            return (
+                b'\xd8\x00\x02\x01'  # v0 = p2 + 1
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][pair], 0x20) + b'\x0a\x01'
+                + b'\xd8\x02\x02\x01\x39\x01\xfa\xff\x0e\x00'  # p2++, if-nez v1, 2
+            )
+
+        dex = _build_custom_dex([{
+            'desc': b'LRepeat;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'run', b'V', (), 9, (2, 0, 1, body)),
+                (b'local', b'V', (b'I',), 9, (3, 1, 2, local)),
+            ],
+        }], extra_methods=[tick, use, pair])
+        for mode in ('', 'dispatch'):
+            with patch.dict(os.environ, {'ASC_STRUCTURE': mode}):
+                src = AscHandler().getclass(dex, 'LRepeat;')
+            self.assertNotIn('Counter.use(Counter.tick())', src, src)
+            if not (shutil.which('java') and shutil.which('javac')):
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Repeat.java').write_text(src, encoding='utf-8')
+                (root / 'Counter.java').write_text("""
+class Counter {
+    static int ticks, uses;
+    static int tick() { return ++ticks; }
+    static boolean use(int seen) {
+        if (seen != 1) throw new AssertionError("fresh value inside loop");
+        return ++uses < 3;
+    }
+    static boolean pair(int saved, int current) {
+        if (saved != 1 || current != uses) throw new AssertionError("recomputed value");
+        return ++uses < 3;
+    }
+    public static void main(String[] args) {
+        Repeat.run();
+        if (ticks != 1 || uses != 3) throw new AssertionError();
+        uses = 0;
+        Repeat.local(0);
+        if (uses != 3) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Repeat.java', 'Counter.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Counter'], cwd=root, check=True, timeout=15)
+
     def test_synchronized_handler_cycle_never_puts_an_outer_release_first(self):
         import shutil
         import struct

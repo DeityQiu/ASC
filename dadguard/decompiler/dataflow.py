@@ -339,6 +339,18 @@ def clear_path(graph, reg, loc1, loc2, check_side_effect=True, check_throw=False
     if not clear_path_node(graph, reg, loc1 + 1, node1.ins_range[1], check_side_effect, check_throw):
         return False
     path = build_path(graph, node1, node2)
+    # build_path visits all predecessors up to (but excluding) the
+    # definition. A successor of the use in that set can reach the use
+    # again without re-evaluating the definition, even on a self-loop.
+    if any(suc in path for suc in graph.all_sucs(node2)):
+        if check_throw:
+            return False  # Never repeat a call, ordered read or possible exception.
+        # A pure expression can also change if a later iteration sees a
+        # new operand. Include the use itself if it writes that operand.
+        if reg is not None and not clear_path_node(
+            graph, reg, loc2, node2.ins_range[1], check_side_effect=False
+        ):
+            return False
     for node in path:
         locs = node.ins_range
         end_loc = loc2 if (locs[0] <= loc2 <= locs[1]) else locs[1]
