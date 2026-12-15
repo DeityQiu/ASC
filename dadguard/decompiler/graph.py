@@ -218,31 +218,45 @@ class Graph:
 
 
 def split_typed_entries(graph, block_to_node):
-    """Keep the exception filter of each incoming range.
+    """Keep each range's exception filters in DEX lookup order.
 
     A handler address identifies code, not the set of exceptions accepted
-    by every edge to it. In particular, merging a subtype with its parent
-    across different ranges would catch the parent on *both* paths. Give
-    each distinct filter a separate entry and share only the body.
+    by every edge to it. Only adjacent filters for one target can form
+    a single Java clause. A later fallback to the same target must stay
+    after an intervening clause, even if all three protect the same range.
     """
     shared = {h for h in graph.reverse_catch_edges if len(h.catch_types) > 1}
     if not shared:
         return
     incoming = defaultdict(dict)
+    sequences = {}
     for block, node in block_to_node.items():
         if not block.exception_analysis:
             continue
+        runs = []
         for caught, _, target in block.exception_analysis.exceptions:
             handler = block_to_node.get(target)
+            if handler is None:
+                continue
+            if not runs or runs[-1][0] is not handler:
+                runs.append((handler, []))
+            types = runs[-1][1]
+            if caught not in types:
+                types.append(caught)
+        for handler, types in runs:
             if handler in shared:
-                types = incoming[handler].setdefault(node, [])
-                if caught not in types:
-                    types.append(caught)
+                incoming[handler].setdefault(node, []).append(tuple(types))
+        # The edge list stores each destination only once. Restore its
+        # precise positions after all affected targets have been split.
+        if len(runs) > len(graph.catch_edges[node]):
+            sequences[node] = runs
 
+    entries = {}
     for handler, filters in incoming.items():
         groups = defaultdict(list)
         for node in graph.reverse_catch_edges[handler]:
-            groups[tuple(filters[node])].append(node)
+            for types in filters[node]:
+                groups[types].append(node)
         if len(groups) <= 1:
             continue
         body = handler.get_ins()
@@ -256,12 +270,19 @@ def split_typed_entries(graph, block_to_node):
             head.catch_types = list(types)
             head.catch_type = types[0]
             graph.add_node(head)
+            entries[handler, types] = head
             for node in protected:
                 graph.replace_catch_edge(node, handler, head)
             graph.add_edge(head, handler)
         del graph.reverse_catch_edges[handler]
         handler.catch_types = []
         handler.catch_type = None
+
+    for node, runs in sequences.items():
+        graph.catch_edges[node] = list(dict.fromkeys(
+            entries.get((handler, tuple(types)), handler)
+            for handler, types in runs
+        ))
 
 
 def split_shared_handlers(graph):

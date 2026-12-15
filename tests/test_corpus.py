@@ -6695,6 +6695,83 @@ class Probe {
                 subprocess.run(['javac', '-d', '.', 'Run.java', 'Shared.java'], cwd=root, check=True)
                 subprocess.run(['java', '-cp', '.', 'pkg.Run'], cwd=root, check=True)
 
+    def test_same_handler_on_both_sides_of_another_clause(self):
+        """Repeated target addresses do not make nonadjacent filters a multi-catch."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        narrow = b'Ljava/lang/NullPointerException;'
+        state = b'Ljava/lang/IllegalStateException;'
+        broad = b'Ljava/lang/Exception;'
+        action = (b'LProbe;', b'run', b'V', ())
+        record = (b'LProbe;', b'saved', b'V', (b'Ljava/lang/Throwable;',))
+
+        def body(c, bind):
+            # Both the first type and the final fallback land at 5.
+            code = struct.pack('<HHH', 0x71, c['m'][action], 0) + b'\x12\x00\x0f\x00'
+            if bind:
+                code += b'\x0d\x00' + struct.pack('<HHH', 0x1071, c['m'][record], 0)
+            code += b'\x12\x10\x0f\x00'
+            specific = len(code) // 2
+            code += b'\x0d\x00\x12\x20\x0f\x00'
+            filters = [(c['t'][narrow], 5), (c['t'][state], specific)]
+            if bind:
+                filters.append((c['t'][broad], 5))
+            return code, [(0, 3, filters, None if bind else 5)]
+
+        dex = _build_custom_dex([{
+            'desc': b'LRepeated;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'typed', b'I', (), 9, (1, 0, 1, lambda c: body(c, True))),
+                (b'unused', b'I', (), 9, (1, 0, 1, lambda c: body(c, False))),
+            ],
+            'extra_types': (narrow, state, broad),
+        }], extra_methods=[action, record])
+        src = AscHandler().getclass(dex, 'LRepeated;')
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            dispatched = AscHandler().getclass(dex, 'LRepeated;')
+        self.assertIn('IllegalStateException', src)
+        if not (shutil.which('javac') and shutil.which('java')):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Probe.java').write_text("""
+class Probe {
+    static Throwable failure, saved;
+    static void run() {
+        if (failure instanceof Error) throw (Error) failure;
+        if (failure != null) throw (RuntimeException) failure;
+    }
+    static void saved(Throwable value) { saved = value; }
+    public static void main(String[] args) {
+        for (Throwable ex : new Throwable[] {null, new NullPointerException(),
+                new IllegalStateException(), new IllegalArgumentException()}) {
+            failure = ex;
+            saved = null;
+            int expected = ex == null ? 0 : ex instanceof IllegalStateException ? 2 : 1;
+            if (Repeated.typed() != expected || saved != (expected == 1 ? ex : null))
+                throw new AssertionError("wrong typed catch", ex);
+            if (Repeated.unused() != expected) throw new AssertionError("wrong catch-all", ex);
+        }
+        failure = new Error();
+        if (Repeated.unused() != 1) throw new AssertionError();
+        try {
+            Repeated.typed();
+            throw new AssertionError("caught Error as Exception");
+        } catch (Error ex) {
+            if (ex != failure) throw ex;
+        }
+    }
+}
+""", encoding='utf-8')
+            for text in (dispatched, src):
+                (root / 'Repeated.java').write_text(text, encoding='utf-8')
+                subprocess.run(['javac', 'Repeated.java', 'Probe.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Probe'], cwd=root, check=True, timeout=15)
+
     def test_shared_recovery_cannot_move_a_specific_handler_outside_a_fallback(self):
         """The same catch handles the middle call and failures of its sibling."""
         import shutil
