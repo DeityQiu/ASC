@@ -477,7 +477,7 @@ def _rethrow_wrappers(methods, owner, resolve_ref, class_desc, host, members, pr
     if proven is not None and (host, owner) in proven:
         targets.add(host)
     if not targets:
-        return {}
+        return {}, targets
 
     wrappers = {}
     for _, name, desc, code, handlers in methods:
@@ -502,7 +502,7 @@ def _rethrow_wrappers(methods, owner, resolve_ref, class_desc, host, members, pr
                 target, fn, sig = resolve_ref(struct.unpack_from('>H', tail, len(tail) - 3)[0])
                 if target in targets and fn == 'asc_rethrow' and sig == signature:
                     wrappers.setdefault((name, desc), set()).add(hp)
-    return wrappers
+    return wrappers, targets
 
 
 def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_rethrows=None):
@@ -638,8 +638,9 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_ret
         return cname if cname.startswith('[') else f'L{cname};'
 
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
-    wrappers = _rethrow_wrappers(raw_methods, this_cls, resolve_ref, cls_desc_from_cp,
-                                 nest_host, nest_members, proven_rethrows)
+    wrappers, rethrow_targets = _rethrow_wrappers(
+        raw_methods, this_cls, resolve_ref, cls_desc_from_cp, nest_host, nest_members, proven_rethrows
+    )
     methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         key = (mname, mdesc)
@@ -648,7 +649,7 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_ret
         methods[key] = _scan_jvm_method(
             this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges,
             integer_uses=integer_methods[key] if integer_methods is not None else None,
-            transparent=wrappers.get(key, ()),
+            transparent=wrappers.get(key, ()), rethrow_targets=rethrow_targets,
         )
     return {
         'this': this_cls,
@@ -661,7 +662,7 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_ret
 
 def _scan_jvm_method(
     this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp,
-    bridges=None, *, integer_uses=None, transparent=(),
+    bridges=None, *, integer_uses=None, transparent=(), rethrow_targets=(),
 ):
     n = len(code_bytes)
     leaders = {0}
@@ -1009,6 +1010,109 @@ def _scan_jvm_method(
         while len(seq) >= 2 and seq[-1][2] == 0xC3 and _jvm_load_slot_of(seq[-2]) is not None:
             seq = seq[:-2]
         return seq
+
+    def dispatch_arm(seq, exception_slot, tested):
+        """An optional exception binding followed by pc = case; goto switch."""
+        if len(seq) not in (3, 5, 6):
+            return None
+        if len(seq) > 3:
+            if (_jvm_load_slot_of(seq[0]) != exception_slot
+                    or _jvm_store_slot_of(seq[-4]) in (None, exception_slot)):
+                return None
+            if len(seq) == 6:
+                if seq[1][2] != 0xC0:
+                    return None
+                cast = cls_desc_from_cp(struct.unpack_from('>H', code_bytes, seq[1][0] + 1)[0])
+                if cast != tested:
+                    return None
+        value, store, jump = seq[-3:]
+        pc_slot = _jvm_store_slot_of(store)
+        if pc_slot in (None, exception_slot) or jump[2] not in (0xA7, 0xC8):
+            return None
+        dest = block_of_pc.get(jump[4][0])
+        if dest is None:
+            return None
+        loop = block_insns[dest]
+        if len(loop) != 2 or _jvm_load_slot_of(loop[0]) != pc_slot or loop[1][2] not in (0xAA, 0xAB):
+            return None
+        if 0x02 <= value[2] <= 0x08:
+            key = value[2] - 3
+        elif value[2] in (0x10, 0x11):
+            key = struct.unpack_from('>b' if value[2] == 0x10 else '>h', code_bytes, value[0] + 1)[0]
+        else:
+            return None
+        switch = loop[1][0]
+        base = (switch + 4) & ~3
+        default = struct.unpack_from('>i', code_bytes, base)[0]
+        if loop[1][2] == 0xAA:
+            lo, hi = struct.unpack_from('>ii', code_bytes, base + 4)
+            if not lo <= key <= hi:
+                return None
+            offset = struct.unpack_from('>i', code_bytes, base + 12 + 4 * (key - lo))[0]
+        else:
+            size = struct.unpack_from('>i', code_bytes, base + 4)[0]
+            cases = (struct.unpack_from('>ii', code_bytes, base + 8 + 8 * i) for i in range(size))
+            offset = next((v for k, v in cases if k == key), default)
+        if offset == default or switch + offset not in block_of_pc:
+            return None
+        return dest, switch + offset
+
+    def filtered_catch(hp):
+        """Recover the type tests in a state-machine catch in DEX order.
+
+        A miss must rethrow the same object via a proven private helper,
+        or all arms including the final catch-all must route to actual
+        cases in the same dispatcher without any intervening effects.
+        """
+        entry = block_of_pc.get(hp)
+        if entry is None or not block_insns[entry]:
+            return ()
+        slot = _jvm_store_slot_of(block_insns[entry][0])
+        if slot is None:
+            return ()
+        current = block_insns[entry][1:]
+        types, arms = [], []
+        while len(current) == 3 and current[1][2] == 0xC1 and current[2][2] == 0x99:
+            if _jvm_load_slot_of(current[0]) != slot:
+                return ()
+            _, test, branch = current
+            hit, miss = block_of_pc.get(branch[1]), block_of_pc.get(branch[4][0])
+            if hit is None or miss is None or miss <= hit:
+                return ()
+            caught = cls_desc_from_cp(struct.unpack_from('>H', code_bytes, test[0] + 1)[0])
+            types.append(caught)
+            arms.append(dispatch_arm(block_insns[hit], slot, caught))
+            current = block_insns[miss]
+        if not types or not current:
+            return ()
+        if (len(current) == 3 and _jvm_load_slot_of(current[0]) == slot
+                and current[1][2] == 0xB8 and current[2][2] == 0xBF):
+            if any(sp < current[-1][1] and ep > current[0][0] and handler not in transparent
+                   for sp, ep, handler, _ in exc_table):
+                return ()
+            owner, name, desc = resolve_ref(struct.unpack_from('>H', code_bytes, current[1][0] + 1)[0])
+            if (owner not in rethrow_targets or name != 'asc_rethrow'
+                    or desc != '(Ljava/lang/Throwable;)Ljava/lang/RuntimeException;'):
+                return ()
+            if len(types) == 1:
+                return tuple(types)
+        else:
+            types.append('Ljava/lang/Throwable;')
+            arms.append(dispatch_arm(current, slot, types[-1]))
+        if (None in arms or len({a[0] for a in arms}) != 1 or len(set(arms)) != len(arms)):
+            return ()
+        return tuple(types)
+
+    filtered = {}
+    if (rethrow_targets or switch_pcs) and integer_uses is None:
+        candidates = {handler for _, _, handler, ct in exc_table
+                      if ct and cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;'}
+        candidates.difference_update(handler for _, _, handler, ct in exc_table
+                                     if not ct or cls_desc_from_cp(ct) != 'Ljava/lang/Throwable;')
+        for hp in candidates:
+            types = filtered_catch(hp)
+            if types:
+                filtered[hp] = types
 
     def forwarded_types(hp):
         """Prove that a cleanup forwards the original throwable to a typed
@@ -2046,11 +2150,13 @@ def _scan_jvm_method(
                 access = read_for_scope or ev_for_scope
                 _record_depth(record_out, access, locks)
                 if access and exc_table and access[0] != 'athrow':
-                    handlers = [
-                        cls_desc_from_cp(ct) if ct else '@FINALLY'
-                        for sp, ep, hp, ct in exc_table
-                        if sp <= pc < ep and hp not in transparent and (ct or hp in finally_handler_hps)
-                    ]
+                    handlers = []
+                    for sp, ep, hp, ct in exc_table:
+                        if sp <= pc < ep and hp not in transparent and (ct or hp in finally_handler_hps):
+                            if hp in filtered:
+                                handlers.extend(filtered[hp])
+                            else:
+                                handlers.append(cls_desc_from_cp(ct) if ct else '@FINALLY')
                     _record_handlers(record_out, access, handlers)
             if record_out is not None and ev_for_scope is not None:
                 if ints is None and not record_out['blk_events'].get(bi):
@@ -2064,7 +2170,8 @@ def _scan_jvm_method(
                 for sp, ep, hp, ct in exc_table:
                     if sp <= pc < ep:
                         if ct != 0:
-                            record_out['try_events'][cls_desc_from_cp(ct)].append(ev_for_scope)
+                            for caught in filtered.get(hp) or (cls_desc_from_cp(ct),):
+                                record_out['try_events'][caught].append(ev_for_scope)
                         elif hp in finally_handler_hps:
                             record_out['finally_events'].append(ev_for_scope)
                         for outer in forwarded.get(hp, ()):
@@ -2181,9 +2288,9 @@ def _scan_jvm_method(
         'pure_bool_expr_cond_bis': pure_bool_expr_cond_bis,
         'exc_handler_bis': frozenset(hb_e for _, _, hp_e, _ in exc_table if (hb_e := find_block(hp_e)) is not None),
     }
-    for _, _, _, ct in exc_table:
+    for _, _, hp, ct in exc_table:
         if ct != 0:
-            out['explicit_catch_types'].add(cls_desc_from_cp(ct))
+            out['explicit_catch_types'].update(filtered.get(hp) or (cls_desc_from_cp(ct),))
     for bi in sorted(in_states):
         b_ops_j = []
         bins_vj = block_insns[bi]

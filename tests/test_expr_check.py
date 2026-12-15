@@ -325,6 +325,133 @@ class ExprProbe {
                     _reset_util_hooks()
                 self.assertTrue(scope['monitor_shifts'], scope)
 
+    def test_dispatcher_preserves_each_ordered_filter_and_rejects_bad_routes(self):
+        from droidasc.gates.expr_check import parse_class_expr_and_scopes
+
+        def scan(tmp, second, extra='', sparse=False):
+            code = """
+                package p;
+                import java.io.*;
+                public class ExprProbe {
+                    static native void read();
+                    static native void log();
+                    static int run() {
+                        int pc = 0;
+                        Throwable saved = null;
+                        loop: while (true) {
+                            switch (pc) {
+                                case 0:
+                                    try { read(); return 0; }
+                                    catch (Throwable t) {
+                                        if (t instanceof FileNotFoundException) {
+                                            saved = (FileNotFoundException)t;
+                                            pc = 1;
+                                            continue loop;
+                                        }
+                                        if (t instanceof IOException) {
+                                            saved = t;
+                                            EXTRA
+                                            pc = SECOND;
+                                            continue loop;
+                                        }
+                                        saved = t;
+                                        pc = OTHER;
+                                        continue loop;
+                                    }
+                                case 1: return saved.hashCode();
+                                case 2: return -2;
+                                case OTHER: return -3;
+                                default: throw new IllegalStateException();
+                            }
+                        }
+                    }
+                }
+            """
+            code = code.replace('EXTRA', extra).replace('SECOND', str(second))
+            out = _compile_java(tmp, code.replace('OTHER', '900' if sparse else '3'))
+            methods = parse_class_expr_and_scopes((out / 'p' / 'ExprProbe.class').read_bytes())['methods']
+            run = methods['run', '()I']
+            return [types for (event, types) in run['access_handlers']
+                    if event[0] == 'call' and event[3] == 'read']
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            expected = [('Ljava/io/FileNotFoundException;', 'Ljava/io/IOException;', 'Ljava/lang/Throwable;')]
+            self.assertEqual(scan(root, 2), expected)
+            self.assertEqual(scan(root, 2, sparse=True), expected)
+            for state, extra in ((1, ''), (9, ''), (2, 'log();')):
+                self.assertEqual(scan(root, state, extra), [('Ljava/lang/Throwable;',)])
+
+    def test_dispatcher_filter_requires_the_same_rethrow_on_every_miss(self):
+        from droidasc.gates.expr_check import parse_class_expr_and_scopes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = _compile_java(Path(tmp), """
+                package p;
+                import java.io.IOException;
+                public class ExprProbe {
+                    static native void read();
+                    static native void sideEffect();
+                    @SuppressWarnings("unchecked")
+                    private static <T extends Throwable> RuntimeException asc_rethrow(Throwable t) throws T {
+                        throw (T) t;
+                    }
+                    static int guarded() {
+                        try { read(); }
+                        catch (Throwable t) {
+                            if (t instanceof IOException) return 1;
+                            throw asc_rethrow(t);
+                        }
+                        return 0;
+                    }
+                    static void swapped(Throwable other) {
+                        try { read(); }
+                        catch (Throwable t) {
+                            if (t instanceof IOException) return;
+                            throw asc_rethrow(other);
+                        }
+                    }
+                    static void wrongTest(Throwable other) {
+                        try { read(); }
+                        catch (Throwable t) {
+                            if (other instanceof IOException) return;
+                            throw asc_rethrow(t);
+                        }
+                    }
+                    static void inverted() {
+                        try { read(); }
+                        catch (Throwable t) {
+                            if (!(t instanceof IOException)) return;
+                            throw asc_rethrow(t);
+                        }
+                    }
+                    static void logged() {
+                        try { read(); }
+                        catch (Throwable t) {
+                            if (t instanceof IOException) return;
+                            sideEffect();
+                            throw asc_rethrow(t);
+                        }
+                    }
+                    static void intercepted() {
+                        try { read(); }
+                        catch (Throwable t) {
+                            if (t instanceof IOException) return;
+                            try { throw asc_rethrow(t); } catch (RuntimeException expected) {}
+                        }
+                    }
+                }
+            """)
+            methods = parse_class_expr_and_scopes((out / 'p' / 'ExprProbe.class').read_bytes())['methods']
+            by_name = {name: scan for (name, _), scan in methods.items()}
+            for name in ('guarded', 'swapped', 'wrongTest', 'inverted', 'logged', 'intercepted'):
+                scan = by_name[name]
+                got = [types for (event, types) in scan['access_handlers']
+                       if event[0] == 'call' and event[3] == 'read']
+                expected = 'Ljava/io/IOException;' if name == 'guarded' else 'Ljava/lang/Throwable;'
+                self.assertEqual(got, [(expected,)], name)
+                self.assertIn(expected, scan['explicit_catch_types'])
+
     def test_try_coverage_proves_exact_rethrow_and_checks_the_handler_slot(self):
         from droidasc.gates.expr_check import parse_class_expr_and_scopes
 
