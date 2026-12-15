@@ -1841,7 +1841,10 @@ public class Names {
         def read(c):
             return struct.pack('<BBHH', 0x71, 0, c['m'][target], 0) + b'\x0c\x00\x11\x00'
 
-        def build(hook, exposed):
+        def raw(c):
+            return struct.pack('<BBH', 0x62, 0, c['f'][field]) + b'\x11\x00'
+
+        def build(hook, exposed, alias=False):
             def values(c):
                 return (
                     (struct.pack('<BBHH', 0x71, 0, c['m'][tick], 0) if hook else b'')
@@ -1859,7 +1862,7 @@ public class Names {
                     (b'<init>', b'V', ctor[3], 0x10002, (3, 3, 3, init)),
                     (b'<clinit>', b'V', (), 0x10008, (3, 0, 3, clinit)),
                     (*target[1:], 9, (1, 0, 1, values)),
-                ],
+                ] + ([(b'raw', array, (), 9, (1, 0, 0, raw))] if alias else []),
             }, {
                 'desc': b'Lpkg/Read;', 'super': obj, 'access': 1,
                 'directs': [(b'get', array, (), 9, (1, 0, 1, read))],
@@ -1870,8 +1873,11 @@ public class Names {
         normal, call = build(False, False)
         self.assertNotIn('asc_values', normal, normal)
         self.assertIn('Flag.values()', call, call)
-        for hook, exposed in ((True, False), (False, True), (True, True)):
-            src, other = build(hook, exposed)
+        for hook, exposed, alias in (
+            (False, False, True), (True, False, False),
+            (False, True, False), (True, True, False),
+        ):
+            src, other = build(hook, exposed, alias)
             self.assertIn('// ASC: DEX values()', src, src)
             self.assertIn('Flag.asc_values()', other, other)
             self.assertEqual('Record.tick()' in src, hook, src)
@@ -1882,7 +1888,11 @@ public class Names {
                 (root / 'Flag.java').write_text(src, encoding='utf-8')
                 (root / 'Read.java').write_text(other, encoding='utf-8')
                 change = 'Flag.all[0] = null;' if exposed else ''
-                expected = 'null' if exposed else 'Flag.OK'
+                if alias:
+                    change = '''
+        if (Flag.raw() != Flag.raw()) throw new AssertionError("lost identity");
+        Flag.raw()[0] = null;'''
+                expected = 'null' if exposed or alias else 'Flag.OK'
                 (root / 'Record.java').write_text(f"""
 package pkg;
 public class Record {{

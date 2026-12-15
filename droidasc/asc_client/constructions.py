@@ -106,6 +106,30 @@ def _implicit_enum_values(dex, method):
     )
 
 
+def _shares_enum_values(dex, cls, method):
+    """A private array may still be returned or modified by its owner.
+
+    The implicit clone is safe only when no other reader needs the original
+    object. An exact clone under a different name doesn't expose it either.
+    Search for aligned sget-object operands. A match in payload data can
+    conservatively keep an extra field but cannot erase a real access.
+    """
+    buf = dex.buf
+    field = _H(buf, method.code_offset + 18)[0]
+    for reader in cls.methods:
+        off = reader.code_offset
+        if not off or reader is method:
+            continue
+        start = off + 16
+        end = start + 2 * _I(buf, off + 12)[0]
+        for pos in range(start, end - 2, 2):
+            if buf[pos] == 0x62 and _H(buf, pos + 2)[0] == field:
+                if not _implicit_enum_values(dex, reader):
+                    return True
+                break
+    return False
+
+
 def empty_finally_markers(dex):
     """Prove both Kotlin marker calls are inert in this program."""
     if dex is None:
@@ -484,7 +508,10 @@ class Constructions:
             params = [t.descriptor for t in proto.parameters_type]
             if name == 'values':
                 if not params and dex.get_type(proto.return_type_idx).descriptor == '[' + owner:
-                    return not _implicit_enum_values(dex, method)
+                    return (
+                        not _implicit_enum_values(dex, method)
+                        or _shares_enum_values(dex, cls, method)
+                    )
             elif name == 'valueOf' and params == ['Ljava/lang/String;']:
                 if proto.return_type_idx == method.class_idx:
                     return not _implicit_enum_lookup(dex, method)
