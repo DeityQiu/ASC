@@ -1538,7 +1538,13 @@ def mark_synchronized(graph):
         # the chain gone that is said by the locked nodes themselves: an
         # exception in the block leaves it and goes to that handler.
         further = []
-        for node in chain + live_nodes:
+        for node in chain:
+            # A typed range may end after move-exception or a register
+            # copy, before the actual release and throw. Only the rethrow
+            # can forward the original exception out of a bare cleanup.
+            # Retained hooks have their own handler calculation below.
+            if not any(isinstance(ins, ThrowExpression) for ins in node.get_ins()):
+                continue
             for catcher in graph.catch_edges.get(node, ()):
                 if (
                     catcher not in chain

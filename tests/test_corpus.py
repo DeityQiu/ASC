@@ -15543,6 +15543,74 @@ class Probe {
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, 'false', src)
 
+    def test_unlock_entry_covered_by_an_inner_catch_does_not_cover_the_rethrow(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # KernelSU M/t.v. The typed filter covers the move-exception at 9,
+        # but the throw at 17 is outside it. Only second() may run record().
+        obj = b'Ljava/lang/Object;'
+        exc = b'Ljava/lang/RuntimeException;'
+        first = (b'LStep;', b'first', b'V', (obj,))
+        second = (b'LStep;', b'second', b'V', (obj,))
+        record = (b'LStep;', b'record', b'V', (obj, exc))
+
+        def body(c):
+            code = (
+                b'\x1d\x01'                                          # 0 acquire
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][first], 1)   # 1
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][second], 1)  # 4
+                + b'\x1e\x01\x0e\x00'                                # 7 release, return
+                + b'\x0d\x00\x28\x06'                                # 9 move-exception, goto 16
+                + b'\x0d\x00'                                        # 11 typed catch
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][record], 1)  # 12
+                + b'\x27\x00'                                        # 15 throw
+                + b'\x1e\x01\x27\x00'                                # 16 release, throw
+            )
+            return code, [(1, 3, [], 9), (4, 7, [(c['t'][exc], 11)], 9), (11, 5, [], 9)]
+
+        dex = _build_custom_dex([{
+            'desc': b'LStages;', 'access': 1, 'super': obj,
+            'directs': [(b'run', b'V', (obj,), 9, (2, 1, 2, body))],
+        }], extra_methods=[first, second, record])
+        src = AscHandler().getclass(dex, 'LStages;')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertIn('synchronized (', src, src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Stages.java').write_text(src, encoding='utf-8')
+                (root / 'Step.java').write_text("""
+class Step {
+    static final RuntimeException failure = new RuntimeException();
+    static int point, calls;
+    static void first(Object lock) { if (point == 1) throw failure; }
+    static void second(Object lock) { if (point == 2) throw failure; }
+    static void record(Object lock, RuntimeException t) {
+        if (!Thread.holdsLock(lock) || t != failure) throw new AssertionError();
+        calls++;
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        for (point = 0; point <= 2; point++) {
+            try {
+                Stages.run(lock);
+                if (point != 0) throw new AssertionError("swallowed");
+            } catch (RuntimeException ex) {
+                if (ex != failure || point == 0) throw new AssertionError(ex);
+            }
+            if (calls != (point == 2 ? 1 : 0) || Thread.holdsLock(lock))
+                throw new AssertionError("wrong coverage at step " + point);
+        }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Stages.java', 'Step.java'], cwd=root, check=True)
+                result = subprocess.run(['java', 'Step'], cwd=root, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr + src)
+
     def test_synchronized_split_outer_catch_runs_after_unlock_and_preserves_acquisition(self):
         import shutil
         import struct
