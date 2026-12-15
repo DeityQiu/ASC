@@ -1597,24 +1597,19 @@ def _string_switches(root):
 # -- switch on an enum --------------------------------------------------------
 
 
-class EnumLabel:
-    """A case label: the bare name of an enum constant."""
+class EnumNumber(IRForm):
+    """The original numeric test, optionally annotated with an enum name."""
 
-    def __init__(self, name):
-        self.name = name
-
-    def visit(self, visitor):
-        visitor.write(field_name(self.name), data="CASE_ENUM")
-
-
-class EnumOrdinal(IRForm):
-    """A numeric comparison with an explanatory enum constant name."""
-
-    def __init__(self, number, descriptor, name):
+    def __init__(self, number, constant, mapped):
         super().__init__()
         self.number = number
-        self.label = '%s.%s' % (util.get_type(descriptor), field_name(name))
-        self.v = 'ordinal of %s.%s' % (descriptor, name)
+        self.label = None
+        if constant is not None:
+            descriptor, name = constant
+            self.label = '%s.%s' % (util.get_type(descriptor), field_name(name))
+            if mapped:
+                self.label = 'map entry for ' + self.label
+        self.v = ('enum number', number, self.label)
         self.type = 'I'
 
     def get_used_vars(self):
@@ -1625,25 +1620,13 @@ class EnumOrdinal(IRForm):
 
     def visit(self, visitor):
         visitor.write(str(self.number), data="ENUM_ORDINAL")
-        visitor.write(' /* ASC: %s */' % self.label, data="COMMENT_NOTE")
-
-
-def _ordinal_label(table, value, mapped):
-    # During enum initialization, even the current instance's static
-    # field may still be null. Never introduce a read or an ordinal call.
-    descriptor, name = table[value]
-    if mapped:
-        names = enums.ordinals_of(descriptor) or {}
-        numbers = [num for num, constant in names.items() if constant == name]
-        if len(numbers) != 1:
-            return None
-        value = numbers[0]
-    return EnumOrdinal(value, descriptor, name)
+        if self.label is not None:
+            visitor.write(' /* ASC: %s */' % self.label, data="COMMENT_NOTE")
 
 
 def _selector(form):
     """
-    (e, {number: (enum class, constant)}, the ordinal call) if form is
+    ({number: (enum class, constant)}, is_map) if form is
     ``e.ordinal()`` or ``SwitchMap[e.ordinal()]`` of an enum that is known.
     """
     table, call, array = None, form, None
@@ -1677,13 +1660,15 @@ def _selector(form):
         if not names:
             return None
         table = {number: (descriptor, name) for number, name in names.items()}
-    return call.var_map.get(call.base), table, call
+    return table, array is not None
 
 
-def _enum_switch(root, body, position):
-    """
-    switch (e.ordinal()) { case 0: ... }       ->  switch (e) { case RED: ... }
-    switch (Map[e.ordinal()]) { case 1: ... }  ->  the same
+def _enum_switch(body, position):
+    """Label numeric cases without replacing the subject or dropping cases.
+
+    A map lookup can initialize its owner and the array can be modified.
+    Even switching on the enum instead of its ordinal can introduce a
+    javac mapping class that calls values() before initialization finishes.
     """
     statement = body[position]
     test = statement.node.get_ins()[-1]
@@ -1691,48 +1676,24 @@ def _enum_switch(root, body, position):
         return False
     tested = test.var_map.get(test.src)
     found = _selector(tested)
-    setter = None
     if found is None and type(tested) is Variable and position:
-        # int n = e.ordinal(); switch (n)
         before = body[position - 1]
         if not (isinstance(before, Basic) and before.instructions):
             return False
         setter = before.instructions[-1]
-        if not (
-            isinstance(setter, AssignExpression)
-            and _defined(setter) == tested.v
-        ):
+        if not isinstance(setter, AssignExpression) or _defined(setter) != tested.v:
             return False
         found = _selector(setter.rhs)
-        if found is None:
-            return False
-        uses, defs = _counts(_forms(root))
-        if uses[tested.v] != 1 or defs[tested.v] != 1:
-            return False
     if found is None:
         return False
-    subject, table, _ = found
-    tested_form = setter.rhs if setter is not None else tested
-    is_switch_map = isinstance(tested_form, ArrayLoadExpression)
-    if not is_switch_map and any(
-        value not in table
-        for values, _, _ in statement.groups
-        for value in values
-    ):
+    table, mapped = found
+    if not any(value in table for values, _, _ in statement.groups for value in values):
         return False
-    groups = []
-    for values, is_default, group in statement.groups:
-        labels = [EnumLabel(table[value][1]) for value in values if value in table]
-        if labels or is_default:
-            groups.append((labels, is_default, group))
-    if not any(labels for labels, _, _ in groups):
-        return False
-    statement.groups = groups
-    statement.subject = subject
-    if setter is not None:
-        before.instructions.pop()
-        _drop_if_empty(body, before)
-        _undeclare(root, tested)
+    statement.groups = [
+        ([EnumNumber(v, table.get(v), mapped) for v in values], is_default, group)
+        for values, is_default, group in statement.groups
+    ]
+    statement.subject = tested
     return True
 
 
@@ -1742,9 +1703,8 @@ def _enum_comparisons(root):
 
     for a number that is only ever compared: what is left of a switch the
     compiler turned into ifs. (Not `e == Color.BLUE`: e.ordinal() fails on
-    null where the comparison would not.) A number read from a switch map
-    becomes the ordinal itself, the map is there to translate one into
-    the other.
+    null where the comparison would not.) Keep each map read, including
+    the original number and the order of evaluating the array and index.
     """
     changed = False
     candidates = {}
@@ -1788,16 +1748,14 @@ def _enum_comparisons(root):
                     value = second.get_int_value()
                 elif type(second) is Variable and isinstance(first, Constant):
                     value = first.get_int_value()
-        if type(value) is not int or value not in candidates[key][1][1]:
+        if type(value) is not int or value not in candidates[key][1][0]:
             spoiled.update(used)
             continue
         readings[key].append((node, form, value))
-    for key, (setter, (subject, table, call)) in candidates.items():
+    for key, (setter, (table, mapped)) in candidates.items():
         if key in spoiled or len(readings[key]) != uses[key] or not readings[key]:
             continue
-        labels = {v: _ordinal_label(table, v, setter.rhs is not call) for _, _, v in readings[key]}
-        if any(label is None for label in labels.values()):
-            continue
+        labels = {v: EnumNumber(v, table[v], mapped) for _, _, v in readings[key]}
         variable = setter.var_map[key]
         for node, form, value in readings[key]:
             label = labels[value]
@@ -1811,8 +1769,6 @@ def _enum_comparisons(root):
                 form.var_map.pop(form.arg1, None)
                 form.arg1 = label.v
                 form.var_map[label.v] = label
-        if setter.rhs is not call:
-            setter.rhs = call
         changed = True
     return changed
 
@@ -1829,8 +1785,7 @@ def _comparison(op, left, right):
 
 def _direct_enum_comparisons(root):
     """
-    if (Map[e.ordinal()] == 1)  ->  if (e.ordinal() == 0 /* ASC: Color.RED */)
-    if (e.ordinal() == 0)       ->  the same
+    Annotate an inline ordinal or map lookup without removing the read.
     """
     changed = False
     for node in _all_cond_nodes(root):
@@ -1854,12 +1809,10 @@ def _direct_enum_comparisons(root):
         if isinstance(tested, (Variable, Constant)) or tested is None:
             continue
         found = _selector(tested)
-        if found is None or type(value) is not int or value not in found[1]:
+        if found is None or type(value) is not int or value not in found[0]:
             continue
-        label = _ordinal_label(found[1], value, tested is not found[2])
-        if label is None:
-            continue
-        node.ins[-1] = _comparison(form.op, found[2], label)
+        table, mapped = found
+        node.ins[-1] = _comparison(form.op, tested, EnumNumber(value, table[value], mapped))
         changed = True
     return changed
 
@@ -1880,14 +1833,9 @@ def _enum_switches(root):
         for statement in body:
             for inner in _bodies(statement):
                 walk(inner)
-        position = 0
-        while position < len(body):
-            if isinstance(body[position], Switch):
-                before = len(body)
-                if _enum_switch(root, body, position):
-                    changed = True
-                    position -= before - len(body)
-            position += 1
+        for position, statement in enumerate(body):
+            if isinstance(statement, Switch) and _enum_switch(body, position):
+                changed = True
 
     walk(root)
     changed = _direct_enum_comparisons(root) or changed

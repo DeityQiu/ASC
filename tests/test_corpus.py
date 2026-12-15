@@ -1533,6 +1533,88 @@ class Tracker {
             self.assertNotIn('FIRST.ordinal()', src)
             self.assertNotIn('SECOND.ordinal()', src)
 
+    def test_enum_map_reads_preserve_initialization_and_runtime_contents(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        jars = sorted(Path('~/.cache/asc-tools').expanduser().glob('r8*.jar'))
+        if not (jars and shutil.which('java') and shutil.which('javac')):
+            self.skipTest('requires java, javac and D8')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run(*cmd):
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return p.stdout
+
+            java = root / 'Route.java'
+            java.write_text("""
+                enum Key {
+                    A, B, C, D, E;
+                    final int code = Route.ord(this);
+                }
+                class Table {
+                    static final int[] MAP = new int[Key.values().length];
+                    static {
+                        Route.initialized++;
+                        MAP[Key.C.ordinal()] = 1;
+                        MAP[Key.B.ordinal()] = 2;
+                        MAP[Key.A.ordinal()] = 3;
+                        MAP[Key.D.ordinal()] = 4;
+                    }
+                }
+                public class Route {
+                    static int initialized;
+                    static int ord(Key k) {
+                        switch (k.ordinal()) {
+                            case 0: return 11;
+                            case 1: return 22;
+                            case 2: return 33;
+                            case 3: return 44;
+                            default: return -1;
+                        }
+                    }
+                    static boolean match(Key k) { return Table.MAP[k.ordinal()] == 1; }
+                    static int select(Key k) {
+                        switch (Table.MAP[k.ordinal()]) {
+                            case 1: return 11;
+                            case 2: return 22;
+                            case 3: return 33;
+                            case 4: return 44;
+                            case 9: return 99;
+                            default: return -1;
+                        }
+                    }
+                }
+            """)
+            run('javac', '--release', '17', 'Route.java')
+            run('java', '-cp', str(jars[-1]), 'com.android.tools.r8.D8', '--min-api', '26',
+                '--output', '.', 'Route.class', 'Table.class', 'Key.class')
+            src = AscHandler().getclass((root / 'classes.dex').read_bytes(), 'LRoute;')
+            java.write_text(src)
+            (root / 'Run.java').write_text("""
+                class Run {
+                    public static void main(String[] args) {
+                        try { Route.match(null); throw new AssertionError("no null check"); }
+                        catch (NullPointerException expected) {}
+                        if (Route.initialized != 1) throw new AssertionError("skipped map initialization");
+                        if (Key.A.code != 11 || Key.C.code != 33 || Key.E.code != -1) throw new AssertionError();
+                        if (!Route.match(Key.C) || Route.select(Key.A) != 33) throw new AssertionError();
+                        Table.MAP[Key.C.ordinal()] = 9;
+                        Table.MAP[Key.E.ordinal()] = 1;
+                        if (Route.match(Key.C) || !Route.match(Key.E)) throw new AssertionError("stale comparison");
+                        if (Route.select(Key.C) != 99 || Route.select(Key.E) != 11)
+                            throw new AssertionError("stale switch");
+                    }
+                }
+            """)
+            run('javac', '--release', '17', 'Route.java', 'Run.java')
+            run('java', '-cp', '.', 'Run')
+            self.assertIn('Table.MAP', src)
+            self.assertIn('case 9:', src)
+
     def test_enum_ordinals_are_named(self):
         # the switch became ifs over the ordinal: the constants get their names
         body = squeeze(flow('dir'))
@@ -1540,13 +1622,11 @@ class Tracker {
         self.assertIn('if (v0_0 == 4 /* ASC: corpus.Flow.Dir.UP */) { return "u"; } return "?";', body)
         self.assertIn('v0_0 == 2 /* ASC: corpus.Basics.Color.BLUE */', basics('enumsw'))
 
-    def test_switch_map_numbers_are_translated(self):
-        # Maps.MAP[d.ordinal()] == 1 is d == Dir.S: the map is read from
-        # the initialiser of the class that fills it
+    def test_switch_map_numbers_keep_the_map_read_and_initial_labels(self):
         body = squeeze(flow('mapped'))
-        self.assertIn('int v0_4 = p1.ordinal(); if (v0_4 == 2 /* ASC: corpus.Flow.Dir.S */) { return 10; }', body)
-        self.assertIn('if (v0_4 == 0 /* ASC: corpus.Flow.Dir.N */) { return 30; } return 0;', body)
-        self.assertNotIn('Maps.MAP', body)
+        self.assertIn('Maps.MAP[p1.ordinal()]', body)
+        self.assertIn('if (v0_4 == 1 /* ASC: map entry for corpus.Flow.Dir.S */) { return 10; }', body)
+        self.assertIn('if (v0_4 == 3 /* ASC: map entry for corpus.Flow.Dir.N */) { return 30; } return 0;', body)
 
     def test_ternary_expressions_and_asc_sugar_toggle(self):
         from unittest import mock
