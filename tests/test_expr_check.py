@@ -1181,6 +1181,63 @@ class ExprProbe {
                 self.assertEqual({s[1] for s in shifts}, set() if case == 'same' else {'first', 'sample'},
                                  (case, shifts))
 
+    def test_object_init_after_reusing_this_is_a_real_branch_event(self):
+        from droidasc.gates.expr_check import scan_dex_method_expr_and_scopes
+
+        obj = b'Ljava/lang/Object;'
+        ctor = (obj, b'<init>', b'V', ())
+        left, right = b'Lp/Left;', b'Lp/Right;'
+
+        def body(c):
+            def create(owner):
+                # The fresh object occupies p0. R8 calls Object.<init>
+                # directly, since both classes have empty constructors.
+                return (struct.pack('<BBH', 0x22, 0, c['t'][owner])
+                        + struct.pack('<BBHH', 0x70, 0x10, c['m'][ctor], 0))
+            return b'\x38\x01\x08\x00' + create(left) + b'\x28\x06' + create(right) + b'\x11\x00'
+
+        def init(c):
+            # Initialize the original this via a copy and reuse p0.
+            return (b'\x07\x10' + struct.pack('<BBHH', 0x70, 0x10, c['m'][ctor], 0)
+                    + struct.pack('<HH', 0x0122, c['t'][left])
+                    + struct.pack('<HHH', 0x1070, c['m'][ctor], 1)
+                    + b'\x0e\x00')
+
+        dex = _build_custom_dex([
+            {'desc': left, 'super': obj, 'access': 1},
+            {'desc': right, 'super': obj, 'access': 1},
+            {'desc': b'Lp/ExprProbe;', 'super': obj, 'access': 1,
+             'directs': [(b'<init>', b'V', (), 0x10001, (2, 1, 1, init))],
+             'virtuals': [(b'pick', obj, (b'I',), 1, (2, 2, 1, body))]},
+        ], extra_methods=[ctor])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'classes.dex'
+            target.write_bytes(dex)
+            for flipped in (False, True):
+                out = _compile_java(root, f"""
+                    package p;
+                    class Left {{}}
+                    class Right {{}}
+                    public class ExprProbe {{
+                        public ExprProbe() {{ new Left(); }}
+                        public Object pick(int x) {{
+                            return x {'==' if flipped else '!='} 0 ? new Left() : new Right();
+                        }}
+                    }}
+                """)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    vm, _, cls, _ = model['cls_records']['Lp/ExprProbe;']
+                    init_method = next(m for m in cls.methods if m.name == '<init>')
+                    scan = scan_dex_method_expr_and_scopes(vm, init_method)
+                    self.assertEqual(len(scan['calls']), 1)
+                    self.assertEqual(list(scan['allocated_types'].values()), ['p/Left'])
+                    shifts = compare_expr_and_scopes(model, out)['polarity_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual([row[1] for row in shifts], ['pick'] if flipped else [], shifts)
+
     def test_branch_uses_the_allocation_type_with_an_inlined_super_constructor(self):
         base, left, right = b'Lp/Base;', b'Lp/Left;', b'Lp/Right;'
 

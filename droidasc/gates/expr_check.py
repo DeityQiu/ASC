@@ -4257,15 +4257,18 @@ def scan_dex_method_expr_and_scopes(
                         if r_str == 'Z'
                         else ('SB_INST' if r_str == 'Ljava/lang/StringBuilder;' else None),
                     )
+                # R8 can initialize a new subclass directly through
+                # Object.<init> after reusing the incoming receiver register.
+                # As on the JVM, only the original receiver in a constructor
+                # represents the implicit call to the superclass.
                 is_this_obj_init = (
-                    this_reg >= 0
+                    mname_dex == '<init>'
                     and op in (0x70, 0x76)
                     and owner_int == 'java/lang/Object'
                     and dm_c.name == '<init>'
                     and p_str == ''
                     and r_str == 'V'
-                    and arg_regs
-                    and arg_regs[0] == this_reg
+                    and recv_p == frozenset({'THIS'})
                 )
                 if not is_this_obj_init:
                     ev_for_scope = ('call', ikind, eff_owner_int, dm_c.name, call_desc)
