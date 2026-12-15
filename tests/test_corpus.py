@@ -6695,6 +6695,93 @@ class Probe {
                 subprocess.run(['javac', '-d', '.', 'Run.java', 'Shared.java'], cwd=root, check=True)
                 subprocess.run(['java', '-cp', '.', 'pkg.Run'], cwd=root, check=True)
 
+    def test_shared_recovery_cannot_move_a_specific_handler_outside_a_fallback(self):
+        """The same catch handles the middle call and failures of its sibling."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        narrow = b'Ljava/lang/NullPointerException;'
+        state = b'Ljava/lang/IllegalStateException;'
+        broad = b'Ljava/lang/Exception;'
+        calls = [(b'LProbe;', name, b'V', ()) for name in (
+            b'first', b'middle', b'last', b'recover',
+        )]
+
+        def body(c, guarded):
+            def call(i):
+                return struct.pack('<HHH', 0x71, c['m'][calls[i]], 0)
+
+            code = (
+                call(0) + call(1) + call(2) + b'\x12\x00\x0f\x00'
+                + b'\x0d\x00' + call(3) + b'\x12\x10\x0f\x00'  # 11
+                + b'\x0d\x00\x12\x20\x0f\x00'                  # 17
+                + b'\x0d\x00\x12\x30\x0f\x00'                  # 20
+                + b'\x0d\x00\x12\x40\x0f\x00'                  # 23
+            )
+            outside = [(c['t'][broad], 20)]
+            specific = [(c['t'][narrow], 11), (c['t'][state], 17)]
+            ranges = [(0, 3, outside, None), (3, 3, specific, 23), (6, 3, outside, None)]
+            if guarded:
+                ranges.append((12, 3, specific[1:] + outside, None))
+            return code, ranges
+
+        dex = _build_custom_dex([{
+            'desc': b'LPriority;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'guarded', b'I', (), 9, (1, 0, 0, lambda c: body(c, True))),
+                (b'open', b'I', (), 9, (1, 0, 0, lambda c: body(c, False))),
+            ],
+            'extra_types': (narrow, state, broad),
+        }], extra_methods=calls)
+        src = AscHandler().getclass(dex, 'LPriority;')
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            dispatched = AscHandler().getclass(dex, 'LPriority;')
+        for text in (src, dispatched):
+            self.assertIn('Probe.recover()', text)
+            self.assertIn('IllegalStateException', text)
+        if not (shutil.which('javac') and shutil.which('java')):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Probe.java').write_text("""
+class Probe {
+    static int fail;
+    static final IllegalStateException state = new IllegalStateException();
+    static void first() { if (fail == 1) throw state; }
+    static void middle() {
+        if (fail == 2) throw state;
+        if (fail == 3) throw new Error();
+        if (fail >= 5) throw new NullPointerException();
+    }
+    static void last() { if (fail == 4) throw state; }
+    static void recover() {
+        if (fail == 6) throw state;
+        if (fail == 7) throw new IllegalArgumentException();
+    }
+    public static void main(String[] args) {
+        int[] expected = {0, 3, 2, 4, 3, 1, 2, 3};
+        for (fail = 0; fail < expected.length; ++fail) {
+            if (Priority.guarded() != expected[fail]) throw new AssertionError(fail);
+            if (fail < 6 && Priority.open() != expected[fail]) throw new AssertionError(fail);
+        }
+        fail = 6;
+        try {
+            Priority.open();
+            throw new AssertionError("uncovered recovery");
+        } catch (IllegalStateException ex) {
+            if (ex != state) throw ex;
+        }
+    }
+}
+""", encoding='utf-8')
+            for text in (src, dispatched):
+                (root / 'Priority.java').write_text(text, encoding='utf-8')
+                subprocess.run(['javac', 'Priority.java', 'Probe.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Probe'], cwd=root, check=True, timeout=15)
+
     def test_outer_catch_does_not_extend_over_a_throwing_inner_handler(self):
         """An intervening catch-all covers the read, not its own recovery call."""
         import shutil

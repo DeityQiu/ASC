@@ -1126,6 +1126,35 @@ def build(graph, machines=True):
             raise refused from None
 
 
+def _check_handler_order(graph, regions):
+    """An inner catch must not intercept an earlier DEX clause.
+
+    Several disjoint ranges can share a recovery block which itself
+    routes to one of their handlers. Grouping equal protected sets then
+    yields nested Java tries even when the filters have to be interleaved.
+    Validate the resulting order at each original site, inside out. A
+    split can omit a dead checked clause or repeat an outer handler.
+    """
+    order = {}
+    last = {}
+    for region in reversed(regions):
+        for node in region.protected:
+            dex = graph.catch_edges.get(node, ())
+            if len(dex) < 2:
+                continue
+            if node not in order:
+                order[node] = {
+                    h: i for i, h in enumerate(dex) if not hasattr(h, 'sync_enter')
+                }
+            for handler in region.handlers:
+                position = order[node].pop(handler, None)
+                if position is None:
+                    continue
+                if position < last.get(node, -1):
+                    raise Unsupported('nested catches would change handler priority')
+                last[node] = position
+
+
 def _build(graph, regions, machines=True):
     for region in regions:
         # the marker of an inner synchronized block is not code
@@ -1176,6 +1205,7 @@ def _build(graph, regions, machines=True):
                     break
             regions[start:end] = ordered
         start = end
+    _check_handler_order(graph, regions)
     builder = _Builder(graph)
     builder.machines = machines
     nodes = {
