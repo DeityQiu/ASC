@@ -361,11 +361,79 @@ class FixedBugTests(unittest.TestCase):
             '    public void annotated()', source)
 
 
+def _has_flexible_constructors():
+    """Flexible constructor bodies became final in JDK 25."""
+    import shutil
+    import subprocess
+
+    if not shutil.which('javac') or not shutil.which('java'):
+        return False
+    version = subprocess.check_output(['javac', '-version'], text=True)
+    major = re.search(r'javac (\d+)', version)
+    return bool(major and int(major.group(1)) >= 25)
+
+
 class JavaSyntaxTests(unittest.TestCase):
     """P3: the output has to be Java, not a dump of DEX flags."""
 
+    def test_branch_local_null_check_before_common_super(self):
+        import struct
+        import subprocess
+        import tempfile
+
+        parent = b'LParent;'
+        obj = b'Ljava/lang/Object;'
+        check = (obj, b'getClass', b'Ljava/lang/Class;', ())
+        ctor = (parent, b'<init>', b'V', (b'I',))
+        seen = (parent, b'seen', b'V', ())
+
+        def render(receiver):
+            def body(c):
+                init = struct.pack('<BBHH', 0x70, 0x20, c['m'][ctor], 0x10)
+                guard = struct.pack('<BBHH', 0x6e, 0x10, c['m'][check], receiver)
+                hit = struct.pack('<BBHH', 0x71, 0, c['m'][seen], 0)
+                return (
+                    struct.pack('<BBi', 0x2c, 3, 18)
+                    + guard + init + b'\x0e\x00'
+                    + init + hit + b'\x0e\x00\x00\x00'
+                    + struct.pack('<HHii', 0x0200, 1, 11, 10)
+                )
+
+            dex = _build_custom_dex([{
+                'desc': b'LGuardCtor;', 'access': 1, 'super': parent,
+                'directs': [(b'<init>', b'V', (b'I', obj, b'I'), 0x10001, (4, 4, 2, body))],
+            }], extra_methods=[ctor, check, seen])
+            return AscHandler().getclass(dex, 'LGuardCtor;')
+
+        src = render(2)
+        self.assertEqual(src.count('super(p1);'), 1, src)
+        self.assertEqual(src.count('switch (p3)'), 2, src)
+        self.assertLess(src.index('p2.getClass();'), src.index('super(p1);'))
+        self.assertLess(src.index('super(p1);'), src.index('Parent.seen();'))
+        self.assertNotIn('// ASC: identical constructor', render(0))
+        if not _has_flexible_constructors():
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'GuardCtor.java').write_text(src, encoding='utf-8')
+            (root / 'Parent.java').write_text("""
+class Parent {
+    static String log = "";
+    Parent(int v) { log += "p" + v; }
+    static void seen() { log += "s"; }
+    public static void main(String[] args) {
+        new GuardCtor(1, null, 11);
+        new GuardCtor(2, new Object(), 4);
+        try { new GuardCtor(3, null, 4); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        if (!log.equals("p1sp2")) throw new AssertionError(log);
+    }
+}
+""", encoding='utf-8')
+            subprocess.run(['javac', 'Parent.java', 'GuardCtor.java'], cwd=root, check=True)
+            subprocess.run(['java', 'Parent'], cwd=root, timeout=15, check=True)
+
     def test_terminal_constructor_after_dispatch(self):
-        import shutil
         import struct
         import subprocess
         import tempfile
@@ -402,12 +470,7 @@ class JavaSyntaxTests(unittest.TestCase):
         for mode in ('two', 'protected'):
             other = render(mode)
             self.assertNotIn(marker, other, other)
-        # Flexible constructor bodies became final in JDK 25.
-        if not shutil.which('javac') or not shutil.which('java'):
-            return
-        version = subprocess.check_output(['javac', '-version'], text=True)
-        major = re.search(r'javac (\d+)', version)
-        if not major or int(major.group(1)) < 25:
+        if not _has_flexible_constructors():
             return
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

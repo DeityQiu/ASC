@@ -1274,12 +1274,29 @@ def _constructor_call(instructions):
     return None
 
 
+def _constructor_null_check(ins):
+    """A discarded Object.getClass() on a local, before this is initialized."""
+    if not isinstance(ins, AssignExpression) or ins.lhs is not None:
+        return False
+    call = ins.rhs
+    if not (
+        isinstance(call, InvokeInstruction)
+        and call.triple == ('java/lang/Object', 'getClass', '()Ljava/lang/Class;')
+        and not call.args
+    ):
+        return False
+    receiver = call.var_map.get(call.base)
+    return isinstance(receiver, Variable) and not isinstance(receiver, ThisParam)
+
+
 def lift_constructor_switch(graph, tree):
     """Pull one identical constructor call out of a switch on a local int.
 
     Java cannot initialize this in a case arm. Reading a primitive local
     is inert, and a constructor cannot change its caller's local. Check
     every arm, including the default, before moving any instruction.
+    Preserve branch-specific null checks in a separate switch before the
+    call. Do not duplicate any expression that computes the selector.
     """
     for pos, switch in enumerate(tree):
         if isinstance(switch, Basic):
@@ -1302,13 +1319,16 @@ def lift_constructor_switch(graph, tree):
             if not body or not isinstance(body[0], Basic):
                 return False
             head = body[0]
-            if graph.catch_edges.get(head.node) or _constructor_call(head.instructions) != 0:
+            index = _constructor_call(head.instructions)
+            if graph.catch_edges.get(head.node) or index not in (0, 1):
+                return False
+            if index and not _constructor_null_check(head.instructions[0]):
                 return False
             # Exclude fallthrough and a duplicated prefix reached from
             # somewhere other than the switch.
             if set(graph.reverse_edges.get(head.node, ())) != {switch.node}:
                 return False
-            ins = head.instructions[0]
+            ins = head.instructions[index]
             if not isinstance(ins, AssignExpression) or ins.lhs is not None:
                 return False
             call = ins.rhs
@@ -1327,11 +1347,19 @@ def lift_constructor_switch(graph, tree):
             if arms and signature != current:
                 return False
             signature = current
-            arms.append(head)
-        common = arms[0].instructions[0]
-        for head in arms:
-            head.instructions = head.instructions[1:]
+            arms.append((head, index))
+        first, offset = arms[0]
+        common = first.instructions[offset]
+        checks = []
+        for (values, default, _), (head, index) in zip(switch.groups, arms):
+            prefix = []
+            if index:
+                prefix.append(Basic(head.node, head.instructions[:index], cut=True))
+            checks.append((values, default, prefix + [Break(None)]))
+            head.instructions = head.instructions[index + 1:]
         tree.insert(pos, Basic(switch.node, [common], cut=True))
+        if any(index for _, index in arms):
+            tree.insert(pos, Switch(switch.node, checks))
         return True
     return False
 
