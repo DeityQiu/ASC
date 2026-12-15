@@ -2834,6 +2834,19 @@ def _split_overlapping(graph, idoms, groups):
                         pieces = _pieces(graph, first.protected)
                         if len(pieces) < 2:
                             pieces = _entry_pieces(graph, first.protected)
+                        if len(pieces) < 2:
+                            # Adjacent instructions can share the first
+                            # clause but have different later fallbacks.
+                            # Neither connectivity nor entry points split
+                            # that run. Cut it at the fallback's boundary
+                            # before it can catch the earlier clause.
+                            inside = set(second.protected)
+                            if inside and inside < set(first.protected) and not any(
+                                hasattr(h, 'sync_enter') for h in second.handlers
+                            ):
+                                shared = [n for n in first.protected if n in inside]
+                                rest = [n for n in first.protected if n not in inside]
+                                pieces = _entry_pieces(graph, shared) + _entry_pieces(graph, rest)
                         if len(pieces) > 1:
                             found = (first, pieces)
                             break

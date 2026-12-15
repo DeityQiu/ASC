@@ -6350,6 +6350,74 @@ class HandlerOrderTests(unittest.TestCase):
     """The catch clauses of one try and the nesting of tries sharing nodes
     stay in the order the VM tries their handlers."""
 
+    def test_adjacent_calls_keep_shared_interrupt_before_distinct_fallbacks(self):
+        """Both DEX ranges try the same specific handler before a local catch-all."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        interrupted = b'Ljava/lang/InterruptedException;'
+        take = (b'LQueue;', b'take', b'V', ())
+        run = (b'LQueue;', b'execute', b'V', ())
+
+        def body(c):
+            def call(q):
+                return struct.pack('<HHH', 0x71, c['m'][q], 0)
+
+            code = (
+                call(take) + call(run) + b'\x12\x00\x0f\x00'
+                + b'\x0d\x00\x12\xf0\x0f\x00'
+                + b'\x0d\x00\x12\xe0\x0f\x00'
+                + b'\x0d\x00\x12\x10\x0f\x00'
+            )
+            return code, [(0, 3, [(c['t'][interrupted], 14)], 8),
+                          (3, 3, [(c['t'][interrupted], 14)], 11)]
+
+        dex = _build_custom_dex([{
+            'desc': b'LDrain;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'run', b'I', (), 9, (1, 0, 0, body))],
+        }], extra_methods=[take, run, (interrupted, b'<init>', b'V', ())])
+        src = AscHandler().getclass(dex, 'LDrain;')
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            dispatched = AscHandler().getclass(dex, 'LDrain;')
+        if not (shutil.which('javac') and shutil.which('java')):
+            self.assertEqual(re.findall(r'catch \((InterruptedException|Throwable) ', src),
+                             ['InterruptedException', 'Throwable'] * 2, src)
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Queue.java').write_text("""
+class Queue {
+    static int at, calls;
+    static boolean interrupt;
+    static void step() throws InterruptedException {
+        if (++calls != at) return;
+        if (interrupt) throw new InterruptedException();
+        throw new IllegalStateException();
+    }
+    static void take() throws InterruptedException { step(); }
+    static void execute() throws InterruptedException { step(); }
+    public static void main(String[] args) {
+        for (at = 0; at <= 2; ++at) {
+            for (boolean value : new boolean[]{true, false}) {
+                interrupt = value;
+                calls = 0;
+                int answer = Drain.run();
+                int expected = at == 0 ? 0 : interrupt ? 1 : -at;
+                if (answer != expected || calls != (at == 0 ? 2 : at))
+                    throw new AssertionError(at + "/" + interrupt + " -> " + answer);
+            }
+        }
+    }
+}
+""", encoding='utf-8')
+            for text in (src, dispatched):
+                (root / 'Drain.java').write_text(text, encoding='utf-8')
+                subprocess.run(['javac', 'Drain.java', 'Queue.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Queue'], cwd=root, timeout=15, check=True)
+
     def test_split_catches_preserve_cancellation_before_exception(self):
         import shutil
         import struct
