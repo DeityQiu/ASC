@@ -107,6 +107,82 @@ class ExprProbe {
                 shifts = result[gate + '_shifts']
                 self.assertEqual({s[1] for s in shifts}, {name, name + 'Base'}, shifts)
 
+    def test_custom_enum_sources_with_unsampled_sibling_and_occupied_alias(self):
+        """Only the selected spelling of a proven custom lookup denotes the DEX call."""
+        import zipfile
+
+        obj = b'Ljava/lang/Object;'
+        text = b'Ljava/lang/String;'
+        mode = b'Lp/Mode;'
+        values = (mode, b'values', b'[' + mode, ())
+        lookup = (mode, b'valueOf', mode, (text,))
+        tick = (b'Lp/Trace;', b'tick', b'V', ())
+
+        def custom(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][tick], 0) + b'\x12\x00\x11\x00'
+
+        def get(c):
+            return struct.pack('<BBHH', 0x71, 0x10, c['m'][lookup], 0) + b'\x0c\x00\x11\x00'
+
+        def read(c):
+            call = struct.pack('<BBHH', 0x71, 0, c['m'][values], 0)
+            return call + b'\x0c\x00\x46\x00\x00\x01\x11\x00'
+
+        def second(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][values], 0) + read(c)
+
+        source = _build_custom_dex([
+            {'desc': b'Lp/ExprProbe;', 'access': 1, 'super': obj,
+             'directs': [(name, mode, (b'I',), 9, (2, 1, 0, read))
+                         for name in (b'good', b'bypass', b'occupied')] +
+                        [(name, mode, (b'I',), 9, (2, 1, 0, second))
+                         for name in (b'again', b'stale')] +
+                        [(name, mode, (text,), 9, (1, 1, 1, get))
+                         for name in (b'find', b'wrong')]},
+        ], extra_methods=[values, lookup])
+        sibling = _build_custom_dex([
+            {'desc': mode, 'access': 0x4011, 'super': b'Ljava/lang/Enum;',
+             'directs': [(*values[1:], 9, (1, 0, 0, custom)),
+                         (*lookup[1:], 9, (1, 1, 0, custom)),
+                         (b'asc_values', b'[' + mode, (), 9, (1, 0, 0, lambda c: b'\x12\x00\x11\x00'))]},
+        ], extra_methods=[tick])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / 'probe.apk'
+            with zipfile.ZipFile(apk, 'w') as zf:
+                zf.writestr('classes.dex', source)
+                zf.writestr('classes2.dex', sibling)
+            classes = _compile_java(root, """
+package p;
+class Trace { static native void tick(); }
+enum Mode {
+    A;
+    static Mode[] asc_values() { return null; }
+    static Mode[] asc_values_2() { Trace.tick(); return null; }
+    static Mode asc_valueOf(String s) { Trace.tick(); return null; }
+}
+class ExprProbe {
+    static Mode good(int i) { return Mode.asc_values_2()[i]; }
+    static Mode bypass(int i) { return Mode.values()[i]; }
+    static Mode occupied(int i) { return Mode.asc_values()[i]; }
+    static Mode again(int i) { Mode.asc_values_2(); return Mode.asc_values_2()[i]; }
+    static Mode stale(int i) { Mode[] first = Mode.asc_values_2(); Mode.asc_values_2(); return first[i]; }
+    static Mode find(String s) { return Mode.asc_valueOf(s); }
+    static Mode wrong(String s) { return Mode.valueOf(s); }
+}
+""")
+            (classes / 'p/Mode.class').unlink()
+            for active in ({'classes.dex'}, None):
+                with self.subTest(active=active):
+                    model = _load_dex_model(str(apk), 'all', active_entries=active)
+                    try:
+                        result = compare_expr_and_scopes(model, classes)
+                    finally:
+                        _reset_util_hooks()
+                    self.assertEqual(result['stats']['compared_methods'], 7)
+                    self.assertEqual({r[1] for r in result['array_shifts']}, {'bypass', 'occupied', 'stale'})
+                    self.assertEqual({r[1] for r in result['return_shifts']}, {'wrong', 'bypass', 'occupied'})
+
     def test_custom_enum_values_is_an_observable_branch_and_lock_event(self):
         owner = b'Lp/Mode;'
         obj = b'Ljava/lang/Object;'

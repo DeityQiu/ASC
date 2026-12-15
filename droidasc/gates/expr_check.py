@@ -4784,6 +4784,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
     twins_cache = {}
     mname_cache = {}
+    enum_aliases = set()
     enums_tables_by_cons = {}
 
     def resolve_dex_method_name(oi: str, mn: str, md: str, is_static_call: bool) -> str:
@@ -4795,8 +4796,17 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
         sh = util.java_name(mn)
         td = f'L{oi};'
         if td in cls_records:
-            _, t_cons, _, _ = cls_records[td]
+            _, t_cons, _, flags = cls_records[td]
             prev_c = util.constructions
+            # In a sampled APK the defining entry can be inactive. Its
+            # Constructions is then None, but the caller can still consult
+            # the sibling definition, including occupied alias names.
+            enum_lookup = is_static_call and flags & 0x4000 and (
+                (mn == 'values' and md == '()[' + td) or
+                (mn == 'valueOf' and md == '(Ljava/lang/String;)' + td)
+            )
+            if enum_lookup and t_cons is None:
+                t_cons = prev_c
             swapped = t_cons is not prev_c
             if swapped:
                 enums_tables_by_cons[id(prev_c)] = dict(enums._tables)
@@ -4804,11 +4814,18 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                 enums._tables.update(enums_tables_by_cons.get(id(t_cons), ()))
                 util.set_constructions(t_cons)
             try:
-                if td not in twins_cache:
-                    twins_cache[td] = enums._twins_of(td)
-                st_tw, in_tw = twins_cache[td]
+                # Do not reuse an empty table from a previous inactive lookup.
+                table_key = (td, t_cons is None)
+                if table_key not in twins_cache:
+                    twins_cache[table_key] = enums._twins_of(td)
+                st_tw, in_tw = twins_cache[table_key]
                 if is_static_call:
                     ans_m = st_tw.get((mn, md)) or enums.static_name(td, mn, md) or sh
+                    if enum_lookup and ans_m.startswith('asc_' + mn) and (mn, md) not in st_tw:
+                        # static_name checked the exact prototype and DEX
+                        # implementation. The reserved spelling is unique,
+                        # so repeated results still have distinct ordinals.
+                        enum_aliases.add(key)
                 else:
                     ans_m = in_tw.get((mn, md)) or enums.inherited_instance_twin_name(td, mn, md) or sh
             finally:
@@ -5151,7 +5168,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 return 'CALL_RET'
                             nn = resolve_dex_method_name(co, mn, cd, st)
                             base_jn = mn if mn in ('<init>', '<clinit>') else util.java_name(mn)
-                            if nn != base_jn:
+                            if nn != base_jn and (co, mn, cd, st) not in enum_aliases:
                                 ord_v = None
                             ar = len(split_params(cd)[0])
                         if st and (nn, ud if is_cls_side else cd) in _owner_pure_synth_static_getters(uo if is_cls_side else co):
