@@ -1350,10 +1350,9 @@ def dispatch(graph, constructor=False):
     not entered at one place only cannot be said this way: its monitor
     instructions are written as comments.
 
-    constructor: `super(...)` has to be the first statement of the body.
-    Where it is in the first node, and that node is run once and not
-    protected, the node's instructions up to the call come before the
-    machine.
+    constructor: an explicit constructor invocation must be at the top
+    level. A single unprotected entry or terminal call can be placed
+    before or after the machine respectively.
     """
     every = {node for node in graph.rpo if not hasattr(node, 'sync_enter')}
     root = _Machine(every, None, None, graph.entry.num)
@@ -1445,6 +1444,27 @@ def dispatch(graph, constructor=False):
         )
 
     before = []
+    trailer = []
+    terminal_init = None
+    if constructor:
+        # A constructor can have a state machine *before* its only call
+        # to this(...) or super(...). A normal exit from a case cannot
+        # contain that call in Java. Keep its order and arguments and
+        # leave the dispatch immediately before executing it.
+        terminals = [node for node in every if node.type.is_return]
+        if len(terminals) == 1:
+            last = terminals[0]
+            ins = last.get_ins()
+            if (
+                last is not graph.entry and owner[last] is root
+                and not graph.catch_edges.get(last) and not graph.sucs(last)
+                and len(ins) == 2 and _constructor_call(ins) == 0
+                and isinstance(ins[-1], ReturnInstruction) and ins[-1].arg is None
+                and all(
+                    _constructor_call(n.get_ins() or ()) is None for n in every if n is not last
+                )
+            ):
+                terminal_init = last
     caught = set()
     entered = {}
     started = {}
@@ -1495,7 +1515,10 @@ def dispatch(graph, constructor=False):
             if call is not None:
                 before = [Basic(node, instructions[: call + 1], cut=True)]
                 instructions = instructions[call + 1 :]
-        if node.type.is_return or node.type.is_throw:
+        if node is terminal_init and not after and not started.get(node):
+            trailer = [Basic(node, instructions)]
+            body = [Leave(Break(root.dispatch.label))]
+        elif node.type.is_return or node.type.is_throw:
             body = [Basic(node, instructions)]
         elif node.type.is_cond:
             plain = instructions[:-1] + after
@@ -1563,7 +1586,7 @@ def dispatch(graph, constructor=False):
         if routes:
             body = [Guarded(body, routes)]
         machine.dispatch.cases.append((node.num, body))
-    return before + [root.dispatch], caught
+    return before + [root.dispatch] + trailer, caught
 
 
 # -- simplification -----------------------------------------------------------

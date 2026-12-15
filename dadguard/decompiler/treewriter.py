@@ -905,6 +905,16 @@ class TreeWriter(Writer):
             getattr(self.graph, 'param_inits', None)
             or getattr(self.graph, 'default_inits', None)
         )
+        terminal_init = None
+        if (
+            self.method.name == '<init>' and len(tree) == 2
+            and isinstance(tree[0], structure.Dispatch) and not tree[0].knot
+            and isinstance(tree[1], structure.Basic)
+            and structure._constructor_call(tree[1].instructions) == 0
+        ):
+            # Only the prologue can be wrapped in a synthetic try.
+            terminal_init = tree[1]
+            tree = tree[:1]
         if tree and isinstance(tree[-1], structure.Dispatch) and not tree[-1].knot:
             # (in a constructor, what leads up to `super(...)` comes first.
             # The call alone: then the declarations follow it, as Java has
@@ -1143,8 +1153,11 @@ class TreeWriter(Writer):
                 return
         if wrap_rethrow:
             self._emit_with_body_rethrow(lambda: self.body(tree))
-            return
-        self.body(tree)
+        else:
+            self.body(tree)
+        if terminal_init is not None:
+            self.line('// ASC: the dispatch ends at the constructor call', "COMMENT")
+            self.body([terminal_init])
 
     # -- helpers -----------------------------------------------------------
 

@@ -364,6 +364,74 @@ class FixedBugTests(unittest.TestCase):
 class JavaSyntaxTests(unittest.TestCase):
     """P3: the output has to be Java, not a dump of DEX flags."""
 
+    def test_terminal_constructor_after_dispatch(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        def render(mode):
+            parent = b'LParent;'
+            target = (parent, b'<init>', b'V', (b'I',))
+            check = (parent, b'check', b'V', (b'I',))
+
+            def body(c):
+                init = struct.pack('<BBHH', 0x70, 0x20, c['m'][target], 0x10)
+                pre = struct.pack('<BBHH', 0x71, 0x10, c['m'][check], 1)
+                if mode == 'two':
+                    return b'\x38\x01\x06\x00' + init + b'\x0e\x00' + init + b'\x0e\x00'
+                code = b'\x38\x01\x05\x00' + pre + init + b'\x0e\x00'
+                if mode == 'protected':
+                    return code + b'\x0d\x00\x27\x00', [(5, 3, [], 9)]
+                return code
+
+            dex = _build_custom_dex([{
+                'desc': b'LEndCtor;', 'access': 1, 'super': parent,
+                'directs': [(b'<init>', b'V', (b'I',), 0x10001, (2, 2, 2, body))],
+            }], extra_methods=[target, check])
+            with patch.dict(os.environ, ASC_STRUCTURE='dispatch'):
+                return AscHandler().getclass(dex, 'LEndCtor;')
+
+        src = render('ok')
+        marker = '// ASC: the dispatch ends at the constructor call'
+        self.assertEqual(src.count('super('), 1, src)
+        self.assertLess(src.index('Parent.check('), src.index('break label_'))
+        self.assertLess(src.index('break label_'), src.index(marker))
+        self.assertLess(src.index(marker), src.index('super(p1);'))
+        for mode in ('two', 'protected'):
+            other = render(mode)
+            self.assertNotIn(marker, other, other)
+        # Flexible constructor bodies became final in JDK 25.
+        if not shutil.which('javac') or not shutil.which('java'):
+            return
+        version = subprocess.check_output(['javac', '-version'], text=True)
+        major = re.search(r'javac (\d+)', version)
+        if not major or int(major.group(1)) < 25:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'EndCtor.java').write_text(src, encoding='utf-8')
+            (root / 'Parent.java').write_text("""
+class Parent {
+    static String log = "";
+    Parent(int x) { log += "p" + x; }
+    static void check(int x) {
+        log += "c" + x;
+        if (x < 0) throw new IllegalStateException();
+    }
+    public static void main(String[] args) {
+        new EndCtor(0);
+        new EndCtor(1);
+        try { new EndCtor(-1); throw new AssertionError(); }
+        catch (IllegalStateException expected) { }
+        if (!log.equals("p0c1p1c-1")) throw new AssertionError(log);
+    }
+}
+""", encoding='utf-8')
+            subprocess.run(['javac', 'Parent.java', 'EndCtor.java'], cwd=root, check=True)
+            subprocess.run(['java', 'Parent'], cwd=root, timeout=15, check=True)
+
     def test_p2_13_constructor_call_stays_attached_to_new(self):
         # the object lives in the reused `this` register
         body = basics('thrower')
