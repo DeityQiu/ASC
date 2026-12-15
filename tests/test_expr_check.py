@@ -275,6 +275,128 @@ class ExprProbe {
                 self.assertEqual({s[1] for s in shifts}, expected, shifts)
                 self.assertTrue(all(s[3][0] == 'try_access_shift' for s in shifts), shifts)
 
+    @unittest.skipUnless(JAVAC, 'javac required')
+    def test_consuming_throwable_shadows_only_later_handlers_at_the_same_site(self):
+        from droidasc.gates.expr_check import parse_class_expr_and_scopes
+
+        owner = b'Lp/ExprProbe;'
+        outer = b'Ljava/lang/Exception;'
+        throwable = b'Ljava/lang/Throwable;'
+        methods = (b'before', b'work', b'log', b'after', b'fail')
+
+        def body(c):
+            def call(name):
+                return struct.pack('<BBHH', 0x71, 0, c['m'][owner, name, b'V', ()], 0)
+
+            code = (
+                call(b'before') + call(b'work') + b'\x28\x05'  # 6 -> 11
+                + b'\x0d\x00' + call(b'log')                  # 7 inner catch
+                + call(b'after') + b'\x0e\x00'
+                + b'\x0d\x00' + call(b'fail') + b'\x0e\x00'   # 15 outer catch
+            )
+            named = [(c['t'][outer], 15)]
+            return code, [(0, 3, named, None), (3, 3, [], 7), (7, 7, named, None)]
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(name, b'V', (), 0x109, None) for name in methods] + [
+                (name, b'V', (), 9, (1, 0, 0, body)) for name in
+                (b'run', b'outside', b'duplicate', b'movedLog', b'rethrow')
+            ],
+        }], extra_methods=[(outer, b'<init>', b'V', ())])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'classes.dex'
+            path.write_bytes(dex)
+            out = _compile_java(root, """
+                package p;
+                public class ExprProbe {
+                    static native void before();
+                    static native void work();
+                    static native void log();
+                    static native void after();
+                    static native void fail();
+                    static void run() {
+                        try {
+                            before();
+                            try { work(); } catch (Throwable t) { log(); }
+                            after();
+                        } catch (Exception e) { fail(); }
+                    }
+                    static void outside() {
+                        try {
+                            before(); work();
+                            try { after(); } catch (Throwable t) { log(); }
+                        } catch (Exception e) { fail(); }
+                    }
+                    static void duplicate() {
+                        try {
+                            before();
+                            try { work(); } catch (Throwable t) { log(); }
+                            work(); after();
+                        } catch (Exception e) { fail(); }
+                    }
+                    static void movedLog() {
+                        try {
+                            before();
+                            try { work(); log(); } catch (Throwable t) {}
+                            after();
+                        } catch (Exception e) { fail(); }
+                    }
+                    static void rethrow() throws Throwable {
+                        try {
+                            before();
+                            try { work(); } catch (Throwable t) { log(); throw t; }
+                            after();
+                        } catch (Exception e) { fail(); }
+                    }
+                    static void earlier() {
+                        try {
+                            before();
+                            try { work(); }
+                            catch (IllegalStateException first) { log(); }
+                            catch (Throwable rest) { fail(); }
+                            after();
+                        } catch (Exception e) { fail(); }
+                    }
+                    static void mixed(boolean stop) throws Throwable {
+                        try {
+                            before();
+                            try { work(); } catch (Throwable t) { if (stop) return; throw t; }
+                            after();
+                        } catch (Exception e) { fail(); }
+                    }
+                    static void narrow() {
+                        try {
+                            before();
+                            try { work(); } catch (IllegalStateException t) { log(); }
+                            after();
+                        } catch (Exception e) { fail(); }
+                    }
+                }
+            """)
+            parsed = parse_class_expr_and_scopes((out / 'p/ExprProbe.class').read_bytes())
+            model = _load_dex_model(str(path), 'classes.dex')
+            try:
+                shifts = compare_expr_and_scopes(model, out)['try_shifts']
+            finally:
+                _reset_util_hooks()
+
+        def calls(method, desc=outer, signature='()V'):
+            events = parsed['methods'][method, signature]['try_events'][desc.decode()]
+            return [e[3] for e in events if e[0] == 'call']
+
+        self.assertCountEqual(calls('run'), ['before', 'log', 'after'])
+        self.assertEqual(calls('run', throwable), ['work'])
+        self.assertEqual(calls('duplicate').count('work'), 1)
+        self.assertIn('work', calls('rethrow'))
+        self.assertIn('work', calls('narrow'))
+        self.assertIn('work', calls('mixed', signature='(Z)V'))
+        self.assertIn('work', calls('earlier', b'Ljava/lang/IllegalStateException;'))
+        self.assertIn('work', calls('earlier', throwable))
+        self.assertNotIn('work', calls('earlier'))
+        self.assertEqual({s[1] for s in shifts}, {'outside', 'duplicate', 'movedLog', 'rethrow'}, shifts)
+
     def test_forwarded_unlock_preserves_narrow_before_broad_catch(self):
         from droidasc.gates.expr_check import scan_dex_method_expr_and_scopes
 

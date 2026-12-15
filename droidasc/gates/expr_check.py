@@ -1179,10 +1179,31 @@ def _scan_jvm_method(
                 pending.append(pred)
         return routes if exits == visited else ()
 
+    consuming = set()
     forwarded = {}
 
     if any(ct and cls_desc_from_cp(ct) != 'Ljava/lang/Throwable;' for _, _, _, ct in exc_table):
         handlers = {hp for _, _, hp, ct in exc_table if not ct or cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;'}
+        consuming = {
+            hp for _, _, hp, ct in exc_table
+            if ct and cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;'
+            and hp not in filtered and hp not in transparent
+        }
+        if consuming:
+            # Accept a handler only when every normal route ends in a
+            # return. Backward closure excludes rethrows, cycles and
+            # unrecognized exits, even when another branch returns.
+            returns = {
+                bi for bi, block in enumerate(block_insns)
+                if block and 0xAC <= block[-1][2] <= 0xB1
+            }
+            pending = list(returns)
+            while pending:
+                for pred in norm_preds[pending.pop()] - returns:
+                    if norm_succs[pred] <= returns and block_insns[pred][-1][2] not in (0xA8, 0xA9, 0xC9):
+                        returns.add(pred)
+                        pending.append(pred)
+            consuming = {hp for hp in consuming if find_block(hp) in returns}
         routes = {hp: rethrow_exits(hp) for hp in handlers}
         # Start with no inferred coverage. Each pass proves one more
         # level of nesting. A cycle alone cannot establish a route.
@@ -2203,11 +2224,18 @@ def _scan_jvm_method(
                 if locks:
                     record_out['locked_events'].append(ev_for_scope)
                 can_forward = True
+                consumed = False
                 for sp, ep, hp, ct in exc_table:
                     if sp <= pc < ep:
                         if ct != 0:
-                            for caught in filtered.get(hp) or (cls_desc_from_cp(ct),):
-                                record_out['try_events'][caught].append(ev_for_scope)
+                            # javac can cover a whole inner try with the outer
+                            # catch. Keep that coverage for the handler itself
+                            # and for all other occurrences of the same event.
+                            if not consumed:
+                                for caught in filtered.get(hp) or (cls_desc_from_cp(ct),):
+                                    record_out['try_events'][caught].append(ev_for_scope)
+                                if hp in consuming and cls_desc_from_cp(ct) == 'Ljava/lang/Throwable;':
+                                    consumed = True
                         elif hp in finally_handler_hps:
                             record_out['finally_events'].append(ev_for_scope)
                         if (can_forward and hp in forwarded
