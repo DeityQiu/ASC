@@ -15189,9 +15189,27 @@ class Run {
             )
             return code, [(2, 3, [], 7), (11, 4, [], 15)]
 
+        def protected(c):
+            code, handlers = body(c)
+            return code, [(1, 1, [], 15)] + handlers
+
+        def direct(c):
+            code = (
+                b'\x12\xf0\x1d\x02\x13\x00\x53\x00'
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][work], 2)
+                + b'\x1e\x02\x0f\x00\x0d\x01\x1e\x02\x27\x01\x0d\x01'
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][caught], 0x10)
+                + b'\x0a\x00\x0f\x00'
+            )
+            return code, [(1, 1, [], 12), (2, 5, [], 9), (11, 1, [], 12)]
+
         dex = _build_custom_dex([{
             'desc': b'LKeep;', 'access': 1, 'super': lock,
-            'directs': [(b'run', b'I', (lock,), 9, (3, 1, 2, body))],
+            'directs': [
+                (b'run', b'I', (lock,), 9, (3, 1, 2, body)),
+                (b'covered', b'I', (lock,), 9, (3, 1, 2, protected)),
+                (b'direct', b'I', (lock,), 9, (3, 1, 2, direct)),
+            ],
         }], extra_methods=[work, after, caught])
         for mode in ('', 'dispatch'):
             with patch.dict(os.environ, {'ASC_STRUCTURE': mode}):
@@ -15217,6 +15235,7 @@ class Probe {
         if (mode == 2) throw hook;
     }
     static int caught(int id, Throwable value) {
+        if (value instanceof NullPointerException && id == -1) return 42;
         if (value != (mode == 2 ? hook : body)) throw new AssertionError();
         return id;
     }
@@ -15228,6 +15247,10 @@ class Probe {
         } catch (NullPointerException expected) {
             if (calls != 0) throw new AssertionError("hook on failed acquisition");
         }
+        if (Keep.covered(null) != 42 || calls != 0) throw new AssertionError("wrong acquisition handler");
+        if (Keep.direct(null) != 42 || Keep.direct(lock) != 83) throw new AssertionError("wrong acquisition value");
+        mode = 1;
+        if (Keep.direct(lock) != 83 || calls != 0) throw new AssertionError("wrong body value");
         for (mode = 0; mode <= 2; mode++) {
             if (Keep.run(lock) != (mode == 0 ? -1 : 83) || calls != mode || Thread.holdsLock(lock))
                 throw new AssertionError();
@@ -15236,7 +15259,8 @@ class Probe {
 }
 """, encoding='utf-8')
                 subprocess.run(['javac', 'Keep.java', 'Probe.java'], cwd=root, check=True)
-                subprocess.run(['java', 'Probe'], cwd=root, check=True, timeout=15)
+                result = subprocess.run(['java', 'Probe'], cwd=root, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr + src)
 
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil

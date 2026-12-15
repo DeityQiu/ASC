@@ -60,7 +60,19 @@ from dadguard.decompiler.instruction import (
 )
 from dadguard.decompiler.util import common_dom
 
+
+class _AcquisitionPoint(IRForm):
+    """Keep the original exceptional dataflow after moving the lock to Sync.
+
+    It emits nothing. The synchronized statement performs the acquisition.
+    """
+
+    def has_side_effect(self):
+        return True
+
+
 _THROWING = (
+    _AcquisitionPoint,
     InvokeInstruction,
     StaticExpression,
     NewInstance,
@@ -2071,8 +2083,14 @@ def mark_synchronized(graph):
                     continue
                 types = catcher.catch_types or [catcher.catch_type]
                 if any(t in _NPE_CATCH_TYPES for t in types):
-                    if catcher in further:
+                    if catcher in further or (
+                        outside and any(catcher in graph.catch_edges.get(n, ()) for n in kept_outside_nodes)
+                    ):
+                        # Preserve values at acquisition, not just the route
+                        # to the outer catch shared with a released throw.
                         marker.sync_acquire.add(catcher)
+                        if eff_site is site:
+                            s_ins.insert(e_idx, _AcquisitionPoint())
                     break
             # the catch blocks of the same try are around the block
             if outside:
