@@ -5796,6 +5796,27 @@ class SynchronizedShapeTests(unittest.TestCase):
         graph.add_catch_edge(again, again)
         return graph, regions, (block, first, unlock, throw, again)
 
+    def test_inner_release_precedes_every_entry_to_the_same_outer_exit(self):
+        from itertools import permutations
+        from dadguard.decompiler.basic_blocks import ThrowBlock
+        from dadguard.decompiler.instruction import (
+            MonitorExitExpression, MoveExceptionExpression, ThrowExpression, Variable,
+        )
+
+        graph, regions, (_, first, _, _, second) = self._dx()
+        inner = ThrowBlock('inner', [
+            MoveExceptionExpression(Variable(0), 'Ljava/lang/Throwable;'),
+            MonitorExitExpression(Variable(1)),
+            ThrowExpression(Variable(0)),
+        ])
+        graph.add_node(inner)
+        inner.in_catch = True
+        graph.add_catch_edge(inner, second)
+        for order in permutations((first, second, inner)):
+            actual = regions._order_sync_handlers_inner_first(graph, order)
+            self.assertIs(actual[0], inner)
+            self.assertEqual(set(actual[1:]), {first, second})
+
     def test_the_unlock_dx_tries_again(self):
         graph, regions, (block, first, unlock, throw, again) = self._dx()
         lock, chain, between, beside = regions._monitor_handler(graph, first)
@@ -14830,6 +14851,39 @@ class RetryProbe {
 """, encoding='utf-8')
                 subprocess.run(['javac', 'Retry.java', 'RetryProbe.java'], cwd=root, check=True)
                 subprocess.run(['java', 'RetryProbe'], cwd=root, timeout=15, check=True)
+
+    def test_nested_unlock_targets_the_second_entry_of_an_outer_release(self):
+        import struct
+
+        obj = b'Ljava/lang/Object;'
+        both = (b'LProbe;', b'both', b'V', (obj, obj))
+        closed = (b'LProbe;', b'closed', b'V', (obj, obj))
+
+        def body(c):
+            code = (
+                b'\x1d\x01\x1d\x02'                                      # 0: outer then inner
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][both], 0x21)
+                + b'\x1e\x02\x1e\x01\x0e\x00'                            # 5: normal releases
+                + b'\x0d\x00\x1e\x01\x27\x00'                            # 8: first outer entry
+                + b'\x0d\x00\x28\xfd'                                    # 11: second, goto 9
+                + b'\x0d\x00\x1e\x02\x27\x00'                            # 13: inner release
+                + b'\x0d\x00'                                             # 16: finally outside
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][closed], 0x21)
+                + b'\x27\x00'
+            )
+            return code, [
+                (1, 1, [], 8), (2, 4, [], 13), (9, 1, [], 11),
+                (10, 1, [], 16), (14, 1, [], 13), (15, 1, [], 11),
+            ]
+
+        dex = _build_custom_dex([{
+            'desc': b'LFunnel;', 'access': 1, 'super': obj,
+            'directs': [(b'run', b'V', (obj, obj), 9, (3, 2, 2, body))],
+        }], extra_methods=[both, closed])
+        src = AscHandler().getclass(dex, 'LFunnel;')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertEqual(src.count('synchronized ('), 2, src)
+        self.assertEqual(src.count('Probe.closed('), 1, src)
 
     def test_synchronized_handler_cycle_never_puts_an_outer_release_first(self):
         import shutil

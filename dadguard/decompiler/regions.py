@@ -1320,8 +1320,9 @@ def _has_catchall_into(graph, node, covered):
 def _order_sync_handlers_inner_first(graph, raw_handlers):
     raw_set = set(raw_handlers)
     outer_of = {}
+    release_entries = {}
     for h in raw_handlers:
-        ch_nodes, _, ch_others = _handler_chain(graph, h)
+        ch_nodes, instructions, ch_others = _handler_chain(graph, h)
         seeds = list((ch_nodes or [h]) + list(ch_others or ()))
         seed_set = set(seeds)
         q = [
@@ -1345,6 +1346,15 @@ def _order_sync_handlers_inner_first(graph, raw_handlers):
                 for c in graph.catch_edges.get(cur, ())
                 if c not in seen_o and not hasattr(c, 'sync_enter')
             )
+        # Several catch entries can converge on one exceptional unlock.
+        # An inner throw routed to any entry must precede them all. Join
+        # these entries in one component without adding all pairwise edges.
+        exits = [i for i in (instructions or ()) if isinstance(i, MonitorExitExpression)]
+        if len(exits) == 1:
+            first = release_entries.setdefault(exits[0], h)
+            if first is not h:
+                outer_of[first].add(h)
+                outers.add(first)
         outer_of[h] = outers
 
     # A business catch and an exceptional release can protect one
