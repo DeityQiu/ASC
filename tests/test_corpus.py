@@ -6580,6 +6580,78 @@ class Probe {
                 subprocess.run(['javac', '-d', '.', 'Run.java', 'Shared.java'], cwd=root, check=True)
                 subprocess.run(['java', '-cp', '.', 'pkg.Run'], cwd=root, check=True)
 
+    def test_outer_catch_does_not_extend_over_a_throwing_inner_handler(self):
+        """An intervening catch-all covers the read, not its own recovery call."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        broad = b'Ljava/lang/Exception;'
+        functions = [(b'LProbe;', name, b'V', ()) for name in (
+            b'first', b'read', b'last', b'recover',
+        )]
+
+        def body(c, covered=False):
+            def call(i):
+                return struct.pack('<HHH', 0x71, c['m'][functions[i]], 0)
+
+            code = (
+                call(0) + call(1) + call(2) + b'\x12\x00\x0f\x00'
+                + b'\x0d\x00' + call(3) + b'\x12\xe0\x0f\x00'
+                + b'\x0d\x00\x12\xf0\x0f\x00'
+            )
+            outside = [(c['t'][broad], 17)]
+            ranges = [(0, 3, outside, None), (3, 3, [], 11), (6, 3, outside, None)]
+            if covered:
+                ranges.append((12, 3, outside, None))
+            return code, ranges
+
+        dex = _build_custom_dex([{
+            'desc': b'LCoverage;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'open', b'I', (), 9, (1, 0, 0, body)),
+                (b'covered', b'I', (), 9, (1, 0, 0, lambda c: body(c, True))),
+            ],
+        }], extra_methods=functions + [(broad, b'<init>', b'V', ())])
+        src = AscHandler().getclass(dex, 'LCoverage;')
+        with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
+            dispatched = AscHandler().getclass(dex, 'LCoverage;')
+        self.assertIn('Probe.recover()', src)
+        if not (shutil.which('javac') and shutil.which('java')):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Probe.java').write_text("""
+class Probe {
+    static int fail;
+    static final RuntimeException error = new IllegalStateException();
+    static void first() { if (fail == 1) throw error; }
+    static void read() { if (fail == 2 || fail == 4) throw error; }
+    static void last() { if (fail == 3) throw error; }
+    static void recover() { if (fail == 4) throw error; }
+    public static void main(String[] args) {
+        for (fail = 0; fail < 4; ++fail) {
+            int expected = fail == 0 ? 0 : fail == 2 ? -2 : -1;
+            if (Coverage.open() != expected || Coverage.covered() != expected)
+                throw new AssertionError(fail);
+        }
+        if (Coverage.covered() != -1) throw new AssertionError("missing outer catch");
+        try {
+            Coverage.open();
+            throw new AssertionError("recovery was incorrectly covered");
+        } catch (RuntimeException e) {
+            if (e != error) throw e;
+        }
+    }
+}
+""", encoding='utf-8')
+            for output in (src, dispatched):
+                (root / 'Coverage.java').write_text(output, encoding='utf-8')
+                subprocess.run(['javac', 'Coverage.java', 'Probe.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Probe'], cwd=root, timeout=15, check=True)
+
     def test_throwing_reads_between_disjoint_ranges_escape_both_catches(self):
         """R8 can leave a throwing instruction between two equal ranges."""
         import shutil

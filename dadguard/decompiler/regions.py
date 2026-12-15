@@ -2640,6 +2640,18 @@ def _reaches_over(graph, group):
     meant: what it throws gets to this one's handlers through that one's.
     """
     protected = set(group.protected)
+    # A catch block with no normal predecessor can be added by
+    # _close_region after the core has been computed. An inner catch-all
+    # protects its try body, but it does not catch failures of its own
+    # recovery code. Enclosing that code would change who handles them.
+    for node in group.region - group.core:
+        if (
+            graph.reverse_catch_edges.get(node)
+            and not graph.catch_edges.get(node)
+            and not hasattr(node, 'sync_enter')
+            and _can_enter_handler(node, group)
+        ):
+            return True
     for node in group.core:
         if node in protected or node in group.handlers:
             continue
