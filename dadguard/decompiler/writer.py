@@ -1174,6 +1174,40 @@ class Writer:
             ('NAME_CLASS_NEW', '%s' % get_type(atype), data.type, data)
         )
 
+    @staticmethod
+    def _erased_field_store(base, name, args, invoke):
+        # A temporary holding an erased load may contain any Object. Casting
+        # that argument to a field's type argument would add a checkcast.
+        # Use the erased receiver instead, keeping both field reads in place.
+        if not isinstance(base, InstanceExpression) or not getattr(invoke, 'triple', None):
+            return False
+        owner = 'L%s;' % invoke.triple[0]
+        desc = enums.key(invoke.triple[2])
+        obj = 'Ljava/lang/Object;'
+        if owner != base.ftype or not desc.endswith(')V') or obj not in desc:
+            return False
+        params = tuple(enums._parameter_types(desc))
+        erased = [
+            i for i, (p, arg) in enumerate(zip(params, args))
+            if p == obj and type(arg) is Variable and arg.get_type() == obj
+        ]
+        known = util.constructions
+        if not erased or not hasattr(known, 'field_signatures') or not hasattr(known, 'apk_signatures'):
+            return False
+        field = known.field_signatures(base.clsdesc).get((base.name, owner))
+        parsed = parse_simple_parameterized_type(field)
+        if not parsed or parsed[0] != owner:
+            return False
+        sig = known.apk_signatures(owner)
+        if not sig or not sig[0]:
+            return False
+        formals = parse_formal_bounds(sig[0])
+        raw = split_raw_method_param_signatures(sig[1].get((name, params, 'V')))
+        if not formals or len(formals) != len(parsed[1]) or not raw or len(raw) != len(params):
+            return False
+        variables = {'T%s;' % key for key, _ in formals}
+        return any(raw[i] in variables for i in erased)
+
     def visit_invoke(self, name, base, ptype, rtype, args, invokeInstr):
         if isinstance(base, ThisParam):
             if name == '<init>':
@@ -1296,6 +1330,11 @@ class Writer:
                 self.visit_base_class(shown_itf, data=itf_qual)
                 self.write('.super')
                 self.write_ext(('SUPER_QUALIFIER', '.super'))
+            elif self._erased_field_store(base, name, args, invokeInstr):
+                self.write('/* ASC: erased store */ ', data="COMMENT_NOTE")
+                self.write('((%s) ' % get_type(base.ftype), data="CAST")
+                base.visit(self)
+                self.write(')', data="CAST_END")
             else:
                 base.visit(self)
         if isinstance(base, ThisParam):

@@ -13466,6 +13466,64 @@ class RoadmapCoverageTests(unittest.TestCase):
                 subprocess.run(['javac', '-d', tmp, *sorted(p.glob('*.java'))], check=True)
                 subprocess.run(['java', '-cp', tmp, 'pkg.Run'], check=True)
 
+    def test_erased_store_reloads_the_generic_field_after_a_mutating_read(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        jars = sorted(Path('~/.cache/asc-tools').expanduser().glob('r8*.jar'))
+        if not (jars and shutil.which('java') and shutil.which('javac')):
+            self.skipTest('requires java, javac and D8')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def run(*cmd):
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return p.stdout
+
+            (root / 'Slot.java').write_text("""
+                public class Slot<T> {
+                    public Object value;
+                    public T take() { return null; }
+                    public void store(int i, T x) { value = x; }
+                    public void log(Object x) {}
+                }
+            """)
+            (root / 'Holder.java').write_text("""
+                public class Holder {
+                    public Slot<String> slot;
+                    public void copy() {
+                        Object v = slot.take();
+                        slot.log(v);
+                        ((Slot) slot).store(0, v);
+                    }
+                }
+            """)
+            run('javac', '--release', '17', 'Slot.java', 'Holder.java')
+            run('java', '-cp', str(jars[-1]), 'com.android.tools.r8.D8', '--min-api', '26',
+                '--output', '.', 'Holder.class', 'Slot.class')
+            src = AscHandler().getclass((root / 'classes.dex').read_bytes(), 'LHolder;')
+            self.assertIn('this.slot.log(', src)
+            (root / 'Holder.java').write_text(src)
+            (root / 'Run.java').write_text("""
+                class Run {
+                    public static void main(String[] args) {
+                        Holder h = new Holder();
+                        Slot<String> next = new Slot<>();
+                        Object token = new Object();
+                        h.slot = new Slot() {
+                            public Object take() { h.slot = next; return token; }
+                        };
+                        h.copy();
+                        System.out.print(next.value == token);
+                    }
+                }
+            """)
+            run('javac', '--release', '17', 'Holder.java', 'Run.java')
+            self.assertEqual(run('java', '-cp', '.', 'Run'), 'true')
+
     def test_generic_array_field_raw_access_avoids_cce(self):
         import shutil
         import subprocess
