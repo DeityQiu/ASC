@@ -650,6 +650,57 @@ class InvokeCheckTests(unittest.TestCase):
             )
             subprocess.run([JAVAC, '-d', str(root), '-cp', str(root / 'sample'), str(source)], check=True)
 
+    def test_stub_varargs_requires_a_trailing_array(self):
+        import zipfile
+        from droidasc.gates.invoke_check import build_stubs
+        from test_corpus import _build_custom_dex
+
+        # An optimizer can remove a parameter without dropping ACC_VARARGS.
+        methods = [
+            (b'none', (), 0x89, 0x09),
+            (b'scalar', (b'I',), 0x89, 0x09),
+            (b'first', (b'[I', b'I'), 0x89, 0x09),
+            (b'fixed', (b'[I',), 0x09, 0x09),
+            (b'many', (b'I', b'[I'), 0x89, 0x89),
+            (b'rows', (b'[[Ljava/lang/String;',), 0x89, 0x89),
+        ]
+        specs = [{
+            'desc': b'Lp/Args;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (name, b'V', args, flags, (len(args), len(args), 0, lambda _: b'\x0e\x00'))
+                for name, args, flags, _ in methods
+            ],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(specs))
+            for active, out in ((set(), root / 'stubs.jar'), (None, root / 'stubs')):
+                model = _load_dex_model(str(dex), 'all', active_entries=active)
+                try:
+                    build_stubs(model, out)
+                finally:
+                    _reset_util_hooks()
+                if out.is_dir():
+                    data = (out / 'p/Args.class').read_bytes()
+                else:
+                    with zipfile.ZipFile(out) as jar:
+                        data = jar.read('p/Args.class')
+                emitted = parse_class_file(data)['methods']
+                for name, args, _, expected in methods:
+                    descriptor = '(' + b''.join(args).decode() + ')V'
+                    self.assertEqual(emitted[name.decode(), descriptor][0], expected, name)
+
+            caller = root / 'Caller.java'
+            caller.write_text(
+                'import p.Args; class Caller { void run(int[] a) { Args.none(); Args.scalar(1); '
+                'Args.first(a, 2); Args.fixed(a); Args.many(1, 2, 3); Args.rows(new String[0]); } }',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                [JAVAC, '-cp', str(root / 'stubs.jar'), '-d', str(root), str(caller)], check=True,
+            )
+
     def test_interface_stubs_keep_default_private_and_abstract_methods_distinct(self):
         import zipfile
         from droidasc.gates.invoke_check import build_stubs

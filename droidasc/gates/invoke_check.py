@@ -5289,6 +5289,13 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                 return
             seen_methods.add((mname, mdesc))
             mflags = mflags_raw & 0x0DFF
+            if mflags & 0x0080:  # ACC_VARARGS
+                # Optimized DEX can retain the flag after losing the array.
+                # javac rejects the entire class if the last parameter is
+                # absent or not an array. Keep the exact erased descriptor.
+                params, _ = split_params(mdesc)
+                if not params or not params[-1].startswith('['):
+                    mflags &= ~0x0080
             if is_dup_bridge:
                 mflags |= 0x1040
             if mname == '<init>':

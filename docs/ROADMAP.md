@@ -2773,3 +2773,9 @@ app-release 的 `cj.<init>` 在 DEX 偏移 2 调用 `BiometricPrompt$Authenticat
 在只有 `Older.Callback` 的 SDK 中，`Host` 继承这个类型。即使类路径和 APK 都提供名为 `Host$Callback` 的顶层类，盲目改写成 `Host.Callback` 也能编译通过，实际父类却变成了 `Older$Callback`。JDK 21 和 26 均已复现。
 
 MCP 现在按类路径顺序读取外层类型的 `InnerClasses` 表，核实每一层的声明者、简单名和二进制类名。只有整条成员关系都能确认时才转换。验证包含声明了成员的 SDK 目录、只有继承成员和同名顶层文件的旧 SDK JAR、目录与 JAR 顺序互换、两层成员、字面量及注释。单文件测试从生成的类文件读取真实父类。没有改动用户的 MCP 配置。
+
+### 依赖桩里失去末尾数组的可变参数方法
+
+TikTok 30 的 `classes5.dex` 中，`LX/91Z;->LJIIIZ()V` 的访问标志是 `0x91`。它不接受任何实参，却仍带有 `ACC_VARARGS`。JDK 26 读取依赖桩时会拒绝整个类，连调用其他方法的 `X/Zu5.java` 和 `TuxTooltipPopupWindow.java` 也无法生成类文件。
+
+写桩时按实际方法描述符检查，仅在最后一个形参为数组时保留原有的可变参数标志。参数、返回类型、方法名和调用点均不变。最小 DEX 同时覆盖无参数、标量、数组后跟标量、普通数组、基本类型可变参数和多维引用数组。测试读回活动与未选中 DEX 的桩，逐方法核对描述符、标志位，再用 javac 编译调用方。
