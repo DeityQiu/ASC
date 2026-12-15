@@ -3550,7 +3550,7 @@ _INLINE_PAIR = (
 
 
 def _elided_unlock_markers(dex, method, records, dex_calls, jvm_calls):
-    """Recognize exactly two empty marker pairs bracketing the two exits.
+    """Require two empty marker pairs for every distinct lock register.
 
     Check the input bytes independently of the decompiled source. Neither
     a missing definition nor a partial deletion is an equivalence proof.
@@ -3560,7 +3560,9 @@ def _elided_unlock_markers(dex, method, records, dex_calls, jvm_calls):
         return False
     if any(call[1] == _INLINE_MARKER for call in jvm_calls):
         return False
-    if tuple(c for c in dex_calls if c[1] == _INLINE_MARKER) != _INLINE_PAIR * 2:
+    calls = tuple(c for c in dex_calls if c[1] == _INLINE_MARKER)
+    count = len(calls) // 4
+    if not count or calls != _INLINE_PAIR * (2 * count):
         return False
     from droidasc.asc_client.constructions import empty_finally_markers
     from droidasc.asc_core.models.dvm_opcode import opcodes
@@ -3568,7 +3570,7 @@ def _elided_unlock_markers(dex, method, records, dex_calls, jvm_calls):
     if not empty_finally_markers(records[owner][0]):
         return False
     buf, off = dex.buf, method._code_off
-    if not off or _H(buf, off + 6)[0] != 1:
+    if not off or _H(buf, off + 6)[0] < count:
         return False
     pc = off + 16
     end = pc + 2 * _I(buf, off + 12)[0]
@@ -3595,11 +3597,11 @@ def _elided_unlock_markers(dex, method, records, dex_calls, jvm_calls):
                 markers.append((pc, arg))
         pc += opcodes[op].oplen * 2
     return (
-        len(enters) == 1 and len(exits) == 2 and len(markers) == 4
-        and len({arg for _, arg in markers}) == 1
-        and all(reg == enters[0] and markers[i * 2][0] == pos - 6
-                and markers[i * 2 + 1][0] == pos + 2
-                for i, (pos, reg) in enumerate(exits))
+        len(enters) == len(set(enters)) == count
+        and collections.Counter(reg for _, reg in exits) == collections.Counter(enters * 2)
+        and len(markers) == len(calls) and len({arg for _, arg in markers}) == 1
+        and all(markers[i * 2][0] == pos - 6 and markers[i * 2 + 1][0] == pos + 2
+                for i, (pos, _) in enumerate(exits))
     )
 
 
@@ -6625,8 +6627,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 stats['total_javac_invokes'] += len(cinvs)
                 empty_unlocks = _elided_unlock_markers(dex, dm, cls_records, dinvs, cinvs)
                 if empty_unlocks:
+                    before = len(dinvs)
                     dinvs = [call for call in dinvs if call not in _INLINE_PAIR]
-                    m_sugar['empty_inline_unlock_markers'] += 4
+                    m_sugar['empty_inline_unlock_markers'] += before - len(dinvs)
 
                 top_dex_prefix = desc[1:-1].split('$', 1)[0] + '$'
                 top_bin_prefix = bin_name.split('$', 1)[0] + '$'
@@ -7679,9 +7682,14 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                 if d_counter == c_counter:
                     _check_method_order()
-                    stats['exact_match_methods'] += 1
-                    noise.update(m_noise)
-                    for k in m_noise:
+                    if m_sugar:
+                        stats['sugar_equivalent_methods'] += 1
+                        sugar_rule_methods.update(m_sugar.keys())
+                    else:
+                        stats['exact_match_methods'] += 1
+                    combined = m_noise + m_sugar
+                    noise.update(combined)
+                    for k in combined:
                         noise_methods[k] += 1
                     continue
 

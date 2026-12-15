@@ -651,6 +651,49 @@ class ExprProbe {
                     _reset_util_hooks()
                 self.assertTrue(scope['monitor_shifts'], scope)
 
+    def test_separate_inline_locks_require_every_empty_marker_pair(self):
+        from droidasc.gates.invoke_check import compare_invokes
+        from test_corpus import _inline_lock_fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'classes.dex'
+            code = """
+                class Work { static native Object run(Object lock); }
+                class InlineLock {
+                    public static Object call(Object a, Object b) {
+                        synchronized (a) { if (b != null) Work.run(a); }
+                        synchronized (b) { return Work.run(b); }
+                    }
+                }
+            """
+            out = _compile_java(root, code)
+            (out / 'Work.class').unlink()
+            for mode in ('empty', 'start', 'end', 'synchronized', 'initializer', 'broken', 'missing'):
+                with self.subTest(mode=mode):
+                    path.write_bytes(_inline_lock_fixture(mode, repeated=True)[0])
+                    try:
+                        model = _load_dex_model(str(path), 'classes.dex')
+                        calls = compare_invokes(model, out)
+                        scope = compare_expr_and_scopes(model, out)
+                    finally:
+                        _reset_util_hooks()
+                    self.assertEqual(bool(calls['missing_or_extra']), mode != 'empty', calls)
+                    self.assertEqual(bool(scope['monitor_shifts']), mode != 'empty', scope)
+                    self.assertEqual(calls['noise'].get('empty_inline_unlock_markers', 0),
+                                     8 if mode == 'empty' else 0)
+
+            # Keep both calls, move only the second one past the release.
+            path.write_bytes(_inline_lock_fixture(repeated=True)[0])
+            out = _compile_java(root, code.replace('synchronized (b)', 'synchronized (b) {}'))
+            (out / 'Work.class').unlink()
+            try:
+                model = _load_dex_model(str(path), 'classes.dex')
+                scope = compare_expr_and_scopes(model, out)
+            finally:
+                _reset_util_hooks()
+            self.assertTrue(scope['monitor_shifts'], scope)
+
     def test_dispatcher_preserves_each_ordered_filter_and_rejects_bad_routes(self):
         from droidasc.gates.expr_check import parse_class_expr_and_scopes
 
