@@ -1354,9 +1354,9 @@ def lift_constructor_switch(graph, tree):
                 return False
             head = body[0]
             index = _constructor_call(head.instructions)
-            if graph.catch_edges.get(head.node) or index not in (0, 1):
+            if graph.catch_edges.get(head.node) or index is None:
                 return False
-            if index and not _constructor_null_check(head.instructions[0]):
+            if not all(_constructor_null_check(ins) for ins in head.instructions[:index]):
                 return False
             # Exclude fallthrough and a duplicated prefix reached from
             # somewhere other than the switch.

@@ -376,6 +376,63 @@ def _has_flexible_constructors():
 class JavaSyntaxTests(unittest.TestCase):
     """P3: the output has to be Java, not a dump of DEX flags."""
 
+    def test_constructor_switch_keeps_both_checks_before_super(self):
+        import struct
+        import subprocess
+        import tempfile
+
+        obj, parent = b'Ljava/lang/Object;', b'LParent;'
+        check = (obj, b'getClass', b'Ljava/lang/Class;', ())
+        ctor = (parent, b'<init>', b'V', (obj, obj))
+
+        def render(second):
+            def body(c):
+                def guard(register):
+                    return struct.pack('<BBHH', 0x6e, 0x10, c['m'][check], register)
+
+                init = struct.pack('<BBHH', 0x70, 0x30, c['m'][ctor], 0x210)
+                return (
+                    struct.pack('<BBi', 0x2c, 3, 18)
+                    + guard(1) + guard(second) + init + b'\x0e\x00'
+                    + init + b'\x0e\x00\x00\x00'
+                    + struct.pack('<HHii', 0x0200, 1, 1, 13)
+                )
+
+            dex = _build_custom_dex([{
+                'desc': b'LGuardPair;', 'access': 1, 'super': parent,
+                'directs': [(b'<init>', b'V', (obj, obj, b'I'), 0x10001, (4, 4, 3, body))],
+            }], extra_methods=[ctor, check])
+            return AscHandler().getclass(dex, 'LGuardPair;')
+
+        src = render(2)
+        self.assertEqual(src.count('super(p1, p2);'), 1, src)
+        self.assertLess(src.index('p1.getClass()'), src.index('p2.getClass()'))
+        self.assertLess(src.index('p2.getClass()'), src.index('super(p1, p2);'))
+        self.assertNotIn('// ASC: identical constructor', render(0))
+        if not _has_flexible_constructors():
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'GuardPair.java').write_text(src, encoding='utf-8')
+            (root / 'Parent.java').write_text("""
+class Parent {
+    static int calls;
+    Parent(Object a, Object b) { calls++; }
+    public static void main(String[] args) {
+        Object o = new Object();
+        new GuardPair(null, null, 1);
+        new GuardPair(o, o, 2);
+        try { new GuardPair(null, o, 2); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        try { new GuardPair(o, null, 2); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        if (calls != 2) throw new AssertionError(calls);
+    }
+}
+""", encoding='utf-8')
+            subprocess.run(['javac', 'Parent.java', 'GuardPair.java'], cwd=root, check=True)
+            subprocess.run(['java', 'Parent'], cwd=root, timeout=15, check=True)
+
     def test_branch_local_null_check_before_common_super(self):
         import struct
         import subprocess
