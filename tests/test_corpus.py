@@ -16232,6 +16232,88 @@ class Hook {
                     subprocess.run(['javac', 'Hook.java', 'Early.java'], cwd=root, check=True)
                     subprocess.run(['java', 'Hook'], cwd=root, timeout=15, check=True)
 
+    def test_synchronized_receiver_read_is_not_hoisted_before_the_enter(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        obj = b'Ljava/lang/Object;'
+        box = b'LGuarded;'
+        guard = (box, b'guard', obj)
+        value = (box, b'value', obj)
+        start = (b'LProbe;', b'start', b'V', ())
+        read = (b'LProbe;', b'read', b'V', (obj,))
+
+        def peek(c):
+            code = (
+                struct.pack('<HHH', 0x71, c['m'][start], 0)             # 0 may throw before acquiring
+                + struct.pack('<BBH', 0x54, 0x20, c['f'][guard])         # 3 v0 = this.guard
+                + b'\x1d\x00'                                            # 5 enter
+                + struct.pack('<BBH', 0x54, 0x21, c['f'][value])         # 6 v1 = this.value
+                + b'\x38\x01\x05\x00'                                   # 8 if null, release
+                + struct.pack('<HHH', 0x1071, c['m'][read], 1)           # 10 protected call
+                + b'\x1e\x00\x11\x01'                                   # 13 release, return v1
+                + b'\x0d\x01\x1e\x00\x27\x01'                           # 15 catch, release, throw
+            )
+            return code, [(10, 3, [], 15)]
+
+        spec = {
+            'desc': box, 'access': 1, 'super': obj,
+            'ifields': [(b'guard', obj, 0), (b'value', obj, 0x40)],
+            'virtuals': [(b'peek', obj, (), 1, (3, 1, 1, peek))],
+        }
+        dex = _build_custom_dex([spec], extra_methods=[start, read])
+        missing = _build_custom_dex(
+            [dict(spec, ifields=spec['ifields'][:1])],
+            extra_fields=[value], extra_methods=[start, read],
+        )
+        for mode in ('auto', 'dispatch'):
+            with self.subTest(mode=mode), patch.dict(os.environ, ASC_STRUCTURE=mode):
+                self.assertIn('// monitor-', AscHandler().getclass(missing, 'LGuarded;'))
+                src = AscHandler().getclass(dex, 'LGuarded;')
+                self.assertNotIn('// monitor-', src, src)
+                self.assertIn('synchronized (', src, src)
+                if shutil.which('javac') and shutil.which('java'):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        (root / 'Guarded.java').write_text(src, encoding='utf-8')
+                        (root / 'Probe.java').write_text("""
+class Probe {
+    static final Guarded box = new Guarded();
+    static final Object stored = new Object();
+    static Object result;
+    static int reads;
+    static void start() {
+        if (Thread.holdsLock(box.guard)) throw new AssertionError("early enter");
+    }
+    static void read(Object value) {
+        if (!Thread.holdsLock(box.guard) || value != stored) throw new AssertionError();
+        reads++;
+    }
+    public static void main(String[] args) throws Exception {
+        box.guard = new Object();
+        if (box.peek() != null || reads != 0) throw new AssertionError();
+        Thread t = new Thread(() -> result = box.peek());
+        synchronized (box.guard) {
+            t.start();
+            long until = System.nanoTime() + 5_000_000_000L;
+            while (t.getState() != Thread.State.BLOCKED) {
+                if (!t.isAlive() || System.nanoTime() >= until) throw new AssertionError("no enter");
+                Thread.sleep(1);
+            }
+            box.value = stored;
+        }
+        t.join();
+        if (result != stored || reads != 1) throw new AssertionError("stale read");
+    }
+}
+""", encoding='utf-8')
+                        subprocess.run(['javac', 'Guarded.java', 'Probe.java'], cwd=root, check=True)
+                        subprocess.run(['java', 'Probe'], cwd=root, timeout=15, check=True)
+                self.assertLess(src.index('synchronized ('), src.index('this.value'), src)
+
     def test_synchronized_initial_field_read_requires_resolved_nonnull_owner(self):
         import shutil
         import struct

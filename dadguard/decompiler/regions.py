@@ -469,13 +469,17 @@ def _resolved_guard_read(graph, site, pos):
         and lock.lhs == enter.ref and lock.rhs.arg != lock.lhs
         and lock.rhs.arg == read.rhs.arg
         and lock.rhs.clsdesc == read.rhs.clsdesc
-        and lock.rhs.ftype == 'Ljava/lang/Object;' and read.rhs.ftype == 'Z'
+        and lock.rhs.ftype == 'Ljava/lang/Object;'
         and read.lhs != enter.ref and never_throws(ins[-1])
     ):
         return False
-    proof = getattr(util.constructions, 'declares_public_instance_field', None)
+    receiver = read.rhs.var_map.get(read.rhs.arg)
+    caller = receiver.type if isinstance(receiver, ThisParam) else None
+    if caller != read.rhs.clsdesc and read.rhs.ftype != 'Z':
+        return False
+    proof = getattr(util.constructions, 'declares_instance_field', None)
     return proof is not None and all(
-        proof(field.clsdesc, field.name, field.ftype)
+        proof(field.clsdesc, field.name, field.ftype, caller=caller)
         for field in (lock.rhs, read.rhs)
     )
 
@@ -1829,7 +1833,17 @@ def mark_synchronized(graph):
             resolved_read = False
             if site not in protected_set and enter_idxs:
                 tail_ins = site_ins[enter_idxs[-1] + 1 :]
-                if any(
+                # A read through this can be non-throwing and still need
+                # the acquire barrier. A throwing prefix prevents the usual
+                # split, so insist on proof here instead of hoisting it.
+                guard_read = (
+                    len(tail_ins) == 2
+                    and isinstance(tail_ins[0], AssignExpression)
+                    and isinstance(tail_ins[0].rhs, InstanceExpression)
+                    and isinstance(tail_ins[1], ConditionalZExpression)
+                    and any(may_throw(ins) for ins in site_ins[:enter_idxs[-1]])
+                )
+                if guard_read or any(
                     _is_usable_exit_ins(
                         ins, register, site, graph, site_blocked, base_protected
                     )
