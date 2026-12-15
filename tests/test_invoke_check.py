@@ -1030,6 +1030,79 @@ class InvokeCheckTests(unittest.TestCase):
             self.assertEqual(len(bad['overload_shifts']), 1)
             self.assertEqual(bad['overload_shifts'][0][2], '(Ljava/lang/String;)V')
 
+    def test_boolean_run_rejects_external_entries_and_nonliteral_arms(self):
+        from droidasc.gates.invoke_check import _boolean_runs
+
+        code = bytes.fromhex('99 00 07 04 a7 00 04 03 b1')
+        blocks = [(0, 3), (3, 7), (7, 8), (8, 9)]
+        edges = {0: {1, 2}, 1: {3}, 2: {3}, 3: set()}
+        self.assertEqual(_boolean_runs(code, blocks, edges), ((0, 3),))
+        for target in (1, 2, 3):
+            self.assertFalse(_boolean_runs(code, blocks, {**edges, 4: {target}}))
+        self.assertFalse(_boolean_runs(code, blocks, {**edges, 1: {3, 4}}))
+        # iload_0 in place of iconst_1
+        self.assertFalse(_boolean_runs(code[:3] + b'\x1a' + code[4:], blocks, edges))
+
+    def test_boolean_index_split_keeps_complete_effect_sequences(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/Index;'
+        field = (owner, b'slot', b'I')
+        first = (owner, b'a', b'V', ())
+        second = (owner, b'b', b'V', (b'I',))
+
+        def run(c, read=False):
+            start = (struct.pack('<HH', 0x0060, c['f'][field]) if read
+                     else struct.pack('<HHH', 0x0071, c['m'][first], 0))
+            pair = start + struct.pack('<HHH', 0x1071, c['m'][second], 1)
+            jump = struct.pack('<HH', 0x38, 3 + len(pair) // 2)
+            return jump + pair + b'\x0e\x00' + pair * 2 + b'\x0e\x00'
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (*first[1:], 0x109, None), (*second[1:], 0x109, None),
+                (b'run', b'V', (b'Z', b'Z'), 9, (2, 2, 1, run)),
+                (b'reads', b'V', (b'Z', b'Z'), 9, (2, 2, 1, lambda c: run(c, True))),
+            ],
+            'sfields': [(b'slot', b'I', 0x49)],
+        }])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, target = root / 'Index.java', root / 'classes.dex'
+            target.write_bytes(dex)
+            # The long arm has a physical middle block [b, a]. It must
+            # not be paired with the entire short arm [a, b].
+            pair = 'a(); b(flag ? 1 : 0);'
+            swap = 'b(flag ? 1 : 0); a();'
+            for short, long, expected in ((pair, pair * 2, False), (swap, pair * 2, True),
+                                          (pair, swap + pair, True)):
+                src.write_text(f"""
+                    package p;
+                    public class Index {{
+                        static native void a();
+                        static native void b(int n);
+                        static volatile int slot;
+                        static void reads(boolean x, boolean flag) {{
+                            if (x) {{ {short.replace('a();', '{ int t = slot; }')} return; }}
+                            {long.replace('a();', '{ int t = slot; }')}
+                        }}
+                        static void run(boolean x, boolean flag) {{
+                            if (x) {{ {short} return; }}
+                            {long}
+                        }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    shifts = compare_invokes(model, root)['order_shifts']
+                finally:
+                    _reset_util_hooks()
+                self.assertEqual({s[1] for s in shifts}, {'run', 'reads'} if expected else set(),
+                                 (short, long, shifts))
+
     def test_effects_repeated_in_exclusive_branches_keep_their_local_order(self):
         import struct
         from test_corpus import _build_custom_dex

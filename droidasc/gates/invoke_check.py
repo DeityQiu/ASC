@@ -852,6 +852,7 @@ def parse_class_file(data: bytes):
     bridges = _super_bridge_targets(raw_methods, this_cls, sup_cls, itfs, resolve_ref)
     methods = {}
     order_methods = {}
+    boolean_runs = {}
     prov_methods = {}
     str_info_methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
@@ -1197,6 +1198,9 @@ def parse_class_file(data: bytes):
                 switch_loop_nodes.update(fwd & bwd)
 
         methods[(mname, mdesc)] = (mflags, invokes)
+        runs = _boolean_runs(code_bytes, b_ranges, succs)
+        if runs:
+            boolean_runs[(mname, mdesc)] = runs
         order_methods[(mname, mdesc)] = (mflags, blocks_events, succs, frozenset(switch_loop_nodes))
         prov_methods[(mname, mdesc)] = _compute_jvm_call_provenance(
             mflags, mname, mdesc, code_bytes, exc_table, insns, b_ranges, find_block, cp
@@ -1211,6 +1215,7 @@ def parse_class_file(data: bytes):
         'field_cstrs': field_cstrs,
         'methods': methods,
         'order_methods': order_methods,
+        'boolean_runs': boolean_runs,
         'prov_methods': prov_methods,
         'str_info_methods': str_info_methods,
         'anonymous': anonymous,
@@ -2218,7 +2223,41 @@ def _anonymous_callbacks(model, compiled, anonymous):
     return {names[0]: desc for desc, names in claims.items() if len(names) == 1}
 
 
-def _effect_permutation(d_blocks, c_blocks):
+def _boolean_runs(code, ranges, successors):
+    """Return straight-line runs split only by javac's 0/1 selection.
+
+    Require both arms to push just one literal and go directly to the
+    same continuation. No external edge may enter either arm or the
+    continuation. Keep all original blocks for CFG and reaching defs.
+    """
+    candidates = []
+    for i in range(len(ranges) - 3):
+        start, end = ranges[i]
+        if end - start < 3 or code[end - 3] not in (0x99, 0x9A):
+            continue
+        if (code[end - 2:end] != b'\x00\x07'
+                or code[end:end + 5] not in (b'\x04\xa7\x00\x04\x03', b'\x03\xa7\x00\x04\x04')
+                or ranges[i + 1] != (end, end + 4)
+                or ranges[i + 2] != (end + 4, end + 5)):
+            continue
+        if (successors[i] == {i + 1, i + 2}
+                and successors[i + 1] == successors[i + 2] == {i + 3}):
+            candidates.append(i)
+    if not candidates:
+        return ()
+    incoming = collections.Counter(dst for edges in successors.values() for dst in edges)
+    runs = []
+    for i in candidates:
+        if (incoming[i + 1], incoming[i + 2], incoming[i + 3]) != (1, 1, 2):
+            continue
+        if runs and runs[-1][-1] == i:
+            runs[-1].append(i + 3)
+        else:
+            runs.append([i, i + 3])
+    return tuple(tuple(run) for run in runs)
+
+
+def _effect_permutation(d_blocks, c_blocks, runs=()):
     """Compare straight-line occurrences, even of non-unique effects.
 
     Physical block order is not an execution order. Within a block, keep
@@ -2240,13 +2279,35 @@ def _effect_permutation(d_blocks, c_blocks):
     if not original:
         return None
     compiled = group(c_blocks)
+    # A middle fragment of a long run can have exactly the bag of a
+    # different, shorter block. Only clear that mismatch when both the
+    # short block and the enclosing run match with full multiplicity.
+    joined = compiled
+    affected = collections.defaultdict(set)
+    if runs:
+        rebuilt = list(c_blocks)
+        for run in runs:
+            complete = tuple(ev for bi in run for ev in c_blocks[bi])
+            full_bag = frozenset(collections.Counter(complete).items())
+            for bi in run:
+                fragment = frozenset(collections.Counter(c_blocks[bi]).items())
+                affected[fragment].add(full_bag)
+                rebuilt[bi] = ()
+            rebuilt[run[0]] = complete
+        joined = group(rebuilt)
+
+    projections = (joined, compiled) if runs else (compiled,)
     for bag, d in original.items():
-        c = compiled.get(bag)
-        if not c or c == d or sum(d.values()) != sum(c.values()):
-            continue
-        before, after = next(iter(d - c)), next(iter(c - d))
-        at = next(i for i in range(len(before)) if before[i] != after[i])
-        return ('block_effect_order', at, before[at], after[at])
+        for projection in projections:
+            c = projection.get(bag)
+            if not c or c == d or sum(d.values()) != sum(c.values()):
+                continue
+            if (runs and joined.get(bag) == d and affected[bag]
+                    and all(original.get(other) == joined.get(other) for other in affected[bag])):
+                continue
+            before, after = next(iter(d - c)), next(iter(c - d))
+            at = next(i for i in range(len(before)) if before[i] != after[i])
+            return ('block_effect_order', at, before[at], after[at])
     return None
 
 
@@ -6673,17 +6734,22 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                         if not (item[0] == 'call' and item[1] and cmname == '<init>'):
                                             ordered.append(item)
                             effects.append(writes)
-                            if has_read and len(ordered) >= 2:
+                            # Keep JVM positions even for blocks with no
+                            # reads. They can surround a 0/1 conversion and
+                            # form a single run with a neighbouring read.
+                            if is_class or (has_read and len(ordered) >= 2):
                                 accesses.append(ordered)
                         return effects, accesses
 
                     d_blocks, d_accesses = event_blocks(d_blocks_raw, False)
                     c_blocks, c_accesses = event_blocks(c_blocks_raw, True)
+                    runs = cinfo.get('boolean_runs', {}).get((cmname, cmdesc), ())
                     c_cfg = {bi: set(nxts) for bi, nxts in c_succs.items()}
                     if cmname == '<clinit>' and asc_static_bin in anon_compiled:
                         as_m = anon_compiled[asc_static_bin].get('order_methods', {}).get(('<clinit>', '()V'))
                         if as_m is not None and as_m[1]:
                             c_blocks, c_accesses = event_blocks(as_m[1], True)
+                            runs = anon_compiled[asc_static_bin].get('boolean_runs', {}).get(('<clinit>', '()V'), ())
                             c_cfg = {bi: set(nxts) for bi, nxts in as_m[2].items()}
                             c_sw_loop_nodes = as_m[3]
 
@@ -6802,13 +6868,13 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             )
 
                         if not found_shift:
-                            found_shift = _effect_permutation(d_blocks, c_blocks)
+                            found_shift = _effect_permutation(d_blocks, c_blocks, runs)
                         if found_shift:
                             order_shifts.append((bin_name, cmname, cmdesc, found_shift))
 
                     read_shift = None
                     if len(order_shifts) == prior_order and d_accesses and c_accesses:
-                        shift = _effect_permutation(d_accesses, c_accesses)
+                        shift = _effect_permutation(d_accesses, c_accesses, runs)
                         if shift:
                             read_shift = ('read_order', *shift[1:])
                             order_shifts.append((bin_name, cmname, cmdesc, read_shift))
