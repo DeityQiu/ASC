@@ -6197,6 +6197,67 @@ class HandlerOrderTests(unittest.TestCase):
     """The catch clauses of one try and the nesting of tries sharing nodes
     stay in the order the VM tries their handlers."""
 
+    def test_split_catches_preserve_cancellation_before_exception(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        special = b'Ljava/util/concurrent/CancellationException;'
+        broad = b'Ljava/lang/Exception;'
+        pick = (b'LProbe;', b'pick', b'I', (b'I',))
+        fail = (b'LProbe;', b'fail', b'V', ())
+
+        def body(c):
+            invoke = struct.pack('<HHH', 0x0071, c['m'][fail], 0)
+            code = (
+                struct.pack('<HHH', 0x1071, c['m'][pick], 2) + b'\x0a\x00'
+                + b'\x38\x00\x07\x00'
+                + invoke + b'\x12\x10\x0f\x00'
+                + invoke + b'\x12\x20\x0f\x00'
+                + b'\x0d\x00\x27\x00'
+                + b'\x0d\x01\x12\xf0\x0f\x00'
+                + b'\x0d\x01\x12\xe0\x0f\x00'
+            )
+            return code, [
+                (pc, 3, [(c['t'][special], 16), (c['t'][broad], handler)], None)
+                for pc, handler in ((6, 18), (11, 21))
+            ]
+
+        dex = _build_custom_dex([{
+            'desc': b'LCancel;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'run', b'I', (b'I',), 9, (3, 1, 1, body))],
+        }], extra_methods=[pick, fail, (special, b'<init>', b'V', ()), (broad, b'<init>', b'V', ())])
+        src = AscHandler().getclass(dex, 'LCancel;')
+        self.assertEqual(re.findall(r'catch \((CancellationException|Exception) ', src),
+                         ['CancellationException', 'Exception'] * 2, src)
+        if not (shutil.which('javac') and shutil.which('java')):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Cancel.java').write_text(src, encoding='utf-8')
+            (root / 'Probe.java').write_text("""
+import java.util.concurrent.CancellationException;
+class Probe {
+    static RuntimeException failure;
+    static int pick(int x) { return x; }
+    static void fail() { if (failure != null) throw failure; }
+    public static void main(String[] args) {
+        for (int i = 0; i <= 1; ++i) {
+            failure = null;
+            if (Cancel.run(i) != 2 - i) throw new AssertionError();
+            failure = new IllegalStateException();
+            if (Cancel.run(i) != i - 2) throw new AssertionError();
+            failure = new CancellationException();
+            try { Cancel.run(i); throw new AssertionError(); }
+            catch (CancellationException e) { if (e != failure) throw e; }
+        }
+    }
+}
+""", encoding='utf-8')
+            subprocess.run(['javac', 'Cancel.java', 'Probe.java'], cwd=root, check=True)
+            subprocess.run(['java', 'Probe'], cwd=root, timeout=15, check=True)
+
     def test_shared_handler_does_not_widen_the_catch_at_another_range(self):
         """The same catch target handles different exceptions at each PC."""
         import shutil

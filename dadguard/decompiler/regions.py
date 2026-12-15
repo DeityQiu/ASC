@@ -2801,6 +2801,41 @@ def _split_overlapping(graph, idoms, groups):
     return kept
 
 
+def _join_single_site_clauses(graph, idoms, groups):
+    # Splitting a shared handler can leave several groups for the same
+    # instruction. Growing the earlier group over a later catch head
+    # would put the later catch on the *inside*, reversing DEX priority.
+    # Reassemble sibling clauses before computing overlaps. An outer try
+    # that also protects the inner handler must remain separate.
+    sites = {}
+    for group in groups:
+        if len(group.protected) == 1:
+            sites.setdefault(group.protected[0], []).append(group)
+    removed = set()
+    for site, parts in sites.items():
+        if len(parts) < 2:
+            continue
+        clauses = list(graph.catch_edges.get(site, ()))
+        sources = {h: part for part in parts for h in part.handlers}
+        if (
+            set(clauses) != set(sources)
+            or len(sources) != sum(len(p.handlers) for p in parts)
+            or any(hasattr(h, 'sync_enter') or graph.catch_edges.get(h) for h in clauses)
+            or not any(
+                later in sources[h].region
+                for i, h in enumerate(clauses) for later in clauses[i + 1:]
+            )
+        ):
+            continue
+        combined = parts[0]
+        combined.catch_types = {h: sources[h].types_of(h) for h in clauses}
+        combined.handlers = clauses
+        _close_region(graph, idoms, combined)
+        removed.update(parts[1:])
+    if removed:
+        groups[:] = [g for g in groups if g not in removed]
+
+
 def _separate(graph, idoms, groups):
     """
     Two try blocks in a row with code between them that cannot throw: that
@@ -2808,6 +2843,7 @@ def _separate(graph, idoms, groups):
     there) and is where the second one starts, so the two overlap, which
     blocks cannot. The first then ends where the second begins.
     """
+    _join_single_site_clauses(graph, idoms, groups)
     blocked = {id(group): set() for group in groups}
     by_node = {}
     for idx, g in enumerate(groups):
