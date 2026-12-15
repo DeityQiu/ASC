@@ -606,8 +606,11 @@ class CfgCheckTests(unittest.TestCase):
                     model = _load_dex_model(str(dex_path), 'classes.dex')
                     try:
                         res = cfg_mod.compare_differential(model, cls_dir, max_methods=50)
-                        self.assertEqual(res['stats']['executed_methods'], 12)
-                        self.assertGreaterEqual(res['stats']['compared_cases'], 120)
+                        # A short count can be the first visible symptom of a JVM timeout
+                        # or a mismatch on a method's first vector. Preserve the evidence.
+                        details = {'stats': dict(res['stats']), 'first_shift': res['diff_shifts'][:1]}
+                        self.assertEqual(res['stats']['executed_methods'], 12, details)
+                        self.assertGreaterEqual(res['stats']['compared_cases'], 120, details)
                         self.assertEqual(res['diff_shifts'], [])
 
                         # Explicit multi-arg corner cases (null-before-bounds priority, MIN_VALUE/-1, NaN/-0.0)
