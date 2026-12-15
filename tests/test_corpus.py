@@ -9647,7 +9647,7 @@ def _build_custom_dex(class_specs, extra_fields=(), extra_methods=()):
     return bytes(buf)
 
 
-def _inline_lock_fixture(mode='empty'):
+def _inline_lock_fixture(mode='empty', *, repeated=False):
     """A marker-wrapped normal exit and its catch/rethrow copy."""
     import struct
 
@@ -9666,6 +9666,18 @@ def _inline_lock_fixture(mode='empty'):
             return struct.pack('<BBHH', 0x71, 0x10, c['m'][key], reg)
         unlock = invoke(before) + b'\x1e\x02' + invoke(after)
         handler = invoke(before) + b'\x1e\x02' + invoke(before) if mode == 'broken' else unlock
+        if repeated:
+            # Both locks reuse v0. A branch in the first protected range
+            # can bypass the work and go straight to the first unlock.
+            gap = invoke(work, 3) if mode == 'gap' else b''
+            second = invoke(before) + b'\x1e\x03' + invoke(after)
+            code = (b'\x12\x10\x1d\x02\x38\x03\x06\x00'
+                    + invoke(work, 2) + b'\x0c\x01' + unlock
+                    + b'\x1d\x03' + invoke(work, 3) + b'\x0c\x01' + gap + second
+                    + b'\x11\x01\x0d\x01' + handler + b'\x27\x01'
+                    + b'\x0d\x01' + second + b'\x27\x01')
+            target = 28 + len(gap) // 2
+            return code, [(2, 6, [], target), (16, 4, [], target + 9)]
         code = (b'\x1d\x02\x12\x10' + invoke(work, 2) + b'\x0c\x01'
                 + unlock + b'\x11\x01\x0d\x01' + handler + b'\x27\x01')
         return code, [(2, 4, [], 14)]
@@ -9681,7 +9693,8 @@ def _inline_lock_fixture(mode='empty'):
     marker = {'desc': owner, 'access': 1, 'super': obj, 'directs': defs}
     user = {
         'desc': b'LInlineLock;', 'access': 1, 'super': obj,
-        'directs': [(b'call', obj, (obj,), 9, (3, 1, 1, run))],
+        'directs': [(b'call', obj, (obj, obj), 9, (4, 2, 1, run)) if repeated
+                    else (b'call', obj, (obj,), 9, (3, 1, 1, run))],
     }
     if mode in ('missing', 'sibling'):
         main = _build_custom_dex([user], extra_methods=[work, before, after])
@@ -18345,6 +18358,76 @@ class Work {
                 self.assertEqual(proc.returncode, 0, proc.stderr + src)
                 out = subprocess.check_output(['java', 'Work'], cwd=base, text=True)
                 self.assertEqual(out, 'truetrueN')
+
+    def test_distinct_inline_locks_share_the_marker_argument(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.siblings import Siblings
+
+        def render(mode):
+            main, sibling = _inline_lock_fixture(mode, repeated=True)
+            handler = AscHandler()
+            if sibling:
+                handler.siblings = Siblings([lambda: [main], lambda: [sibling]])
+            return handler.getclass(main, 'LInlineLock;')
+
+        for mode in ('missing', 'start', 'end', 'initializer', 'synchronized', 'broken'):
+            with self.subTest(mode=mode):
+                source = render(mode)
+                self.assertIn('// monitor-', source)
+                self.assertIn('finallyStart(', source)
+                self.assertIn('finallyEnd(', source)
+        # The extra unprotected call in the second region can throw before
+        # release. Restore its marker calls when the lock matcher declines.
+        incomplete = render('gap')
+        self.assertIn('// monitor-', incomplete)
+        self.assertEqual(incomplete.count('finallyStart('), 2)
+        self.assertEqual(incomplete.count('finallyEnd('), 2)
+        for mode in ('empty', 'sibling'):
+            with self.subTest(mode=mode):
+                source = render(mode)
+                self.assertNotIn('// monitor-', source)
+                self.assertNotIn('finallyStart(', source)
+                self.assertEqual(source.count('synchronized ('), 2, source)
+                self.assertEqual(source.count('// ASC: omitted empty Kotlin'), 2)
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / 'InlineLock.java').write_text(source, encoding='utf-8')
+            (base / 'Work.java').write_text("""
+class Work {
+    static final Object a = new Object(), b = new Object();
+    static final RuntimeException failure = new RuntimeException();
+    static int count, failAt;
+    static Object run(Object lock) {
+        if (!Thread.holdsLock(lock) || Thread.holdsLock(lock == a ? b : a))
+            throw new AssertionError();
+        if (++count == failAt) throw failure;
+        return lock;
+    }
+    public static void main(String[] args) {
+        System.out.print(InlineLock.call(a, b) == b && count == 2);
+        for (failAt = 1; failAt <= 2; ++failAt) {
+            count = 0;
+            try { InlineLock.call(a, b); }
+            catch (RuntimeException e) {
+                System.out.print(e == failure && count == failAt
+                    && !Thread.holdsLock(a) && !Thread.holdsLock(b));
+            }
+        }
+        count = 0;
+        try { InlineLock.call(a, null); }
+        catch (NullPointerException e) { System.out.print(count == 0 && !Thread.holdsLock(a)); }
+    }
+}
+""", encoding='utf-8')
+            proc = subprocess.run(['javac', '--release', '17', 'InlineLock.java', 'Work.java'],
+                                  cwd=base, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr + source)
+            self.assertEqual(subprocess.check_output(['java', 'Work'], cwd=base, text=True),
+                             'truetruetruetrue')
 
     def test_pre_throw_kill_and_shadowed_catch_isolate_primitive_return(self):
         import shutil

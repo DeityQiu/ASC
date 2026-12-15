@@ -230,60 +230,76 @@ def _is_const_reg_assign(ins):
 
 
 def _fold_empty_unlock_markers(graph):
-    """Recognize both exits of Kotlin's four-block inline lock template.
+    """Expose Kotlin unlocks, including in loops and consecutive lock scopes.
 
-    A name alone cannot make an unprotected invocation non-throwing.
-    Require the application's definitions, including the exceptional copy,
-    before giving the ordinary monitor matcher the underlying unlocks.
+    Match each lock independently. The body's block count and the location
+    of the shared marker argument definition do not affect an empty method.
+    Only the ordinary monitor matcher may consume the underlying unlocks.
     """
-    if len(graph.nodes) != 4 or len(graph.reverse_catch_edges) != 1:
-        return
-    entry = graph.entry
-    if entry is None or len(graph.sucs(entry)) != 1:
-        return
-    body = graph.sucs(entry)[0]
-    if len(graph.sucs(body)) != 1 or len(graph.catch_edges.get(body, ())) != 1:
-        return
-    normal, handler = graph.sucs(body)[0], graph.catch_edges[body][0]
-    if (
-        len({entry, body, normal, handler}) != 4 or graph.all_preds(entry)
-        or graph.all_sucs(normal) or graph.all_sucs(handler)
-        or graph.catch_edges.get(entry) or not _has_catchall_into(graph, body, {handler})
-    ):
-        return
-    start, done, fail = entry.get_ins(), normal.get_ins(), handler.get_ins()
-    if (
-        len(start) < 2 or not isinstance(start[-2], MonitorEnterExpression)
-        or not _is_const_reg_assign(start[-1]) or len(done) < 4 or len(fail) != 5
-        or not isinstance(fail[0], MoveExceptionExpression)
-        or not isinstance(fail[-1], ThrowExpression) or fail[-1].ref != fail[0].ref
-        or any(isinstance(i, (MonitorEnterExpression, MonitorExitExpression))
-               for i in body.get_ins())
-    ):
-        return
+    if not graph.reverse_catch_edges:
+        return {}
 
     def marker(ins, name):
         return (
             isinstance(ins, AssignExpression) and ins.lhs is None
             and type(ins.rhs) is InvokeStaticInstruction
             and ins.rhs.triple == ('kotlin/jvm/internal/InlineMarker', name, '(I)V')
-            and ins.rhs.args == [start[-1].lhs]
+            and len(ins.rhs.args) == 1
         )
 
-    enter = start[-2]
-    for first, release, last in (done[:3], fail[1:4]):
-        if (
-            not marker(first, 'finallyStart') or not marker(last, 'finallyEnd')
-            or not isinstance(release, MonitorExitExpression)
-            or _lock_id_set(release) != _lock_id_set(enter)
-        ):
-            return
+    enters = collections.defaultdict(list)
+    exits = collections.defaultdict(list)
+    pairs = {}
+    for node in graph.nodes:
+        ops = node.get_ins()
+        for i, ins in enumerate(ops):
+            if isinstance(ins, MonitorEnterExpression):
+                enters[_lock_id_set(ins)].append(ins)
+            elif isinstance(ins, MonitorExitExpression):
+                exits[_lock_id_set(ins)].append(ins)
+                if (
+                    0 < i < len(ops) - 1
+                    and marker(ops[i - 1], 'finallyStart')
+                    and marker(ops[i + 1], 'finallyEnd')
+                    and ops[i - 1].rhs.args == ops[i + 1].rhs.args
+                ):
+                    pairs[ins] = (ops, ops[i - 1], ops[i + 1])
+    if not pairs:
+        return {}
     proof = getattr(util.constructions, 'has_empty_finally_markers', None)
     if proof is None or not proof():
-        return
-    done[:3] = [done[1]]
-    fail[1:4] = [fail[2]]
-    enter.empty_inline_markers = True
+        return {}
+
+    exceptional = set()
+    for handler, protected in graph.reverse_catch_edges.items():
+        if not protected or not all(
+            _has_catchall_into(graph, node, {handler}) for node in protected
+        ):
+            continue
+        _, path, others = _handler_chain(graph, handler)
+        if (
+            path and len(path) == 5 and not others and path[2] in pairs
+            and isinstance(path[0], MoveExceptionExpression)
+            and isinstance(path[4], ThrowExpression) and path[4].ref == path[0].ref
+        ):
+            exceptional.add(path[2])
+
+    removed = {}
+    for lock, unlocked in exits.items():
+        if (
+            len(lock) != 1 or len(enters[lock]) != 1 or len(unlocked) != 2
+            or not all(ins in pairs for ins in unlocked)
+            or len(exceptional.intersection(unlocked)) != 1
+            or pairs[unlocked[0]][1].rhs.args != pairs[unlocked[1]][1].rhs.args
+        ):
+            continue
+        enters[lock][0].empty_inline_markers = True
+        for ins in unlocked:
+            ops, first, last = pairs[ins]
+            ops.remove(first)
+            ops.remove(last)
+            removed[ins] = first, last
+    return removed
 
 
 def _clone_stub_reg_write(ins):
@@ -1580,7 +1596,7 @@ def mark_synchronized(graph):
     """
     _join_exception_moves(graph)
     _assign_lock_ids(graph)
-    _fold_empty_unlock_markers(graph)
+    empty_markers = _fold_empty_unlock_markers(graph)
     raw_handlers = [
         node
         for node in graph.nodes
@@ -2279,6 +2295,18 @@ def mark_synchronized(graph):
             graph.remove_node(node)
         if split_any_here:
             graph.compute_rpo()
+    if empty_markers:
+        # A failed lock proof must leave even these calls in the fallback.
+        for node in graph.nodes:
+            ops = node.get_ins()
+            for i in range(len(ops) - 1, -1, -1):
+                ins = ops[i]
+                if (
+                    isinstance(ins, MonitorExitExpression)
+                    and ins in empty_markers and not getattr(ins, 'matched', False)
+                ):
+                    first, last = empty_markers[ins]
+                    ops[i:i + 1] = [first, ins, last]
     _mark_caught_method(graph)
     _split_released_hooks(graph)
 
