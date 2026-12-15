@@ -17619,6 +17619,74 @@ class Pulse {
             self.assertEqual(proc.returncode, 0, proc.stderr + source)
             subprocess.run(['java', 'Pulse'], cwd=root, timeout=15, check=True)
 
+    def test_repeated_class_literal_releases_the_same_monitor_after_register_reuse(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        owner = b'LClassLock;'
+        run = (b'LPulse;', b'run', b'Z', ())
+
+        def render(other):
+            def body(c):
+                def lock(which):
+                    t = obj if which == other else owner
+                    return struct.pack('<BBH', 0x1c, 0, c['t'][t])
+
+                code = (
+                    lock('entry') + b'\x1d\x00'
+                    + struct.pack('<BBHH', 0x71, 0, c['m'][run], 0)
+                    + b'\x0a\x00\x38\x00\x0b\x00'             # result overwrites v0, branch to 18
+                    + lock('yes') + b'\x1e\x00\x0e\x00'
+                    + b'\x0d\x01' + lock('exception') + b'\x1e\x00\x27\x01'
+                    + lock('no') + b'\x1e\x00\x0e\x00'
+                )
+                return code, [(3, 9, [], 13)]
+
+            dex = _build_custom_dex([{
+                'desc': owner, 'access': 1, 'super': obj,
+                'directs': [(b'call', b'V', (), 9, (2, 0, 0, body))],
+            }], extra_methods=[run])
+            return AscHandler().getclass(dex, 'LClassLock;')
+
+        for position in ('entry', 'yes', 'no', 'exception'):
+            with self.subTest(different=position):
+                wrong = render(position)
+                self.assertIn('// monitor-', wrong)
+                self.assertNotIn('synchronized (', wrong)
+        source = render(None)
+        self.assertNotIn('// monitor-', source)
+        self.assertIn('synchronized (ClassLock.class)', source)
+        if not shutil.which('javac') or not shutil.which('java'):
+            self.skipTest('javac/java unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'ClassLock.java').write_text(source, encoding='utf-8')
+            (root / 'Pulse.java').write_text("""
+class Pulse {
+    static final RuntimeException failure = new RuntimeException();
+    static int count;
+    static boolean run() {
+        if (!Thread.holdsLock(ClassLock.class)) throw new AssertionError();
+        if (++count == 3) throw failure;
+        return count == 1;
+    }
+    public static void main(String[] args) {
+        for (int j = 1; j <= 3; ++j) {
+            try { ClassLock.call(); if (j == 3) throw new AssertionError(); }
+            catch (RuntimeException ex) { if (ex != failure || j != 3) throw new AssertionError(); }
+            if (Thread.holdsLock(ClassLock.class) || count != j) throw new AssertionError();
+        }
+    }
+}
+""", encoding='utf-8')
+            proc = subprocess.run(['javac', 'ClassLock.java', 'Pulse.java'], cwd=root,
+                                  text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr + source)
+            subprocess.run(['java', 'Pulse'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_preserves_outer_sync_after_catch_outside_lock(self):
         import shutil
         import struct

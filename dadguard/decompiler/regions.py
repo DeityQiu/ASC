@@ -974,10 +974,17 @@ def _assign_lock_ids(graph):
     if getattr(graph, 'entry', None) is None:
         return
     all_regs = set()
+    class_defs = collections.Counter()
     for node in graph.nodes:
         for ins in node.get_ins() or ():
             if isinstance(ins, (MonitorEnterExpression, MonitorExitExpression)):
                 all_regs.add(ins.ref)
+            elif (
+                _is_const_reg_assign(ins) and ins.rhs.type == 'Ljava/lang/Class;'
+                and ins.rhs.clsdesc
+            ):
+                all_regs.add(ins.lhs)
+                class_defs[ins.rhs.clsdesc] += 1
             elif isinstance(ins, MoveExpression):
                 all_regs.add(ins.lhs)
                 all_regs.add(ins.rhs)
@@ -993,6 +1000,16 @@ def _assign_lock_ids(graph):
                     pass
     if not all_regs:
         return
+    def definition(ins, node, index, reg):
+        # Re-resolving a class literal in the same method yields the same
+        # Class object. Compare DEX descriptors, never rendered type names.
+        if (
+            _is_const_reg_assign(ins) and ins.rhs.type == 'Ljava/lang/Class;'
+            and class_defs[ins.rhs.clsdesc] > 1
+        ):
+            return frozenset({('CLASS', ins.rhs.clsdesc)})
+        return frozenset({('DEF', node.name, index, reg)})
+
     entry_env = {r: frozenset({('ENTRY', r)}) for r in all_regs}
     in_env = {graph.entry: entry_env}
     work = collections.deque([graph.entry])
@@ -1054,7 +1071,7 @@ def _assign_lock_ids(graph):
                 except Exception:
                     w = None
                 if w is not None:
-                    env[w] = frozenset({('DEF', node.name, idx, w)})
+                    env[w] = definition(ins, node, idx, w)
             if isinstance(ins, ThrowExpression):
                 abrupt = True
                 break
@@ -1083,7 +1100,7 @@ def _assign_lock_ids(graph):
                 except Exception:
                     w = None
                 if w is not None:
-                    env[w] = frozenset({('DEF', node.name, idx, w)})
+                    env[w] = definition(ins, node, idx, w)
 
 
 def _has_monitor(node, kind, register):
@@ -2190,6 +2207,16 @@ def mark_synchronized(graph):
                 and _lock_matches(ins, register)
             ][-1]
             enter = s_ins[e_idx]
+            if e_idx:
+                prev = s_ins[e_idx - 1]
+                if (
+                    _is_const_reg_assign(prev) and prev.lhs == enter.ref
+                    and ('CLASS', prev.rhs.clsdesc) in _lock_id_set(enter)
+                ):
+                    # The marker receives edges from all protected blocks.
+                    # It must not read subsequent uses of this register as
+                    # though they were the original class literal.
+                    enter.replace(enter.ref, prev.rhs)
             if site in unreachable_tails:
                 enter.unreachable_throw = True
             eff_site = site
