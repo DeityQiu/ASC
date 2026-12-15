@@ -3917,6 +3917,78 @@ class Child implements Contract {
                     _reset_util_hooks()
                 self.assertEqual([r[1] for r in shifts], ['loop'] if arg == 'total' else [], shifts)
 
+    def test_signed_long_comparison_keeps_both_operand_sources(self):
+        import struct
+        from test_corpus import _build_custom_dex
+
+        owner = b'Lp/Compare;'
+        compare = (b'Ljava/lang/Long;', b'compare', b'I', (b'J', b'J'))
+        sink = (owner, b'sink', b'V', (b'I',))
+
+        def body(kind):
+            def code(c):
+                # v1:v2=x, v3:v4=y, v5:v6=z. The comparison writes v0.
+                ops = b'\x31\x00\x01\x03'
+                if kind == 'explicit':
+                    ops = struct.pack('<BBHH', 0x71, 0x40, c['m'][compare], 0x4321) + b'\x0a\x00'
+                if kind == 'nested':
+                    ops += b'\xd9\x00\x00\x0e'  # rsub-int/lit8 v0, v0, 14
+                if kind == 'againstZero':
+                    ops = b'\x16\x03\x00\x00' + ops
+                return ops + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink], 0) + b'\x0e\x00'
+            return code
+
+        alternatives = {
+            'direct': ('Long.compare(x, y)', 'Long.compare(y, x)'),
+            'nested': ('14 - Long.compare(x, y)', '14 - Long.compare(x, z)'),
+            'explicit': ('Long.compare(x, y)', 'Long.compare(x, z)'),
+            'unsigned': ('Long.compare(x, y)', 'Long.compareUnsigned(x, y)'),
+            'againstZero': ('Long.compare(x, 0L)', 'Long.compare(x, 1L)'),
+        }
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': b'Ljava/lang/Object;',
+            'directs': [(b'sink', b'V', (b'I',), 0x109, None)] + [
+                (name.encode(), b'V', (b'J', b'J', b'J'), 9, (7, 6, 4, body(name)))
+                for name in alternatives
+            ],
+        }], extra_methods=[compare])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'Compare.java'
+            target = root / 'classes.dex'
+            target.write_bytes(dex)
+            for changed in (0, 1):
+                methods = [
+                    f'static void {name}(long x, long y, long z) {{ sink({values[changed]}); }}'
+                    for name, values in alternatives.items()
+                ]
+                source.write_text(
+                    'package p; public class Compare { static native void sink(int a);\n'
+                    + '\n'.join(methods) + '\n}\n', encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(source)], check=True)
+                model = _load_dex_model(str(target), 'classes.dex')
+                try:
+                    result = compare_invokes(model, root)
+                finally:
+                    _reset_util_hooks()
+                shifts = result['provenance_shifts']
+                expected = set(alternatives) - {'unsigned'} if changed else set()
+                self.assertEqual({r[1] for r in shifts}, expected, shifts)
+                missing = result['missing_or_extra']
+                self.assertEqual({r[1] for r in missing}, {'unsigned'} if changed else set(), missing)
+
+    def test_repeated_long_comparisons_reach_a_bounded_summary(self):
+        from droidasc.gates.invoke_check import _long_compare_result
+
+        # A loop can widen a result to long and feed the next comparison.
+        x = frozenset({('PARAM', 0)})
+        y = frozenset({('PARAM', 1)})
+        first = _long_compare_result(x, y)
+        self.assertNotEqual(first, _long_compare_result(y, x))
+        second = _long_compare_result(first, y)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, _long_compare_result(second, y))
+
     def test_long_bitwise_not_and_const_expr_subhead_with_counterexamples(self):
         """Gate 3 matches DEX `not-long` (`~x`) against javac `ldc2_w -1L; lxor` and DEX un-folded `(0 + 1)` index against `buf[1]`, while rejecting `x ^ 2L` and `buf[dynIdx]`."""
         import struct

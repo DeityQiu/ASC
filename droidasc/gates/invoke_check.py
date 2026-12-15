@@ -1296,7 +1296,7 @@ def parse_class_file(data: bytes):
 
 _PROV_FINE_CATS = frozenset({'IFIELD', 'SFIELD', 'CALL_RET', 'ARRAY_ELEM', 'COMPUTED'})
 _PROV_NON_COMM_OPS = frozenset({
-    'I_SUB', 'L_SUB', 'F_SUB', 'D_SUB',
+    'I_SUB', 'L_SUB', 'F_SUB', 'D_SUB', 'L_CMP',
     'I_DIV', 'L_DIV', 'F_DIV', 'D_DIV',
     'I_REM', 'L_REM', 'F_REM', 'D_REM',
     'I_SHL', 'L_SHL', 'I_SHR', 'L_SHR', 'I_USHR', 'L_USHR',
@@ -1376,8 +1376,8 @@ def _is_const_head_tuple(h: tuple) -> bool:
     )
 
 
-def _prov_head(pset) -> tuple:
-    """Extract canonical depth-1 summary tuple from `pset` (capping nested recursion at depth 2)."""
+def _prov_head(pset, *, keep_compare=True) -> tuple:
+    """Summarize an operand, retaining at most one signed comparison."""
     if not pset:
         return ()
     has_cex = 'CONST_EXPR' in pset
@@ -1388,7 +1388,9 @@ def _prov_head(pset) -> tuple:
         if isinstance(a, tuple) and a:
             k = a[0]
             if k == 'COMPUTED':
-                if (
+                if keep_compare and len(a) == 4 and a[1] == 'L_CMP':
+                    out.add(a)
+                elif (
                     len(a) == 4
                     and _is_const_head_tuple(a[2])
                     and (a[1] in _PROV_UNARY_OPS or _is_const_head_tuple(a[3]))
@@ -1409,6 +1411,15 @@ def _prov_head(pset) -> tuple:
     if not out or len(out) > 6:
         return ()
     return tuple(sorted(out, key=repr))
+
+
+def _long_compare_result(left, right):
+    # DEX cmp-long returns -1, 0 or 1, as does Long.compare on the JVM.
+    # Retain the ordered operands even inside e.g. 14 - compare(a, b).
+    # Cut off further comparisons here so a loop cannot grow an atom forever.
+    lhs = _prov_head(left, keep_compare=False)
+    rhs = _prov_head(right, keep_compare=False)
+    return frozenset({('COMPUTED', 'L_CMP', lhs, rhs)})
 
 
 def _make_computed_atom(
@@ -1546,6 +1557,8 @@ def _depth1_atom_match(ad, ac, is_inner_ctor: bool = False, has_sb: bool = False
         if cd == 'COMPUTED':
             op_d = ad[1] if len(ad) >= 2 else None
             op_c = ac[1] if len(ac) >= 2 else None
+            if op_d == op_c == 'L_CMP' and len(ad) == len(ac) == 4:
+                return _atoms_match_norm(ad, ac, is_inner_ctor=is_inner_ctor, has_sb=has_sb)
             return op_d == op_c and (ad[0] == 'COMPUTED') == (ac[0] == 'COMPUTED')
     return False
 
@@ -1600,6 +1613,10 @@ def _atoms_match_norm(ad, ac, is_inner_ctor: bool = False, has_sb: bool = False)
             opn = ad[1]
             if opn in _PROV_UNARY_OPS:
                 return _heads_match(ad[2], ac[2], is_inner_ctor=is_inner_ctor, has_sb=has_sb)
+            if opn == 'L_CMP':
+                for hd, hc in zip(ad[2:], ac[2:]):
+                    if {hd, hc} == {('NULL_ZERO',), ('CONST',)}:
+                        return False
             if opn in _PROV_NON_COMM_OPS:
                 return _heads_match(ad[2], ac[2], is_inner_ctor=is_inner_ctor, has_sb=has_sb) and _heads_match(
                     ad[3], ac[3], is_inner_ctor=is_inner_ctor, has_sb=has_sb
@@ -2066,7 +2083,7 @@ def _compute_jvm_call_provenance(
             elif op in (0x94, 0x97, 0x98):
                 p1, p2 = pop2_wide(), pop2_wide()
                 last_cmp_prov = (p1 or frozenset()) | (p2 or frozenset())
-                stk.append(frozenset({'COMPUTED'}))
+                stk.append(_long_compare_result(p2, p1) if op == 0x94 else frozenset({'COMPUTED'}))
             elif (0x99 <= op <= 0x9E) or op in (0xC6, 0xC7):
                 p1 = pop1()
                 cp_u = last_cmp_prov if (0x99 <= op <= 0x9E and last_cmp_prov is not None) else (p1 or frozenset())
@@ -2193,6 +2210,8 @@ def _compute_jvm_call_provenance(
                         rp = frozenset({'CONST'})
                     elif c_own.endswith('$AscCmp') and c_nm in ('cmpl', 'cmpg'):
                         rp = frozenset({'COMPUTED'})
+                    elif (kind, c_own, c_nm, desc) == ('static', 'java/lang/Long', 'compare', '(JJ)I'):
+                        rp = _long_compare_result(*arg_ps)
                     elif (
                         c_own,
                         c_nm,
@@ -3323,6 +3342,8 @@ def scan_dex_method_provenance(
                     '(Ljava/lang/Object;)Ljava/lang/Object;',
                 ) and arg_ps:
                     last_res = arg_ps[0]
+                elif (ikind, owner_int, dm_c.name, call_desc) == ('static', 'java/lang/Long', 'compare', '(JJ)I'):
+                    last_res = _long_compare_result(*arg_ps)
                 elif (owner_int, dm_c.name, call_desc) == (
                     'java/lang/reflect/Array',
                     'getLength',
@@ -3437,7 +3458,7 @@ def scan_dex_method_provenance(
                     pb, pc_r = cur_regs.get(rb_i), cur_regs.get(rc_i)
                     if 0x2D <= op <= 0x31:
                         d_cmp_regs[a] = (pb or frozenset()) | (pc_r or frozenset())
-                        p = frozenset({'COMPUTED'})
+                        p = _long_compare_result(pb, pc_r) if op == 0x31 else frozenset({'COMPUTED'})
                     else:
                         d_cmp_regs.pop(a, None)
                         op_nm_3r = _PROV_DEX_BIN_TABLE[op - 0x90]
