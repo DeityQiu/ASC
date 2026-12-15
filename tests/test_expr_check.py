@@ -594,6 +594,45 @@ class ExprProbe {
                 events = methods[name]['try_events'].get('Ljava/lang/IllegalArgumentException;', ())
                 self.assertEqual(any(e[0] == 'call' and e[3] == 'work' for e in events), name == 'forwarded', name)
 
+    def test_repeated_sites_keep_multiplicity_and_the_first_unmatched_pair(self):
+        from droidasc.gates.expr_check import _bipartite_mismatch
+
+        # Compare every 3 by 3 compatibility matrix against a small
+        # recursive reference, including cases requiring reassignment.
+        def reference(ok):
+            assigned = [None] * 3
+
+            def visit(left, used):
+                for right, owner in enumerate(assigned):
+                    if right in used or not ok(left, right):
+                        continue
+                    used.add(right)
+                    if owner is None or visit(owner, used):
+                        assigned[right] = left
+                        return True
+                return False
+
+            for left in range(3):
+                if not visit(left, set()):
+                    return left, assigned.index(None)
+            return None
+
+        for mask in range(1 << 9):
+            def possible(x, y):
+                return mask & (1 << (3 * x + y))
+            self.assertEqual(_bipartite_mismatch(range(3), range(3), possible), reference(possible), mask)
+
+        # One augmenting path is longer than the normal recursion limit.
+        sites = range(1200)
+
+        def displaced(x, y):
+            return y == 0 if x == 1199 else y in (x, x + 1)
+
+        self.assertIsNone(_bipartite_mismatch(sites, sites, displaced))
+        eq = lambda x, y: x == y
+        self.assertIsNone(_bipartite_mismatch(['a'] * 4096, ['a'] * 4096, eq))
+        self.assertEqual(_bipartite_mismatch(['b', 'b', 'a'], ['b', 'a', 'a'], eq), ('b', 'a'))
+
     def test_forwarding_through_nested_cleanup_with_a_loop_checks_every_exit(self):
         from droidasc.gates.expr_check import parse_class_expr_and_scopes
 

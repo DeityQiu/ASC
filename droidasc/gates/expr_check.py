@@ -2693,6 +2693,52 @@ def _choice_orientations(scan, normalize, is_class):
     return result
 
 
+def _bipartite_mismatch(d_items, c_items, compatible):
+    """Inject DEX sites into distinct compatible class sites in input order.
+
+    A long initializer often repeats a few array operations thousands of
+    times. Keep one bit per candidate, with separate bits for duplicate
+    sites. Traversal follows the same left-to-right augmenting paths as
+    recursive DFS, including which unmatched pair is reported on failure.
+    The caller checks counts and any extra class sites separately.
+    """
+    if len(d_items) <= len(c_items) and all(compatible(d, c) for d, c in zip(d_items, c_items)):
+        return None
+    columns = {}
+    for i, item in enumerate(c_items):
+        columns[item] = columns.get(item, 0) | (1 << i)
+    masks = {}
+    for item in d_items:
+        if item not in masks:
+            masks[item] = sum(bits for other, bits in columns.items() if compatible(item, other))
+
+    owners = [-1] * len(c_items)
+    for source in range(len(d_items)):
+        path = [source]
+        edges = []
+        visited = 0
+        while path:
+            candidates = masks[d_items[path[-1]]] & ~visited
+            if not candidates:
+                path.pop()
+                if edges:
+                    edges.pop()
+                continue
+            first = candidates & -candidates
+            visited |= first
+            target = first.bit_length() - 1
+            edges.append(target)
+            if owners[target] < 0:
+                for u, v in zip(path, edges):
+                    owners[v] = u
+                break
+            path.append(owners[target])
+        else:
+            free = next((i for i, owner in enumerate(owners) if owner < 0), None)
+            return (d_items[source], c_items[free] if free is not None else None)
+    return None
+
+
 def _reversed_operands(dex_ops, class_ops):
     """Prove a change in direction without pairing blocks by layout.
 
@@ -5398,27 +5444,6 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             (bin_name, cmname, cmdesc, ('op_multiset_shift', dict(d_op_counts), dict(c_op_counts)))
                         )
                     else:
-                        def _bipartite_mismatch(d_items, c_items, ok_fn):
-                            n_d, n_c = len(d_items), len(c_items)
-                            adj = [[j for j in range(n_c) if ok_fn(d_items[i], c_items[j])] for i in range(n_d)]
-                            match_c = [-1] * n_c
-
-                            def _aug(u, vis):
-                                for v in adj[u]:
-                                    if vis[v]:
-                                        continue
-                                    vis[v] = True
-                                    if match_c[v] == -1 or _aug(match_c[v], vis):
-                                        match_c[v] = u
-                                        return True
-                                return False
-
-                            for u in range(n_d):
-                                if not _aug(u, [False] * n_c):
-                                    uc_idx = next((k for k in range(n_c) if match_c[k] == -1), 0)
-                                    return (d_items[u], c_items[uc_idx])
-                            return None
-
                         # Verify 1-to-1 DEX->CLASS operand provenance injection (directional on SUB, DIV, REM, SHL, SHR, USHR)
                         # AND reverse CLASS->DEX provenance coverage whenever shared-tail/finally duplication increases len(c_list) > len(d_list).
                         by_op_d = collections.defaultdict(list)
@@ -5496,36 +5521,6 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                         (bin_name, cmname, cmdesc, ('array_op_cat_shift', sorted(d_arr_cats), sorted(c_arr_cats)))
                     )
                 else:
-                    def _bipartite_arr(d_items, c_items, is_aget: bool, is_ref_e: bool):
-                        n_d, n_c = len(d_items), len(c_items)
-                        adj = [
-                            [
-                                j
-                                for j in range(n_c)
-                                if prov_compatible(d_items[i][0], c_items[j][0], is_ref=True)
-                                and prov_compatible(d_items[i][1], c_items[j][1], is_ref=False)
-                                and (True if is_aget else prov_compatible(d_items[i][2], c_items[j][2], is_ref=is_ref_e))
-                            ]
-                            for i in range(n_d)
-                        ]
-                        match_c = [-1] * n_c
-
-                        def _aug_a(u, vis):
-                            for v in adj[u]:
-                                if vis[v]:
-                                    continue
-                                vis[v] = True
-                                if match_c[v] == -1 or _aug_a(match_c[v], vis):
-                                    match_c[v] = u
-                                    return True
-                            return False
-
-                        for u in range(n_d):
-                            if not _aug_a(u, [False] * n_c):
-                                uc_idx = next((k for k in range(n_c) if match_c[k] == -1), 0)
-                                return (d_items[u], c_items[uc_idx])
-                        return None
-
                     for key_ac in sorted(d_arr_cats):
                         d_sub = [(ap, ip, vp) for ak, ac, ap, ip, vp in d_arr if (ak, ac) == key_ac]
                         c_sub = [(ap, ip, vp) for ak, ac, ap, ip, vp in c_arr if (ak, ac) == key_ac]
@@ -5546,7 +5541,14 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 (bin_name, cmname, cmdesc, ('array_multiset_shift', key_ac, len(d_sub), len(c_sub)))
                             )
                             break
-                        bad_pair = _bipartite_arr(d_sub, c_sub, is_aget_k, is_ref_ek)
+                        def array_compatible(d, c):
+                            return (
+                                prov_compatible(d[0], c[0], is_ref=True)
+                                and prov_compatible(d[1], c[1], is_ref=False)
+                                and (is_aget_k or prov_compatible(d[2], c[2], is_ref=is_ref_ek))
+                            )
+
+                        bad_pair = _bipartite_mismatch(d_sub, c_sub, array_compatible)
                         if bad_pair is not None:
                             (dap, dip, dvp), (cap, cip, cvp) = bad_pair
                             array_shifts.append(
@@ -5564,13 +5566,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             )
                             break
                         if len(c_sub) > len(d_sub) and not all(
-                            any(
-                                prov_compatible(d_it[0], c_it[0], is_ref=True)
-                                and prov_compatible(d_it[1], c_it[1], is_ref=False)
-                                and (True if is_aget_k else prov_compatible(d_it[2], c_it[2], is_ref=is_ref_ek))
-                                for d_it in d_sub
-                            )
-                            for c_it in c_sub
+                            any(array_compatible(d_it, c_it) for d_it in d_sub) for c_it in c_sub
                         ):
                             array_shifts.append(
                                 (bin_name, cmname, cmdesc, ('array_multiset_shift', key_ac, len(d_sub), len(c_sub)))
