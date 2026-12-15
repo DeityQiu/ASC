@@ -2832,3 +2832,9 @@ TikTok 30 的 `X/ZOe.LIZJ` 在 DEX 偏移 46 和 59 两次取得同一把锁，5
 ### 控制变异批次并发
 
 `mutation_audit.py eval`、`eval --compare-git-ref` 和 `check-regression` 支持 `--workers 1`。每次只评估一个批次，在同一进程内完成全部比较。跨版本评估时，参考版本和当前版本都使用指定的并发上限。省略参数沿用原有上限 8，非正数会在加载 APK 前被拒绝。单测核对了两侧的传参、基线文件读取和非法参数。
+
+### 让调用点看到被调方法的显式异常声明
+
+Rednote 的 `hb4/o_.invoke` 在恢复内部清理路径后失去了原来包住整个方法的异常转发。第 335 行调用的 `u7d.f_.e` 在另一个 DEX，带有声明 `InterruptedException` 的 `dalvik.annotation.Throws`，但推断表为空。原先调用方只查询推断表，javac 报未处理异常。现在按定义类、名称和完整描述符合并两种声明，沿用现有的 `// ASC:` 异常转发，保持原异常对象。单文件对照已在 bst 复现并通过重编译。用例同时覆盖同一 DEX、跨 DEX、显式和推断类型去重、无声明的方法及原有的 catch，执行生成代码核对正常返回、已捕获和原样重抛三条路径。
+
+显式泛型声明还要区分擦除类型和调用点推断。`Flow.callAs` 的 `<E extends Throwable> ... throws E` 在调用方没有其他约束时可以推断为非受检异常。直接把擦除的 `Throwable` 当成必处理类型会破坏 `catchSneaky` 的 `IOException` 分支。现在只在签名、描述符和声明列表能对齐，且该方法类型变量只出现在抛出位置、上界是 `Throwable` 或 `Exception` 时省略这项擦除类型。具体异常、受参数约束或上界为受检子类的类型变量仍保留。

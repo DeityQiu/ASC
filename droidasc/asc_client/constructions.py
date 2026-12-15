@@ -198,10 +198,10 @@ def methods_of(dex, descriptor):
     return tuple(methods)
 
 
-def _read_signature_from_ann_set(dex, buf, ann_set_off):
-    """Return joined ``@dalvik.annotation.Signature`` string from ``ann_set_off``, or ``None``."""
+def _annotation_array(dex, buf, ann_set_off, annotation, element_type):
+    """String or type indices in a system annotation's single array."""
     if not ann_set_off:
-        return None
+        return ()
     from droidasc.asc_core.utils.leb128 import read_uleb128_fast
 
     set_sz = struct.unpack_from('<I', buf, ann_set_off)[0]
@@ -210,32 +210,89 @@ def _read_signature_from_ann_set(dex, buf, ann_set_off):
         pos = item_off + 1
         type_idx, step = read_uleb128_fast(buf, pos)
         pos += step
-        if dex.get_type(type_idx).descriptor != 'Ldalvik/annotation/Signature;':
+        if dex.get_type(type_idx).descriptor != annotation:
             continue
         nelems, step = read_uleb128_fast(buf, pos)
         pos += step
-        if nelems < 1:
+        if not nelems or (element_type == 0x18 and nelems != 1):
             continue
-        _, step = read_uleb128_fast(buf, pos)
+        key, step = read_uleb128_fast(buf, pos)
         pos += step
-        if buf[pos] != 0x1C:
+        if buf[pos] != 0x1C or (element_type == 0x18 and dex.get_string(key) != 'value'):
             continue
         arr_len, step = read_uleb128_fast(buf, pos + 1)
         pos += 1 + step
-        parts = []
-        ok = True
+        indices = []
         for _ in range(arr_len):
             hdr = buf[pos]
-            if (hdr & 0x1F) != 0x17:
-                ok = False
+            size = (hdr >> 5) + 1
+            pos += 1
+            if (hdr & 0x1F) != element_type or size > 4 or pos + size > len(buf):
                 break
-            bcnt = (hdr >> 5) + 1
-            s_idx = int.from_bytes(buf[pos + 1 : pos + 1 + bcnt], 'little')
-            pos += 1 + bcnt
-            parts.append(dex.get_string(s_idx))
-        if ok and parts:
-            return ''.join(parts)
-    return None
+            indices.append(int.from_bytes(buf[pos : pos + size], 'little'))
+            pos += size
+        else:
+            return tuple(indices)
+    return ()
+
+
+def _read_signature_from_ann_set(dex, buf, ann_set_off):
+    parts = _annotation_array(dex, buf, ann_set_off, 'Ldalvik/annotation/Signature;', 0x17)
+    return ''.join(dex.get_string(i) for i in parts) if parts else None
+
+
+def _call_exceptions(declared, signature, descriptor):
+    """At a call without type arguments javac can infer RuntimeException
+    for a throws-only type variable (JLS 18.4). Its erased bound in
+    @Throws must not make a surrounding checked catch appear reachable.
+    Keep concrete throws and variables constrained by other uses.
+    """
+    if not signature or not signature.startswith('<') or '^T' not in signature:
+        return declared
+    from dadguard.decompiler.signature import parse_formal_bounds, parse_method_signature_details
+
+    clauses = signature.split('^')[1:]
+    parsed = parse_method_signature_details(signature, descriptor)
+    if len(clauses) != len(declared) or parsed is None or parsed[1] is None or None in parsed[1]:
+        return declared
+    bounds = dict(parse_formal_bounds(signature.partition('(')[0]) or ())
+
+    def unchecked(raw, erased):
+        return (
+            raw.startswith('T')
+            and erased in ('Ljava/lang/Throwable;', 'Ljava/lang/Exception;')
+            and bounds.get(raw[1:-1]) == (erased,)
+            and signature.count(raw) == 1
+        )
+
+    return tuple(t for raw, t in zip(clauses, declared) if not unchecked(raw, t))
+
+
+def _dex_throws(dex, owner):
+    """Explicit declarations, including ones the body doesn't need."""
+    buf = dex.buf
+    cls = dex.get_class(owner)
+    directory = _I(buf, cls._class_def_off + 20)[0]
+    if not directory:
+        return {}
+    fields, methods = struct.unpack_from('<II', buf, directory + 4)
+    start = directory + 16 + 8 * fields
+    found = {}
+    for off in range(start, start + 8 * methods, 8):
+        mid, annotations = struct.unpack_from('<II', buf, off)
+        indices = _annotation_array(dex, buf, annotations, 'Ldalvik/annotation/Throws;', 0x18)
+        if not indices:
+            continue
+        method = dex.get_method(mid)
+        if dex.get_type(method.class_idx).descriptor != owner:
+            continue
+        proto = method.prototype
+        params = ''.join(t.descriptor for t in proto.parameters_type)
+        descriptor = '(%s)%s' % (params, dex.get_type(proto.return_type_idx).descriptor)
+        declared = tuple(dex.get_type(i).descriptor for i in indices)
+        signature = _read_signature_from_ann_set(dex, buf, annotations)
+        found[method.name, descriptor] = _call_exceptions(declared, signature, descriptor)
+    return found
 
 
 def dex_signatures(dex, index_or_desc):
@@ -1410,11 +1467,27 @@ class Constructions:
             cur = delegated
         return cur == OBJECT
 
+    def _app_throws(self, owner, name, descriptor):
+        # Match DvClass.process_method: the source declaration includes
+        # @Throws even when whole-app inference refused an exception.
+        from dadguard.decompiler import util
+
+        cache = self.__dict__.setdefault('_throws_annotations', {})
+        if owner not in cache:
+            try:
+                dex = self.dex if self._type_index(owner) is not None else self.app.defining_dex(owner)
+                cache[owner] = _dex_throws(dex, owner)
+            except Exception:
+                # Missing sibling data or malformed optional metadata.
+                cache[owner] = {}
+        explicit = cache[owner].get((name, descriptor), ())
+        inferred = util.thrown(owner, name, descriptor)
+        return explicit + tuple(t for t in inferred if t not in explicit)
+
     def declared_throws(self, owner, name, descriptor):
         """The checked exception descriptors javac sees declared on the
         method `(owner, name, descriptor)` resolves to; `('Ljava/lang/Throwable;',)`
         when the hierarchy reaches an unknown class."""
-        from dadguard.decompiler import util
         from droidasc.asc_client.platform_api import parameters
 
         descriptor = descriptor.replace(' ', '')
@@ -1440,7 +1513,7 @@ class Constructions:
                     m_name == name and m_params == params and (name == '<init>' or m_ret == ret)
                     for m_name, m_params, m_ret in self._signatures(index)
                 ):
-                    result = tuple(util.thrown(current, name, descriptor))
+                    result = self._app_throws(current, name, descriptor)
                     break
             else:
                 listed = self.platform.methods(current)
@@ -1462,7 +1535,7 @@ class Constructions:
                             m_name == name and m_params == params and (name == '<init>' or m_ret == ret)
                             for m_name, m_params, m_ret in abroad
                         ):
-                            result = tuple(util.thrown(current, name, descriptor))
+                            result = self._app_throws(current, name, descriptor)
                             break
                     else:
                         unknown = unknown or current != OBJECT

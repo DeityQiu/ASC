@@ -3990,6 +3990,104 @@ class ThrowsTests(unittest.TestCase):
         self.assertIn(' fetch(int p1) throws IOException\n', source)
         self.assertEqual(util.thrown('Lcorpus/Control;', 'fetch', '(I)V'), ())
 
+    def test_only_unconstrained_throws_variables_can_drop_the_erased_bound(self):
+        from droidasc.asc_client.constructions import _call_exceptions
+
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+        known = AscHandler()._constructions(dex)
+        self.assertEqual(known.declared_throws('Lcorpus/Flow;', 'callAs', '(I)I'), ())
+        top, io = 'Ljava/lang/Throwable;', 'Ljava/io/IOException;'
+        simple = '<E:Ljava/lang/Throwable;>()V^TE;'
+        self.assertEqual(_call_exceptions((top,), simple, '()V'), ())
+        mixed = simple + '^Ljava/io/IOException;'
+        self.assertEqual(_call_exceptions((top, io), mixed, '()V'), (io,))
+        self.assertEqual(_call_exceptions((top,), simple, '(I)V'), (top,))
+        self.assertEqual(_call_exceptions((top,), simple.replace('()', '(TE;)'),
+                                          '(Ljava/lang/Throwable;)V'), (top,))
+        self.assertEqual(_call_exceptions((io,), simple.replace(top, io), '()V'), (io,))
+        self.assertEqual(_call_exceptions((top,), '()V^Ljava/lang/Throwable;', '()V'), (top,))
+
+    def test_explicit_throws_combine_with_inference_and_respect_catches(self):
+        from unittest.mock import patch
+        from dadguard.decompiler import util
+        from droidasc.asc_client.throws import Thrown
+
+        dex = (CORPUS / 'corpus.dex').read_bytes()
+        handler = AscHandler()
+        known = handler._constructions(dex)
+        io, other = 'Ljava/io/IOException;', 'Ljava/lang/InterruptedException;'
+        with patch.object(util, 'thrown', return_value=(other, io)):
+            self.assertEqual(known.declared_throws(
+                'Lcorpus/Control;', 'fetch', '(I)Ljava/lang/String;'), (io, other))
+        handler = AscHandler()
+        handler._thrown = lambda _: Thrown({})
+        source = handler.getclass(dex, 'Lcorpus/Control;')
+        quiet = source.split('String fetchQuiet(int ', 1)[1].split('\n    }', 1)[0]
+        self.assertIn('catch (IOException', quiet)
+        self.assertNotIn('ASC: keep catch', quiet)
+        self.assertNotIn('asc_rethrow', quiet)
+
+    def test_explicit_throws_reach_callers_without_an_inferred_entry(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        from droidasc.asc_client.siblings import Siblings
+        from droidasc.asc_client.throws import Thrown
+
+        # fetch has a Throws annotation, fetchQuiet catches it. Isolate
+        # declaration lookup from inference, which can refuse an exception
+        # when a method in the call chain cannot declare it.
+        target = (CORPUS / 'corpus.dex').read_bytes()
+        owner, desc = 'Lcorpus/Control;', '(I)Ljava/lang/String;'
+        known = AscHandler()._constructions(target)
+        self.assertEqual(known.declared_throws(owner, 'fetch', desc), ('Ljava/io/IOException;',))
+        self.assertEqual(known.declared_throws(owner, 'fetchQuiet', desc), ())
+        self.assertEqual(known.declared_throws(owner, 'fetch', '()Ljava/lang/String;'), ())
+
+        def callee(name):
+            return (owner.encode(), name, b'Ljava/lang/String;', (b'I',))
+
+        def call(name):
+            # invoke-virtual {p0,p1}, move-result-object v0, return-object v0
+            return (name, b'Ljava/lang/String;', (owner.encode(), b'I'), 9,
+                    (2, 2, 2, lambda c: struct.pack('<5H', 0x206e, c['m'][callee(name)], 0x10, 0xc, 0x11)))
+
+        names = (b'fetch', b'fetchQuiet')
+        caller = _build_custom_dex([dict(
+            desc=b'Lcorpus/Calls;', super=b'Ljava/lang/Object;', access=1,
+            directs=[call(n) for n in names],
+        )], extra_methods=[callee(n) for n in names])
+        handler = AscHandler()
+        handler.siblings = Siblings([lambda: [caller], lambda: [target]])
+        handler._thrown = lambda _: Thrown({})
+        source = handler.getclass(caller, 'Lcorpus/Calls;')
+        self.assertEqual(source.count('// ASC: catches undeclared checked exception'), 1, source)
+        self.assertIn('throw asc_rethrow(asc_t);', source)
+        self.assertNotIn('throws IOException', source)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, 'Calls.java').write_text(source, encoding='utf-8')
+                Path(tmp, 'Control.java').write_text("""
+package corpus;
+import java.io.IOException;
+public class Control {
+    final IOException original = new IOException();
+    String fetch(int n) throws IOException { if (n > 3) throw original; return "ok"; }
+    String fetchQuiet(int n) { try { return fetch(n); } catch (IOException e) { return "io"; } }
+    public static void main(String[] args) {
+        Control c = new Control();
+        System.out.print(Calls.fetch(c, 1) + Calls.fetchQuiet(c, 4));
+        try { Calls.fetch(c, 4); }
+        catch (Throwable e) { System.out.print(e == c.original); }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', '-d', '.', 'Control.java', 'Calls.java'], cwd=tmp, check=True)
+                self.assertEqual(subprocess.check_output(['java', '-cp', '.', 'corpus.Control'], cwd=tmp),
+                                 b'okiotrue')
+
     def test_super_constructor_throws_is_kept_and_undeclared_body_is_wrapped(self):
         import subprocess
         import tempfile
