@@ -604,6 +604,44 @@ class InvokeCheckTests(unittest.TestCase):
                 ('p/Lost', 'getAll'), ('p/Lost', 'values'),
             }, result['missing_or_extra'])
 
+    def test_inactive_stubs_keep_explicit_and_inferred_throws(self):
+        from droidasc.asc_client.throws import Thrown
+        from droidasc.gates.invoke_check import build_stubs
+
+        owner = 'Lcorpus/Control;'
+        desc = '(I)Ljava/lang/String;'
+        # This sibling wasn't part of inference. fetch declares IOException
+        # in DEX. The separate fetchQuiet call must not inherit it.
+        for table in (None, Thrown({owner: {'fetch' + desc: ('Ljava/lang/InterruptedException;',)}})):
+            with self.subTest(inferred=table is not None), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                model = _load_dex_model(str(CORPUS_DEX), 'all', active_entries=set())
+                try:
+                    model['thrown_table'] = table
+                    stubs = root / 'stubs.jar'
+                    build_stubs(model, stubs)
+                finally:
+                    _reset_util_hooks()
+                extra = 'catch (InterruptedException e) { return null; }' if table else ''
+                probe = root / 'Probe.java'
+                probe.write_text("""
+package corpus;
+class Probe {
+    String read(Control c) {
+        try { return c.fetch(3); }
+        catch (java.io.IOException e) { return c.fetchQuiet(2); }
+        %s
+    }
+}
+""" % extra, encoding='utf-8')
+                compile_cmd = [JAVAC, '--release', '17', '-cp', str(stubs), '-d', tmp, str(probe)]
+                result = subprocess.run(compile_cmd, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                probe.write_text('package corpus; class Probe { void f(Control c) { c.fetch(1); } }',
+                                 encoding='utf-8')
+                bad = subprocess.run(compile_cmd, capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0)
+
     def test_inactive_enum_stubs_expose_the_same_aliases_as_the_source(self):
         from droidasc.gates.invoke_check import build_stubs
         from test_corpus import _build_custom_dex

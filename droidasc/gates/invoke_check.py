@@ -4726,6 +4726,8 @@ def _load_targeted_dex_model(
             ann_off = _I(dx.buf, cd._class_def_off + 20)[0]
             if ann_off:
                 _scan_aset_types(dx, _I(dx.buf, ann_off)[0], hop_refs)
+                for exceptions in _stub_declared_throws(dx, cd, d).values():
+                    hop_refs.update(exceptions)
             cls_sig, f_sigs, m_sigs = _dex_class_signatures(dx, cd)
             if cls_sig:
                 _extract_class_descs_from_str(cls_sig, hop_refs)
@@ -4857,6 +4859,19 @@ def _extract_sig_from_aset(dex, aset_off: int):
         if n_el >= 1 and dex.get_type(t_idx).descriptor == 'Ldalvik/annotation/Signature;':
             return _read_dex_signature_value(dex, pos)
     return None
+
+
+def _stub_declared_throws(dex, cdef, owner):
+    """Call-visible DEX declarations, even for a sibling without inference."""
+    from droidasc.asc_client.constructions import _dex_throws
+
+    try:
+        if _I(dex.buf, cdef._class_def_off + 20)[0]:
+            return _dex_throws(dex, owner)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error):
+        # Like optional signatures, malformed metadata cannot be trusted.
+        pass
+    return {}
 
 
 def _dex_class_signatures(dex, cdef):
@@ -5228,6 +5243,7 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             cflags |= 0x0020
 
         raw_cls_sig, raw_field_sigs, raw_method_sigs = _dex_class_signatures(dex, cdef)
+        declared = _stub_declared_throws(dex, cdef, desc)
         itf_descs_raw = [dex.get_type(ti).descriptor for ti in cdef.interface_type_idxs]
         declared_supers = [sup_desc or 'Ljava/lang/Object;'] + itf_descs_raw
         mapped_cls_sig = None
@@ -5325,15 +5341,16 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                             m_attrs.append(
                                 struct.pack('>HIH', cp.utf8('Signature'), 2, cp.utf8(mapped_msig))
                             )
-            if thrown_table is not None:
-                excs = thrown_table.of(desc, orig_name or mname, mdesc_raw)
-                if excs:
-                    ex_name_idx = cp.utf8('Exceptions')
-                    ex_cls_idxs = [cp.cls(map_desc(e)[1:-1]) for e in excs]
-                    ex_payload = struct.pack(
-                        f'>H{len(ex_cls_idxs)}H', len(ex_cls_idxs), *ex_cls_idxs
-                    )
-                    m_attrs.append(struct.pack('>HI', ex_name_idx, len(ex_payload)) + ex_payload)
+            method_key = (orig_name or mname, mdesc_raw)
+            inferred = thrown_table.of(desc, *method_key) if thrown_table is not None else ()
+            excs = dict.fromkeys((*inferred, *declared.get(method_key, ())))
+            if excs:
+                ex_name_idx = cp.utf8('Exceptions')
+                ex_cls_idxs = [cp.cls(map_desc(e)[1:-1]) for e in excs]
+                ex_payload = struct.pack(
+                    f'>H{len(ex_cls_idxs)}H', len(ex_cls_idxs), *ex_cls_idxs
+                )
+                m_attrs.append(struct.pack('>HI', ex_name_idx, len(ex_payload)) + ex_payload)
             if (
                 is_anno
                 and (orig_name or mname) in anno_defaults
