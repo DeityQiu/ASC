@@ -148,6 +148,45 @@ def build_path(graph, node1, node2, path=None):
     return path
 
 
+def strongly_connected_components(vertices, sucs):
+    """The strongly connected components among vertices (Tarjan, without
+    recursion), each a list."""
+    index, low, on_stack, stack, found = {}, {}, set(), [], []
+    for root in vertices:
+        if root in index:
+            continue
+        work = [(root, iter([s for s in sucs[root] if s in vertices]))]
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            vertex, pending = work[-1]
+            for suc in pending:
+                if suc not in index:
+                    index[suc] = low[suc] = len(index)
+                    stack.append(suc)
+                    on_stack.add(suc)
+                    work.append((suc, iter([s for s in sucs[suc] if s in vertices])))
+                    break
+                if suc in on_stack:
+                    low[vertex] = min(low[vertex], index[suc])
+            else:
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[vertex])
+                if low[vertex] == index[vertex]:
+                    component = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.discard(member)
+                        component.append(member)
+                        if member is vertex:
+                            break
+                    found.append(component)
+    return found
+
+
 def common_dom(idom, cur, pred):
     if not (cur and pred):
         return cur or pred

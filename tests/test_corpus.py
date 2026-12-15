@@ -14354,6 +14354,76 @@ class RetryProbe {
                 subprocess.run(['javac', 'Retry.java', 'RetryProbe.java'], cwd=root, check=True)
                 subprocess.run(['java', 'RetryProbe'], cwd=root, timeout=15, check=True)
 
+    def test_synchronized_handler_cycle_never_puts_an_outer_release_first(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        obj = b'Ljava/lang/Object;'
+        err = b'Ljava/lang/IllegalArgumentException;'
+        both = (b'LCheck;', b'both', b'V', (obj, obj))
+
+        def body(c):
+            code = (
+                b'\x1d\x02\x1d\x03'                                    # 0 acquire outer, then first
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][both], 0x32) # 2
+                + b'\x1e\x03\x28\x07'                                  # 5 release first, goto 13
+                + b'\x0d\x00\x1e\x02\x27\x00'                          # 7 outer exceptional release
+                + b'\x0d\x00\x1e\x03\x27\x00'                          # 10 first exceptional release
+                + b'\x1d\x04'                                          # 13 acquire second
+                + struct.pack('<BBHH', 0x71, 0x20, c['m'][both], 0x42)
+                + b'\x1e\x04\x1e\x02\x0e\x00'                          # 17 normal releases
+                + b'\x0d\x00\x1e\x04\x27\x00'                          # 20 second exceptional release
+                + b'\x0d\x01\x28\xed'                                  # 23 business handler, goto 5
+            )
+            tries = [
+                (1, 1, [], 7), (2, 3, [(c['t'][err], 23)], 10), (5, 1, [], 10),
+                (8, 1, [], 7), (10, 1, [(c['t'][err], 23)], 10), (11, 1, [], 10),
+                (12, 2, [], 7), (14, 4, [], 20), (20, 2, [], 20),
+                (22, 1, [], 7), (23, 1, [], 10),
+            ]
+            return code, tries
+
+        dex = _build_custom_dex([{
+            'desc': b'LChain;', 'access': 1, 'super': obj,
+            'directs': [(b'run', b'V', (obj, obj, obj), 9, (5, 3, 2, body))],
+        }], extra_methods=[both, (err, b'<init>', b'V', ())])
+        src = AscHandler().getclass(dex, 'LChain;')
+        self.assertNotIn('// monitor-', src, src)
+        self.assertEqual(src.count('synchronized ('), 3, src)
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Chain.java').write_text(src, encoding='utf-8')
+                (root / 'Check.java').write_text("""
+class Check {
+    static final Object a = new Object(), b = new Object(), c = new Object();
+    static int mode, calls;
+    static void both(Object outer, Object inner) {
+        if (outer != a || inner != (calls == 0 ? b : c)) throw new AssertionError();
+        if (!Thread.holdsLock(outer) || !Thread.holdsLock(inner)) throw new AssertionError();
+        if (Thread.holdsLock(inner == b ? c : b)) throw new AssertionError();
+        if (++calls == mode) throw new IllegalArgumentException();
+    }
+    public static void main(String[] args) {
+        for (mode = 0; mode < 3; mode++) {
+            calls = 0;
+            try {
+                Chain.run(a, b, c);
+                if (mode == 2) throw new AssertionError();
+            } catch (IllegalArgumentException e) {
+                if (mode != 2) throw e;
+            }
+            if (calls != 2 || Thread.holdsLock(a) || Thread.holdsLock(b) || Thread.holdsLock(c))
+                throw new AssertionError();
+        }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Chain.java', 'Check.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Check'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_nested_retry_only_closes_inside_protected_code(self):
         import shutil
         import struct

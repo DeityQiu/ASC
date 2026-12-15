@@ -1276,26 +1276,30 @@ def _order_sync_handlers_inner_first(graph, raw_handlers):
             )
         outer_of[h] = outers
 
+    # A business catch and an exceptional release can protect one
+    # another. Break ties only *within* their component. Taking the first
+    # pending handler globally can consume an enclosing lock too soon.
+    groups = util.strongly_connected_components(raw_set, outer_of)
+    group = {h: i for i, part in enumerate(groups) for h in part}
+    pending = [set() for part in groups]
+    members = [[] for part in groups]
+    for inner in raw_handlers:
+        i = group[inner]
+        members[i].append(inner)
+        for outer in outer_of[inner]:
+            if i != group[outer]:
+                pending[group[outer]].add(i)
+
     ordered = []
     placed = set()
-    while len(ordered) < len(raw_handlers):
-        progressed = False
-        for h in raw_handlers:
-            if h in placed:
-                continue
-            if all(
-                o in placed for o in raw_handlers if h in outer_of.get(o, ())
-            ):
-                ordered.append(h)
-                placed.add(h)
-                progressed = True
-                break
-        if not progressed:
-            for h in raw_handlers:
-                if h not in placed:
-                    ordered.append(h)
-                    placed.add(h)
-                    break
+    while len(placed) < len(groups):
+        # Stable input order, independent of set iteration in the SCC walk.
+        i = next(
+            group[h] for h in raw_handlers
+            if group[h] not in placed and pending[group[h]] <= placed
+        )
+        ordered.extend(members[i])
+        placed.add(i)
     return ordered
 
 

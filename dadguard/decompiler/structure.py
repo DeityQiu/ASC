@@ -53,6 +53,7 @@ from dadguard.decompiler.instruction import (
     UnaryExpression,
     Variable,
 )
+from dadguard.decompiler.util import strongly_connected_components
 from dadguard.decompiler.regions import (
     misroutes_null_acquire,
     find_regions,
@@ -343,45 +344,6 @@ class _Knot:
         self.dispatch.knot = True
 
 
-def _components(vertices, sucs):
-    """The strongly connected components among vertices (Tarjan, without
-    recursion), each a list."""
-    index, low, on_stack, stack, found = {}, {}, set(), [], []
-    for root in vertices:
-        if root in index:
-            continue
-        work = [(root, iter([s for s in sucs[root] if s in vertices]))]
-        index[root] = low[root] = len(index)
-        stack.append(root)
-        on_stack.add(root)
-        while work:
-            vertex, pending = work[-1]
-            for suc in pending:
-                if suc not in index:
-                    index[suc] = low[suc] = len(index)
-                    stack.append(suc)
-                    on_stack.add(suc)
-                    work.append((suc, iter([s for s in sucs[suc] if s in vertices])))
-                    break
-                if suc in on_stack:
-                    low[vertex] = min(low[vertex], index[suc])
-            else:
-                work.pop()
-                if work:
-                    parent = work[-1][0]
-                    low[parent] = min(low[parent], low[vertex])
-                if low[vertex] == index[vertex]:
-                    component = []
-                    while True:
-                        member = stack.pop()
-                        on_stack.discard(member)
-                        component.append(member)
-                        if member is vertex:
-                            break
-                    found.append(component)
-    return found
-
-
 class _Copy:
     """
     A second instance of a node, for one of the jumps to it. A loop with
@@ -542,7 +504,7 @@ class _Level:
         found = []
 
         def look(vertices):
-            for component in _components(vertices, sucs):
+            for component in strongly_connected_components(vertices, sucs):
                 if len(component) == 1 and component[0] not in sucs[component[0]]:
                     continue
                 members = set(component)
