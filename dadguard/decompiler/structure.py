@@ -1005,8 +1005,11 @@ class _Level:
         for handler in region.handlers:
             if hasattr(handler, 'sync_enter'):
                 after = getattr(handler, 'sync_after', after)
+                # A retained catch starting with an unlock also runs around
+                # the block. It must not run a hook if acquisition failed.
+                enclosing = after.union(getattr(handler, 'sync_outside', ()))
                 if any(
-                    other in after and misroutes_null_acquire(handler, other, _types_of(region, other))
+                    other in enclosing and misroutes_null_acquire(handler, other, _types_of(region, other))
                     for other in region.handlers
                 ):
                     # Only the per-block dispatch can protect a post-release

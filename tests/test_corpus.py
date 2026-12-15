@@ -15171,6 +15171,12 @@ class Probe {
     }
     public static void main(String[] args) {
         Object lock = new Object();
+        try {
+            Keep.run(null);
+            throw new AssertionError("null monitor did not throw");
+        } catch (NullPointerException expected) {
+            if (calls != 0) throw new AssertionError("hook on failed acquisition");
+        }
         for (mode = 0; mode <= 2; mode++) {
             if (Keep.run(lock) != (mode == 0 ? -1 : 83) || calls != mode || Thread.holdsLock(lock))
                 throw new AssertionError();
