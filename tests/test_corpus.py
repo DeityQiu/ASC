@@ -14206,6 +14206,71 @@ class Trace {
         self.assertIn('// monitor-', render(True))
         self.assertIn('// monitor-', render(True, separate=False))
 
+    def test_synchronized_exit_guard_after_a_throwing_lock_read_still_acquires(self):
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        obj = b'Ljava/lang/Object;'
+        owner = b'LEarly;'
+        guard = (owner, b'lock', obj)
+        hit = (b'LHook;', b'hit', b'V', (obj,))
+
+        def run(c):
+            code = (
+                struct.pack('<BBH', 0x54, 0x10, c['f'][guard])      # 0 read p1.lock
+                + b'\x1d\x00\x38\x02\x0a\x00'                        # 2 enter; if-eqz p2 goto 13
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][hit], 0)  # 5
+                + b'\x1e\x00\x0e\x00'                                # 8 normal release
+                + b'\x0d\x02\x1e\x00\x27\x02'                        # 10 exceptional release
+                + b'\x1e\x00\x0e\x00'                                # 13 early release
+            )
+            return code, [(5, 3, [], 10), (11, 1, [], 10)]
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'access': 1, 'super': obj,
+            'ifields': [(b'lock', obj, 1)],
+            'directs': [(b'run', b'V', (owner, b'Z'), 9, (3, 2, 1, run))],
+        }], extra_methods=[hit])
+
+        for mode in ('auto', 'dispatch'):
+            with self.subTest(mode=mode), patch.dict(os.environ, ASC_STRUCTURE=mode):
+                src = AscHandler().getclass(dex, 'LEarly;')
+                self.assertIn('synchronized (', src, src)
+                self.assertNotIn('// monitor-', src, src)
+                self.assertLess(src.index('synchronized ('), src.index('if ('), src)
+                if not (shutil.which('javac') and shutil.which('java')):
+                    continue
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'Early.java').write_text(src, encoding='utf-8')
+                    (root / 'Hook.java').write_text("""
+class Hook {
+    static int calls;
+    static void hit(Object lock) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError();
+        calls++;
+    }
+    public static void main(String[] args) {
+        Early box = new Early();
+        try { Early.run(box, false); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        try { Early.run(null, true); throw new AssertionError(); }
+        catch (NullPointerException expected) { }
+        box.lock = new Object();
+        Early.run(box, false);
+        if (calls != 0) throw new AssertionError();
+        Early.run(box, true);
+        if (calls != 1 || Thread.holdsLock(box.lock)) throw new AssertionError();
+    }
+}
+""", encoding='utf-8')
+                    subprocess.run(['javac', 'Hook.java', 'Early.java'], cwd=root, check=True)
+                    subprocess.run(['java', 'Hook'], cwd=root, timeout=15, check=True)
+
     def test_synchronized_initial_field_read_requires_resolved_nonnull_owner(self):
         import shutil
         import struct

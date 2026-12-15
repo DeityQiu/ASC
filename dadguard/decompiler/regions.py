@@ -1785,9 +1785,21 @@ def mark_synchronized(graph):
                 and bool(site_ins[enter_idxs[-1] + 1 :])
                 and len(graph.sucs(site)) > 1
                 and not graph.reverse_catch_edges.get(site)
-                and (resolved_read or not any(
-                    may_throw(x) for x in site_ins[: enter_idxs[-1]]
-                ))
+                and (
+                    resolved_read
+                    or not any(may_throw(x) for x in site_ins[:enter_idxs[-1]])
+                    # An unprotected prefix stays before the acquisition.
+                    # Its own read/call can throw without moving the branch
+                    # outside the lock or adding a new handler to the read.
+                    or (
+                        not graph.catch_edges.get(site)
+                        and all(never_throws(i) for i in tail_ins)
+                        and not any(
+                            isinstance(i, (MonitorEnterExpression, MonitorExitExpression))
+                            for i in site_ins[:enter_idxs[-1]]
+                        )
+                    )
+                )
             )
             region, seen = [], {site}
             locked_non_prot = []
