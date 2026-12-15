@@ -450,9 +450,8 @@ def _kotlin_use(catch):
         catch (Throwable e) { try { throw e; } finally { closeFinally(r, e); } }
 
     (the inner finally often still a second handler that rethrows), with
-    ``closeFinally(r, null);`` on the ways out. The helper closes r and
-    adds what that raises to e as suppressed: try-with-resources. It is
-    known by this shape, its name does not survive renaming.
+    ``closeFinally(r, null);`` on the ways out. This identifies a candidate.
+    The helper itself and the resource declaration still need checking.
 
     Returns (the closing statement, r, the variable that is null in the
     copies).
@@ -649,8 +648,9 @@ class _Finally:
     the end.
     """
 
-    def __init__(self, root):
+    def __init__(self, root, caller=None):
         self.root = root
+        self.caller = caller
         self.changed = False
         # jumps moved into a try together with their copy of the block
         self.paid = set()
@@ -1065,6 +1065,21 @@ class _Finally:
                 and defs[resource.v] == 1
             ):
                 return False
+            if seed is not None:
+                # A Kotlin-shaped cleanup can be arbitrary user code. The
+                # proven template unconditionally closes its argument, while
+                # Java skips a null resource. Require a fresh allocation.
+                init = declaration.rhs
+                helper = final[0].instructions[0]
+                if not (
+                    isinstance(init, InvokeInstruction) and init.name == '<init>'
+                    and isinstance(init.var_map.get(init.base), NewInstance)
+                    and util.constructions is not None
+                    and util.constructions.is_resource_closer(
+                        getattr(helper, 'rhs', helper).triple, self.caller
+                    )
+                ):
+                    return False
             within, _ = _counts(_forms([node]))
             if uses[resource.v] != within[resource.v] + outside[resource.v]:
                 return False
@@ -2723,9 +2738,9 @@ def _stringbuilder_chains(root, caught=()) -> bool:
     return changed
 
 
-def restore(tree, caught=(), return_type=None, generic_return=False):
+def restore(tree, caught=(), return_type=None, generic_return=False, caller=None):
     """Rewrite tree in place; whether anything changed."""
-    changed = _Finally(tree).run()
+    changed = _Finally(tree, caller).run()
     changed = _string_switches(tree) or changed
     if enums.load_class is not None:
         changed = _enum_switches(tree) or changed

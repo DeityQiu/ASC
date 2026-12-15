@@ -1189,6 +1189,7 @@ def _build(graph, regions, machines=True):
             if sugar.restore(
                 tree,
                 caught=builder.caught,
+                caller=getattr(graph, 'declaring_class', None),
                 return_type=getattr(graph, 'return_type', None),
                 generic_return=getattr(graph, 'generic_return', False),
             ):

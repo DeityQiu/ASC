@@ -376,6 +376,65 @@ class Constructions:
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, struct.error):
             return False
 
+    def is_resource_closer(self, triple, caller):
+        """Prove the direct close / close-and-suppress helper for a non-null resource.
+
+        A static call on another class could also trigger class initialization.
+        Keep it, and any delegation to a platform compatibility helper.
+        """
+        owner, name, signature = triple
+        if caller != 'L' + owner + ';':
+            return False
+        dex = self.dex
+        cls = dex.get_class(caller)
+        if cls is None:
+            return False
+        for method in cls.methods:
+            if method.name != name or not method.code_offset:
+                continue
+            proto = method.prototype
+            params = [p.descriptor for p in proto.parameters_type]
+            if (
+                len(params) != 2 or params[1] != 'Ljava/lang/Throwable;'
+                or params[0] not in ('Ljava/lang/AutoCloseable;', 'Ljava/io/Closeable;')
+                or dex.get_type(proto.return_type_idx).descriptor != 'V'
+                or signature.replace(' ', '') != '(' + ''.join(params) + ')V'
+                or method.access_flags & (0x08 | 0x20 | 0x20000) != 0x08
+            ):
+                continue
+            off = method.code_offset
+            regs, args, _, tries, _, size = struct.unpack_from('<4HII', dex.buf, off)
+            if (regs, args, tries, size) != (2, 2, 1, 15):
+                return False
+            code = struct.unpack_from('<15H', dex.buf, off + 16)
+            close, add = code[3], code[12]
+            if code != (
+                0x0139, 6,              # if cause != null, go to the protected close
+                0x1072, close, 0, 0x0928,
+                0x1072, close, 0, 0x0528,
+                0x000d,                 # move-exception v0
+                0x206e, add, 0x01,      # cause.addSuppressed(v0)
+                0x000e,
+            ):
+                return False
+            # Only the second close is protected, by one catch-all at pc 10.
+            table = off + 16 + 2 * (size + 1)
+            if struct.unpack_from('<IHH3B', dex.buf, table) != (6, 3, 1, 1, 0, 10):
+                return False
+
+            def target(index, typ, member, arguments):
+                m = dex.get_method(index)
+                return (
+                    dex.get_type(m.class_idx).descriptor == typ and m.name == member
+                    and dex.get_type(m.prototype.return_type_idx).descriptor == 'V'
+                    and [p.descriptor for p in m.prototype.parameters_type] == arguments
+                )
+
+            return target(close, params[0], 'close', []) and target(
+                add, params[1], 'addSuppressed', [params[1]]
+            )
+        return False
+
     def is_throw_helper(self, triple):
         """Prove a direct static call has no normal continuation in this DEX."""
         owner, name, signature = triple

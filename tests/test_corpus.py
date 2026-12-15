@@ -1377,6 +1377,99 @@ class SugarTests(unittest.TestCase):
         self.assertNotIn('hashCode', body)
         self.assertNotIn('int v3', body)
 
+    def test_custom_resource_cleanup_runs_on_both_exits(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        owner = b'LResourceUse;'
+        closeable, thrown = b'Ljava/lang/AutoCloseable;', b'Ljava/lang/Throwable;'
+        cleanup = (owner, b'closeFinally', b'V', (closeable, thrown))
+        hook = (b'LTracker;', b'record', b'V', cleanup[3])
+        ctor = (b'LHandle;', b'<init>', b'V', ())
+        work = (b'LHandle;', b'work', b'V', ())
+
+        def body(c):
+            return (
+                struct.pack('<HH', 0x22, c['t'][ctor[0]])
+                + struct.pack('<HHH', 0x1070, c['m'][ctor], 0)
+                + struct.pack('<HHH', 0x106e, c['m'][work], 0)
+                + b'\x12\x01'
+                + struct.pack('<HHH', 0x2071, c['m'][cleanup], 0x10)
+                + b'\x0e\x00\x0d\x01\x27\x01\x0d\x02'
+                + struct.pack('<HHH', 0x2071, c['m'][cleanup], 0x10)
+                + b'\x27\x02',
+                [(5, 3, [], 13), (14, 1, [], 15)],
+            )
+
+        def helper(c):
+            return struct.pack('<4H', 0x2071, c['m'][hook], 0x10, 0x0e)
+
+        dex = _build_custom_dex([{
+            'desc': owner, 'super': b'Ljava/lang/Object;', 'access': 1,
+            'directs': [
+                (b'run', b'V', (), 9, (3, 0, 2, body)),
+                (cleanup[1], b'V', cleanup[3], 9, (2, 2, 2, helper)),
+            ],
+        }], extra_methods=[ctor, work, hook])
+        src = AscHandler().getclass(dex, 'LResourceUse;')
+        run = method(src, 'run')
+        self.assertNotIn('try (', run)
+        self.assertEqual(run.count('ResourceUse.closeFinally('), 2, run)
+        if not (shutil.which('javac') and shutil.which('java')):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'ResourceUse.java').write_text(src, encoding='utf-8')
+            (root / 'Tracker.java').write_text("""
+class Handle implements AutoCloseable {
+    void work() { if (Tracker.fail) throw Tracker.error; }
+    public void close() { throw new AssertionError("not a closing helper"); }
+}
+class Tracker {
+    static RuntimeException error = new RuntimeException();
+    static boolean fail;
+    static int calls;
+    static void record(AutoCloseable resource, Throwable e) {
+        if (!(resource instanceof Handle) || e != (fail ? error : null))
+            throw new AssertionError();
+        calls++;
+    }
+    public static void main(String[] args) throws Exception {
+        ResourceUse.run();
+        fail = true;
+        try { ResourceUse.run(); throw new AssertionError(); }
+        catch (RuntimeException e) { if (e != error) throw e; }
+        if (calls != 2) throw new AssertionError(calls);
+    }
+}
+""", encoding='utf-8')
+            subprocess.run(['javac', 'Tracker.java', 'ResourceUse.java'], cwd=root, check=True)
+            subprocess.run(['java', 'Tracker'], cwd=root, timeout=15, check=True)
+
+    def test_close_helper_requires_the_exact_target_and_handler(self):
+        import struct
+        from droidasc.asc_client.constructions import Constructions
+        from droidasc.asc_core.utils.tinydex import DEX as TinyDEX
+
+        data = (CORPUS / 'corpus.dex').read_bytes()
+        caller = 'Lcorpus/Flow;'
+        triple = ('corpus/Flow', 'closeFinally', '(Ljava/lang/AutoCloseable;Ljava/lang/Throwable;)V')
+        dex = TinyDEX(data)
+        known = Constructions(dex, None)
+        self.assertTrue(known.is_resource_closer(triple, caller))
+        self.assertFalse(known.is_resource_closer(triple, 'LAnother;'))
+        helper = next(m for m in dex.get_class(caller).methods if m.name == triple[1])
+        start = helper.code_offset + 16
+        # Same call sites, but change the addSuppressed target, swap
+        # receiver and argument, or extend the protected region.
+        for word, value in ((12, struct.unpack_from('<H', data, start + 6)[0]), (13, 0x10), (18, 4)):
+            changed = bytearray(data)
+            struct.pack_into('<H', changed, start + word * 2, value)
+            checker = Constructions(TinyDEX(bytes(changed)), None)
+            self.assertFalse(checker.is_resource_closer(triple, caller), word)
+
     def test_kotlin_use_is_try_with_resources(self):
         # catch (Throwable e) { try { throw e; } finally { closeFinally(r, e); } }
         # and closeFinally(r, null) on the way out

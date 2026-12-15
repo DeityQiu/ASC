@@ -694,6 +694,7 @@ class DvMethod:
         # Construct the CFG
         reset_node_ids()
         graph = construct(self.start_block, self.var_to_name, self.exceptions)
+        graph.declaring_class = self.cls_name
         graph.return_type = self.type
         graph.generic_return = bool(
             getattr(self, 'generic', None)
