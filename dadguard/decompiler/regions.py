@@ -2418,6 +2418,7 @@ class _Group:
         self.protected = protected
         self.handlers = handlers
         self.catch_types = dict(catch_types or {})
+        self.omitted = frozenset()
         # covers code that may throw and that it does not protect
         self.wide = False
         self.entry = None
@@ -2463,6 +2464,10 @@ def _split_group(graph, idoms, group, pieces):
             first = parts[0]
             first.handlers.insert(min(position, len(first.handlers)), handler)
             first.catch_types[handler] = group.types_of(handler)
+    # Keep track of checked clauses removed only from this piece. The
+    # original graph still lists them between its live handlers.
+    for part in parts:
+        part.omitted = group.omitted.union(set(group.handlers) - set(part.handlers))
     return [part for part in parts if part.handlers]
 
 
@@ -2931,7 +2936,11 @@ def _join_sibling_clauses(graph, idoms, groups):
         size = len(sources)
         # A nested try may prepend local handlers to the outer sequence.
         # Require the entire outer suffix, in the same order everywhere.
-        sequences = [graph.catch_edges.get(n, []) for n in protected]
+        omitted = frozenset().union(*(part.omitted for part in parts)).difference(sources)
+        sequences = [
+            [h for h in graph.catch_edges.get(n, ()) if h not in omitted]
+            for n in protected
+        ]
         clauses = list(sequences[0][-size:])
         if (
             set(clauses) != set(sources)
@@ -2960,6 +2969,7 @@ def _join_sibling_clauses(graph, idoms, groups):
         ):
             continue
         combined = parts[0]
+        combined.omitted = omitted
         combined.catch_types = {h: sources[h].types_of(h) for h in clauses}
         combined.handlers = clauses
         _close_region(graph, idoms, combined)

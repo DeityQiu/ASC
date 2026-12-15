@@ -6362,17 +6362,20 @@ class HandlerOrderTests(unittest.TestCase):
             b'NullPointerException', b'OutOfMemoryError', b'Error', b'IllegalStateException',
             b'ArithmeticException',
         )]
+        checked = b'Ljava/io/IOException;'
+        field = (b'LHolder;', b'value', b'I')
         functions = [(b'LSteps;', name, b'V', ()) for name in (
-            b'first', b'gap', b'last', b'recover', b'inner',
+            b'first', b'gap', b'last', b'recover', b'inner', b'checked',
         )]
 
-        def body(c, nested=False):
+        def body(c, nested=False, read=False):
             def call(i):
                 return struct.pack('<HHH', 0x71, c['m'][functions[i]], 0)
 
             extra = call(4) if nested else b''
+            last = struct.pack('<BBHH', 0x60, 0, c['f'][field], 0) if read else call(2)
             code = (
-                call(0) + call(1) + call(2) + extra + b'\x12\x00\x0f\x00'
+                call(5 if read else 0) + call(1) + last + extra + b'\x12\x00\x0f\x00'
                 + b'\x0d\x00\x12\x10\x0f\x00'
                 + b'\x0d\x00' + call(3) + b'\x12\x20\x0f\x00'
                 + b'\x0d\x00\x12\x30\x0f\x00'
@@ -6381,6 +6384,14 @@ class HandlerOrderTests(unittest.TestCase):
             shift = len(extra) // 2
             h = [(c['t'][t], pc + shift) for t, pc in zip(catches, (11, 14, 20, 23, 26))]
             regions = [(0, 3, [h[0], h[2]], None), (6, 3, h[:3], None)]
+            if read:
+                code += b'\x0d\x00\x12\x60\x0f\x00'
+                # Only the first protected piece can throw IOException.
+                io = (c['t'][checked], 26)
+                regions = [
+                    (0, 3, [h[0], io, h[2]], None),
+                    (6, 2, [h[0], h[1], io, h[2]], None),
+                ]
             if nested:
                 code += b'\x0d\x00\x12\x50\x0f\x00'
                 regions.append((9, 3, [h[4]] + h[:3], None))
@@ -6391,9 +6402,10 @@ class HandlerOrderTests(unittest.TestCase):
             'desc': b'LOrdered;', 'access': 1, 'super': b'Ljava/lang/Object;',
             'directs': [
                 (b'run', b'I', (), 9, (1, 0, 0, body)),
+                (b'read', b'I', (), 9, (1, 0, 0, lambda c: body(c, read=True))),
                 (b'nested', b'I', (), 9, (1, 0, 0, lambda c: body(c, True))),
             ],
-        }], extra_methods=functions + [(t, b'<init>', b'V', ()) for t in catches])
+        }], extra_fields=[field], extra_methods=functions + [(t, b'<init>', b'V', ()) for t in catches + [checked]])
         src = AscHandler().getclass(dex, 'LOrdered;')
         with patch.dict(os.environ, {'ASC_STRUCTURE': 'dispatch'}):
             dispatched = AscHandler().getclass(dex, 'LOrdered;')
@@ -6403,9 +6415,16 @@ class HandlerOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'Steps.java').write_text("""
+class Holder {
+    static int value = fail();
+    static int fail() { throw Steps.failure; }
+}
 class Steps {
     static int stage;
     static final OutOfMemoryError failure = new OutOfMemoryError();
+    static void checked() throws java.io.IOException {
+        if (stage == 10) throw new java.io.IOException();
+    }
     static void first() { if (stage == 1) throw failure; }
     static void gap() { if (stage == 2) throw failure; }
     static void last() {
@@ -6420,6 +6439,10 @@ class Steps {
     }
     static void recover() { if (stage == 4) throw new IllegalStateException(); }
     public static void main(String[] args) {
+        stage = 10;
+        if (Ordered.read() != 6) throw new AssertionError("missing checked handler");
+        stage = 0;
+        if (Ordered.read() != 2) throw new AssertionError("static read lost narrow handler");
         for (stage = 7; stage < 10; stage++) {
             int answer = Ordered.nested();
             if (answer != (stage == 7 ? 5 : stage == 8 ? 2 : 3))
