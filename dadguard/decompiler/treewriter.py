@@ -765,16 +765,9 @@ class TreeWriter(Writer):
                     for ins in stmt.instructions:
                         if ins in self.caught:
                             continue
-                        if (
-                            isinstance(ins, InstanceInstruction)
-                            and isinstance(ins.var_map.get(ins.lhs), ThisParam)
-                            and ins.clsdesc == self.method.cls_name
-                        ):
-                            rhs = ins.var_map.get(ins.rhs)
-                            if rhs is not None and rhs.has_side_effect():
-                                found = True
-                                return
-                        elif ins.has_side_effect() or isinstance(ins, ThrowExpression):
+                        # Even a plain store to this can be observed by a
+                        # superclass constructor, e.g. via a virtual call.
+                        if ins.has_side_effect() or isinstance(ins, ThrowExpression):
                             found = True
                             return
                 for inner in structure._bodies(stmt):

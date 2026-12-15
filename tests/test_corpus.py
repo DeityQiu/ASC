@@ -376,6 +376,52 @@ def _has_flexible_constructors():
 class JavaSyntaxTests(unittest.TestCase):
     """P3: the output has to be Java, not a dump of DEX flags."""
 
+    def test_parent_callback_sees_fields_written_before_no_arg_super(self):
+        import struct
+        import subprocess
+        import tempfile
+
+        owner = b'LEarlyStore;'
+
+        def render(parent):
+            init = (parent, b'<init>', b'V', ())
+            field = (owner, b'saved', b'I')
+
+            def instructions(c):
+                return struct.pack(
+                    '<6H', 0x0159, c['f'][field], 0x1070, c['m'][init], 0, 0x000e,
+                )
+
+            dex = _build_custom_dex([dict(
+                desc=owner, super=parent, access=1, ifields=[(b'saved', b'I', 0x11)],
+                directs=[(b'<init>', b'V', (b'I',), 0x10001, (2, 2, 1, instructions))],
+            )], extra_methods=[init])
+            return AscHandler().getclass(dex, owner.decode())
+
+        # An external parent may inspect the receiver in its constructor.
+        source = render(b'LEarlyParent;')
+        self.assertIn('this.saved = p1;', source)
+        self.assertIn('// ASC: bytecode runs statement(s) before super(...)', source)
+        self.assertIn('super();', source)
+        self.assertLess(source.index('this.saved = p1;'), source.index('super();'))
+        self.assertNotIn('super();', render(b'Ljava/lang/Object;'))
+        if _has_flexible_constructors():
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, 'EarlyStore.java').write_text(source, encoding='utf-8')
+                Path(tmp, 'EarlyParent.java').write_text("""
+class EarlyParent {
+    final int seen;
+    EarlyParent() { seen = ((EarlyStore) this).saved; }
+    public static void main(String[] args) {
+        EarlyStore child = new EarlyStore(7);
+        System.out.print(child.seen + ":" + child.saved);
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'EarlyParent.java', 'EarlyStore.java'], cwd=tmp, check=True)
+                self.assertEqual(subprocess.check_output(['java', '-cp', '.', 'EarlyParent'], cwd=tmp),
+                                 b'7:7')
+
     def test_constructor_switch_evaluates_arguments_before_super(self):
         import struct
         import subprocess
@@ -10213,12 +10259,10 @@ class RoadmapCoverageTests(unittest.TestCase):
                 + b'\x0e\x00'
             )
 
-        def anon_init(c):
-            return (
-                struct.pack('<BBH', 0x59, 0x12, c['f'][(b'Lpkg/Host$1;', b'val$x', b'I')])
-                + struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Thread;', b'<init>', b'V', ())], 0x0001)
-                + b'\x0e\x00'
-            )
+        def anon_init(c, early):
+            store = struct.pack('<BBH', 0x59, 0x12, c['f'][(b'Lpkg/Host$1;', b'val$x', b'I')])
+            parent = struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Thread;', b'<init>', b'V', ())], 0x0001)
+            return (store + parent if early else parent + store) + b'\x0e\x00'
 
         def anon_run(c):
             return (
@@ -10243,64 +10287,78 @@ class RoadmapCoverageTests(unittest.TestCase):
                 + b'\x0e\x00'
             )
 
-        dex = _build_custom_dex(
-            [
-                {
-                    'desc': b'Lpkg/Host;',
-                    'access': 0x0001,
-                    'super': b'Ljava/lang/Object;',
-                    'sfields': [(b'LOG', b'I', 0x0009)],
-                    'directs': [
-                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, host_init)),
-                        (b'step1', b'Lpkg/Host;', (), 0x0009, (1, 0, 1, step1_insns)),
-                        (b'step2', b'I', (), 0x0009, (1, 0, 0, step2_insns)),
-                        (b'trigger', b'V', (), 0x0009, (3, 0, 2, trigger_insns)),
-                    ],
-                    'virtuals': [
-                        (b'accept', b'V', (b'Ljava/lang/Thread;',), 0x0001, (3, 2, 1, accept_insns)),
-                    ],
-                },
-                {
-                    'desc': b'Lpkg/Host$1;',
-                    'access': 0x0000,
-                    'super': b'Ljava/lang/Thread;',
-                    'ifields': [(b'val$x', b'I', 0x1010)],
-                    'directs': [(b'<init>', b'V', (b'I',), 0x10000, (3, 2, 1, anon_init))],
-                    'virtuals': [(b'run', b'V', (), 0x0001, (3, 1, 0, anon_run))],
-                },
-            ],
-            extra_methods=[
-                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
-                (b'Ljava/lang/Thread;', b'<init>', b'V', ()),
-                (b'Ljava/lang/Thread;', b'run', b'V', ()),
-            ],
-        )
-        src = AscHandler().getclass(dex, 'Lpkg/Host;')
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)
-            (p / 'pkg').mkdir()
-            (p / 'pkg' / 'Host.java').write_text(src, encoding='utf-8')
-            (p / 'Runner.java').write_text(
-                'import pkg.Host;\n'
-                'public class Runner {\n'
-                '    public static void main(String[] args) {\n'
-                '        Host.trigger();\n'
-                '        System.out.print(Host.LOG);\n'
-                '    }\n'
-                '}\n',
-                encoding='utf-8',
+        def render(early):
+            dex = _build_custom_dex(
+                [
+                    {
+                        'desc': b'Lpkg/Host;',
+                        'access': 0x0001,
+                        'super': b'Ljava/lang/Object;',
+                        'sfields': [(b'LOG', b'I', 0x0009)],
+                        'directs': [
+                            (b'<init>', b'V', (), 0x10001, (1, 1, 1, host_init)),
+                            (b'step1', b'Lpkg/Host;', (), 0x0009, (1, 0, 1, step1_insns)),
+                            (b'step2', b'I', (), 0x0009, (1, 0, 0, step2_insns)),
+                            (b'trigger', b'V', (), 0x0009, (3, 0, 2, trigger_insns)),
+                        ],
+                        'virtuals': [
+                            (b'accept', b'V', (b'Ljava/lang/Thread;',), 0x0001, (3, 2, 1, accept_insns)),
+                        ],
+                    },
+                    {
+                        'desc': b'Lpkg/Host$1;',
+                        'access': 0x0000,
+                        'super': b'Ljava/lang/Thread;',
+                        'ifields': [(b'val$x', b'I', 0x1010)],
+                        'directs': [(b'<init>', b'V', (b'I',), 0x10000, (3, 2, 1, lambda c: anon_init(c, early)))],
+                        'virtuals': [(b'run', b'V', (), 0x0001, (3, 1, 0, anon_run))],
+                    },
+                ],
+                extra_methods=[
+                    (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                    (b'Ljava/lang/Thread;', b'<init>', b'V', ()),
+                    (b'Ljava/lang/Thread;', b'run', b'V', ()),
+                ],
             )
-            cls_d = p / 'cls'
-            cls_d.mkdir()
-            res = subprocess.run(
-                ['javac', '--release', '17', '-d', str(cls_d), str(p / 'pkg' / 'Host.java'), str(p / 'Runner.java')],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr + '\n' + src)
-            run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
-            # step1 (LOG=1) -> step2 (LOG=12, ret=42) -> run (LOG=12*10+42=162);
-            # if step2 were hoisted before step1, LOG would wrongly be (2*10+1)*10+42 = 252!
-            self.assertEqual(run.stdout, '162')
+            return AscHandler().getclass(dex, 'Lpkg/Host;')
+
+        def check_run(src, release):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'Host.java').write_text(src, encoding='utf-8')
+                (p / 'Runner.java').write_text(
+                    'import pkg.Host;\n'
+                    'public class Runner {\n'
+                    '    public static void main(String[] args) {\n'
+                    '        Host.trigger();\n'
+                    '        System.out.print(Host.LOG);\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                res = subprocess.run(
+                    ['javac', '--release', release, '-d', str(cls_d),
+                     str(p / 'pkg' / 'Host.java'), str(p / 'Runner.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + '\n' + src)
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
+                # step1 (LOG=1) -> step2 (LOG=12, ret=42) -> run (LOG=12*10+42=162);
+                # if step2 were hoisted before step1, LOG would wrongly be (2*10+1)*10+42 = 252!
+                self.assertEqual(run.stdout, '162')
+
+        # Exercise the original store-before-super DEX. Java 17 cannot
+        # spell its constructor, even for a plain capture assignment.
+        src = render(True)
+        self.assertLess(src.index('this.val$x ='), src.index('super();'))
+        if _has_flexible_constructors():
+            check_run(src, '25')
+        # Retain a runnable order check on older JDKs. Only the two
+        # instructions in the callee swap, never the caller's steps.
+        check_run(render(False), '17')
 
     def test_multi_ref_local_variable_infers_common_supertype_without_mixin_noise(self):
         import shutil
