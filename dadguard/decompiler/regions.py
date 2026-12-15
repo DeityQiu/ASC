@@ -559,7 +559,12 @@ def _monitor_handler(graph, handler):
         read = _outer_read_vars(graph, nodes, others)
         if read is None:
             return None, None, None, ()
-        if any(ins.lhs in read for ins in moved):
+        # A post-release action makes this an outer catch with its full
+        # instruction list. Assignments in that retained suffix survive,
+        # even if another handler observes the same register. A bare move
+        # or const would be erased along with the release and rethrow.
+        keep_after = any(ins not in moved for ins in after)
+        if any(ins.lhs in read and not (keep_after and ins in after) for ins in moved):
             return None, None, None, ()
         for other in others:
             _, other_moved = _stub_moves(other)
@@ -2092,6 +2097,11 @@ def mark_synchronized(graph):
                         and _lock_matches(ins, register)
                     ):
                         ins.matched = True
+                        if m_site is None and outside:
+                            # Reaching this retained catch has already left
+                            # every associated synchronized body. Unlike a
+                            # normal tail, it can start with move-exception.
+                            ins.released_by = frozenset(site_to_eff.values())
                         if eff_m_site is not None:
                             msites = getattr(ins, 'matched_sites', None)
                             if msites is None:

@@ -15113,6 +15113,74 @@ class Run {
                 subprocess.run(['javac', 'LockedAbort.java', 'Run.java'], cwd=root, check=True)
                 subprocess.run(['java', 'Run'], cwd=root, timeout=15, check=True)
 
+    def test_post_unlock_hook_keeps_the_value_read_by_an_outer_catch(self):
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        lock, exc = b'Ljava/lang/Object;', b'Ljava/lang/Throwable;'
+        work = (b'LProbe;', b'work', b'V', (lock,))
+        after = (b'LProbe;', b'after', b'V', (lock, b'I'))
+        caught = (b'LProbe;', b'caught', b'I', (b'I', exc))
+
+        def body(c):
+            def call(target, args):
+                return struct.pack('<BBHH', 0x71, len(target[3]) << 4, c['m'][target], args)
+
+            code = (
+                b'\x12\xf0\x1d\x02' + call(work, 2) + b'\x1e\x02\x0f\x00'
+                + b'\x0d\x01\x1e\x02'            # 7: move-exception v1; exit v2
+                + b'\x13\x00\x53\x00'            # 9: const/16 v0, 83
+                + call(after, 0x02) + b'\x27\x01'
+                + b'\x0d\x01' + call(caught, 0x10) + b'\x0a\x00\x0f\x00'
+            )
+            return code, [(2, 3, [], 7), (11, 4, [], 15)]
+
+        dex = _build_custom_dex([{
+            'desc': b'LKeep;', 'access': 1, 'super': lock,
+            'directs': [(b'run', b'I', (lock,), 9, (3, 1, 2, body))],
+        }], extra_methods=[work, after, caught])
+        for mode in ('', 'dispatch'):
+            with patch.dict(os.environ, {'ASC_STRUCTURE': mode}):
+                src = AscHandler().getclass(dex, 'LKeep;')
+            self.assertIn('synchronized (', src, src)
+            self.assertNotIn('// monitor-', src, src)
+            if not (shutil.which('java') and shutil.which('javac')):
+                continue
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Keep.java').write_text(src, encoding='utf-8')
+                (root / 'Probe.java').write_text("""
+class Probe {
+    static final RuntimeException body = new RuntimeException(), hook = new RuntimeException();
+    static int mode, calls;
+    static void work(Object lock) {
+        if (!Thread.holdsLock(lock)) throw new AssertionError();
+        if (mode != 0) throw body;
+    }
+    static void after(Object lock, int id) {
+        if (Thread.holdsLock(lock) || id != 83) throw new AssertionError();
+        calls++;
+        if (mode == 2) throw hook;
+    }
+    static int caught(int id, Throwable value) {
+        if (value != (mode == 2 ? hook : body)) throw new AssertionError();
+        return id;
+    }
+    public static void main(String[] args) {
+        Object lock = new Object();
+        for (mode = 0; mode <= 2; mode++) {
+            if (Keep.run(lock) != (mode == 0 ? -1 : 83) || calls != mode || Thread.holdsLock(lock))
+                throw new AssertionError();
+        }
+    }
+}
+""", encoding='utf-8')
+                subprocess.run(['javac', 'Keep.java', 'Probe.java'], cwd=root, check=True)
+                subprocess.run(['java', 'Probe'], cwd=root, check=True, timeout=15)
+
     def test_synchronized_places_post_unlock_catch_body_outside_lock(self):
         import shutil
         import struct

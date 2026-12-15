@@ -1405,17 +1405,14 @@ def dispatch(graph, constructor=False):
 
     by_site = {getattr(m, 'sync_site', None): m for m in said}
 
-    conditional_releases = {
-        m.sync_conditional_release for m in said
-        if hasattr(m, 'sync_conditional_release')
-    }
-
     def held(node, ins):
         """Whether the lock a monitor-exit gives back is one of a block
         the node is written in."""
-        if ins in conditional_releases:
-            # The exception already left the inner dispatch and its lock.
-            return True
+        released_by = getattr(ins, 'released_by', ())
+        if released_by:
+            # The hook runs in a separate case after unwinding the body.
+            # Each route must have a real synchronized acquisition.
+            return released_by <= by_site.keys()
         sites = getattr(ins, 'matched_sites', None)
         proven = sites and sites <= by_site.keys()
         machine = owner[node]
