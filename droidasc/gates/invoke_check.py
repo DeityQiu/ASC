@@ -5260,6 +5260,9 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
 
         f_bytes = []
         seen_fields = set()
+        enum_names = {}
+        if cdef_flags & 0x4000 and sup_desc == 'Ljava/lang/Enum;' and cons is not None:
+            enum_names = cons.enum_constant_names(desc)
         for f in cdef.fields:
             fname = util.field_name(f.name)
             f_raw_desc = f.type.descriptor
@@ -5270,6 +5273,14 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             fflags = f.access_flags & 0x40DF
             if not (fflags & 0x4000):
                 fflags &= ~0x0010
+            elif f_raw_desc == desc and f.name in enum_names and enum_names[f.name] != fname:
+                # The enum plan proved that the public DEX field was
+                # renamed. Only the actual constant is annotation-eligible.
+                real = enum_names[f.name]
+                if (real, fdesc) not in seen_fields:
+                    f_bytes.append(struct.pack('>HHHH', 0x4019, cp.utf8(real), cp.utf8(fdesc), 0))
+                    seen_fields.add((real, fdesc))
+                fflags &= ~0x4000
             f_attrs = []
             raw_fsig = raw_field_sigs.get((f.name, f_raw_desc))
             if raw_fsig and sig_mod.parse_field_signature(

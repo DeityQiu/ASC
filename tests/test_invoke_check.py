@@ -642,6 +642,37 @@ class Probe {
                 bad = subprocess.run(compile_cmd, capture_output=True, text=True)
                 self.assertNotEqual(bad.returncode, 0)
 
+    def test_enum_stub_distinguishes_runtime_constant_from_alias_field(self):
+        from droidasc.gates.invoke_check import build_stubs
+        from test_corpus import _direct_slots_dex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / 'classes.dex'
+            probe = root / 'Cache.java'
+            for mode, entries, invalid in (('sample', set(), False), ('full', None, False),
+                                           ('rejected', set(), True)):
+                with self.subTest(mode=mode):
+                    path.write_bytes(_direct_slots_dex(mismatch=invalid))
+                    stubs = root / (mode + '.jar')
+                    model = _load_dex_model(str(path), 'all', active_entries=entries)
+                    try:
+                        build_stubs(model, stubs)
+                    finally:
+                        _reset_util_hooks()
+                    check = [JAVAC, '--release', '17', '-cp', str(stubs), '-d', tmp, str(probe)]
+                    for constant in ('HASH_MAP', 'stored'):
+                        # Both fields are usable as values, but only a real
+                        # constant is legal as an annotation default.
+                        probe.write_text(
+                            'package pkg; @interface Cache { Policy value() default Policy.'
+                            + constant + '; } class Use { Policy read() { return Policy.stored; } }',
+                            encoding='utf-8',
+                        )
+                        result = subprocess.run(check, capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, (constant == 'stored') == invalid,
+                                         (mode, constant, result.stderr))
+
     def test_inactive_enum_stubs_expose_the_same_aliases_as_the_source(self):
         from droidasc.gates.invoke_check import build_stubs
         from test_corpus import _build_custom_dex
