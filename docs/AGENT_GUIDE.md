@@ -1,6 +1,6 @@
 # Droid ASC Agent Guide (`droidasc mcp` & `--json`)
 
-Droid ASC decompiles Android DEX and APK files. Run the headless stdio MCP server with `droidasc mcp <apk>` or pass `--json` to the CLI. The `confidence` object distinguishes verified output, clean but unchecked source, synthetic constructs and degraded output. The 16 checks in `droidasc.gates` detected **`91.07%`** of the mutations remaining after equivalence filtering and **`90.83%`** of all `4,822` compiled mutations in the four-APK benchmark. A passing result can still contain semantic errors.
+Droid ASC decompiles Android DEX and APK files. Run the headless stdio MCP server with `droidasc mcp <apk>` or pass `--json` to the CLI. The `confidence` object distinguishes verified output, clean but unchecked source, synthetic constructs and degraded output. The 16 checks in `droidasc.gates` detected **`91.78%`** of the mutations remaining after equivalence filtering and **`90.83%`** of all `4,822` compiled mutations in the four-APK benchmark. A passing result can still contain semantic errors.
 
 ---
 
@@ -28,8 +28,8 @@ droidasc mcp app.apk --mapping mapping.txt --project app.apk.asc.json
 | `list_classes` | Paginated DEX class descriptors (`Lcom/a/B;`, plus `renamed` map if aliases exist; `prefix`, `query`, `regex`, `offset`, `limit`, `verbose`) |
 | `list_methods` | Methods of `class_name` **grouped by `class_id`** (outer class first, then `inner`/`lambda` classes) in compact 1-line entries (`'name(desc)ret Lstart-end [flags]'`, `< 6 KB` on 49-method `MainActivity`), **including `[native]` / `[abstract]` modifiers and omitted DEX synthetic/compatibility bridges** (`forwards_to`), with `offset`/`limit`, `include_nested`, and `verbose=true` |
 | `list_fields` | All fields of `class_name` directly from DEX (`Lpkg/Cls;->name:Type`, access flags, non-null static initializers; `verbose=true` for expanded keys) |
-| `get_method_source` | Request one method by `target="Lpkg/Cls;->name(desc)ret"` or by `class_name` and `method`. Line numbers start at 1. Methods over 120 lines or 6 KB default to a signature, line range, `callees`, `fields`, `strings` and a 25-line preview. Use `full=true`, a `start_line` to `end_line` range, or `match` with `regex` and `context_lines` for a snippet. A missing method returns up to five suggestions. `confidence` includes the result of `verify_compile=true` or a cached check. Benchmark sensitivity was `91.07%` after filtering and `90.83%` overall. |
-| `get_class_source` | Request `class_name` with a byte budget (default `max_bytes=24000`) or paginate with `start_line` and `max_lines`. The default is `include_methods=false`. Use `verify_compile=true` for javac and 16 gate checks. The result is cached in `disk_cache` and reflected in `confidence`. The checks detected `91.07%` of the filtered mutations and `90.83%` overall. |
+| `get_method_source` | Request one method by `target="Lpkg/Cls;->name(desc)ret"` or by `class_name` and `method`. Line numbers start at 1. Methods over 120 lines or 6 KB default to a signature, line range, `callees`, `fields`, `strings` and a 25-line preview. Use `full=true`, a `start_line` to `end_line` range, or `match` with `regex` and `context_lines` for a snippet. A missing method returns up to five suggestions. `confidence` includes the result of `verify_compile=true` or a cached check. Benchmark sensitivity was `91.78%` after filtering and `90.83%` overall. |
+| `get_class_source` | Request `class_name` with a byte budget (default `max_bytes=24000`) or paginate with `start_line` and `max_lines`. The default is `include_methods=false`. Use `verify_compile=true` for javac and 16 gate checks. The result is cached in `disk_cache` and reflected in `confidence`. The checks detected `91.78%` of the filtered mutations and `90.83%` overall. |
 | `get_dalvik_bytecode` | Instruction-paginated ground-truth Dalvik disassembly (`offset=0`, `limit=200` by default, `target` or `class_name` + optional `method`), exact original `classesN.dex` `code_item_offset` / `insns_offset` / `insns_byte_size` / `outs_size`, complete `tries` exception handler tables (`handlers: [{type, handler_unit}]`, `catch_all_unit`), and optional `include_hex=true` (`[0xOFFSET] HEX_UNITS \| PC: opcode operands`) for binary patching |
 | `find_xrefs` | **Fastest global lookup (<200 ms across 18+ DEXes — always prefer over `search_source`)**: pass `find_type` (`"method"`, `"field"`, `"type"`, `"string"`, `"extends"`, `"impl"`, `"resource"`, or `"native"`) and `value` (target string, member/type name, `"0x7f..."` / `"R.type.name"`, or optional JNI method filter), optional `class_name`, `offset`/`limit`, and `include_source_lines=true` (1-based caller Java/XML line + snippet; `"native"` also emits `jni_short_symbol` & `jni_long_symbol` for IDA/Ghidra/Frida) |
 | `get_manifest` | Decoded `AndroidManifest.xml` (full XML with `max_lines`, or filtered by `component_type` + `only_exported`) |
@@ -80,7 +80,7 @@ Every class, field, and method in `--json` and MCP responses carries **both** it
 
 In default compact mode (`verbose=false`), `confidence` **omits all fields that hold their unremarkable default values** (`decompiled_cleanly=true`, synthetic flags `false`, `compile_status="not_checked"`, `gate_status="not_checked"`, `asc_markers=[]`). Rather than overclaiming `"exact"` before compilation, `get_method_source` and `get_class_source` report truthful **tiered `fidelity`**:
 
-- **`"fidelity": "verified"`** requires clean structuring without synthetic markers or state machines, successful javac compilation (`compiled_ok`) and zero shifts across 16 gates (`verified_zero_shifts`). Use `verify_compile=true` to request a check. A matching `disk_cache` record can supply the result. The key includes the APK fingerprint, code hash, class ID and source hash. The 16 gates check compiled bytecode and control flow. A clean result still permits semantic errors. Across the four-APK benchmark they detect **`91.07%` (`4,333 / 4,758`)** of the mutations left after equivalence filtering and **`90.83%` (`4,380 / 4,822`)** overall. Sensitivity after filtering is `94.83%` for `int_literal_delta` and `82.96%` for `replace_call_arg`. Check the original instructions with `get_dalvik_bytecode` when precise arguments, constants or exception boundaries matter.
+- **`"fidelity": "verified"`** requires clean structuring without synthetic markers or state machines, successful javac compilation (`compiled_ok`) and zero shifts across 16 gates (`verified_zero_shifts`). Use `verify_compile=true` to request a check. A matching `disk_cache` record can supply the result. The key includes the APK fingerprint, code hash, class ID and source hash. The 16 gates check compiled bytecode and control flow. A clean result still permits semantic errors. Across the four-APK benchmark they detect **`91.78%` (`4,333 / 4,721`)** of the mutations left after equivalence filtering and **`90.83%` (`4,380 / 4,822`)** overall. Sensitivity after filtering is `94.83%` for `int_literal_delta` and `82.96%` for `replace_call_arg`. Check the original instructions with `get_dalvik_bytecode` when precise arguments, constants or exception boundaries matter.
 - **`"fidelity": "verified_synthetic"`** means the output uses an explicit `// ASC:` synthetic construct (such as pre-super statements, `asc_rethrow`, `AscCmp`, `asc_unnamed`, or a state machine, with no unstructured lock comments), **and** passed `javac` compilation (`compiled_ok`) with zero shifts across all 16 gates (`verified_zero_shifts`). Unverified synthetic outputs remain `"synthetic"` (never promoted without gate verification); synthetic outputs that fail compilation or trigger any gate shift drop to `"degraded"`.
 - **`"fidelity": "clean_unverified"`** means the source has no reported fallback or synthetic marker, but compilation or the gate checks are still unconfirmed. A sibling in the same top-level Java file can prevent compilation. See [measured method counts by APK](measurements/apk-stages.tsv) for the separate emitted and concrete method totals.
 - **Unverified synthetic & degraded outputs (`"synthetic"`, `"degraded"`, `"failed"`)**: In compact mode, `fidelity` is omitted and exact flags (`has_asc_synthetic`, `is_state_machine`, `is_partial_state_machine`, `has_overbroad_try`, `has_unstructured_locks`, `has_pre_super_statements`, `decompiled_cleanly=false`, `compile_status`, `gate_shifts`, `asc_markers`) are emitted explicitly.
@@ -130,23 +130,23 @@ Pass `verbose=true` to receive the full 13-field dictionary:
 
 The benchmark covers **`4,822`** single-site changes that compiled with javac. It uses the same mutation IDs as `c62d350` across Clash, KernelSU, Postern and a fixed MT2.26.4 subset. Each mutated compilation unit is compared with its own unmodified result. A new finding counts as detection. All previously detected IDs stayed detected. The [per-stage data](measurements/mutation-stages.tsv) include both denominators and per-operator counts. The [ID changes](measurements/mutation-transitions.tsv) separate corrected file attribution from gate changes.
 
-The filter uses `classify_equivalent_mutation` on the fixed sites. It excluded 64 changes. Some other changes can also be equivalent in context. These percentages measure sensitivity on this sample. They cannot establish whether a particular decompiled method is correct.
+The filter uses `classify_equivalent_mutation` on the fixed sites. It excluded 101 provably equivalent changes (64 prior + 37 `move_try` cases; see [move-try-54-classification.tsv](measurements/move-try-54-classification.tsv)). Some other changes can also be equivalent in context. These percentages measure sensitivity on this sample. They cannot establish whether a particular decompiled method is correct.
 
 | APK | Excluded | Raw | After filtering |
 | --- | ---: | ---: | ---: |
-| `Clash` | 31 | `90.16%` (`1,200 / 1,331`) | `90.85%` (`1,181 / 1,300`) |
-| `KernelSU` | 20 | `91.93%` (`1,185 / 1,289`) | `92.20%` (`1,170 / 1,269`) |
-| `Postern` | 8 | `92.92%` (`879 / 946`) | `92.86%` (`871 / 938`) |
-| `MT2_subset` | 5 | `88.85%` (`1,116 / 1,256`) | `88.81%` (`1,111 / 1,251`) |
-| `All four` | 64 | `90.83%` (`4,380 / 4,822`) | `91.07%` (`4,333 / 4,758`) |
+| `Clash` | 40 | `90.16%` (`1,200 / 1,331`) | `91.48%` (`1,181 / 1,291`) |
+| `KernelSU` | 33 | `91.93%` (`1,185 / 1,289`) | `93.15%` (`1,170 / 1,256`) |
+| `Postern` | 10 | `92.92%` (`879 / 946`) | `93.06%` (`871 / 936`) |
+| `MT2_subset` | 18 | `88.85%` (`1,116 / 1,256`) | `89.74%` (`1,111 / 1,238`) |
+| `All four` | 101 | `90.83%` (`4,380 / 4,822`) | `91.78%` (`4,333 / 4,721`) |
 
 | Operator | Change | Excluded | Raw | After filtering |
 | --- | --- | ---: | ---: | ---: |
-| `move_try` | Move a statement across a `try` boundary | 0 | `78.66%` (`199 / 253`) | `78.66%` (`199 / 253`) |
 | `replace_call_arg` | Use another local of the same type as a call argument | 0 | `82.96%` (`370 / 446`) | `82.96%` (`370 / 446`) |
 | `swap_side_effects` | Exchange two adjacent statements with side effects | 44 | `84.16%` (`388 / 461`) | `84.17%` (`351 / 417`) |
 | `replace_return_val` | Return another local of the same type | 0 | `88.11%` (`363 / 412`) | `88.11%` (`363 / 412`) |
 | `delete_assign` | Remove an assignment | 0 | `89.04%` (`268 / 301`) | `89.04%` (`268 / 301`) |
+| `move_try` | Move a statement across a `try` boundary | 37 | `78.66%` (`199 / 253`) | `92.13%` (`199 / 216`) |
 | `cond_negate` | Negate a condition | 0 | `92.95%` (`435 / 468`) | `92.95%` (`435 / 468`) |
 | `arith_bit_op` | Change an arithmetic, bitwise or shift operator | 8 | `91.32%` (`400 / 438`) | `93.02%` (`400 / 430`) |
 | `cmp_eq` | Exchange `==` and `!=` | 0 | `94.38%` (`437 / 463`) | `94.38%` (`437 / 463`) |
@@ -155,7 +155,7 @@ The filter uses `classify_equivalent_mutation` on the fixed sites. It excluded 6
 | `swap_operands` | Reverse the operands of a noncommutative operation | 0 | `97.52%` (`393 / 403`) | `97.52%` (`393 / 403`) |
 | `move_sync` | Move a statement across a synchronization boundary | 0 | `97.57%` (`241 / 247`) | `97.57%` (`241 / 247`) |
 
-Moving statements across exception boundaries and reordering adjacent effects are the two least sensitive categories after filtering. When either matters, use `get_dalvik_bytecode` to check the instruction order and branch targets, then inspect the DEX exception table for handler coverage.
+Substituting an in-scope call argument and reordering adjacent side effects are the two least sensitive categories after filtering. When either matters, use `get_dalvik_bytecode` to check the instruction order and branch targets, then inspect the DEX exception table for handler coverage.
 
 ### End-to-End Agent Eval Calibration (`tests/agent_eval/`)
 

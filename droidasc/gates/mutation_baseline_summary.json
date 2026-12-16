@@ -3,45 +3,45 @@
   "raw_total": 4822,
   "raw_pct": 90.83,
   "non_equiv_detected": 4333,
-  "non_equiv_total": 4758,
-  "non_equiv_pct": 91.07,
-  "equivalent_total": 64,
+  "non_equiv_total": 4721,
+  "non_equiv_pct": 91.78,
+  "equivalent_total": 101,
   "per_apk": {
     "Clash": {
       "raw_detected": 1200,
       "raw_total": 1331,
       "raw_pct": 90.16,
       "non_equiv_detected": 1181,
-      "non_equiv_total": 1300,
-      "non_equiv_pct": 90.85,
-      "equiv": 31
+      "non_equiv_total": 1291,
+      "non_equiv_pct": 91.48,
+      "equiv": 40
     },
     "KernelSU": {
       "raw_detected": 1185,
       "raw_total": 1289,
       "raw_pct": 91.93,
       "non_equiv_detected": 1170,
-      "non_equiv_total": 1269,
-      "non_equiv_pct": 92.2,
-      "equiv": 20
+      "non_equiv_total": 1256,
+      "non_equiv_pct": 93.15,
+      "equiv": 33
     },
     "Postern": {
       "raw_detected": 879,
       "raw_total": 946,
       "raw_pct": 92.92,
       "non_equiv_detected": 871,
-      "non_equiv_total": 938,
-      "non_equiv_pct": 92.86,
-      "equiv": 8
+      "non_equiv_total": 936,
+      "non_equiv_pct": 93.06,
+      "equiv": 10
     },
     "MT2_subset": {
       "raw_detected": 1116,
       "raw_total": 1256,
       "raw_pct": 88.85,
       "non_equiv_detected": 1111,
-      "non_equiv_total": 1251,
-      "non_equiv_pct": 88.81,
-      "equiv": 5
+      "non_equiv_total": 1238,
+      "non_equiv_pct": 89.74,
+      "equiv": 18
     }
   },
   "by_kind": {
@@ -137,8 +137,8 @@
       ],
       "non_equiv": [
         199,
-        253,
-        78.66
+        216,
+        92.13
       ]
     },
     "replace_call_arg": {

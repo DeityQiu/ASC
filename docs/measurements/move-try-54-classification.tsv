@@ -1,0 +1,55 @@
+apk	id	class	method	line	verdict	reason	before	after
+Postern	113	com/tunnelworkshop/postern/Proxy	setIp	302	non_equivalent	non_equiv_catch_fallthrough_state_overwrite	try{ ... ret = true; }	try{ ... } ret = true;
+Postern	261	com/tunnelworkshop/postern/RuleIpcidr	deserialize	56	equivalent	equiv_try_checked_only_open	v1[3] = buf[(offset + 3)];; try{...}	try{ v1[3] = buf[(offset + 3)];; ... }
+Postern	477	com/tunnelworkshop/postern/Proxy	fromBytes	80	equivalent	equiv_try_checked_only_open	v4[3] = buf[len_4];; try{...}	try{ v4[3] = buf[len_4];; ... }
+Clash	178	androidx/core/widget/TextViewCompat$OreoCallback	onPrepareActionMode	65	non_equivalent	non_equiv_catch_fallthrough_state_overwrite	try{ ... this.mCanUseMenuBuilderReferences =  }	try{ ... } this.mCanUseMenuBuilderReferences = 
+Clash	187	androidx/profileinstaller/Encoding	readCompressed	196	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v4 += v6_1; }	try{ ... } v4 += v6_1;
+Clash	307	androidx/appcompat/widget/AppCompatTextViewAutoSizeHelper	setTextSizeInternal	211	equivalent	equiv_try_nonthrowing_open	this.mNeedsAutoSizeText = false;; try{...}	try{ this.mNeedsAutoSizeText = false;; ... }
+Clash	379	com/github/kr328/clash/service/FilesProvider	invokeSuspend	439	non_equivalent	non_equiv_conservative_ternary_static_field_close	try{ ... v4_1 = ((v3 != null) ? v3 : FilesPro }	try{ ... } v4_1 = ((v3 != null) ? v3 : FilesPro
+Clash	476	androidx/core/app/ActivityCompat$$ExternalSyntheticLambda0	run	121	non_equivalent	non_equiv_method_call_moved_out_of_nested_try	try{ TraceCompat.Api18Impl.beginSection(" ... }	TraceCompat.Api18Impl.beginSection("; try{ ... }
+Clash	489	androidx/fragment/app/DialogFragment	onGetLayoutInflater	196	equivalent	equiv_try_nonthrowing_open	try{ this.mCreatingDialog = true; ... }	this.mCreatingDialog = true;; try{ ... }
+Clash	492	androidx/lifecycle/ClassesInfoCache	invokeMethodsForEvent	145	equivalent	equiv_try_checked_only_open	v4_1.getClass();; try{...}	try{ v4_1.getClass();; ... }
+Clash	676	com/github/kr328/clash/service/data/ImportedDao_Impl$4	call	56	non_equivalent	non_equiv_method_call_moved_out_of_nested_finally	try{ v0_6.bind(v3_1, v2_1); ... }	v0_6.bind(v3_1, v2_1);; try{ ... }
+Clash	678	com/github/kr328/clash/service/data/PendingDao_Impl$4	call	54	non_equivalent	non_equiv_method_call_moved_past_finally_release	try{ ... v3_1.executeUpdateDelete(); }	try{ ... } v3_1.executeUpdateDelete();
+Clash	745	androidx/appcompat/widget/AppCompatProgressBarHelper	loadFromAttributes	195	equivalent	equiv_try_nonthrowing_open	try{ v1_5 = true; ... }	v1_5 = true;; try{ ... }
+Clash	749	androidx/appcompat/widget/DropDownListView	onForwardedEvent	218	equivalent	equiv_try_checked_only_open	v9_3.bottom = (v9_3.bottom + thi; try{...}	try{ v9_3.bottom = (v9_3.bottom + thi; ... }
+Clash	929	androidx/fragment/app/FragmentManagerImpl	popBackStackImmediate	1319	equivalent	equiv_try_nonthrowing_open	this.mExecutingActions = true;; try{...}	try{ this.mExecutingActions = true;; ... }
+Clash	1075	androidx/fragment/app/FragmentStateManager	moveToExpectedState	116	equivalent	equiv_try_nonthrowing_open	try{ this.mMovingToState = true; ... }	this.mMovingToState = true;; try{ ... }
+Clash	1158	kotlinx/coroutines/channels/ChannelsKt__ChannelsKt$trySendBlocking$2	invokeSuspend	48	equivalent	equiv_try_nonthrowing_open	try{ this.label = 1; ... }	this.label = 1;; try{ ... }
+Clash	1234	androidx/sqlite/db/framework/FrameworkSQLiteOpenHelper	onOpen	236	non_equivalent	non_equiv_conservative_local_store_past_finally	try{ ... v3_2 = 0; }	try{ ... } v3_2 = 0;
+KernelSU	7	A3/p_	a	38	equivalent	equiv_try_checked_only_open	v0_10.getClass();; try{...}	try{ v0_10.getClass();; ... }
+KernelSU	22	H3/f	g	100	non_equivalent	non_equiv_catch_fallthrough_state_overwrite	try{ ... v5 = 1; }	try{ ... } v5 = 1;
+KernelSU	178	M/u0	p	140	non_equivalent	non_equiv_conservative_non_this_field_npe_vs_finally	v3_4.E = true;; try{...}	try{ v3_4.E = true;; ... }
+KernelSU	529	o3/c_	t	51	non_equivalent	non_equiv_catch_fallthrough_state_overwrite	try{ ... v0_4 = v2; }	try{ ... } v0_4 = v2;
+KernelSU	675	q0/D	d	355	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v1_0--; }	try{ ... } v1_0--;
+KernelSU	693	t0/l0_	dispatchDraw	36	equivalent	equiv_try_nonthrowing_open	this.h_ = true;; try{...}	try{ this.h_ = true;; ... }
+KernelSU	707	y3/e_	b	215	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v21_1 = v30_0; }	try{ ... } v21_1 = v30_0;
+KernelSU	761	T1/f	o	833	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v36_1 = v9_6; }	try{ ... } v36_1 = v9_6;
+KernelSU	776	Z2/a_	i	269	non_equivalent	non_equiv_method_call_moved_out_of_nested_try	try{ v8_1.m(p7); ... }	v8_1.m(p7);; try{ ... }
+KernelSU	790	g1/k_	f	147	equivalent	equiv_try_nonthrowing_open	try{ this.c_ = 1; ... }	this.c_ = 1;; try{ ... }
+KernelSU	829	t0/O_	a	118	non_equivalent	non_equiv_catch_fallthrough_state_overwrite	try{ ... v3_3 = true; }	try{ ... } v3_3 = true;
+KernelSU	970	p/b1_	t	265	equivalent	equiv_try_nonthrowing_open	try{ v19 = v8_1; ... }	v19 = v8_1;; try{ ... }
+KernelSU	980	s0/P_	i	686	equivalent	equiv_try_nonthrowing_open	this.c_ = true;; try{...}	try{ this.c_ = true;; ... }
+KernelSU	1014	F0/s_	l	545	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v3_0 = null; }	try{ ... } v3_0 = null;
+KernelSU	1043	J/z2_	c	88	non_equivalent	non_equiv_conservative_non_this_field_npe_vs_finally	try{ v1_6.e_ = false; ... }	v1_6.e_ = false;; try{ ... }
+KernelSU	1089	i3/K0_	t	58	non_equivalent	non_equiv_catch_fallthrough_state_overwrite	try{ ... v0_7 = ""; }	try{ ... } v0_7 = "";
+KernelSU	1121	q0/D	f	107	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v0++; }	try{ ... } v0++;
+KernelSU	1189	J/z2_	c	85	non_equivalent	non_equiv_conservative_non_this_field_npe_vs_finally	try{ v0_13.F = v3_17; ... }	v0_13.F = v3_17;; try{ ... }
+KernelSU	1238	m2/E	e	66	equivalent	equiv_try_nonthrowing_open	this.i_ = -1;; try{...}	try{ this.i_ = -1;; ... }
+KernelSU	1242	n/a_	t	76	equivalent	equiv_try_nonthrowing_open	v1_8 = this.l_;; try{...}	try{ v1_8 = this.l_;; ... }
+KernelSU	1278	x3/d_	close	50	equivalent	equiv_try_nonthrowing_open	this.m_ = true;; try{...}	try{ this.m_ = true;; ... }
+MT2_subset	87	l/_ܽۜ᩻	_	127	equivalent	equiv_try_nonthrowing_open	this._۟ = v2_3;; try{...}	try{ this._۟ = v2_3;; ... }
+MT2_subset	156	l/_֡ۙ᩶	mergeFrom	216	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v0 = 1; }	try{ ... } v0 = 1;
+MT2_subset	231	l/_ᩳۗۘ	_	59	non_equivalent	non_equiv_catch_fallthrough_state_overwrite	try{ ... v4_2 = v2_2; }	try{ ... } v4_2 = v2_2;
+MT2_subset	250	l/_᩹۟ܺ	_	236	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v1 = 0L; }	try{ ... } v1 = 0L;
+MT2_subset	374	l/_ܽۜ᩻	_	1059	equivalent	equiv_try_nonthrowing_open	try{ this._ۡ = this._᩵; ... }	this._ۡ = this._᩵;; try{ ... }
+MT2_subset	430	com/tencent/open/web/security/JniInterface	_	53	non_equivalent	non_equiv_method_call_moved_out_of_nested_try	try{ l._ܺ᩵ۨ._ܿ("MD5Utils", "md5 file erro ... }	l._ܺ᩵ۨ._ܿ("MD5Utils", "md5 file erro; try{ ... }
+MT2_subset	523	l/_᩸۠۫	_	70	equivalent	equiv_try_nonthrowing_open	try{ this._ۘ = v0_2; ... }	this._ۘ = v0_2;; try{ ... }
+MT2_subset	543	org/bouncycastle/crypto/prng/FixedSecureRandom	<init>	19	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v1++; }	try{ ... } v1++;
+MT2_subset	601	l/_ۤۙ᩶	_	64	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v0 = 1; }	try{ ... } v0 = 1;
+MT2_subset	610	l/_ۨۖۘ	_	94	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... this._ۘ = v0_2; }	try{ ... } this._ۘ = v0_2;
+MT2_subset	795	l/_᩷ۙ᩶	mergeFrom	125	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v0 = 1; }	try{ ... } v0 = 1;
+MT2_subset	857	l/_ۘۨۙ	_	59	equivalent	equiv_try_nonthrowing_open	this._ۛ = -1;; try{...}	try{ this._ۛ = -1;; ... }
+MT2_subset	932	l/_᩶᩵۫	_	83	equivalent	equiv_try_nonthrowing_open	this._ܿ = p4;; try{...}	try{ this._ܿ = p4;; ... }
+MT2_subset	1014	l/_۟᩵ۢ	_	79	equivalent	equiv_try_nonthrowing_close_no_fallthrough	try{ ... v4 += v6_1; }	try{ ... } v4 += v6_1;
+MT2_subset	1107	org/bouncycastle/x509/X509V2AttributeCertificate	<init>	50	equivalent	equiv_try_nonthrowing_open	this.cert = p2;; try{...}	try{ this.cert = p2;; ... }
