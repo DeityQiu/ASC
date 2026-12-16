@@ -1743,6 +1743,8 @@ class AgentSession:
                 pass
         return info
 
+    _VERIFY_CACHE_TAG = "g16_v2"
+
     def _verify_cache_key(self, info: dict) -> str:
         from droidasc.asc_client import disk_cache
 
@@ -1750,7 +1752,7 @@ class AgentSession:
         if not src_sha:
             src_sha = hashlib.sha256(info["source"].encode("utf-8")).hexdigest()[:32]
             info["_source_sha256"] = src_sha
-        return disk_cache.make_key("verify", ["g16", self._apk_verify_digest(), info["class_id"], src_sha])
+        return disk_cache.make_key("verify", [self._VERIFY_CACHE_TAG, self._apk_verify_digest(), info["class_id"], src_sha])
 
     def _lookup_cached_verify(self, info: dict):
         v_info = self._top_verifiable_info(info)

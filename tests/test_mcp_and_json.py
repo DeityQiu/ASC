@@ -1061,11 +1061,13 @@ class McpAndJsonTests(unittest.TestCase):
         for snippet in (
             "void f() { // monitor-enter(v0)\n}",
             "synchronized (a) {}\n// ASC: second release in DEX.\n// monitor-exit(a)\n",
+            "// ASC: control flow no Java statement can say, written as a state machine\nvoid f() { // monitor-enter(v0)\nasc_rethrow(e); }",
         ):
             for result in (None, clean):
                 with self.subTest(snippet=snippet, result=result):
                     info = ms._confidence_of(snippet, result)
                     self.assertEqual(info["fidelity"], "degraded")
+                    self.assertNotEqual(info["fidelity"], "verified_synthetic")
                     self.assertTrue(info["has_unstructured_locks"])
                     small = ms._compact_confidence(info, include_positive=True)
                     self.assertTrue(small["has_unstructured_locks"])
@@ -1109,6 +1111,59 @@ class McpAndJsonTests(unittest.TestCase):
             self.assertNotIn("fidelity", ms._compact_confidence(syn_bad, include_positive=True))
         failed = ms._confidence_of("// ASC: decompile failed\n// monitor-exit(v0)")
         self.assertEqual(failed["fidelity"], "failed")
+
+    def test_verify_cache_schema_bump_invalidates_pre_upgrade_entries(self):
+        import hashlib
+        from droidasc import mcp_server as ms
+        from droidasc.asc_client import disk_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_env = os.environ.get("DROIDASC_CACHE_DIR")
+            os.environ["DROIDASC_CACHE_DIR"] = tmp
+            try:
+                sess = ms.AgentSession.__new__(ms.AgentSession)
+                sess._apk_verify_digest = lambda: "deadbeef1234"
+                sess._top_verifiable_info = lambda info: info
+                src = "// ASC: generated local\npublic class C { void f() {} }"
+                info = {"class_id": "LC;", "source": src}
+                src_sha = hashlib.sha256(src.encode("utf-8")).hexdigest()[:32]
+                legacy_key = disk_cache.make_key("verify", ["g16", "deadbeef1234", "LC;", src_sha])
+                new_key = sess._verify_cache_key(info)
+                self.assertNotEqual(legacy_key, new_key)
+                # Write a legacy pre-upgrade cache entry carrying stale `"fidelity": "synthetic"`.
+                disk_cache.write_json(
+                    "verify",
+                    legacy_key,
+                    {
+                        "status": "compiled_ok",
+                        "gate_status": "verified_zero_shifts",
+                        "has_gate_shifts": False,
+                        "fidelity": "synthetic",
+                    },
+                )
+                # Upgrade must miss the legacy entry and force fresh recomputation.
+                self.assertIsNone(sess._lookup_cached_verify(info))
+                # Fresh entry written under the current tag is found and derives `verified_synthetic`.
+                fresh = {
+                    "status": "compiled_ok",
+                    "gate_status": "verified_zero_shifts",
+                    "has_gate_shifts": False,
+                }
+                disk_cache.write_json("verify", new_key, fresh)
+                hit = sess._lookup_cached_verify(info)
+                self.assertEqual(hit, fresh)
+                conf = ms._confidence_of(src)
+                ms.AgentSession._apply_class_verify(conf, hit, explicit_verify=False, verbose=False)
+                self.assertEqual(conf["fidelity"], "verified_synthetic")
+                # Even with a zero-shift verify cache hit, `// monitor-` code stays `degraded`.
+                mon_conf = ms._confidence_of("// ASC: state machine\nvoid f() { // monitor-enter(v0)\n}")
+                ms.AgentSession._apply_class_verify(mon_conf, hit, explicit_verify=False, verbose=False)
+                self.assertEqual(mon_conf["fidelity"], "degraded")
+            finally:
+                if old_env is None:
+                    os.environ.pop("DROIDASC_CACHE_DIR", None)
+                else:
+                    os.environ["DROIDASC_CACHE_DIR"] = old_env
 
     def test_mutation_disclosure_synced_with_baseline_summary_and_monitor_breakdown(self):
         from droidasc import mcp_server as ms
