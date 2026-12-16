@@ -1,46 +1,46 @@
 {
-  "raw_detected": 4347,
+  "raw_detected": 4380,
   "raw_total": 4822,
-  "raw_pct": 90.15,
-  "non_equiv_detected": 4300,
+  "raw_pct": 90.83,
+  "non_equiv_detected": 4333,
   "non_equiv_total": 4758,
-  "non_equiv_pct": 90.37,
+  "non_equiv_pct": 91.07,
   "equivalent_total": 64,
   "per_apk": {
     "Clash": {
-      "raw_detected": 1189,
+      "raw_detected": 1200,
       "raw_total": 1331,
-      "raw_pct": 89.33,
-      "non_equiv_detected": 1170,
+      "raw_pct": 90.16,
+      "non_equiv_detected": 1181,
       "non_equiv_total": 1300,
-      "non_equiv_pct": 90.0,
+      "non_equiv_pct": 90.85,
       "equiv": 31
     },
     "KernelSU": {
-      "raw_detected": 1180,
+      "raw_detected": 1185,
       "raw_total": 1289,
-      "raw_pct": 91.54,
-      "non_equiv_detected": 1165,
+      "raw_pct": 91.93,
+      "non_equiv_detected": 1170,
       "non_equiv_total": 1269,
-      "non_equiv_pct": 91.8,
+      "non_equiv_pct": 92.2,
       "equiv": 20
     },
     "Postern": {
-      "raw_detected": 867,
+      "raw_detected": 879,
       "raw_total": 946,
-      "raw_pct": 91.65,
-      "non_equiv_detected": 859,
+      "raw_pct": 92.92,
+      "non_equiv_detected": 871,
       "non_equiv_total": 938,
-      "non_equiv_pct": 91.58,
+      "non_equiv_pct": 92.86,
       "equiv": 8
     },
     "MT2_subset": {
-      "raw_detected": 1111,
+      "raw_detected": 1116,
       "raw_total": 1256,
-      "raw_pct": 88.46,
-      "non_equiv_detected": 1106,
+      "raw_pct": 88.85,
+      "non_equiv_detected": 1111,
       "non_equiv_total": 1251,
-      "non_equiv_pct": 88.41,
+      "non_equiv_pct": 88.81,
       "equiv": 5
     }
   },
@@ -59,14 +59,14 @@
     },
     "cmp_bound": {
       "raw": [
-        442,
+        444,
         464,
-        95.26
+        95.69
       ],
       "non_equiv": [
-        434,
+        436,
         454,
-        95.59
+        96.04
       ]
     },
     "cmp_eq": {
@@ -107,14 +107,14 @@
     },
     "int_literal_delta": {
       "raw": [
-        441,
+        442,
         466,
-        94.64
+        94.85
       ],
       "non_equiv": [
-        439,
+        440,
         464,
-        94.61
+        94.83
       ]
     },
     "move_sync": {
@@ -131,26 +131,26 @@
     },
     "move_try": {
       "raw": [
-        194,
+        199,
         253,
-        76.68
+        78.66
       ],
       "non_equiv": [
-        194,
+        199,
         253,
-        76.68
+        78.66
       ]
     },
     "replace_call_arg": {
       "raw": [
-        367,
+        370,
         446,
-        82.29
+        82.96
       ],
       "non_equiv": [
-        367,
+        370,
         446,
-        82.29
+        82.96
       ]
     },
     "replace_return_val": {
@@ -179,14 +179,14 @@
     },
     "swap_side_effects": {
       "raw": [
-        366,
+        388,
         461,
-        79.39
+        84.16
       ],
       "non_equiv": [
-        329,
+        351,
         417,
-        78.9
+        84.17
       ]
     }
   }
