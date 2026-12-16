@@ -1,0 +1,11 @@
+key	id	binary	method	descriptor	dex	enter_pc	exit_pc	path	line	comments	fidelity	reason	compiled	monitor	missing_or_extra
+A	A14	mx1	c	(Ljava/lang/Object;)V	classes.dex	8,9,28,78	27,46,51,56,86,89,100,103,105	mx1.java	469	502,507	degraded	unguarded_cast	1	1	0
+A	A21	s03	e	(Lpo0;)V	classes.dex	14	22,25	s03.java	18	25,30	degraded	unguarded_cast	1	1	0
+t	tm0	X/_0jp	LIZ	(LX/_0kK;)V	classes.dex	7	15,21	X/_0jp.java	33	116	degraded	second_release	1	0	1
+t	tm1	X/_0jp	onServiceDisconnected	(Landroid/content/ComponentName;)V	classes.dex	17	25,31	X/_0jp.java	889	975	degraded	second_release	1	0	1
+t	tm2	X/b0B	LIZ	(LX/b0C;)V	classes35.dex	7	12,73,78,84	X/b0B.java	25	245	degraded	second_release	1	0	1
+t	tm3	X/b0B	LIZ	(Ljava/lang/Exception;)V	classes35.dex	7	12,32,38	X/b0B.java	257	345	degraded	second_release	1	0	1
+t	tm4	X/bBM	LIZ	(Lcom/google/ar/core/ArCoreApk$Availability;)V	classes35.dex	7	18,24	X/bBM.java	23	75	degraded	second_release	1	0	1
+T	Tm0	com/appsflyer/internal/AFa1nSDK	put	(Ljava/lang/Integer;Ljava/lang/String;)Ljava/lang/String;	classes.dex	2	9,15	com/appsflyer/internal/AFa1nSDK.java	25	28,31,35	degraded	unguarded_hook	1	1	0
+T	Tm1	com/appsflyer/internal/AFa1nSDK	remove	(Ljava/lang/Object;)Ljava/lang/String;	classes.dex	2	9,15	com/appsflyer/internal/AFa1nSDK.java	40	43,46,50	degraded	unguarded_hook	1	1	0
+T	Tm2	com/appsflyer/internal/AFa1nSDK	remove	(Ljava/lang/Object;Ljava/lang/Object;)Z	classes.dex	2	7,13	com/appsflyer/internal/AFa1nSDK.java	55	58,61,65	degraded	unguarded_hook	1	1	0

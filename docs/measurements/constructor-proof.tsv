@@ -1,0 +1,15 @@
+key	constructors	switches	payload	uncertain	owners	verification	files_examined	files_changed	changed
+P	506	0	0	0	0	excluded	0	0	-
+C	1838	8	0	0	8	targeted	8	1	kotlin/io/NoSuchFileException.java
+K	2594	22	0	0	22	targeted	22	0	-
+r	7334	2	0	0	2	targeted	2	0	-
+M	24706	714	12	0	699	targeted	699	0	-
+L	5	0	0	0	0	excluded	0	0	-
+A	8355	101	4	0	95	targeted	95	14	aj5.java,ff1.java,g05.java,go4.java,lz.java,nv4.java,nw1.java,or5.java,qp.java,sn1.java,tc0.java,te.java,ua1.java,yy4.java
+m	24561	11	24	0	34	targeted	34	0	-
+B	29228	21	15	0	34	targeted	33	0	-
+R	27829	6	4	0	10	targeted	9	0	-
+t	17816	17	45	0	57	targeted	57	0	-
+T	23191	12	1	0	13	targeted	13	0	-
+z	23989	14	3	0	12	targeted	12	0	-
+w	33757	3	3	0	6	targeted	6	0	-

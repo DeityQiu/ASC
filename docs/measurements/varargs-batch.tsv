@@ -1,0 +1,112 @@
+key	path	java_sha256	contrast	clean_before	compiled_after	isolated_after	first_error
+t	X/YrM.java	48e738987dd00331998e79046bba712aa5dfe3e1952ca230dc6f00cf444e6ade	type_check	0	1	-	-
+t	X/Z1T.java	83921fabc1c75b1e61b0548241e3fa4b2b21d54f9e5fa025b91f99b91af9f35d	batch	1	1	-	-
+t	X/Z1b.java	1ac02e67090946c4e6033aa50cd8ce97d61b64033513ade9e58f5797aa2c2ac9	batch	1	1	-	-
+t	X/Z2r.java	68c493736aa9f578478b42831198cb9ef16703db68437f4667c4762cec9b2fd0	batch	1	1	-	-
+t	X/Z3d.java	3b047ecee3ef062f625fccfc956de9c6670bcecca6bfab9ef432c50b7c50b265	batch	1	1	-	-
+t	X/ZAD.java	89e7e5c30ba2e9a90feb618f8038fb7591879148eab0551802c790d5aa2fb3d4	batch	1	1	-	-
+t	X/ZAE.java	2b5c6bdc8f7f37fdbda41c3091c891b47d18821682c6f77993d72032f5969b10	batch	1	1	-	-
+t	X/ZDU.java	470bac7144c403405fb00a426e09f25ab2be0b66199a489bf7c537a16ea9fd17	batch	1	1	-	-
+t	X/ZHo.java	75b5a34175050ca917c3719859938fb9a76196eee4ccd2e7998221ecb78018e6	type_check	0	1	-	-
+t	X/ZJh.java	d63b6c228297668598e5f0e7f5f7a6d63e0e69376a13446a28fccd17681877a0	batch	1	1	-	-
+t	X/ZKi.java	51d2d808696e67d4b28819bd95055a990f0f489180e9b1d8bcd47154c97ee7c2	batch	1	1	-	-
+t	X/ZKs.java	29e04b487ff2e3f4374437e70e4dc83407e3a18593261fe90fbd773b832fb840	batch	1	1	-	-
+t	X/ZQt.java	f0c88b78db4c1119f239834a98e71e8677bd788a27f23048472fa941d177cb85	batch	1	1	-	-
+t	X/ZQu.java	55cd25a8e014fde0d7ed43551f0b690eda52477d5f3395dd6ea2c5e1b5df476e	batch	1	1	-	-
+t	X/ZQv.java	3b4ca8e680cd0b16e7aa955534c9ac04361c3b3a63d312c46c1bce68f8a30483	batch	1	1	-	-
+t	X/ZYS.java	1e01f0d84a55aea8fc4f6c176e8a623a86b10395d5f8d5a606e0e31a3c8dcb90	batch	1	1	-	-
+t	X/ZfH.java	6322b3baa350f53adabd0a022687ac58cc2a9b77e6e973a0eeb0204c159fe0e6	batch	1	1	-	-
+t	X/Zga.java	86e4e2a799a7324bfdb78d9f3a42aa313f3b212dddc04320425774d7ec14ff49	batch	1	1	-	-
+t	X/Zgb.java	a3e9391dba56c70616197f2a8a3f744ed12d8619fb0c44fc44e0cac73df316a8	batch	1	1	-	-
+t	X/Zgc.java	aa06e47ed5dfa004f192c185780eeef76fbf4c2ef52f89c352d05f9a985b2755	batch	1	1	-	-
+t	X/Zgd.java	b638c87ba88d3549212e9593b18cdb7f9c372939f1de63beba660773884c0feb	batch	1	1	-	-
+t	X/Zgg.java	5adbbc1e57a35ad27df61dd085eee1be5dd21d1dbf96b83c429c40c9eef7ae67	batch	1	1	-	-
+t	X/Zsq.java	0e5f1e6a77b507d2a5b7874b3093c0030a29aa3ffa818c75c79b52c41fcbe84f	batch	1	1	-	-
+t	X/Zsr.java	4cc906c472436e372039fbcc5f7626a8f09192aa66356911be9b3a7a674d13e3	batch	1	1	-	-
+t	X/Zss.java	d6d756937dac6f417ce5b41f256a8acd91afa1302b032e05d572142af3174153	batch	1	1	-	-
+t	X/Zsu.java	e150206136c7f0c613b577f5d18d4d272244f0242fd80c75973eea8e9fb49843	batch	1	1	-	-
+t	X/Zu5.java	96bd8d774e58ec77333c8a1c5f453b226a6e3d8a82d4a3d15ede9721eb55960d	single_flag	1	1	-	-
+t	X/_02G.java	a53b880eb2c8ed194f91ddc4dd2b76239480f970783e66d4935665331ac9c77c	batch	1	1	-	-
+t	X/_02K.java	58a573733cf4b504f4746a32fd6b434ce81789b4889b3d8a91e50785ac9eef10	batch	1	1	-	-
+t	X/_04f.java	a9e2b8a22872374e543517bc8d5abd04658cf6d30a30209114855527e85fb8f0	batch	1	1	-	-
+t	X/_0Q4.java	a6a30de7e7fe7f414ac74615733e09d411222bb8fda22991cf668d3c06342844	batch	1	1	-	-
+t	X/_0d9.java	b1c21458ebd39031f518548a117f3189bd6ba0f5164cf9593c6ae5ef080baa76	batch	1	1	-	-
+t	X/_0ft.java	72dab6f36a6f6c186781e98c38652c7fe20f71d722437e93d6f28250797c6d24	batch	1	1	-	-
+t	X/_0fv.java	4a86ba431799a44c8017fc10ecd8024f083cb9f693bb4382a81e0f2c9acd500c	batch	1	1	-	-
+t	X/_0iB.java	cd55e0061bb79b98937d3320e2aad6076fcbb6c6dc2a7c2f6969665d5dc47a02	batch	1	1	-	-
+t	X/_0qK.java	77c0ff004d3db75c189e38cf4aa2904cdb9879540699904057d9b7f10aab7892	batch	1	1	-	-
+t	X/_0s1.java	30e982430ee904f303c407c60154f5358198d708e7835455b453ce90e56df4f8	batch	1	1	-	-
+t	X/_0tJ.java	0ce3bd8bbac088ddbbd64dc026c65422b77faf2c548aab9be05c93f37936dc0b	type_check	0	1	-	-
+t	X/_0uF.java	e59e2a78de68d1eef8f6781548a6526a2cd7c24b1768ff112ef2000e4458aa38	batch	1	1	-	-
+t	X/_0un.java	8b228082424db8df835ecc27361f2b4278353581bf1a64c25878e70113f95674	batch	1	1	-	-
+t	X/_0wj.java	4dd3cd466bd3fd7984f311eded05b79622e8d5c78f444b0329a6e59f85a0128f	batch	1	1	-	-
+t	X/_0wn.java	9d0ce031acce5588c330b7f12390d52d180976caf40fcae8ff94f35f926ac8af	batch	1	1	-	-
+t	X/_0wo.java	ae68f65072a5fb75e587ad6807b714634e5bec1196d5dbd8d26d3a7326aee97e	batch	1	1	-	-
+t	X/_0zP.java	3fbd98840b8ad62275129f9c52b923890345c8a16730983c94ae3ff45e18f9ca	batch	1	1	-	-
+t	X/_123.java	baaf2cdd184c6bfe16a5f4f229f7a463353750768cd0291ad48154f2cf4fc385	batch	1	1	-	-
+t	X/_12d.java	cf3a32bfe0d3268a7f93e77fc4ab336fe4d4ba1106812ddc5bab02dac87da2eb	type_check	0	1	-	-
+t	X/_12e.java	f367d16e73e0f27979a8f2ed5d415cf97d2ae9c82857470af5426bf6f84e3314	batch	1	1	-	-
+t	X/_12o.java	72842a9dd823e68f424e669f1244b68167b281cb7b24719c90122c0ffd8431f9	batch	1	1	-	-
+t	X/_1CL.java	0e9be5b57c18ce6ff9a56da12c565b29c01d95232a6b9aba9981f609bff5330e	batch	1	1	-	-
+t	X/_1I8.java	3946acbece56a23e5c4c4dde5d82b256789ce221b741ddb05ea347285aa4bc8e	batch	1	1	-	-
+t	X/_1I9.java	4ae1abb0934be01e4da4e3e4638b852dff58a398de67007767e42e60ce982ddb	batch	1	1	-	-
+t	X/_1II.java	ee350151a3ca4f8ba2d21d872fee75ae522525091d6572aa08b96c5daf0e9f13	batch	1	1	-	-
+t	X/_1IJ.java	1cd3b3a95a5902c655d40f283af0dba9f979fdd712f42b92c5cd5f93b8730991	batch	1	1	-	-
+t	X/_1IY.java	f2e2c8bc8303422a5dc5cf092f6232e12e07d5f5ab1612ce1e2e2a9c8ffb6c55	batch	1	1	-	-
+t	X/_1OM.java	875ed91ba2d715ebffbbedbbf661defcb9a934d761a39c177f4cbc661708cf41	batch	1	1	-	-
+t	X/_1Or.java	b3c9d1385a274f42d9ac23e72cdd2265eac85392f39851288d605f1fd9aad29e	batch	1	1	-	-
+t	X/_1UA.java	366dcb54f71ab9ec0a55dabd9bcd4f35e68d78760bd6331351ca0bd3d4e49dc5	batch	1	1	-	-
+t	X/_1ZE.java	cd95d6aa8c96b1fb5b994127d177bfbc159960c03fa53a266b9e1e022fec39e1	batch	1	1	-	-
+t	X/_1Zh.java	3ea2dd5d55d16ee9232317ac85a8ef467e517bbfbcbd4fe775603f0f5af9ceb4	batch	1	0	0	onCreateViewHolder(ViewGroup,int) in _1Hz cannot override onCreateViewHolder(ViewGroup,int) in _0aK
+t	X/_1Zj.java	d7c57eb5cef25e64036c7f02df1b9ef31d640f2afaedff64115b02fd600bd714	batch	1	0	0	onCreateViewHolder(ViewGroup,int) in _1Hz cannot override onCreateViewHolder(ViewGroup,int) in _0aK
+t	X/_1Zu.java	e5c7610aebfa286cbae3e6319e3b0aa473c49f3e35f9cb47f9891c476fcee108	batch	1	1	-	-
+t	X/_1Zv.java	b0ade0fa2f51634d3eca7ec94d47b33e0050fde075e232bf8ab2686d60c3d8af	batch	1	1	-	-
+t	X/_1Zw.java	f97700f326a008197741f592aee7276adfef99aa5b8c1221b2a9df8f15eaae9f	batch	1	1	-	-
+t	X/_1bZ.java	d6e57e819ca675a35f370e464fca31ccb4c78144e573daa7aa628e5daf11e3d1	batch	1	1	-	-
+t	X/_1hh.java	a0bd58defa192f01bd962d240fa38291e0a0e2c00c6f904b0b20ce939d4f1f09	batch	1	0	0	Map cannot be inherited with different arguments: <> and <K,V>
+t	X/_1tV.java	58b3aebe0ad65cc9c8ff054c71158954a34371dad5aaf9e3d91687abc65a08bc	batch	1	0	0	_1tV is not abstract and does not override abstract method invoke(_0G2) in ZX0
+t	X/_1tY.java	fbb1f82586e5ffe24b68a4b788015ef45e6caa2c40872f6e785c3e3c06d9597e	batch	1	0	0	_1tY is not abstract and does not override abstract method invoke(_0G2) in ZX0
+t	X/aqX.java	a1e6651bd95a744a96513f6842f0012b70e9c6bb245c203dc04f4bf933a5f101	batch	1	1	-	-
+t	X/asS.java	f01952900a229f90d182fa96177c66b985cbb506fbc66927c55e9934d49a2a79	batch	1	0	0	asS is not abstract and does not override abstract method onBindViewHolder(_1I0,int) in _0aK
+t	X/awl.java	e5f61f3a4e5936adc9413a9a0af4250ac815c9bb680c4c808a86eb43bf161cd1	batch	1	0	0	awl is not abstract and does not override abstract method onBindViewHolder(_1I0,int) in _0aK
+t	X/ay9.java	00162801e5548cffd54e1d06860dab2729e31a1b5ca1d716dc6b01bfabaed5d2	batch	1	0	0	ay9 is not abstract and does not override abstract method onBindViewHolder(_1I0,int) in _0aK
+t	X/azl.java	735d8890db2edfa3af941d7135e055ce3e4b69b46b6bb977d18d404726411ab8	batch	1	1	-	-
+t	X/b0c.java	efe6e288fe8fd40e5730d63fb4c1b8bce8b7d39624f42997eb07fe2ce8dc6026	batch	1	1	-	-
+t	X/b0d.java	77a0fc6cabb75a9c5feb84b93898aebd944f9aa445b4a73fc8f33c31f7b90461	batch	1	1	-	-
+t	X/b1g.java	1f69e433cfdd7296205a283b9d9b65f375bfa7f608cafe830216a338ce23393a	batch	1	1	-	-
+t	X/b26.java	52da10b77fd22beca912a2f0df01b676fe8aac6b0e9a7ad84ac225c55ab11e8c	batch	1	1	-	-
+t	androidx/appcompat/app/AppCompatDelegateImpl.java	59eb493c6e3941518d0be49ab3dc64500f24960adbb493d8480659b61592198f	batch	1	1	-	-
+t	androidx/core/graphics/drawable/IconCompat.java	cf2ac4f3a8ff662670792b6a615d910ab155360cc8b8021e9938838268d935f0	batch	1	1	-	-
+t	androidx/versionedparcelable/CustomVersionedParcelable.java	728e2fe0934dfaf8a43c85934011c9b929e07d530d11f480db7746ab6ef92a61	batch	1	1	-	-
+t	com/adm/push/AdmPushAdapter.java	b333bc5a6a039e31e392e70b4522a6540dc4a3ed048d2b9257352da802f79aee	batch	1	0	0	cannot access ADM
+t	com/apple/android/sdk/authentication/SDKUriHandlerActivity.java	b97db19403b2efa1bdc2e1f4b89a632b5c61aa8246cf030d26d9976617ef1e33	batch	1	1	-	-
+t	com/apple/android/sdk/authentication/StartAuthenticationActivity.java	8aee4447c8d4cd317e19a07c99f17950e2484c660c88cd59b7a6142e10d049d5	batch	1	1	-	-
+t	com/appsflyer/internal/ai.java	07dedffe1067c19c81849fd01d66bc11c9e0e98202cd9a8191d67a90fc81a9fa	batch	1	1	-	-
+t	com/appsflyer/internal/c.java	10bee74ce2dab40840940aa0f802e09513f8f7a768fdfc1240bb03a2b45aa649	batch	1	1	-	-
+t	com/appsflyer/internal/e_.java	7e854d79ee43279d42d26eb4bbf62d81a8091f2eb458a8bbd6716d620f2e5f0a	batch	1	1	-	-
+t	com/bef/effectsdk/OpenGLUtils.java	52fa808c707675eb0c5cf2f7256a6b57ff64ba7081e39121be40d6155ace6ce4	batch	1	1	-	-
+t	com/benchmark/bytemonitor/BatteryMonitor.java	317b84656d162f5380e467d322bef1ff887aa7e502b5be839ca05f7d77655301	batch	1	1	-	-
+t	com/bytedance/android/live/liveinteract/multihost/event/LiveHostCrossRoomEventHelper.java	f6e96ce300e8f8d43b3e5e2ea243fc8e8ebcc2946f19f378aadec1e9fe307b85	batch	1	1	-	-
+t	com/bytedance/android/live/rank/impl/list/controller/RankListController.java	bd72b3f9288cfab06a7863e31be263bc48f70aa56c6694321770d2703cf31e32	batch	1	0	0	no suitable method found for LIZ(int,int,RankListController)
+t	com/bytedance/android/live/rank/impl/list/controller/RankPageController.java	ec91728dabe444128bf7d243a6c6b94e8bfd5549b320e11ff7d414a5c518118e	batch	1	0	0	no suitable method found for LIZ(int,int,RankPageController)
+t	com/bytedance/bae/router/AudioRouteDeviceManager.java	f70559ff00041e7bc244540dcc657dde1c6cc69f01e47b6364ae713443cb2be2	batch	1	1	-	-
+t	com/bytedance/bdlocation/store/LocationCache.java	c674bc6614edc858ea13e1356f782ebe00132f5fe5d5702eda42407e452601be	type_check	0	1	-	-
+t	com/bytedance/tux/tooltip/popup/TuxTooltipPopupWindow.java	cf47f5f37ad5e8f8321f25869f0ba694b1cd7d0883c2bed5ee7d8a08f97b463d	single_flag	1	1	-	-
+t	com/google/ar/core/Pose.java	8a72ad43f58d08b726962b010878333a0e5b4ea0ecd4c6b4c512019f808af213	batch	1	1	-	-
+t	com/google/ar/core/SessionCreateJniHelper.java	b838bfcb6f88d77fa87c603a6a4f64c274b2ed8d1c5e5426d4f9c03d550f2e46	batch	1	1	-	-
+t	com/google/ar/core/k.java	0e3e0c92815a46832181cbe30e16ea8a5b770d210993a2468649c8f183bea5af	batch	1	1	-	-
+t	com/google/ar/core/v.java	301838057296dd9f428fb1658e71381badc461dbab061ba8f7645eb07cc8bab3	batch	1	1	-	-
+t	com/google/gson/c.java	644a9e42eb0fd36bd376060e614ef74e5bbee1126c25fd19bc65e6509a9d7348	batch	1	0	1	-
+t	com/ss/android/ugc/aweme/audiomode/fullepisodev2/notification/BackgroundAudioService.java	48907854c46be6cd1a6df8a1eead957b198a77163fd595ec646bfc9b729b04d8	batch	1	1	-	-
+t	com/ss/android/ugc/aweme/ecommerce/gallery/view/indicator/NumberIndicator$1.java	e793e32adc8fbf9ce7354b0eddb69562594e9b3d5a158922f668a1f0a1507160	batch	1	1	-	-
+t	com/ss/android/ugc/aweme/feed/background/BackgroundAudioBrowserService.java	77017d6c9b55c0125c775c04917bc393c2df6d4b69fa0337dd9ed520990d0436	batch	1	1	-	-
+t	com/ss/android/ugc/aweme/journey/step/swipeup/WelcomeVideoWidget.java	ea22ef87c0f930af691a6343cdf9f18a9518da46e716145163a9c176e9814832	batch	1	1	-	-
+t	com/ss/android/ugc/aweme/live/LivePlayActivity.java	c922ed86f0093ad3c95cf8db4b559bc8c44b619ad578de85264ab8c070f0c51e	type_check	0	1	-	-
+t	com/ss/android/ugc/aweme/setting/serverpush/ui/PushSettingManagerFragment3rdVersion.java	e9e2e57a4d3c6c41bc0f7a6ab418d13913c5e4e5b4641f20c1c27e0b6c8cbc6f	batch	1	1	-	-
+t	com/ss/android/ugc/aweme/shortvideo/cut/gif/Video2GifCutFragment.java	0b9ee9447e1b8859fa584fae5ab05e49bfff293cd92b7c76ca1b6409215eedb2	batch	1	1	-	-
+t	com/ss/android/ugc/aweme/vision/EComPhotoSearchServiceImpl.java	15cfbae56ef19cc75c0312d176bc9719f74cae1a745dd74bce7beefacdf7ee72	batch	1	1	-	-
+t	com/ss/android/videoshop/context/VideoContext.java	083f6b7c38f378e55f74827afd50979c914a29c7e174faf3bcde09cf19b798da	batch	1	1	-	-
+t	com/ttnet/org/chromium/net/ProxyChangeListener.java	8633648178c3029453f922286d91f41e91ffa0e18e5f4fb209165b264cfa4c70	batch	1	1	-	-
+t	com/ugc/effectcreator/layer/EffectLayerEditorFragment.java	b8548c2f13f29da0af873c2c43097c5486d57b8633909326b3a9c159ab694a8c	batch	1	1	-	-
+t	net/jpountz/lz4/LZ4FrameInputStream.java	5f38afc53b929bf46f2dbc089aaff0e822948276d52813ed425b00af814d458b	batch	1	1	-	-
+t	net/jpountz/lz4/LZ4FrameOutputStream.java	aaf02de0663c41f24a810de2b8252de6169389be5712ed0723ff26290ec50105	batch	1	1	-	-

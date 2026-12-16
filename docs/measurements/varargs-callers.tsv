@@ -1,0 +1,9 @@
+key	contrast	path	java_sha256	line	class_file	method	descriptor	old_flags	new_flags	clean_before	clean_after	compiled_before	compiled_after	single_before	single_after
+t	type_check	X/YrM.java	48e738987dd00331998e79046bba712aa5dfe3e1952ca230dc6f00cf444e6ade	107	X/_8nJ.class	LIZLLL	(Ljava/lang/String;)Ljava/lang/String;	137	9	0	1	0	1	-	-
+t	type_check	X/ZHo.java	75b5a34175050ca917c3719859938fb9a76196eee4ccd2e7998221ecb78018e6	333	X/_8nJ.class	LIZLLL	(Ljava/lang/String;)Ljava/lang/String;	137	9	0	1	0	1	-	-
+t	single_flag	X/Zu5.java	96bd8d774e58ec77333c8a1c5f453b226a6e3d8a82d4a3d15ede9721eb55960d	67	X/_91Z.class	LJIIIZ	()V	129	1	1	1	0	1	1	0
+t	type_check	X/_0tJ.java	0ce3bd8bbac088ddbbd64dc026c65422b77faf2c548aab9be05c93f37936dc0b	51	X/_8nJ.class	LIZLLL	(Ljava/lang/String;)Ljava/lang/String;	137	9	0	1	0	1	-	-
+t	type_check	X/_12d.java	cf3a32bfe0d3268a7f93e77fc4ab336fe4d4ba1106812ddc5bab02dac87da2eb	91	X/_8nJ.class	LIZLLL	(Ljava/lang/String;)Ljava/lang/String;	137	9	0	1	0	1	-	-
+t	type_check	com/bytedance/bdlocation/store/LocationCache.java	c674bc6614edc858ea13e1356f782ebe00132f5fe5d5702eda42407e452601be	3	X/_8nJ.class	LIZLLL	(Ljava/lang/String;)Ljava/lang/String;	137	9	0	1	0	1	-	-
+t	single_flag	com/bytedance/tux/tooltip/popup/TuxTooltipPopupWindow.java	cf47f5f37ad5e8f8321f25869f0ba694b1cd7d0883c2bed5ee7d8a08f97b463d	88	X/_91Z.class	LJIIIZ	()V	129	1	1	1	0	1	1	0
+t	type_check	com/ss/android/ugc/aweme/live/LivePlayActivity.java	c922ed86f0093ad3c95cf8db4b559bc8c44b619ad578de85264ab8c070f0c51e	152	X/_8nJ.class	LIZLLL	(Ljava/lang/String;)Ljava/lang/String;	137	9	0	1	0	1	-	-

@@ -1,0 +1,75 @@
+case	app	gate	binary_name	method	descriptor	before_item_1	c62d350	after_A	classification	evidence	before_id	resolution	final_id
+C0	Clash	provenance	androidx/core/app/NavUtils	copyToFile	(Ljava/io/File;Landroid/content/res/Resources;I)Z	-	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Cf0	direct	-
+C1	Clash	provenance	androidx/room/util/TableInfo	read	(Landroidx/sqlite/db/framework/FrameworkSQLiteDatabase;Ljava/lang/String;)Landroidx/room/util/TableInfo;	-	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Cf1	direct	-
+r0	reqable-app-android-arm64	provenance	com/amazon/a/a/b/b_	c	(Ljava/lang/String;)Ljava/lang/String;	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	rf0	direct	-
+r1	reqable-app-android-arm64	provenance	com/amazon/a/a/o/c/a_	a	(Ljava/lang/String;)Ljava/lang/Object;	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	rf1	direct	-
+r2	reqable-app-android-arm64	provenance	com/amazon/device/iap/internal/a/b/a_	b	()V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	rf2	direct	-
+r3	reqable-app-android-arm64	provenance	com/google/android/gms/tasks/NativeOnCompleteListener	a	(Ls2/g_;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	rf3	direct	-
+r4	reqable-app-android-arm64	provenance	com/revenuecat/purchases/common/networking/PostReceiptResponseKt	buildPostReceiptResponse	(Lcom/revenuecat/purchases/common/networking/HTTPResult;)Lcom/revenuecat/purchases/common/networking/PostReceiptResponse;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	rf4	direct	-
+r5	reqable-app-android-arm64	provenance	h8/f_$d__	m	()V	0	1	0	静态读取和异常范围	IOException 与空值来自不同出口。另有静态读取越过处理区或被复制。保留两次独立的受保护读取和传给两个参数的同一值。	rf5	direct	-
+r6	reqable-app-android-arm64	provenance	o8/b_	b	(Lo8/b_;Landroid/view/View;Landroid/view/DragEvent;)Z	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	rf6	direct	-
+r7	reqable-app-android-arm64	provenance	s5/n_$b__	onMethodCall	(Lt5/i_;Lt5/j_$d__;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	rf7	direct	-
+r8	reqable-app-android-arm64	provenance	u/m_	c	(Ljava/io/File;Landroid/content/res/Resources;I)Z	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	rf8	direct	-
+r9	reqable-app-android-arm64	provenance	u7/a1_$d__	a	()[Ls7/f_;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	rf9	direct	-
+r10	reqable-app-android-arm64	provenance	y0/j_$c__$a__	b	(I)I	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	rf10	direct	-
+M0	MT2.26.4	provenance	com/alipay/sdk/m/t/c	a	(Lcom/alipay/sdk/m/t/d;Ljava/lang/String;)Lcom/alipay/sdk/m/t/b;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf0	direct	-
+M1	MT2.26.4	provenance	com/umeng/commonsdk/statistics/idtracking/ImprintHandler	e	()V	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf1	direct	-
+M2	MT2.26.4	provenance	com/umeng/commonsdk/statistics/idtracking/e	i	()Lcom/umeng/commonsdk/statistics/proto/c;	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf2	direct	-
+M3	MT2.26.4	provenance	l/_֡ۘۢ	_ܿ	()Ll/_ۜۘۢ;	0	1	0	布尔值分支尾块	条件成立与不成立的路径分别用 1 和 0。拆开调用后，门禁把其中的 false 当作单独的 NULL_ZERO 来源。	Mf3	direct	-
+M4	MT2.26.4	provenance	l/_֫᩵᩻	_ۢ	(Ljava/lang/String;I[Ljava/lang/String;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf4	direct	-
+M5	MT2.26.4	provenance	l/_֫᩵᩻	_ܿ	(Ljava/lang/String;I[Ljava/lang/String;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf5	direct	-
+M6	MT2.26.4	provenance	l/_ۖۧۡ	_ܿ	(Ll/_ۖۧۡ;Ljava/lang/String;Ll/_᩵ۧۡ;[BLjava/util/zip/CRC32;)V	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf6	direct	-
+M7	MT2.26.4	provenance	l/_ۖۨۘ	_ܿ	(Ll/_ܳ᩸ۘ;)V	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf7	direct	-
+M8	MT2.26.4	provenance	l/_ۗܰۙ	_ܿ	(Ll/_ۗܰۙ;Ll/_֨ᩳۙ;)V	0	1	0	调用点编号	Java 的 get_11 与 get 分属两个名字。按最终声明区分序号，并保留合并点。	Mf8	direct	-
+M9	MT2.26.4	provenance	l/_ۘۛ	_ܿ	(Landroid/view/View;)Z	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf9	direct	-
+M10	MT2.26.4	provenance	l/_ۘۧۢ	setCurrentPlayTimeMillis	(JJ)V	1	1	1	长整型比较	cmp-long 保留两输入，Java 的 Long.compare 记作调用结果。	Mf10	direct	Mf0
+M11	MT2.26.4	provenance	l/_ۘۧܿ	_ܿ	()Ll/_ۘۧܿ;	0	1	1	布尔取反	分支先生成布尔值再异或 1。javac 会把取反折入条件跳转，值源记录的是原条件。	Mf11	direct	-
+M12	MT2.26.4	provenance	l/_ۘܿۤ	_ܿ	()Z	0	1	0	调用点编号	保留的合成重载占用一次调用序号。不能跳过它后按同名方法序号配对。	Mf12	direct	-
+M13	MT2.26.4	provenance	l/_ۙۛܺ	<clinit>	()V	1	1	1	异常处理与初始化	常量类解析与静态字段访问的保护范围内没有显式构造 ClassNotFoundException 的路径。保留初始化屏障，另列异常来源残差。	Mf13	direct	Mf1
+M14	MT2.26.4	provenance	l/_ۙܶܿ	_֨	()V	0	1	0	布尔值分支尾块	条件成立与不成立的路径分别用 1 和 0。拆开调用后，门禁把其中的 false 当作单独的 NULL_ZERO 来源。	Mf14	direct	-
+M15	MT2.26.4	provenance	l/_ۙܶᩳ	_۟	()V	0	1	1	布尔取反	分支先生成布尔值再异或 1。javac 会把取反折入条件跳转，值源记录的是原条件。	Mf15	direct	-
+M16	MT2.26.4	provenance	l/_ۚۖ᩹	_ܿ	(Ll/_ᩴ᩵᩹;)Ll/_ۚۖ᩹;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf16	direct	-
+M17	MT2.26.4	provenance	l/_ۛܿ᩶	_ܿ	(Ll/_֨᩶۫;)V	1	1	1	布尔装箱	布尔真值路径与计算布尔条件汇合，Java 装箱前保留条件来源，DEX 使用 0 或 1。	Mf17	direct	-
+M18	MT2.26.4	provenance	l/_ۛܿ᩶	_ܿ	(Ll/_۬᩻ۤ;Ljava/lang/Object;)Ljava/lang/Object;	0	1	1	布尔取反	分支先生成布尔值再异或 1。javac 会把取反折入条件跳转，值源记录的是原条件。	Mf18	direct	-
+M19	MT2.26.4	provenance	l/_ۛ᩸ۡ	_ܿ	(Ll/_ܳ᩸ۘ;Ljava/lang/String;)Ljava/lang/String;	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf19	direct	-
+M20	MT2.26.4	provenance	l/_ۛ᩸ۡ	_ܿ	(Ljava/io/File;)[B	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf20	direct	-
+M21	MT2.26.4	provenance	l/_۟ۙ᩹	visitFileFailed	(Ljava/lang/Object;Ljava/io/IOException;)Ll/_ܰ۟ܰ;	1	1	0	父类调用接收者	DEX 在另一个实例上执行父类实现，原 Java 在当前实例上调用。使用同类私有转发方法保留原接收者和非虚分派。	Mf21	direct	-
+M22	MT2.26.4	provenance	l/_۠֡	_ܿ	(Ljava/io/File;Landroid/content/res/Resources;I)Z	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf22	direct	-
+M23	MT2.26.4	provenance	l/_۠ۚܳ	_ܿ	(Ll/_ܳ᩸ۘ;Ljava/lang/String;[B[B)Ll/_ܳ᩸ۘ;	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf23	direct	-
+M24	MT2.26.4	provenance	l/_ۢۙۨ	_ۢ	(Ll/_᩵ۡۨ;[B)Ll/_ۢۙۨ;	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf24	direct	-
+M25	MT2.26.4	provenance	l/_ۢܽܰ	checkAccess	(Ljava/nio/file/Path;[Ljava/nio/file/AccessMode;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf25	direct	-
+M26	MT2.26.4	provenance	l/_ۢܽܰ	copy	(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf26	direct	-
+M27	MT2.26.4	provenance	l/_ۢܽܰ	move	(Ljava/nio/file/Path;Ljava/nio/file/Path;[Ljava/nio/file/CopyOption;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf27	direct	-
+M28	MT2.26.4	provenance	l/_ۢܽܰ	newInputStream	(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/InputStream;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf28	direct	-
+M29	MT2.26.4	provenance	l/_ۢܽܰ	newOutputStream	(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/io/OutputStream;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf29	direct	-
+M30	MT2.26.4	provenance	l/_ۤ֫ۙ	_ܿ	(Landroid/content/Context;[Ljava/lang/String;Ljava/lang/String;Ljava/io/File;Ll/_ۖ֫ۙ;)V	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf30	direct	-
+M31	MT2.26.4	provenance	l/_ۨ֫	onAttachedToWindow	()V	1	1	0	父类调用接收者	DEX 在另一个实例上执行父类实现，原 Java 在当前实例上调用。使用同类私有转发方法保留原接收者和非虚分派。	Mf31	direct	-
+M32	MT2.26.4	provenance	l/_ۨ֫ܿ	_֨	()V	0	1	0	布尔值分支尾块	条件成立与不成立的路径分别用 1 和 0。拆开调用后，门禁把其中的 false 当作单独的 NULL_ZERO 来源。	Mf32	direct	-
+M33	MT2.26.4	provenance	l/_۫᩷ۙ	descendingKeySet	()Ljava/util/NavigableSet;	1	1	0	父类调用接收者	DEX 在另一个实例上执行父类实现，原 Java 在当前实例上调用。使用同类私有转发方法保留原接收者和非虚分派。	Mf33	direct	-
+M34	MT2.26.4	provenance	l/_ܰ۟᩶	_ܿ	(Ll/_᩵ܽ᩶;Ll/_᩺۟᩶;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf34	direct	-
+M35	MT2.26.4	provenance	l/_ܰ᩷ۨ	_ۢ	(Ll/_ۤ᩷ۨ;Z)V	0	1	1	多处布尔调用	同目标既接收 false 和 true，也接收条件取反值。布尔条件来源与字面量在逐点配对时分离。	Mf35	direct	Mf2
+M36	MT2.26.4	provenance	l/_ܳۖ᩹	_ܿ	(Ll/_ᩴ᩵᩹;Ll/_ܳۖ᩹;)Ll/_ܳۖ᩹;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf36	direct	-
+M37	MT2.26.4	provenance	l/_ܺۙۨ	_ۢ	([B)[B	0	1	0	数组清理	临时数组来自 copyOf 或初始化前的空值。正常与异常出口共享清理调用，复制后只剩一种来源。	Mf37	direct	-
+M38	MT2.26.4	provenance	l/_ܽۧ᩻	_ܿ	()V	0	1	0	非空值分支尾块	结构化复制了共享调用点。不同分支各自只剩一部分字段、调用结果或常量，逐一回溯至同一 DEX 指令。	Mf38	direct	-
+M39	MT2.26.4	provenance	l/_ܿܽܰ	checkAccess	(Ll/_ܶ۟ܰ;[Ll/_ܺ۟ܰ;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf39	direct	-
+M40	MT2.26.4	provenance	l/_ܿܽܰ	g	(Ll/_ܶ۟ܰ;[Ll/_۫۟ܰ;)Ljava/io/OutputStream;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf40	direct	-
+M41	MT2.26.4	provenance	l/_ܿܽܰ	newInputStream	(Ll/_ܶ۟ܰ;[Ll/_۫۟ܰ;)Ljava/io/InputStream;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf41	direct	-
+M42	MT2.26.4	provenance	l/_ᩳۗۙ	_ܿ	(Ljava/lang/String;)Ljava/lang/Integer;	0	1	0	被条件挡住的调用	空值分支上 longValue 和 intValue 均受非空短路条件保护。原空值调用不可达，保留单一汇合点。	Mf42	direct	-
+M43	MT2.26.4	provenance	l/_᩵ܶܳ	_᩺	()V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf43	direct	-
+M44	MT2.26.4	provenance	l/_᩵ᩴܰ	<init>	(Ljava/lang/String;ILjava/lang/String;Ll/_ۡᩴܰ;Ll/_ۡᩴܰ;J)V	0	1	1	有符号常量	长整型减去 365243219162 与加上其负数。	Mf44	direct	Mf4
+M45	MT2.26.4	provenance	l/_᩶֫ܿ	_ۢ	(II[B)Ll/_֨֫ܿ;	0	1	0	非空值分支尾块	结构化复制了共享调用点。不同分支各自只剩一部分字段、调用结果或常量，逐一回溯至同一 DEX 指令。	Mf45	direct	-
+M46	MT2.26.4	provenance	l/_᩶ۘܺ	_ܳ	(Ll/_᩸ܰ᩺;)V	0	1	1	布尔取反	分支先生成布尔值再异或 1。javac 会把取反折入条件跳转，值源记录的是原条件。	Mf46	direct	Mf5
+M47	MT2.26.4	provenance	l/_᩷ۚܳ	_ܿ	(Ll/_ܳ᩸ۘ;Ljava/lang/String;[B[BLjava/lang/String;)Ll/_ܳ᩸ۘ;	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf47	direct	-
+M48	MT2.26.4	provenance	l/_᩷ۧ᩻	get	()Ll/_ۗ᩸᩻;	0	1	0	非空值分支尾块	结构化复制了共享调用点。不同分支各自只剩一部分字段、调用结果或常量，逐一回溯至同一 DEX 指令。	Mf48	direct	-
+M49	MT2.26.4	provenance	l/_᩸ۜۢ	<init>	(Landroid/content/Context;Landroid/util/AttributeSet;)V	0	1	1	常量折叠	透明度 153 经 255 掩码左移 24 位。javac 将整个常量子表达式折成一个整数。	Mf49	direct	Mf6
+M50	MT2.26.4	provenance	l/_᩹۟ܺ	_ܿ	(Ll/_ܰۗۡ;Ll/_᩵ۗۡ;Ll/_᩸ۗۡ;Ll/_ۨ۟ܺ;)V	0	1	0	清理分支	资源初始化或打开失败时传空值，成功路径传对象。共享调用尾块原先分散在多个出口。	Mf50	direct	-
+M51	MT2.26.4	provenance	org/bouncycastle/jce/provider/BrokenJCEBlockCipher	engineInit	(ILjava/security/Key;Ljava/security/AlgorithmParameters;Ljava/security/SecureRandom;)V	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Mf51	direct	-
+M52	MT2.26.4	provenance	org/bouncycastle/math/ec/rfc8032/Ed25519	invertDoubleZs	([Lorg/bouncycastle/math/ec/rfc8032/Ed25519$PointExtended;)V	0	1	1	循环下标	循环递推的减法在一侧带常量操作数标记，另一侧只保留运算名。不能普遍等同动态和常量下标。	Mf52	direct	Mf7
+M53	MT2.26.4	provenance	org/bouncycastle/math/ec/rfc8032/Ed448	invertZs	([Lorg/bouncycastle/math/ec/rfc8032/Ed448$PointProjective;)V	0	1	1	循环下标	循环递推的减法在一侧带常量操作数标记，另一侧只保留运算名。不能普遍等同动态和常量下标。	Mf53	direct	Mf8
+K0	KernelSU_v0.9.5_11872-release	provenance	o/G	Q	(Lc0/f;)V	0	1	1	布尔取反	分支先生成布尔值再异或 1。javac 会把取反折入条件跳转，值源记录的是原条件。	Kf0	direct	-
+K1	KernelSU_v0.9.5_11872-release	provenance	u/B_	f	(Lu/q;Z)V	0	1	1	布尔装箱	布尔真值路径与计算布尔条件汇合，Java 装箱前保留条件来源，DEX 使用 0 或 1。	Kf1	direct	-
+K2	KernelSU_v0.9.5_11872-release	provenance	y0/o_	a	()Ly0/n_;	0	1	0	可空实参	不同路径产生对象或空值。Java 复制汇合点后出现只接收空值的调用，检查各路径和合并后的单一调用。	Kf2	direct	-
+Kr0	KernelSU_v0.9.5_11872-release	return	I/z_	a	(LF0/s_;Ln0/x_;Z)I	0	1	1	返回整数	布尔转 0 或 1 后与第二个整数按位或。判断与返回值在两侧的值源边界不同。	Kr0	direct	-
+Kr1	KernelSU_v0.9.5_11872-release	return	p/a_	n	(Ljava/lang/Object;)Ljava/lang/Object;	0	1	1	布尔装箱返回	包含直接返回和布尔取反再装箱的路径，条件与布尔常量的来源不同。	Kr1	direct	-
+Ka0	KernelSU_v0.9.5_11872-release	array	s/E	c	(Lq0/J_;Ljava/util/List;J)Lq0/I_;	0	1	0	数组别名逃逸	通过其他别名传出数组后，原引用上的写入也必须计数。两侧实际均有三次引用数组写入。	Kx0	direct	-
+Ka1	KernelSU_v0.9.5_11872-release	array	s0/T_	f	(ILO/f;LO/f;LY/n_;Z)V	0	1	1	循环下标	两侧均有 26 次整型读取、14 次整型写入和 3 次引用读取。差异在新数组下标的加减递推常量标记，首个未配对的字段数组不是同一访问。	Kx1	direct	Kx0

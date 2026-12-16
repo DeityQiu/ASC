@@ -1,0 +1,139 @@
+commit	tree	tests	wall_seconds	outcome	exit_code	subject
+754b5a156123baedc0e8fd1497edf851f19c668d	c3e2ee8bfab62833032c0a1ce3965df1f2af0192	652	893.937	OK	0	fix(gates): recognize exact private invoke-super forwarders
+96b219c3d8c5de18ac0d64879ec964bbbd911429	8b8d3ff55a32e84773930d9ca792eb79c8bf4b80	653	950.307	OK	0	fix(decompiler): preserve non-this receivers of invoke-super
+afd3613bbe542b844cf0fe194c71e1672094536a	e771408b3feb2302fd9e86b4a941641baff1f880	654	1244.739	OK	0	fix(decompiler): keep externally visible enum backing arrays
+029b0ab0a22a7989d117ab4533950297634b1256	063de825ccb85cc9e8cb1cf06fb21ac1e3bfeb54	655	1315.502	OK	0	fix(decompiler): preserve static reads and their exception boundaries
+06d0e90b67dcbb9b6f365520705b064d3995b678	9cc767aab3af0792bfb54b1bfca90fc657586461	656	1327.115	OK	0	fix(decompiler): keep shared tail calls at their merge point
+0f521b61b0fafac108d6a061b8eb6ed427647b0d	18102991a3f9b46165538b0acc47b5b8a78868b6	657	1445.956	OK	0	fix(decompiler): keep synthetic class initialization barriers observable
+6c9ebb4d9f4f98deeff98945abc0c84b6019a047	a65c2fa2b66607f3637a85f7f943485a795fba1e	658	1053.598	OK	0	fix(gates): invalidate every live alias of an escaped array
+65e9df5c76617e90f0419424e55db9d8f6581875	80b46717394a17b7851505da5af2fcee99e28c4f	658	1216.306	OK	0	fix(gates): distinguish duplicated array operations from split tails
+1e352f1f434c5cf556f1d5e42f7e3e8319240959	b449581d7fdf65334b1428c807687397acb74024	659	1882.946	OK	0	fix(gates): count invocation ordinals by emitted method name
+3e7f293d3d1f84cc0752bfcfae42074b52fb967b	c01163bf72ac86429055f1d98e8aa47ae7e3a48e	661	2077.378	OK	0	fix(audit): attribute mutations to the longest compiled top-level name
+587101a43c7b0fae655c503bbef611b77b80cf4e	f66e227054801c8ad293ed4387482b1dacf27760	662	1687.163	OK	0	fix(decompiler): preserve interface initialization on marker reads
+fb94121175800f15d0f93fbf6fb520dd04400d2b	b3160b95787b05c20ee4f17c87f2d19b45d34f31	663	1821.853	OK	0	fix(gates): verify the interface initializer trigger before ignoring its call
+75273e041154dd8228f2c43696a6428f906f2e7f	4ef1eede2fc22fced63fd4d7b201a5e71b49b806	664	1877.575	OK	0	fix(gates): keep observable static reads in branch evidence
+a9e95a79fc4612585e6fc914a3af6feb1b1ad572	901e2bdcf000f53281a0aa0afc349206ec57b0eb	665	1569.994	OK	0	fix(decompiler): preserve catch filters at shared handler targets
+414bc45273aeb92f34955c98c53bf642fa68b88a	edbf173f84e0b9ed47409bf811349bc705f5acf9	666	1380.324	OK	0	Preserve runtime exception boundaries between protected operations
+c678c4538b54f98bc64cd9b1842cfd167e2198c7	59b33ac499e99d2748a6aeb475850e993a65980f	667	1371.760	OK	0	Keep shared post-unlock code outside synchronized blocks
+8222b6498f02cf44bda0a71fb70fb62ee142bd63	d6d126af5bd00f37597c58dacf5d4911226b45db	667	1443.517	OK	0	Preserve exception coverage at synchronized entry
+4ce9893329455dc8c6727cef4cec9982aacda54b	d084b5f061fe9195442539e9aeabd6293133c257	668	1386.693	OK	0	Keep unsupported try regions on the per-block dispatch path
+dab4a49f29b90c20307bac7a9670e4c6017ac56c	55a18ce255b449fac949616d38f3827340eb0b82	670	1401.551	OK	0	Compare integer and mask values at their bytecode uses
+6c0111c5fd65a01843d88ec9d7d4bfd27c6bf98f	8186bf3e4834c1080ab5efb38970529935ed0c65	671	1490.602	OK	0	Compare live branch writes at bytecode joins
+65a7044983786dfddea82887c3e7ceade6d31908	636a20902d7ace2de4262b9d9527287c859c01ae	673	1454.014	OK	0	Distinguish allocated types in conditional constructor choices
+2453dd18c504b72510da060997b86d2ad0de6eb9	6ccafcd0777c99f3a23b81d12efe988a3b0552dc	674	1468.834	OK	0	Check the direction of first observable branch actions
+d2d5ab7e64e367ce50874bc3fae87ede75fe7053	d515e07eb277f2c0b05a5f819a09af65e81cd99f	675	1517.737	OK	0	Compare per-access monitor depth across synchronized boundaries
+2628c95a8ee22c7c73f493f332030b36d5715f83	6544bb4e06c88b9be4c3b97adda803e178edc2bf	678	1520.260	OK	0	Compare the handlers covering each bytecode access
+49b908e851a2733b75b5a0b7c7ce272d5a1b5573	c1cded57e96df817c1dfba114041e65af68b2d81	679	1525.172	OK	0	Detect permutations of repeated effects within matching blocks
+31540d8414ce40571ef947748eedbc3bd2b57d02	57c53a8bbbf7aab98443ee8db490a2e972e4f63a	680	1808.052	OK	0	Detect reordered inputs to repeated calls in a basic block
+732f61d499a897326fbd7265dc8b515ef5818c04	f6881d4158e83be4cb8e14df01d311516051eedc	681	1541.239	OK	0	Keep reads of this fields in their original evaluation order
+329366724d974ee8110b3a07da0dbba77b5df087	72ad536c3be4eb09d5242dafe3cfd07f9697e67f	682	1549.367	OK	0	Check relative order of reads and effects independently of call order
+c0bb4ea22b4cdafbe433bf649cda2ec5aecbd0ce	ee528aeadfdd8dcf040489fbd2a610097a78825c	683	2081.740	OK	0	Check the count and order of array initializer writes
+9df61522352f1a959cfb090ad514d8058bbb0741	28fc8c83c3dbce15f32a57568001293d0354ab1e	684	1879.002	OK	0	Compare anonymous callback bodies with unambiguous DEX owners
+f2b00aa0c52d8cc4d86c5b20ce8e8560146ee655	37ac51d9d1633132f69c482c0268effec7b9f546	685	1908.513	OK	0	Keep the original literals for one-arm integer assignments
+16ff83e2b2c729f0fb747b1d128015229dcafe07	0406a05f8aea35bda8dc17499c85b84cd4f479cd	686	2404.649	OK	0	Detect reversed operands across anonymous and dispatched methods
+8be20b5db5c8536b1a88b33e41bce2037a1f6314	0caefff44c58af1543f1c35dfc828eeb73429b30	687	2080.182	OK	0	Follow the original DEX handler order through unlock and rethrow
+56bdc0fe0a69b236840267319803c62e08186914	042d51bc10903c859da930104d592c2e1a28cb31	688	1707.086	OK	0	Keep business catches that return through a proven lock release
+7b965af0fdb2d2eba4c6805e8ffe932e9f5f0446	555f591455ef97fcb8aabed71d5c5f8d68a273f6	689	2492.515	OK	0	Recover single-lock methods whose handlers consume exceptions
+18dcc585d343963f4088174b2f8cf8914b0d0059	fb8af4dc5d69f8b3523341c1f1fbe39ec6c5b084	690	2433.767	OK	0	Identify empty Kotlin inline markers around monitor exits
+9f5212d5155cf320441e4484f287e421ae02baef	71155548bdcec70c954968023a98aed4247149b3	691	2461.410	OK	0	Verify both release paths before ignoring inert marker calls
+783b93085ae2d07f8d620e870d8d052a9b212f29	4ce1a282c6a598d7d82741e0869dbfc64121508a	692	2936.822	OK	0	Preserve inner and outer scope at adjacent monitor exits
+ed971acfc958f2f428177d786747a9c4f27a1aca	13059ff2a199e4e097a1d06b7f3c007cc02d021c	693	2596.141	OK	0	Trace acquisition sites through aliases in synchronized dispatch
+2f6329fff600990ebb9465ba39ec81115889a97b	5219aa1d937184c2052069dcef1874c9216718b5	694	2685.725	OK	0	Run conditional exception hooks after releasing the monitor
+1f5f379070a135ec3565b9b11be14a0940dddb0c	467584a1471e229cca4d922da3055ebc1e8b4c4c	695	3042.714	OK	0	Separate detached returns from lock exception coverage
+480aff88fefe92a158e8649b436602e49985012a	832ed31dfc8c36bdf76acd68904c3c347fec47be	696	3003.556	OK	0	Prove direct field guards on a previously read receiver
+ecd27939bca20abd0f1fc524cf5a4f0ae91b8870	94d16ad61fa05fd783737a29b424d14e51c9a038	697	2955.343	OK	0	Keep custom enum lookup code and redirect resolved callers
+63192034342766c50de398ec2b0b44107809fa50	89b3f950e1f2d5e3f070c19bb7acfea5670b55de	698	2520.491	OK	0	Check enum lookup bodies and callers against their emitted names
+34cbecd93f61a3e0ac194048a763d36d26a66107	b5db3194b2d828e09d72eb468506498a9b8117cc	699	3020.616	OK	0	Preserve enum values hooks and the observable backing array
+103780dafa93e1a0c63d085439ee460c88cd253e	db7dcdb542bd327399e163342b60a212d8debe81	699	3046.426	OK	0	Match enum values calls and detect bypasses of custom methods
+05d8f28b017dcb625b245eca6a0a2f2eb6bf3350	dccbd5cdb8eaaa1e0af27ef3bce6175113848ef2	700	2476.779	OK	0	Expose custom enum methods in stubs for unselected DEX files
+a435f2be64cd321fbcc8f633fe01770112cfaa5d	023035c677e1e1bdca45f39b76f496880ad0abd2	702	2557.919	OK	0	Retry exceptional cleanup while the original monitor is still held
+1e8fc516490631d4fa21bd0fb1e5a8ee9e5d2956	2fdc475c581046def9009714b134bccdc5ca6713	703	2553.959	OK	0	Lift a common constructor call across closed switch arms
+a106e96ce0a4b06817458f7b95ab1b6d50ee8daf	02e1980e898dc46404bfc885f3e877fcd6d992a7	704	2481.248	OK	0	Recognize a dead throw after a same-class nonreturning call
+269927274e06f730e3874cb034d426d32fac5749	12a8bfaa7597c14ca32086a888f31c723e87884b	705	2559.511	OK	0	Handle fully released branches without an exception table
+a692dbf16fdf50ead887e3811aa6452e654f2313	82374a26d27b46d90eeeb86ac7ce0e05b266bf09	706	1691.177	OK	0	Retarget synchronization cleanup when the handler head moves
+c32c722b7ae923c2b29c886bbad051500464a539	13080476b68d1b3f3ac9e5ac0aaac9f707387d3c	707	2715.766	OK	0	Preserve cyclic exception routes inside a synchronized body
+61e738187e1a42a2e1c6f93910ee130fa0d6d11e	6188ee71edffd635a9f5a065c6e2b276ec567311	708	1874.047	OK	0	Preserve parallel exception moves on converging release paths
+106187177f53c401027bde4060f054d89074b5d9	92648a75466e85258fceba53ca77134ae74190fd	709	2480.007	OK	0	Keep detached early returns after the correct release
+6e41ba5c0e5ed99608ceb4ee60f8bd9406487619	c9b9bfe3fdbc9a4a2c44df592296fc2a64c10039	710	2700.327	OK	0	Include retained enum methods in branch comparison
+0532c7bc76847c1137df2990d21f8e530626103e	8489a35aa0c233b317fe695187dee55df80c9f9a	711	2852.927	OK	0	Retain a terminal constructor call reached through dispatch
+5a16c5634b1b5dd2a1881bbab01baa6b190f9ed3	08dab50626a9bc4cb036ef376579458080106849	712	2900.309	OK	0	Keep the constructor guard before a shared switch initialization
+787a73a052007e2d20f86784c5dc2a405687c43b	437f8ad62d736c97e80ae3201005f1e493121197	714	2446.706	OK	0	Keep resource helpers whose exceptional behavior is observable
+97dfcff405753ec48a9bc6be7f0719ea7c7f5c13	63771aed6ff4acd91fd9c18202d5919759c461ab	715	1853.476	OK	0	Keep a shared specific catch ahead of its fallback
+07e239fa19635f7f566164b300654d7db4473023	49dafd39311d6747566b6603b58e5aafef605112	717	2032.688	OK	0	Follow typed filters through a JVM dispatch handler
+93c43525498203c30495b274aa18c1dfa98a50a8	36b95070e5582f91e033fdf60a179059b7b08e2e	719	2132.890	OK	0	Keep whole effect sequences across boolean conversions
+c3f65b681d59d3af2a7e03e9cdc502adcd3b83af	8c2ca490ea394fb618b542ba7cfb79794cac6e3d	720	2243.282	OK	0	Distinguish implicit Object initialization from allocating another object
+6629ab9ec1f75e1e410274604b0eda402e0dc544	869cd792b37db371a45682f83084054cb8dddfb7	721	1822.530	OK	0	Use consistent result ordinals for inherited bridge methods
+03cdbb05fde3d1fd1b964fdcebd980553908e453	1d05453dcecc8281d12a990c1158d35f094bedb1	722	1778.112	OK	0	Write through the erased receiver when a generic field is reloaded
+3af1b44828b3df8893b0fa54cb9c51708e3c0b58	47de0c3745b734362d26b2eff74827db9229a129	724	1840.897	OK	0	Prove the reaching bit on all branches of a boolean conversion
+5e4bfac81f84b21312c1a4475d77dcea16b8f9f5	666c6f868f6a7b5e530829cb1d419a65fb256d75	725	1781.840	OK	0	Trace copied flag values through boxed returns
+be6dad9c5ac2dadfcea92ea6bbf2dc535e60a8a7	7426a9e4d4a9e44b1a363d45a60a3465b0b2fefa	726	2053.821	OK	0	Exercise every locked corpus mutation independently of sampling
+166597f830d5a10725b87c355839dbe125477d36	1e64777bf4acbc7595e529a0c07ee9c5fd8eadea	727	2045.686	OK	0	Keep numeric ordinal comparisons free of new enum reads
+036d9601748178578b46b3f62c4deb40c9003a3b	5321f9d3d1c87b867f4b65d82823bf7175eebcf7	727	2145.794	OK	0	Keep the ordered DEX filters of each dispatcher case
+4665f97a7590456483c92201ed9a173d21dbcd81	6bc052fc4e93a35f8dce5ab3f4eedcafa80a61e1	728	1824.093	OK	0	Preserve values used by exception hooks after monitor release
+124b4fc7bd46012f701120800da662ae9e90a1d5	de6078b7848c4871525038f51ed16cbcf8c06188	728	1963.056	OK	0	Skip release hooks when a null monitor fails to enter
+3501015f5fc8045e35bfba0760bbff3b1e64d22f	cf332df6765ce94789852e030f920fc0498f22dc	728	1895.736	OK	0	Keep detached control flow in its original lock state
+47eb63e641c3f379842dc6d041705e63382f075c	e18b6c6c43dbbac4ac0322551624265947f1b600	729	1742.567	OK	0	Recognize an alternate entry protecting a single release
+ed4f0539360309f76ae1cb5b01cff20fe914007a	31065c8a0c55253f8c8c2111cf4ce68eb0fca4c7	729	1790.906	OK	0	Restore pre-acquisition values on monitor entry failure
+4b633df96a03c8cffbb65f1addd39af968d84c82	714778b10127b97c57549b80553fbbaa149e3bde	731	1819.941	OK	0	Order sibling exception entries by their shared release
+a89e4be343313093318b3224496332f62e393d64	ba387f0096728be4ace11508a00cadc1016e0ab3	732	1785.824	OK	0	Keep unused instanceof operations that can fail resolution
+df1dc4671433781e72efc2a7270c693c4afb98a9	542fdf6161a2ff51fe06ce71b4eb1526a7795e8b	733	1797.428	OK	0	Verify every occurrence of a redundant subtype handler
+e80c90abce6e1d3c09c3ad5f16104bc3bfff5b70	584b58f142fc1b287f87afba3a239d9cb538623d	734	1743.455	OK	0	Keep preheader values stable across a loop back edge
+d751d640dd9c139677708e453ff07d5733ec6df9	70427f519dff2a7cf8f253153065f528e8b8e06d	735	1725.764	OK	0	Track the original local across a cast into a shared return
+31638e48364f50ba5bedfc6811ffb60862ade7f6	018c418310c26d88255cfd681c43b62584b096d9	736	1764.722	OK	0	Use the rethrow instruction to decide outer catch coverage
+d2c2bbff9ddde786a27cb467082051d3185ce48a	ae9ab2e4de7026146fd9afc807cf2f683f6f36e9	737	1902.429	OK	0	Check looping cleanup paths before following a rethrow
+68ae81e305cf9769f1f5b0229f27bbdb8f7953e0	ad8b78ff3e44efa07fd4271a7dac4ea10ab32d1d	738	1834.721	OK	0	Retain enum mapping reads and the original switch keys
+512851246b6fa94b4d3ad6aafa76476fd63e8e34	b4235483dd046099982ff3ecce8226cd72e217fe	739	1953.930	OK	0	Require the opposite reaching bit for a one-arm literal flag
+793812fa8722e4e9039bf8dde123233554366e44	d3b88fceb75d3e0f8a4e84135a7886a7389a5f4c	740	1788.914	OK	0	Reuse operand matching results and bound recursion on large groups
+7df87fa4e5d6719681336b8038eaadbe61b2b75a	07aa68b41f76629590753286785560968909077c	741	1798.092	OK	0	Split adjacent protected calls at changes in fallback handlers
+e145815ff4bdbd3116f55eaf8f66e1bbaa842997	a42d9d17304758a83cf44accb2591903fc08c1ee	741	1936.357	OK	0	Reunite shared catch clauses across a multi-block protected slice
+5211aacdc5c87040ef4fc03d2b986d7fb51b5ae8	162bb65962ddf811f4f06214caddf6b5c8f1c957	742	1933.007	OK	0	Keep recovery code outside unrelated exception scopes
+879b4f7a63919c82af66f8fc6bdb91e908dfae5d	4bb7bc9b155417684af274a040cd6d54b3dda9e1	742	1992.220	OK	0	Check that a narrower handler really covers a gap
+e57bd6e985ed3aa9124fd574610350ccba8674db	275c5f92156f9606e416087336f4f91a93ab4d87	742	1544.013	OK	0	Separate unused exception bindings from a throwing recovery body
+7fe1ff0ccae010ae0ede1f109ec5bbf5ec959185	b50433f4e2aae261303feb6e1c4121df4a3bf3eb	743	1869.192	OK	0	Preserve interleaved handler priority across split ranges
+c44d106cc791a19f0a467ce31e1e5c21fb4850f5	437bdd420871ea2df8790fd4f6ae0152ae90cbf0	743	1965.924	OK	0	Preserve the common outer handler order under nested filters
+ae09054b2c10f227e4a29fcdbcabf46d2a8430f5	2eb6892e88d5019fc360ceb6043927a216fe43a9	743	1920.004	OK	0	Keep handler priority after pruning an unreachable checked clause
+5a459c23c1904ab3a7b0c0c496343596bd770e1e	5e3b8ce8c77ea1bc767386e9a4669d362a8e0010	744	1274.936	OK	0	Reject nested catches that invert the priority of a shared handler
+36af6a526114dafe3a1b72ad4e83fc0d06dbf11f	c47c5883c05c071a37f9e2346106563e473a2234	745	1579.043	OK	0	Keep nonadjacent catch filters separate when they share a handler
+1eace41e803efce14705ff7c302830d5123ea793	04008eec89ccea1cc860c7b4b0172b25ccfda3ab	745	1625.352	OK	0	Run an independent Java differential check for DEX handler ordering
+6e4c1daeabe2e624c366f0eb79f285eb0adddd85	78dc060ff5317321166d22d91550f8ac08fc3542	745	1328.463	OK	0	Preserve a private enum array when its owner exposes the reference
+4d7ef58cccd789f66f3dcdcb68b3529ea8e7edbe	fcdb2b37bc291bf418a2dfa383f12ced6420f9fc	746	1086.846	OK	0	Keep every branch-specific null check before a common constructor
+e826dc018f8774c847d0bbc664da4fa0f74f9a1a	df157903968ade3ba0bd422f0ffc23e6b8fb9c90	747	1616.820	OK	0	Select a literal constructor argument with the original switch key
+e96296b317727cb4e38d7ce3dec0a2acd8b495b9	2e322da8d5a46ed5e59b0064dfb94899bf208373	748	1293.781	OK	0	Evaluate constructor arguments on the selected switch path
+6f30e213677f54015806f470de84afbee319410e	26b97c2d5e360c0bc8a3d960aba456967d29efb5	749	1165.087	OK	0	Preserve default methods in interface compilation stubs
+9b9aceab1d4238dc172152857b728cbd60478da7	944e3ec68fd06d01e933c535b3907cb1a445376b	750	1135.652	OK	0	Call an interface's own default without redispatching to overrides
+068c692a2aae38d6b6b2015167ef454339f86642	cbb87d48d7c376951b0c6a7744adb86979669529	753	1174.603	OK	0	Check the implementation and dispatch of shared interface defaults
+89b96b997881721ed19a9c4cd4eaefafc798da01	fa7b88fb77f94df88ea7f433e5569cdfdf20308e	754	1068.667	OK	0	Honor a consuming Throwable handler before outer typed handlers
+708dd5e76b0417da317cbd56dea3f70dd565b8d1	39dce449dba2d982472732a096402665ec6c2788	755	1218.203	OK	0	Preserve reference loads copied through protected joins
+555b1ba295d84645015b4f299175d8f3d629721b	8ac264667a425a9b4ee19a8bce203d54f2f48101	757	1274.627	OK	0	Preserve top-level platform names when compiling ASC output
+6d868dd3255a20856513a69dc772d7128ce91b38	059739f7e8b3795ab8e98d3e14e70562b60a094b	757	1073.407	OK	0	Check SDK membership before translating platform names in MCP
+4e110995bdc649a0d3e953b307dfc8f207ea2fb3	9352741a27d87e0fcebddb4890e9c37b0a5b2abb	758	1072.484	OK	0	Drop impossible variable arity from dependency stubs
+e192e586a7627b8c8b137e60830e689fcbfe1899	bab8d65545af1f32a3ba5a5cd590eb514a61777a	759	1288.058	OK	0	Keep guarded writes inside a second acquisition of the same monitor
+57d47cbe51e9abadabc187372b8c0011bd7b3a1d	b10fac63e6d54605bfc5107f6dd080d6c959d7d0	760	1171.406	OK	0	Preserve argument evaluation on a literal null receiver
+9a1d55c226287494f8f3ffc906e7be3f46fc914e	70c1b9e9db8737e729ad528819ed7da19f33f132	762	909.983	OK	0	Discard unused copies of uninitialized this before the constructor call
+6d8c722cf73422f40b6d2d8b3a15b26ea173c3b5	aa3ea103637c99d9f54a1942f1fa78a8dbd5e393	763	1025.484	OK	0	Rebuild direct enum array slots without losing the initialization hook
+e6608bf10e22946d4f6e60b2e4991b429a2ce834	a640eca22c906b5628135e2adff2df1293b0c2e1	763	1061.963	OK	0	Publish the audited four-APK mutation results and ID transitions
+0ad0442a09df8dd114949b486c32ac174a1d9196	66ab5a843af4be7e6bb42fa3225dab7293d8f824	764	1138.263	OK	0	Leave allocation branches separate when a parent type is missing
+17379d8ea9893312da7bc57f24685174c7730636	50a85d79002435fa594fd20ec0c36ddbae05132b	765	1029.447	OK	0	Reject mismatched samples in locked mutation comparisons
+f36679f8c572825873f584079c7613316d08fd5c	eb231bce4ab7e56594c8913fd6247990f6a35a21	766	1113.307	OK	0	Allow serial mutation audits from the CLI
+333c8f6fa5670a685f027b193999abb4b21b9a3a	0e4d8b7e94bfb5cef11718951c27ccb9a1ed273c	769	662.450	OK	0	Read explicit DEX throws declarations at Java call sites
+ed6e80c9e4b5b2234d48e4a6309ba6ea7dcbe258	340a49979dd590fa7ac93be268aa296868712b09	770	959.733	OK	0	Keep receiver stores before an observable no-arg superclass constructor
+705a5598881c89c6d8754b42478b09b7c64e1d60	aeec57aaec1d6bd82c361027b1295cad479406ac	771	717.179	OK	0	Preserve catch-all retries of an exception callback
+b7116a93b8f83dd04d2143a067d1e551020565e9	0ae57f0ff0908e778e1dfc837e063ff71660d42f	772	822.616	OK	0	Keep a guarded receiver read after monitor acquisition
+ba32f62800ced68dbb2bf1758b416f35479f2391	970dacd9303bcf593ca337d5ff5788b4ba43976f	773	851.292	OK	0	Move protected return hooks past the correct monitor exit
+1e2253fdcc3b180a14ca696b93672021501d8f92	4cfafbfe4b79b15856694e6f739bd10394840e4e	774	1049.368	OK	0	Retain addSuppressed effects across lock, catch and branch boundaries
+b94b89147be7607740db297e12635d3b76ae8252	ec1c0942173acd7f1116d09d26acd4493eeed42b	775	1011.303	OK	0	Include explicit checked exceptions in dependency stubs
+fbfb1a4d43e2f6ab29c4c18554366690e5e78748	9b2529ca264e0d5b50ee8fcad4520ea2abd90fe1	776	1045.474	OK	0	Use the recovered enum constant for an annotation value
+09c6a1be4af18809b3dc6394fa24b2486e127031	2753aa0790a62fc243e04680d1e3388996710fd8	777	697.904	OK	0	Mirror recovered enum constants and ordinary aliases in header stubs
+dd461bf06d4cddaa5df7ff8d0743364a890e4bcb	7253a8245cdb80c4afa0aaab8b27a7dacc2fba8f	777	803.155	OK	0	Keep differential evidence when the D8 oracle has a short count
+504a476460d282652f2970bc18f9a9a28c742da4	d47bfbc5f0b48ef2c853b02ebc63738f71525b06	778	692.154	OK	0	Report a commented monitor as degraded even in synthetic Java
+94c7b7a3b9e5266cb8e4840be681e3f437fcee8e	ffdc9ece51f046f42e2a3fce799344bc0f0b8be3	779	729.834	OK	0	Resolve custom enum result sites in unsampled DEX siblings
+afd914161449be179dc9f023dee619c82bf48438	edeb140c5256afe5a0b3dcf88c46537f6099ddda	780	595.827	OK	0	Keep fallback register names from shadowing static access
+27098e3bf02d18cd8bcf32ecc264cc423725ff7c	94b156b2c41a277b708095ee3932a7bf40aae6be	782	821.060	OK	0	Require a local literal for integer add-zero provenance
+9f267d9d4883eab288575a929b5b2a471d25923c	e7738177491e9afee4a873811369c7b93b04cbd9	784	581.658	OK	0	Preserve operand direction for signed long comparison results
+46d5a626dc08b66f7bef535eda9474a7bc327dbe	496993185c9733028953cffe90119179ccceff8d	786	567.901	OK	0	Verify zero operands at their DEX and JVM addition sites
+b6c606a7011cc02879148d60d5a8903170442352	60b5f246b90bcc48f1ee3bf0ddd3df629e9aef6c	787	761.475	OK	0	Match paired Kotlin unlock markers per lock across branch and loop blocks
+a4eb6c5ecdd2f522c8ba463893cc99742f6d11c6	29ec3941006e03cc6c29666ebf526727bf7a7ebe	788	773.797	OK	0	Verify every marker pair when comparing separate inline locks
+0ccc0c10ab361bdc99a308d50342c3e8ceeaeae0	e153c9e7e98d70721f36f1727233d0d7a76f23f9	789	714.083	OK	0	Leave the lock before rethrowing past a copied cleanup argument
+2846e0b7ab14c2bea054e1ce6a8e116675b02446	c0bb320c3a894fa0cad44d90652d3e254b6d8732	790	724.263	OK	0	Resolve repeated const-class monitor operands by DEX descriptor
+0fcdaeb9e444c869c8c1d0df641611c0989ee5bf	d815bd57e682f68f06695fed737bc18da67720ed	791	536.553	OK	0	Disclose register aliases inside static initializers
+4aef6c5743658a1fc13d3302f2a539f73c4ae5b5	0a326cc2c5d5b92ab3ee85fe4bf452b69887a1c1	792	816.440	OK	0	Keep relative benchmark inputs when evaluating a Git branch

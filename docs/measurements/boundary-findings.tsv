@@ -1,0 +1,38 @@
+id	key	gate	binary	method	descriptor	clean	compared	reason	related_tree	after_B5c	final	evidence
+B-M00	M	order	l/_ۙۛܺ	<clinit>	()V	24097	144623	pairing	c1cded57e96df817c1dfba114041e65af68b2d81	flagged	flagged	两个相同签名在不同块重复出现。偏移 90、97 对应字符串 06d6 1a75 06e7，246、253 对应 06dc 05a1 1a74。经 238 至 262 的共享跳转让按签名配块选错，Java 两处局部顺序与 DEX 一致。保留告警。
+B-M01	M	monitor	l/_۫ۤᩳ	_ܿ	(ZZ)Z	24097	144623	lock	a3f7c1450f70d8bf55c56355d63e8ccc487982cc	flagged	not_flagged	StringBuilder 构造应各在一层和两层持锁下出现一次。多个入口共用异常释放，原输出丢失内层。按释放路径合并处理器，再从内层重建。
+B-M02	M	try	bin/mt/plus/ShortcutActivity	_ۢ	(Ljava/lang/String;)Landroid/graphics/Bitmap;	24097	144623	recovery	740dcbe571b2171444f2e6c8721779be0b397fdf	flagged	not_flagged	读取区有自己的兜底。124 失败转 159，恢复分支的 170 没有 187 的 Exception 保护。把恢复代码移回外层保护区之外。
+B-M03	M	try	bin/mt/plus/ShortcutActivity	_ܿ	(Ljava/lang/String;Landroid/graphics/Bitmap;)V	24097	144623	recovery	740dcbe571b2171444f2e6c8721779be0b397fdf	flagged	not_flagged	ShortcutActivity 另一个重载的恢复分支也包含未保护调用。按异常入口切分，保留分支外调用的逃逸。
+B-M04	M	try	com/alipay/apmobilesecuritysdk/e/i	a	(Landroid/content/Context;Ljava/lang/String;)Z	24097	144623	release	2a88e74de824044007c97170413791efeb3b3be3	flagged	not_flagged	日志调用 37 由 43 释放后重抛，业务 catch 不处理自己的失败。Java 整方法静态同步，调用仍处于业务处理体内。
+B-M05	M	try	com/umeng/commonsdk/stateless/d	a	(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;[B)I	24097	144623	forward	2a88e74de824044007c97170413791efeb3b3be3	flagged	flagged	81 的 close 失败走 87 和 91，退出锁后 92 的重抛转 100 或 93。Java 先保留流对象再重抛，106 和 113 的两次清理有各自的兜底。
+B-M06	M	try	com/umeng/commonsdk/stateless/d	b	(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;[B)Z	24097	144623	forward	0af34577cd3648750e7e55e3e449a8d6621e3167	flagged	flagged	44 的 getFilesDir 失败经 165、167、168 到 171 或 169。状态机在 case 18 重抛并按 IOException 分流，异常表仅显示前一段 Throwable。
+B-M07	M	try	l/_֨ᩳܺ	_ۢ	(IJLl/_۬ܰܺ;Ll/_֨ᩳܺ;Ljava/lang/String;[B)J	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	8 所在范围先转 45，再转 13。共享的前置处理器需按后备范围切开。
+B-M08	M	try	l/_ۖۙ֨	_᩺	()V	24097	144623	own_static		flagged	flagged	本类同一个 boolean 已解析静态字段。302、558 无保护，567 受 600 保护。多包住一次直接写，本类已初始化，未发现可观察的异常路径差异。
+B-M09	M	try	l/_ۗۙۨ	_ۨ	()V	24097	144623	same_target	b019df694528a9b180b672cc8225bf5ff809fc29	flagged	flagged	934 的 NullPointerException 和 Exception 都转 937。子类被直接父类覆盖，未分流到别的处理器。
+B-M10	M	try	l/_ۗۙۨ	_ܿ	()V	24097	144623	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	not_flagged	not_flagged	867 的 setName 失败经 887 解锁，889 的重抛再转 1073 或 1071。保持异常表的匹配顺序。
+B-M11	M	try	l/_ۙܶᩳ	_ۢ	(J)Z	24097	144623	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	not_flagged	not_flagged	276 的 wait 经 418 清理和 420 重抛，外层顺序是 440、428、423、421。
+B-M12	M	try	l/_ۚܳ֨	_ܿ	(Z)V	24097	144623	own_static		flagged	flagged	本类 Vibrator 静态字段在 115 和 127 写入。115 受 157 保护，127 在外。多包住的是已解析的本类直接写。
+B-M13	M	try	l/_ۛۖܳ	_ۙ	()Ll/_ۙܳۡ;	24097	144623	recovery	9ac7ad2ccd729a3e2cf39a74e2388c7ab3abe0a7	flagged	not_flagged	4677 处为忽略 IOException 对象的恢复调用。它没有 960 或 2506 的保护。空入口将调用移出同级 Throwable。
+B-M14	M	try	l/_ۛۚ᩻	_ۢ	()I	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	构造调用 36 依次受 293、259、257、224、191、331 保护。文件不存在和类格式错误须先于各自的父类型。
+B-M15	M	try	l/_ۛܽ۫	_ܿ	(Ll/_֨ۤ۫;Ll/_ۨ᩻۫;Ll/_۬ܽ۫;Ll/_᩸ᩴ۫;Ll/_ۨ֫ۤ;Ll/_ۨ֫ۤ;Ll/_ۨ֫ۤ;)Ll/_֨ۤ۫;	24097	144623	priority	e8de5f035e99c50b835e75ef7a4b78bc0d34ae65	flagged	not_flagged	447 和 544 都先转 599，兜底分别为 590、575。后一个范围含分支，按相同保护集重组。
+B-M16	M	try	l/_ۜ۟ܳ	_ۢ	(Ll/_ܳ᩸ۘ;Ll/_ܳ᩸ۘ;ZLjava/lang/String;Ljava/lang/String;Ll/_᩸۟ܳ;)V	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	1374 的构造异常先匹配 1510 的 Exception，其后才是 1491 的兜底。
+B-M17	M	try	l/_ۜܶۘ	_ۙ	()V	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	52 的 name 先匹配 142 的自定义异常，再走 124。
+B-M18	M	try	l/_ۜܶۘ	_ܿ	(Landroid/view/View;Ll/_ۛܶۘ;)V	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	53 的 getJSONObject 先匹配 74，再走 61。
+B-M19	M	try	l/_۟ۨۘ	_ܿ	(Ll/_᩷ۙܳ;ILl/_᩶᩺֨;)Ll/_֫ۨۘ;	24097	144623	priority	c2f2bf529ddc07d0c3dfb21ad5d242457ddfe540	flagged	not_flagged	379 的 delete 按 722、649、623、621、619、589 匹配。旧输出让 619 的 Error 截走 649 的 OutOfMemoryError。重排同级分支后，继续处理 536 的 hasNext 与 548 的 Future.get 之间的额外过滤器，以及 299 的静态读取上已删的 IOException，三处均保持内存不足优先。
+B-M20	M	try	l/_۟᩻ᩳ	run	()V	24097	144623	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	not_flagged	not_flagged	110 的 notify 经 115 解锁、117 重抛，外层顺序为 133、124、122。
+B-M21	M	try	l/_ۡۤ᩶	_ܿ	(Ljava/lang/Object;Ll/_ܽۤ᩶;Ll/_۠ᩳ᩶;)V	24097	144623	priority	63771aed6ff4acd91fd9c18202d5919759c461ab	flagged	not_flagged	638 的取值先转 634，再转 664。原 Java 先进入内层 Throwable，重组后自定义过滤器排在前面。
+B-M22	M	try	l/_ۤۙ֨	_ܿ	(Ll/_ܿ᩹ۘ;Ll/_ۤۙ֨;Ll/_ܽܿۡ;Landroid/widget/TextView;)V	24097	144623	filter	b09443155c2040c03324df72080badebbe8d075e	flagged	not_flagged	514 只受 552 的窄类型保护，父类 Exception 只覆盖之后的范围。
+B-M23	M	try	l/_ۧ᩶ۡ	run	()V	24097	144623	recovery	740dcbe571b2171444f2e6c8721779be0b397fdf	flagged	not_flagged	恢复分支中有未保护的静态调用，合并两侧范围会吞掉恢复失败。按异常入口切分。
+B-M24	M	try	l/_۬ۚۘ	_ܿ	(Landroid/net/LocalServerSocket;Ll/_ۜۚۘ;Z)V	24097	144623	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	not_flagged	not_flagged	10 的 iget 经 56 解锁、58 重抛，外层顺序为 71、66、61、59。
+B-M25	M	try	l/_۬۟ܳ	_ܿ	(Ll/_ܶܰ᩺;Ll/_ܳ᩸ۘ;)V	24097	144623	recovery	740dcbe571b2171444f2e6c8721779be0b397fdf	flagged	not_flagged	字符解码调用分布于多个恢复块。按入口分开外层范围，避免扩展对恢复代码的捕获。
+B-M26	M	try	l/_۬ܳۢ	run	()V	24097	144623	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	not_flagged	not_flagged	6 的 currentThread 经 66 解锁、68 重抛，外层顺序为 134、111、88、69。
+B-M27	M	try	l/_ܰ᩵ۘ	_ۡ	()V	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	42 的 name 先匹配 113，再走 92。
+B-M28	M	try	l/_ܰ᩵ۘ	_ܿ	(Ll/_᩷᩹ۘ;)V	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	45 的 onMenuClick 先匹配 62，再走 49。
+B-M29	M	try	l/_ܰ᩹᩺	_᩺	()V	24097	144623	filter	b09443155c2040c03324df72080badebbe8d075e	flagged	not_flagged	611 的流读取只有 670 的 Exception 保护。不能把相邻块对 Throwable 的保护延伸到此处。
+B-M30	M	try	l/_ܶۘۤ	_֨	()V	24097	144623	dispatch	49dafd39311d6747566b6603b58e5aafef605112	flagged	not_flagged	82 的 getClassLoader 依次匹配 133 和 131。状态机用同一 Throwable 入口和两个 instanceof 实现，未匹配者继续抛出。
+B-M31	M	try	l/_ܽ۬ۨ	run	()V	24097	144623	same_target	b019df694528a9b180b672cc8225bf5ff809fc29	flagged	flagged	85 的 IOException 和兜底共用 89，114 的 IOException 才转 117。后者重抛原异常，前者直接跳到共同尾部。
+B-M32	M	try	l/_᩸ۚۘ	run	()V	24097	144623	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	not_flagged	not_flagged	14 的字段读取经异常释放 61 后重抛，再由外层过滤器处理。
+B-M33	M	try	l/_᩸ۢۡ	<init>	(ZZ)V	24097	144623	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	not_flagged	not_flagged	103 的 add 经 161 解锁、163 重抛，外层顺序为 181、179、177、164。
+B-M34	M	try	net/engio/mbassy/bus/AbstractSyncAsyncMessageBus$_1	run	()V	24097	144623	priority	2cd1115c746499422ee00773bded5c6e38738975	flagged	not_flagged	7 的 take 先匹配 36 的 InterruptedException，兜底为 19。与 execute 共用的中断处理器按兜底边界切分。
+B-K	K	const	t0/m0_	t	(Ljava/lang/Object;)Ljava/lang/Object;	3691	14423	one_arm	37ac51d9d1633132f69c482c0268effec7b9f546	flagged	not_flagged	e() 的结果与 1 比较，另一条路径使用原始字面量 1。将单臂赋值错误归一成真假值才造成差异。
+B-r	r	try	z1/c_	n	(Lz1/j_;Ljava/util/Set;)V	4411	31569	forward	0caefff44c58af1543f1c35dfc828eeb73429b30	flagged	not_flagged	151 的 AtomicInteger.get 经 171 解锁、173 重抛。按名称排序曾让父类遮住 SecurityException，现按 DEX 原顺序遍历。
