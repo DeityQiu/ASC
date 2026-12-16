@@ -828,6 +828,56 @@ class Child implements Contract {
             bad = subprocess.run([JAVAC, '-cp', cp, '-d', tmp, str(source)], capture_output=True)
             self.assertNotEqual(bad.returncode, 0)
 
+    def test_inactive_stubs_prefer_covariant_nonbridge_when_hierarchy_unavailable(self):
+        import zipfile
+        from droidasc.gates.invoke_check import build_stubs
+        from test_corpus import _build_custom_dex
+
+        ret_null = (1, 1, 0, lambda _: b'\x12\x00\x11\x00')
+        specs = [{
+            'desc': b'Lp/Tok;', 'access': 1, 'super': b'Ljava/lang/Object;',
+        }, {
+            'desc': b'Lp/Iface;', 'access': 0x601, 'super': b'Ljava/lang/Object;',
+            'virtuals': [
+                (b'peek', b'Ljava/lang/Object;', (), 0x401, None),
+            ],
+        }, {
+            'desc': b'Lp/Base;', 'access': 1, 'super': b'Ljava/lang/Object;',
+            'interfaces': [b'Lp/Iface;'],
+            'virtuals': [
+                # Listed bridge-first to exercise order-independent primary selection when cons is None.
+                (b'peek', b'Ljava/lang/Object;', (), 0x1041, ret_null),
+                (b'peek', b'Lp/Tok;', (), 0x0001, ret_null),
+            ],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(specs))
+            for active, out in ((set(), root / 'sample.jar'), (None, root / 'full.jar')):
+                model = _load_dex_model(str(dex), 'all', active_entries=active)
+                try:
+                    build_stubs(model, out)
+                finally:
+                    _reset_util_hooks()
+                with zipfile.ZipFile(out) as jar:
+                    methods = parse_class_file(jar.read('p/Base.class'))['methods']
+                self.assertEqual(methods['peek', '()Lp/Tok;'][0], 0x0001, active)
+                self.assertEqual(methods['peek', '()Ljava/lang/Object;'][0], 0x1041, active)
+
+                sub = root / 'Sub.java'
+                sub.write_text(
+                    'package p; public class Sub extends Base {'
+                    ' public Tok use() { return peek(); }'
+                    ' }',
+                    encoding='utf-8',
+                )
+                res = subprocess.run(
+                    [JAVAC, '-cp', str(out), '-d', tmp, str(sub)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, (active, res.stderr))
+
     def test_shared_default_requires_exact_private_forwarding_in_all_readers(self):
         from droidasc.gates.cfg_check import parse_class_cfg
         from droidasc.gates.const_check import parse_class_consts

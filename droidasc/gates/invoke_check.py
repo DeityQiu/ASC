@@ -5536,9 +5536,24 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                 for cand in grp[1:]:
                     r_best, _, fl_best = best
                     r_cand, _, fl_cand = cand
-                    if cons is not None and cons.is_a(r_cand, r_best) is True and r_cand != r_best:
-                        best = cand
-                    elif r_cand == r_best and (fl_best & 0x0040) and not (fl_cand & 0x0040):
+                    if r_cand != r_best:
+                        is_narrower = cons.is_a(r_cand, r_best) if cons is not None else None
+                        is_wider = cons.is_a(r_best, r_cand) if cons is not None else None
+                        if is_narrower is True:
+                            best = cand
+                        elif is_wider is not True:
+                            if r_best == 'Ljava/lang/Object;' and r_cand.startswith(('L', '[')):
+                                best = cand
+                            elif (
+                                (fl_best & 0x0040)
+                                and not (fl_cand & 0x0040)
+                                and not (
+                                    r_cand == 'Ljava/lang/Object;'
+                                    and r_best.startswith(('L', '['))
+                                )
+                            ):
+                                best = cand
+                    elif (fl_best & 0x0040) and not (fl_cand & 0x0040):
                         best = cand
                 primary_desc_of[pkey] = best[1]
 

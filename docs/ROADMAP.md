@@ -3460,3 +3460,19 @@ Kotlin 协程 `SuspendLambda` 普遍包含两处 JLS §5.5.1 / 泛型返回冲�
   - tiktok 44.3：`fixed 405 → 986`（**净增 +581**，达 **~93.83%**；0 清洁回退；`inv_cmp 2,057 → 4,722`（+2,665），14 门禁为 0，仅新编 `FriendsFeedServiceImpl.K2` 暴露 1 处 `polarity`）。
   - tiktok 44.4：`fixed 480 → 957`（**净增 +477**，达 **~95.25%**；0 清洁回退；`inv_cmp 2,851 → 4,815`（+1,964），16 门禁 **0 新增**）。
   - 14 应用合计零错且生成顶层类（保守去重下界）：**184,534/194,089（95.08%）**，已超越 95% 目标且全部 14 应用 ≥ 92.74%。
+
+### 测量桩生成修复：跨 DEX 采样类在层级缺失时的主方法与桥方法判定（非反编译器改动）
+
+> 本次提交仅修改评测桩生成器 `droidasc/gates/invoke_check.py::build_stubs()`，不改动任何反编译器产物；其带来的编译回升单独按「测量口径修复」单列，不与反编译器本身修复混计。
+
+在抽样 DEX 应用（如 rednote 的 `os6.c_`）中，未被抽样 DEX 内的类构建桩字节码时 `cons is None`。此前 `build_stubs()` 选择同参重载组 `param_groups[pkey]` 的主方法 `primary_desc_of` 仅依赖 `cons.is_a(r_cand, r_best)`；当 `cons is None`（或外部基类层级不可判定）且 DEX 将 `ACC_BRIDGE | ACC_SYNTHETIC` 桥方法（如 `Object peekLifecycle()`）排在真实协变返回方法（`os6.c_$a_ peekLifecycle()`）之前时，桩生成器错误地把桥方法留作主方法、并将真实方法标记为 `is_dup_bridge=True`（`0x1040`），导致两条方法均带 `ACC_BRIDGE` 而被 `javac` 忽略，阻塞 rednote 中 255 个原本正确的子类源码。
+
+现为 `primary_desc_of` 增加层级缺失/不可判定时的回退规则：在 `r_cand != r_best` 且 `cons.is_a` 双向均未判 `True` 时，优先选择非 `Ljava/lang/Object;` 引用返回类型，并在非 `Object` 之间优先选择非 `ACC_BRIDGE` 方法。
+
+- 回归测试 `test_inactive_stubs_prefer_covariant_nonbridge_when_hierarchy_unavailable` 在 `active_entries=set()`（`cons is None`）与 `active_entries=None` 双模式下验证桥在前、真方法在后的 DEX 桩生成及子类 `javac` 编译通过。
+- 在 `bst` 固定基线反编译源码、仅替换桩生成器的孤立复测：
+  - 五个常驻应用（Postern、Clash、KernelSU、reqable、MT2.26.4）：**0 真实回退**。
+  - tiktok 44.3、tiktok 44.4：命名包 **0 真实回退**。
+  - rednote：**+255 个既有正确源码恢复零错编译**（`clean_checked=600, true_reg=0`；`inv_cmp=+7,087, cfg_cmp=+6,999`；13/16 门禁全 **0**，仅 2 个新编类暴露 5 处：`CapaPortraitEditController.V1` `prov 1`、`LightCropController.{c2,d2}` `try 2 + pol 2`）。
+  - 口径区分：反编译器本体修复累计 **184,534/194,089（95.08%）**；叠加本次纯测量桩修复后，rednote 达 **~94.30%**，14 应用合计 **184,789/194,089（95.21%）**。
+- 同期核查 Phase-2 40 个真失败文件（`only_flow_no_class=40`）：6 个为缺失外部依赖（`ImageLoader` 1、`CameraDevice$CameraDeviceSetup` 1、`ADM` 1、`ApplicationTestCase` 3），1 个为后置代码生成超限（`R` `m9d/c_` `code too large`），其余 33 个桩-源码签名冲突中，25+ 个属于测量桩保留了反编译器主动剥离的过时 `@Signature`（如 `w7.d_.p`、`a_`、`X._1Hz`、`X._1tL`、`FriendsV3FeedListViewModel`、`NowPostBaseCellAssem`、`BaseRepostCell`、`EffectEditVM` 等），并非反编译器输出语义错误。
