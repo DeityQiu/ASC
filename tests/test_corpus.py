@@ -20137,6 +20137,86 @@ class CheckLocks {
             fwd_block = jp.stdout.split('public void forward(java.lang.Object);', 1)[1].split('public static void addEntry', 1)[0]
             self.assertNotIn('checkcast', fwd_block, fwd_block)
 
+    def test_class_level_jvmname_annotation_is_commented_out(self):
+        """Kotlin `@file:JvmName(...)` compiles to a class-level annotation whose Java
+        `@Target` excludes `TYPE`; commenting it out preserves semantics and unblocks javac."""
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            self.skipTest('needs javac, java, and r8/d8 jar')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_d = root / 'src'
+            cls_d = root / 'cls'
+            dex_d = root / 'dex'
+            (src_d / 'kotlin' / 'jvm').mkdir(parents=True)
+            (src_d / 'pkg').mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            # Build with TYPE allowed so javac emits the class annotation into DEX,
+            # then recompile against standard METHOD-only @JvmName to prove javac accepts it.
+            (src_d / 'kotlin' / 'jvm' / 'JvmName.java').write_text(
+                'package kotlin.jvm;\n'
+                'import java.lang.annotation.*;\n'
+                '@Retention(RetentionPolicy.RUNTIME)\n'
+                '@Target({ElementType.TYPE, ElementType.METHOD})\n'
+                'public @interface JvmName { String name(); }\n',
+                encoding='utf-8',
+            )
+            (src_d / 'pkg' / 'FacadeKt.java').write_text(
+                'package pkg;\n'
+                'import kotlin.jvm.JvmName;\n'
+                '@JvmName(name = "FacadeKt")\n'
+                'public final class FacadeKt {\n'
+                '    public static int fortyTwo() { return 42; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d),
+                 str(src_d / 'kotlin' / 'jvm' / 'JvmName.java'),
+                 str(src_d / 'pkg' / 'FacadeKt.java')],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted(cls_d.rglob('*.class'))],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            src = h.getclass(dex, 'Lpkg/FacadeKt;')
+            self.assertIn('/* ASC: Kotlin @file:JvmName is not a Java TYPE annotation:', src)
+            self.assertNotIn('\n@JvmName(', src)
+
+            # Recompile against METHOD-only @JvmName (as shipped in kotlin-stdlib)
+            re_src = root / 're_src'
+            re_cls = root / 're_cls'
+            (re_src / 'kotlin' / 'jvm').mkdir(parents=True)
+            (re_src / 'pkg').mkdir(parents=True)
+            re_cls.mkdir()
+            (re_src / 'kotlin' / 'jvm' / 'JvmName.java').write_text(
+                'package kotlin.jvm;\n'
+                'import java.lang.annotation.*;\n'
+                '@Retention(RetentionPolicy.CLASS)\n'
+                '@Target({ElementType.METHOD})\n'
+                'public @interface JvmName { String name(); }\n',
+                encoding='utf-8',
+            )
+            (re_src / 'pkg' / 'FacadeKt.java').write_text(src, encoding='utf-8')
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls),
+                 str(re_src / 'kotlin' / 'jvm' / 'JvmName.java'),
+                 str(re_src / 'pkg' / 'FacadeKt.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+
 
 if __name__ == '__main__':
     unittest.main()

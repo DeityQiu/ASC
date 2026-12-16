@@ -2554,6 +2554,13 @@ class DvClass:
                 '@java.lang.FunctionalInterface',
             ) and not self._is_valid_functional_interface():
                 list_proto.append(('COMMENT', '/* %s */\n' % annotation))
+            elif (
+                annotation.startswith(('@JvmName(', '@kotlin.jvm.JvmName('))
+                or annotation in ('@JvmName', '@kotlin.jvm.JvmName')
+            ):
+                list_proto.append(
+                    ('COMMENT', '/* ASC: Kotlin @file:JvmName is not a Java TYPE annotation: %s */\n' % annotation)
+                )
             else:
                 list_proto.append(('ANNOTATION', '%s\n' % annotation))
         if notes:

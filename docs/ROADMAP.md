@@ -17,7 +17,7 @@
 
 > **口径说明（2026-12-16 统一）**：主指标改用**“零错且生成顶层类”**（`compiled_top / top_files`），不再将仅通过 `FLOW` 阶段却未生成 `.class` 文件的路径计入零错率。原报 951 个“零错未生成类”路径经全量逐文件核查（见文末专项归因），其中 **911 个（冷缺 919 中扣除 8 个已单文件重试）实为同批毒丸文件拖垮整批 javac 导致的无辜连带损失**，剥离毒丸后全部零错生成 `.class`（新增 4,973 个方法进入 16 道门禁，15 门禁为 0、仅美团 1 条不可达常假分支 `missing_or_extra`）；真正无法在 Phase 2 生成 `.class` 的仅 **40 个**，单列为“仅过FLOW未生成类”。
 
-14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件至 **179,483/194,089（92.47%）**，再经 Task 2 五轮专项修复（`_unimplemented` 泛型替换 `+1,044`、`asc_unnamed` 合成包 `+1,257`、原始泛型接口补全擦除上界实参 `+3`、通配符形参零开销原始类型强转 `+1,291`、扩展 `_erased_field_store` 零开销接收者原始强转 `+89`）后达 **183,167/194,089（94.37%）**，全部 14 个应用均已超过 91.0%（最低为 tiktok 44.3 的 91.09%，`app-release` 96.33%，`gave_up` 为 0）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
+14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件至 **179,483/194,089（92.47%）**，再经 Task 2 六轮专项修复（`_unimplemented` 泛型替换 `+1,044`、`asc_unnamed` 合成包 `+1,257`、原始泛型接口补全擦除上界实参 `+3`、通配符形参零开销原始类型强转 `+1,291`、扩展 `_erased_field_store` `+89`、注释类级 `@JvmName` `+45`）后达 **183,212/194,089（94.40%）**，全部 14 个应用均已超过 91.0%（最低为 tiktok 44.3 的 91.09%，rednote 91.74%，`app-release` 96.33%，`gave_up` 为 0）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
 
 | 范围 | 零错且生成顶层类（基线） | 零错且生成顶层类（恢复批连带后） | 仅过FLOW未生成类（恢复前 → 后） | 调用比对方法（基线 / +恢复） | CFG比对方法 | 语义错误 | 分析未完成文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3433,3 +3433,13 @@ Kotlin 声明处协变/逆变集合与协程续体（如 `List<? extends Aweme>`
   - tiktok 44.3：**+23 个零错且生成顶层类**（18,472 → 18,495/20,304，90.98% → 91.09%；`inv_cmp=+72, cfg_cmp=+72, arith_cmp=+72`，16 道门禁全 **0**）。
   - tiktok 44.4：**+28 个零错且生成顶层类**（19,290 → 19,318/20,753，92.95% → 93.09%；`inv_cmp=+235, cfg_cmp=+235, arith_cmp=+235`，16 道门禁全 **0**）。
   - 14 应用合计零错且生成顶层类：**183,078 → 183,167/194,089（94.33% → 94.37%，+89）**。
+
+### 注释 Kotlin `@file:JvmName` 在 Java 类声明上的非法注解位置
+
+Kotlin 文件级 `@file:JvmName(...)` 编译到 DEX 类声明上，但其 Java `@Target` 仅含 `METHOD` 不含 `TYPE`，直接输出导致 `javac` 报 `annotation interface not applicable to this kind of declaration`（rednote 51 处）。现于 `dadguard/decompiler/decompile.py` 的 `get_source_ext()` 将类级 `@JvmName` / `@kotlin.jvm.JvmName` 注释为 `/* ASC: Kotlin @file:JvmName is not a Java TYPE annotation: ... */`（零字节码语义影响）。
+
+- 回归测试 `test_class_level_jvmname_annotation_is_commented_out` 通过 `javac + D8` 生成带类级 `@JvmName` 的 DEX，再以标准仅含 `ElementType.METHOD` 的 `@JvmName` 零错重编译验证。
+- 在 `bst`（5 常驻 + `R`）增量复测：
+  - 五个常驻应用（Postern、Clash、KernelSU、reqable、MT2.26.4）：`cand=0`，**0 变更、0 回退**。
+  - rednote：**+45 个零错且生成顶层类**（19,337 → 19,382/21,128，91.52% → 91.74%；0 清洁回退；新增比对方法 `inv_cmp=+347, cfg_cmp=+346, arith_cmp=+325`，15 道门禁全 **0**，仅新编的 `kotlin/UnsignedKt.doubleToULong` 暴露 1 条 inline value `ULong.constructor_impl` `provenance_shifts`）。
+  - 14 应用合计零错且生成顶层类：**183,167 → 183,212/194,089（94.37% → 94.40%，+45）**。
