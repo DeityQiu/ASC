@@ -90,6 +90,8 @@ _STD_CONSTANT_FIELDS = (
 
 def decode_mutf8_units(raw: bytes) -> bytes:
     """Decode MUTF-8 bytes losslessly into big-endian UTF-16 code units (2 bytes/char)."""
+    if raw.isascii():
+        return raw.decode('ascii').encode('utf-16-be')
     out = bytearray()
     i = 0
     n = len(raw)
@@ -433,7 +435,7 @@ def _split_concat_recipe(u16: bytes):
     return chunks
 
 
-def parse_class_consts(data: bytes):
+def parse_class_consts(data: bytes, *, fields_only: bool = False):
     """Parse a JVM .class file into ConstantValue fields and per-method constants."""
     if data[:4] != b'\xca\xfe\xba\xbe':
         return None
@@ -441,6 +443,7 @@ def parse_class_consts(data: bytes):
     cp_count = struct.unpack_from('>H', data, pos)[0]
     pos += 2
     cp = [None] * cp_count
+    cp_raw = [None] * cp_count
     cp_u16 = [None] * cp_count
     i = 1
     while i < cp_count:
@@ -451,7 +454,7 @@ def parse_class_consts(data: bytes):
             pos += 2
             raw = data[pos : pos + ln]
             cp[i] = ('utf8', raw.decode('utf-8', 'replace'))
-            cp_u16[i] = decode_mutf8_units(raw)
+            cp_raw[i] = raw
             pos += ln
         elif tag in (7, 8, 16, 19, 20):
             cp[i] = (tag, struct.unpack_from('>H', data, pos)[0])
@@ -494,7 +497,13 @@ def parse_class_consts(data: bytes):
         if item[0] in ('I', 'F', 'J', 'D'):
             return item
         if item[0] == 8:
-            return ('S', cp_u16[item[1]])
+            u_idx = item[1]
+            u16 = cp_u16[u_idx]
+            if u16 is None:
+                raw_u = cp_raw[u_idx]
+                u16 = decode_mutf8_units(raw_u) if raw_u is not None else b''
+                cp_u16[u_idx] = u16
+            return ('S', u16)
         return None
 
     fcount = struct.unpack_from('>H', data, pos)[0]
@@ -514,6 +523,16 @@ def parse_class_consts(data: bytes):
             pos += al
         if cval is not None:
             field_cvals[(fname, fdesc)] = cval
+
+    if fields_only:
+        return {
+            'this': this_cls,
+            'super': sup_cls,
+            'flags': cflags,
+            'field_cvals': field_cvals,
+            'methods': {},
+            'enclosing_method': None,
+        }
 
     mcount = struct.unpack_from('>H', data, pos)[0]
     pos += 2
@@ -700,6 +719,41 @@ def parse_class_consts(data: bytes):
     }
 
 
+_JAR_CVALS_CACHE = {}
+
+
+def _load_jar_cvals(jar_path: str) -> dict:
+    try:
+        st = os.stat(jar_path)
+        ckey = (jar_path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    cached = _JAR_CVALS_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+    jar_out = collections.defaultdict(set)
+    with zipfile.ZipFile(jar_path) as zf:
+        for name in zf.namelist():
+            if not name.endswith('.class'):
+                continue
+            data = zf.read(name)
+            if data[:4] != b'\xca\xfe\xba\xbe' or b'ConstantValue' not in data:
+                continue
+            try:
+                info = parse_class_consts(data, fields_only=True)
+            except Exception:
+                continue
+            if info and info['field_cvals']:
+                owner = info['this']
+                for (fn, _), kv in info['field_cvals'].items():
+                    jar_out[(owner, fn)].add(kv)
+    frozen = {k: frozenset(v) for k, v in jar_out.items()}
+    if len(_JAR_CVALS_CACHE) > 32:
+        _JAR_CVALS_CACHE.clear()
+    _JAR_CVALS_CACHE[ckey] = frozen
+    return frozen
+
+
 def _load_classpath_cvals(classpath: str) -> dict:
     out = collections.defaultdict(set)
     for o, fn, kv in _STD_CONSTANT_FIELDS:
@@ -709,21 +763,8 @@ def _load_classpath_cvals(classpath: str) -> dict:
     for p in classpath.split(os.pathsep):
         if not p or not os.path.isfile(p):
             continue
-        with zipfile.ZipFile(p) as zf:
-            for name in zf.namelist():
-                if not name.endswith('.class'):
-                    continue
-                data = zf.read(name)
-                if data[:4] != b'\xca\xfe\xba\xbe':
-                    continue
-                try:
-                    info = parse_class_consts(data)
-                except Exception:
-                    continue
-                if info and info['field_cvals']:
-                    owner = info['this']
-                    for (fn, _), kv in info['field_cvals'].items():
-                        out[(owner, fn)].add(kv)
+        for k, vals in _load_jar_cvals(p).items():
+            out[k].update(vals)
     return out
 
 
