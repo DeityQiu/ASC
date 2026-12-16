@@ -10735,6 +10735,39 @@ class RoadmapCoverageTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_static_initializer_discloses_fallback_register_aliases(self):
+        import struct
+
+        def emit(owner):
+            first = (owner, b'first', b'I', ())
+            second = (owner, b'second', b'V', ())
+            saved = (owner, b'saved', b'I')
+
+            def clinit(c):
+                return (
+                    struct.pack('<BBHH', 0x71, 0, c['m'][first], 0)
+                    + b'\x0a\x00'
+                    + struct.pack('<BBHH', 0x71, 0, c['m'][second], 0)
+                    + struct.pack('<BBH', 0x67, 0, c['f'][saved])
+                    + b'\x0e\x00'
+                )
+
+            dex = _build_custom_dex([{
+                'desc': b'LHolder;', 'access': 1, 'super': b'Ljava/lang/Object;',
+                'directs': [(b'<clinit>', b'V', (), 0x10008, (1, 0, 0, clinit))],
+            }], extra_methods=[first, second], extra_fields=[saved])
+            return AscHandler().getclass(dex, 'LHolder;')
+
+        note = '// ASC: renamed registers to avoid shadowing static access'
+        renamed = emit(b'Lv0/Api;')
+        self.assertEqual(renamed.count(note), 1, renamed)
+        self.assertLess(renamed.index('static'), renamed.index(note))
+        self.assertLess(renamed.index(note), renamed.index('int v0_asc'))
+        self.assertIn('v0.Api.saved = v0_asc;', renamed)
+        plain = emit(b'Llib/Api;')
+        self.assertNotIn(note, plain)
+        self.assertIn('lib.Api.saved = v0;', plain)
+
     def test_fallback_registers_do_not_shadow_static_qualifiers(self):
         import shutil
         import struct

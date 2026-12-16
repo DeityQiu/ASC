@@ -748,14 +748,7 @@ class Writer:
             # a static initialiser is a block, not a method
             self.write('static')
             self.write_ext(('PROTOTYPE_ACCESS', 'static'))
-            self.write('\n%s{\n' % self.space())
-            self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
-            self.inc_ind()
-            if self.graph is not None:
-                self._write_body()
-            self.dec_ind()
-            self.write('%s}\n' % self.space())
-            self.write_ext(('METHOD_END', '%s}\n' % self.space()))
+            self._write_method_block()
             return
         if acc:
             self.write('%s ' % ' '.join(acc))
@@ -868,11 +861,16 @@ class Writer:
             self.write(';\n')
             self.write_ext(('METHOD_END_NO_CONTENT', ';\n'))
             return
+        self._write_method_block()
+
+    def _write_method_block(self):
         self.write('\n%s{\n' % self.space())
         self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
         self.inc_ind()
+        # Local register aliases can first be discovered while writing the body.
         body = len(self.buffer), len(self.buffer2)
-        self._write_body()
+        if self.graph is not None:
+            self._write_body()
         if self.register_aliases:
             note = self.space() + '// ASC: renamed registers to avoid shadowing static access\n'
             self.buffer.insert(body[0], note)
