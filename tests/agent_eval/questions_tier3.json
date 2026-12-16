@@ -1,0 +1,439 @@
+{
+  "benchmark": "droidasc-phase3b-agent-re-eval-tier3-v1",
+  "description": "20 behavioral correctness-differentiating Android reverse-engineering tasks across 4 real APKs (Clash.apk, KernelSU_v0.9.5_11872-release.apk, MT2.26.4.apk, reqable-app-android-arm64.apk). Ground truth is derived exclusively from raw Dalvik DEX bytecode and try/catch tables, covering silent try/catch/finally corruption, deleted switch-branch bodies, inverted catch flags, lock/monitor exception routing, and Method-dump-skipped state machines.",
+  "apks": {
+    "clash": {
+      "filename": "Clash.apk",
+      "package": "com.github.metacubex.clash.meta",
+      "dex_count": 1
+    },
+    "kernelsu": {
+      "filename": "KernelSU_v0.9.5_11872-release.apk",
+      "package": "me.weishu.kernelsu",
+      "dex_count": 1
+    },
+    "mt": {
+      "filename": "MT2.26.4.apk",
+      "package": "bin.mt.plus",
+      "dex_count": 4
+    },
+    "reqable": {
+      "filename": "reqable-app-android-arm64.apk",
+      "package": "com.reqable.android",
+      "dex_count": 1
+    }
+  },
+  "tasks": [
+    {
+      "id": "T3_C1",
+      "apk_tag": "clash",
+      "category": "try_catch_finally_semantics",
+      "prompt": "In Clash.apk, analyze the exact runtime exception-handling and cleanup behavior of okhttp3.internal.http2.Http2Connection$ReaderRunnable.invoke$1(). Report: (1) whether a java.io.IOException thrown by reader.nextFrame(true, this) is caught inside invoke$1() (boolean), (2) the ordered 2-element list of stringified integer error codes passed as the first two arguments to http2Connection.close$okhttp(int, int, IOException) when IOException is caught (e.g. [\"2\", \"2\"]), (3) whether Util.closeQuietly(reader) is still executed after catching IOException before returning (boolean), (4) the ordered 2-element list of stringified integer error codes passed to close$okhttp(...) on normal loop completion, and (5) whether a non-IOException Throwable thrown during nextFrame(...) is rethrown after closing the connection and reader (boolean).",
+      "answer_schema": {
+        "next_frame_protected_by_io_catch": "boolean",
+        "io_exception_close_codes": ["string"],
+        "closes_reader_on_io_exception": "boolean",
+        "normal_close_codes": ["string"],
+        "rethrows_non_io_throwable": "boolean"
+      },
+      "ground_truth": {
+        "next_frame_protected_by_io_catch": {"type": "bool", "value": true},
+        "io_exception_close_codes": {"type": "str_list_ordered", "value": ["2", "2"]},
+        "closes_reader_on_io_exception": {"type": "bool", "value": true},
+        "normal_close_codes": {"type": "str_list_ordered", "value": ["1", "9"]},
+        "rethrows_non_io_throwable": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lokhttp3/internal/http2/Http2Connection$ReaderRunnable;->invoke$1()Ljava/lang/Object;: TRIES [0006..0011) and [0020..0028) -> IOException->001e, ALL->001c; 0013..0018 close$okhttp(1,9,null)+closeQuietly; 0030..0034 close$okhttp(2,2,e) then goto 0018 (closeQuietly); 0028..002f close$okhttp(3,3,null)+closeQuietly+throw."
+    },
+    {
+      "id": "T3_C2",
+      "apk_tag": "clash",
+      "category": "switch_branch_elision",
+      "prompt": "In Clash.apk, inspect androidx.appcompat.widget.ResourceManagerInternal$DrawableDelegate.createFromXmlInner(Context, XmlResourceParser, AttributeSet, Resources$Theme) for the branch where this.$r8$classId == 1. Report: (1) the exact target class and method invoked inside the try block for case 1 (\"pkg.Class.method\"), (2) whether case 1 returns that created Drawable on success rather than falling through to return null (boolean), (3) whether case 1 catches Exception and returns null on failure (boolean), and (4) the exact Log.e tag string used in case 1's catch block.",
+      "answer_schema": {
+        "case1_called_class_method": "string",
+        "case1_returns_created_drawable_on_success": "boolean",
+        "case1_returns_null_on_exception": "boolean",
+        "case1_log_tag": "string"
+      },
+      "ground_truth": {
+        "case1_called_class_method": {"type": "java_class_method", "value": "androidx.appcompat.graphics.drawable.AnimatedStateListDrawableCompat.createFromXmlInner"},
+        "case1_returns_created_drawable_on_success": {"type": "bool", "value": true},
+        "case1_returns_null_on_exception": {"type": "bool", "value": true},
+        "case1_log_tag": {"type": "exact_str", "value": "AsldcInflateDelegate"}
+      },
+      "bytecode_evidence": "classes.dex Landroidx/appcompat/widget/ResourceManagerInternal$DrawableDelegate;->createFromXmlInner: packed-switch base=0x0002 case 1 -> 0x0033; 0037 invoke-static AnimatedStateListDrawableCompat.createFromXmlInner; 003a move-result-object v4; 003b goto 0045 (return-object v4); catch Exception at 003c logs tag 'AsldcInflateDelegate' and returns null."
+    },
+    {
+      "id": "T3_C3",
+      "apk_tag": "clash",
+      "category": "coroutine_try_catch_scope",
+      "prompt": "In Clash.apk, analyze the coroutine state machine in com.github.kr328.clash.ProvidersActivity$main$2$2$1.invokeSuspend(Object). Report: (1) whether ExceptionsKt.withClash$default(...) in the initial state (label == 0) is protected by the catch (Exception) handler (boolean), (2) the integer value assigned to this.label inside catch (Exception) before calling design.showToast(...), (3) the integer duration argument (2nd parameter) passed to design.showToast(...) in catch (Exception), and (4) whether execution still proceeds to invoke ProvidersDesign$notifyUpdated$2 (setting label = 4) after catch (Exception)'s showToast completes (boolean).",
+      "answer_schema": {
+        "with_clash_protected_by_exception_catch": "boolean",
+        "catch_sets_label": "integer",
+        "catch_toast_duration_int": "integer",
+        "calls_notify_updated_after_catch": "boolean"
+      },
+      "ground_truth": {
+        "with_clash_protected_by_exception_catch": {"type": "bool", "value": true},
+        "catch_sets_label": {"type": "int", "value": 3},
+        "catch_toast_duration_int": {"type": "int", "value": 2},
+        "calls_notify_updated_after_catch": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/github/kr328/clash/ProvidersActivity$main$2$2$1;->invokeSuspend: TRIES [0028..0032) and [0036..005a) -> Ljava/lang/Exception;->002d; 003d invokes withClash$default; catch at 005d sets label=v6(3) at 0075, calls showToast(..., v1=2, ...) at 007d, and falls through to 0089 setting label=v5(4) and invoking ProvidersDesign$notifyUpdated$2."
+    },
+    {
+      "id": "T3_C4",
+      "apk_tag": "clash",
+      "category": "skipped_coroutine_try_catch",
+      "prompt": "In Clash.apk, analyze com.github.kr328.clash.MainActivity.access$startClash(MainActivity, MainDesign, ContinuationImpl). Report: (1) the integer constructor argument passed to FragmentManager$FragmentIntentSenderContract when startClashService returns a non-null Intent, (2) the ActivityResult mResultCode integer required to invoke startClashService a second time, (3) the exact exception class name caught around startActivityForResult / the second startClashService call (e.g. \"java.lang.Exception\"), (4) the decimal Android string resource ID passed to showToast$default(...) inside that catch block, and (5) the decimal Android string resource ID passed to Context.getString(int) when the active Profile is null or not imported.",
+      "answer_schema": {
+        "contract_init_arg": "integer",
+        "success_result_code": "integer",
+        "caught_exception_type": "string",
+        "catch_toast_res_id_decimal": "integer",
+        "no_profile_toast_res_id_decimal": "integer"
+      },
+      "ground_truth": {
+        "contract_init_arg": {"type": "int", "value": 5},
+        "success_result_code": {"type": "int", "value": -1},
+        "caught_exception_type": {"type": "java_class", "value": "java.lang.Exception"},
+        "catch_toast_res_id_decimal": {"type": "int", "value": 2131755422},
+        "no_profile_toast_res_id_decimal": {"type": "int", "value": 2131755319}
+      },
+      "bytecode_evidence": "classes.dex Lcom/github/kr328/clash/MainActivity;->access$startClash: 0074 const/4 v2, 5 -> FragmentIntentSenderContract(5); 0089 const/4 v10, -1; 008a if-ne v9, v10 -> 008c startClashService; TRIES [003c..003f) and [0072..008f) -> Ljava/lang/Exception;->0090; 009c const v9, 2131755422; 00b7 const v2, 2131755319."
+    },
+    {
+      "id": "T3_C5",
+      "apk_tag": "clash",
+      "category": "skipped_nested_mutex_finally",
+      "prompt": "In Clash.apk, analyze the nested Mutex acquisition and exception cleanup in com.github.kr328.clash.service.ProfileProcessor$update$2.invokeSuspend(Object). Report: (1) the simple field name of the first static Mutex locked on ProfileProcessor, (2) the simple field name of the second static Mutex locked on ProfileProcessor, (3) how many distinct times the second Mutex is locked along a successful execution path (integer), (4) the full Java class name of the exception thrown when ImportedDao.queryByUUID(...) returns null, and (5) whether BOTH acquired Mutexes are unlocked before that missing-profile exception propagates out of invokeSuspend (boolean).",
+      "answer_schema": {
+        "first_lock_field": "string",
+        "second_lock_field": "string",
+        "profile_lock_acquired_count": "integer",
+        "missing_profile_exception_class": "string",
+        "unlocks_both_locks_on_missing_profile": "boolean"
+      },
+      "ground_truth": {
+        "first_lock_field": {"type": "java_member", "value": "processLock"},
+        "second_lock_field": {"type": "java_member", "value": "profileLock"},
+        "profile_lock_acquired_count": {"type": "int", "value": 2},
+        "missing_profile_exception_class": {"type": "java_class", "value": "java.lang.IllegalArgumentException"},
+        "unlocks_both_locks_on_missing_profile": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/github/kr328/clash/service/ProfileProcessor$update$2;->invokeSuspend: 009c locks processLock; 00b6 locks profileLock (1st), 0115 unlocks it, 0156 locks profileLock (2nd); 01d4..01ea throws IllegalArgumentException('profile ' + uuid + ' not found'); TRIES [01d4..01eb)->006b->01eb unlocks profileLock & rethrows, [01eb..01f1)->0042->01f5 unlocks processLock & rethrows."
+    },
+    {
+      "id": "T3_K1",
+      "apk_tag": "kernelsu",
+      "category": "inverted_catch_flag_semantics",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze the exact exception-handling semantics of x3.g.run() (the OkHttp AsyncCall Runnable). Report: (1) if j.g() throws java.io.IOException BEFORE the response callback (this.h.i.m(...)) is invoked, does run() log \"Callback failure for ...\" via B3.o.i(...) (boolean), (2) when j.g() throws IOException and j.w is false, does run() deliver the failure to this.h.i.m(...) (boolean), (3) if this.h.i.m(...) itself throws IOException, does run() log \"Callback failure for ...\" via B3.o.i(...) (boolean), (4) if j.g() throws a non-IOException Throwable (such as an Error), does run() invoke j.d() and rethrow the original Throwable (boolean), and (5) is the dispatcher cleanup call (Y0.b.n(this)) executed on all three exit paths (normal completion, IOException, and non-IOException Throwable) (boolean).",
+      "answer_schema": {
+        "io_exc_during_g_logs_callback_failure": "boolean",
+        "io_exc_during_g_calls_callback_when_not_canceled": "boolean",
+        "io_exc_during_callback_logs_callback_failure": "boolean",
+        "non_io_throwable_calls_cancel_and_rethrows": "boolean",
+        "always_calls_dispatcher_finished_in_finally": "boolean"
+      },
+      "ground_truth": {
+        "io_exc_during_g_logs_callback_failure": {"type": "bool", "value": false},
+        "io_exc_during_g_calls_callback_when_not_canceled": {"type": "bool", "value": true},
+        "io_exc_during_callback_logs_callback_failure": {"type": "bool", "value": true},
+        "non_io_throwable_calls_cancel_and_rethrows": {"type": "bool", "value": true},
+        "always_calls_dispatcher_finished_in_finally": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lx3/g;->run()V: 0030 const/4 v2, 0; TRIES [0031..0035) (j.g()) -> IOException->0081 (v2==0 -> 00a0 callback failure, no log), ALL->0051 (j.d()+callback+0080 throw); TRIES [0036..003d) (callback.m) -> IOException->004f->004b(v2=1)->0082 (logs 'Callback failure for '), ALL->004d->0049(v2=1)->0052; 0041/00b6/00bf all invoke Y0.b.n(this)."
+    },
+    {
+      "id": "T3_K2",
+      "apk_tag": "kernelsu",
+      "category": "skipped_switch_try_finally",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze the DEX method i1.c.g(java.nio.ByteOrder) (ExifAttribute value decoder; note that some tools may rename i1.c on case-insensitive filesystems). Report: (1) the Java array return type for format tag case 4 (e.g. \"long[]\"), (2) the Java array return type for format tag case 8 (e.g. \"int[]\"), (3) the Java array return type for format tag case 11 (e.g. \"double[]\"), (4) whether case 5 masks each 32-bit int with 0xffffffffL (4294967295L) when constructing the rational numerator and denominator (boolean), and (5) whether g(ByteOrder) catches IOException, logs a warning, closes the input stream if non-null, and returns null (boolean).",
+      "answer_schema": {
+        "case4_return_type": "string",
+        "case8_return_type": "string",
+        "case11_return_type": "string",
+        "case5_masks_unsigned_32bit": "boolean",
+        "returns_null_on_io_exception": "boolean"
+      },
+      "ground_truth": {
+        "case4_return_type": {"type": "exact_str", "value": "long[]"},
+        "case8_return_type": {"type": "exact_str", "value": "int[]"},
+        "case11_return_type": {"type": "exact_str", "value": "double[]"},
+        "case5_masks_unsigned_32bit": {"type": "bool", "value": true},
+        "returns_null_on_io_exception": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Li1/c;->g(Ljava/nio/ByteOrder;)Ljava/io/Serializable;: packed-switch base=0x0019: case 4->0x00c3 (new-array [J), case 5->0x00a1 (and-long/2addr with v7=4294967295L for both ints), case 8->0x008c (new-array [I via readShort), case 11->0x0041 (new-array [D via readFloat); 015d..016e catches IOException, logs Log.w, closes v6 if non-null, returns null."
+    },
+    {
+      "id": "T3_K3",
+      "apk_tag": "kernelsu",
+      "category": "skipped_reflection_catch_semantics",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze the DEX method androidx.lifecycle.w.b(Class) (Lifecycling observer type resolver; note some tools rename androidx.lifecycle.w). Report: (1) the integer returned when Class.getCanonicalName() is null, (2) the exact suffix string appended to the class name when searching for a generated adapter class via Class.forName(...), (3) the integer returned when a generated adapter constructor is found and cached, (4) the full Java class name of the exception thrown when Class.getDeclaredConstructor(...) throws NoSuchMethodException, and (5) the full Java class name of the exception thrown when Class.getDeclaredMethods() throws NoClassDefFoundError.",
+      "answer_schema": {
+        "null_canonical_name_return": "integer",
+        "adapter_suffix": "string",
+        "generated_adapter_return": "integer",
+        "no_such_method_throws_class": "string",
+        "no_class_def_found_throws_class": "string"
+      },
+      "ground_truth": {
+        "null_canonical_name_return": {"type": "int", "value": 1},
+        "adapter_suffix": {"type": "exact_str", "value": "_LifecycleAdapter"},
+        "generated_adapter_return": {"type": "int", "value": 2},
+        "no_such_method_throws_class": {"type": "java_class", "value": "java.lang.RuntimeException"},
+        "no_class_def_found_throws_class": {"type": "java_class", "value": "java.lang.IllegalArgumentException"}
+      },
+      "bytecode_evidence": "classes.dex Landroidx/lifecycle/w;->b(Ljava/lang/Class;)I: 000f..0016 null canonicalName -> 0150 returns 1; 0058 const-string '_LifecycleAdapter'; 0098..00a3 adapter found -> 0150 returns 2; TRIES [0019..008e)->NoSuchMethodException->0028->008f throws RuntimeException; [00b7..00bb)->NoClassDefFoundError->0158 throws IllegalArgumentException."
+    },
+    {
+      "id": "T3_K4",
+      "apk_tag": "kernelsu",
+      "category": "monitor_interrupt_semantics",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze the synchronization and exception semantics of A3.s.t(int, boolean, G3.g, long) (HTTP/2 writeData). Report: (1) when the long byteCount parameter is 0, whether the method calls this.F.b(z, i, g, 0) and returns without entering synchronized(this) (boolean), (2) the full Java class name of the exception thrown inside the wait loop when streamId is not present in this.j, (3) when this.wait() throws InterruptedException, whether the method calls Thread.currentThread().interrupt() (boolean), (4) the full Java class name of the exception thrown after catching InterruptedException, and (5) whether the monitor on `this` is released before that exception propagates out (boolean).",
+      "answer_schema": {
+        "zero_byte_count_calls_b_directly": "boolean",
+        "missing_stream_throws_class": "string",
+        "interrupted_reinterrupts_thread": "boolean",
+        "interrupted_throws_class": "string",
+        "releases_monitor_on_interrupted": "boolean"
+      },
+      "ground_truth": {
+        "zero_byte_count_calls_b_directly": {"type": "bool", "value": true},
+        "missing_stream_throws_class": {"type": "java_class", "value": "java.io.IOException"},
+        "interrupted_reinterrupts_thread": {"type": "bool", "value": true},
+        "interrupted_throws_class": {"type": "java_class", "value": "java.io.InterruptedIOException"},
+        "releases_monitor_on_interrupted": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex LA3/s;->t(IZLG3/g;J)V: 0000..000c if byteCount==0 calls F.b and returns before monitor-enter at 0011; 002c..0033 throws IOException('stream closed'); 0059..0065 catches InterruptedException, calls Thread.currentThread().interrupt(), throws InterruptedIOException; TRIES [0059..0066)->ALL->002a->0066 monitor-exit v8; throw."
+    },
+    {
+      "id": "T3_K5",
+      "apk_tag": "kernelsu",
+      "category": "code_lost_mutex_lock",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze c3.d.c(B2.d, Object) (Kotlin MutexImpl.lock; note some tools rename c3.d). Report: (1) the simple method name on c3.d called first as the non-suspending fast-path tryLock check, (2) whether a Throwable thrown while registering the waiter in the try block causes continuation method `E()` to be invoked before rethrowing (boolean), (3) whether that caught Throwable is rethrown after calling `E()` (boolean), and (4) the simple static field name on C2.a compared against the result of `u()` to detect suspension.",
+      "answer_schema": {
+        "fast_path_method": "string",
+        "on_throwable_calls_e": "boolean",
+        "on_throwable_rethrows": "boolean",
+        "suspended_sentinel_field": "string"
+      },
+      "ground_truth": {
+        "fast_path_method": {"type": "java_member", "value": "d"},
+        "on_throwable_calls_e": {"type": "bool", "value": true},
+        "on_throwable_rethrows": {"type": "bool", "value": true},
+        "suspended_sentinel_field": {"type": "java_member", "value": "h"}
+      },
+      "bytecode_evidence": "classes.dex Lc3/d;->c(LB2/d;Ljava/lang/Object;)Ljava/lang/Object;: 0000 invoke-virtual c3/d.d(Object)Z; TRIES [0011..003b)->ALL->004b; 004c invoke-virtual v5, LU2/g;->E()V; 004f throw v6; 0041 sget-object LC2/a;->h."
+    },
+    {
+      "id": "T3_M1",
+      "apk_tag": "mt",
+      "category": "try_catch_delete_on_error",
+      "prompt": "In MT2.26.4.apk, analyze the exact loop and exception-handling behavior of com.umeng.commonsdk.statistics.common.d$a.a(com.umeng.commonsdk.statistics.common.d$b). Report: (1) the maximum number of files retained in the initial cleanup pass (integer, i.e. if length >= N, oldest length - N files are deleted), (2) whether a Throwable thrown by bVar.b(file) inside the processing loop is caught so the loop continues to the next file (boolean), (3) whether file.delete() IS executed on that file when bVar.b(file) throws a Throwable (boolean), and (4) whether file.delete() is executed when bVar.b(file) returns false normally without throwing (boolean).",
+      "answer_schema": {
+        "max_retained_files": "integer",
+        "catches_throwable_from_callback_b": "boolean",
+        "deletes_file_when_callback_b_throws": "boolean",
+        "deletes_file_when_callback_b_returns_false": "boolean"
+      },
+      "ground_truth": {
+        "max_retained_files": {"type": "int", "value": 10},
+        "catches_throwable_from_callback_b": {"type": "bool", "value": true},
+        "deletes_file_when_callback_b_throws": {"type": "bool", "value": true},
+        "deletes_file_when_callback_b_returns_false": {"type": "bool", "value": false}
+      },
+      "bytecode_evidence": "classes.dex Lcom/umeng/commonsdk/statistics/common/d$a;->a(Lcom/umeng/commonsdk/statistics/common/d$b;)V: 000c const/16 v3, 10; TRIES [002d..0033)->ALL->0038; 0033 if-eqz v3, +0ah (->003d skips delete); 0038 aget-object v3, v0, v1; 003a invoke-virtual File.delete(); 003d v1++."
+    },
+    {
+      "id": "T3_M2",
+      "apk_tag": "mt",
+      "category": "try_catch_swallows_thrown_exception",
+      "prompt": "In MT2.26.4.apk, analyze the exact runtime exception-handling behavior of com.tencent.mm.opensdk.openapi.BaseWXApiImplV10.handleIntent(Intent, IWXAPIEventHandler). Report: (1) when WXApiImplComm.isIntentFromWx(...) returns true and this.detached is true, does the IllegalStateException(\"handleIntent fail, WXMsgImpl has been detached\") propagate uncaught out of handleIntent to its caller (boolean), (2) in that detached case, does handleIntent catch it internally and return false (boolean), (3) the full Java class name instantiated and passed to onResp(...) when _wxapi_command_type == 5, and (4) whether a failed checkSumConsistent(...) check causes handleIntent to return false (boolean).",
+      "answer_schema": {
+        "detached_propagates_illegal_state": "boolean",
+        "detached_returns_false": "boolean",
+        "cmd5_dispatched_class": "string",
+        "checksum_fail_returns_false": "boolean"
+      },
+      "ground_truth": {
+        "detached_propagates_illegal_state": {"type": "bool", "value": false},
+        "detached_returns_false": {"type": "bool", "value": true},
+        "cmd5_dispatched_class": {"type": "java_class", "value": "com.tencent.mm.opensdk.modelpay.PayResp"},
+        "checksum_fail_returns_false": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/tencent/mm/opensdk/openapi/BaseWXApiImplV10;->handleIntent: 02af..02b6 throws IllegalStateException inside TRIES [025d..02b7)->Ljava/lang/Exception;->02b7, which logs 'handleIntent fail, ex = ...' and returns v2=0 (false) at 02c2; packed-switch base=0x005d case 5 -> 0x01c3 PayResp; 0041..0048 checksum fail returns false."
+    },
+    {
+      "id": "T3_M3",
+      "apk_tag": "mt",
+      "category": "monitor_nested_try_routing",
+      "prompt": "In MT2.26.4.apk, analyze the synchronized block and nested exception routing in com.umeng.commonsdk.statistics.idtracking.ImprintHandler.e(). Report: (1) the exact filename string opened inside context.getFilesDir(), (2) if deserializing the bytes into proto.d (ay.a(...) / ImprintHandler$a.a(...) / d(...)) throws a java.lang.Exception, is that Exception swallowed with the lock released and e() returning normally (boolean), (3) if that same deserialization section throws a non-Exception Throwable (e.g. an Error), is the lock released and the Throwable rethrown (boolean), and (4) if HelperUtils.readStreamToByteArray(...) throws an Exception, is HelperUtils.safeClose(InputStream) still called on the opened FileInputStream (boolean).",
+      "answer_schema": {
+        "imprint_filename": "string",
+        "swallows_exception_during_deserialize": "boolean",
+        "rethrows_non_exception_throwable_after_unlock": "boolean",
+        "closes_stream_on_read_error": "boolean"
+      },
+      "ground_truth": {
+        "imprint_filename": {"type": "exact_str", "value": ".imprint"},
+        "swallows_exception_during_deserialize": {"type": "bool", "value": true},
+        "rethrows_non_exception_throwable_after_unlock": {"type": "bool", "value": true},
+        "closes_stream_on_read_error": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/umeng/commonsdk/statistics/idtracking/ImprintHandler;->e()V: 0008/001b '.imprint'; 000f monitor-enter v1; TRIES [0021..0025)->Exception->0025->0034 safeClose(stream), ALL->0029->002f safeClose(stream)+throw; TRIES [0039..0055)->Exception->0055 (monitor-exit v1; return-void), ALL->0057 (monitor-exit v1; throw)."
+    },
+    {
+      "id": "T3_M4",
+      "apk_tag": "mt",
+      "category": "skipped_multi_catch_finally",
+      "prompt": "In MT2.26.4.apk, analyze com.alipay.sdk.app.AuthTask.b(Activity, String, com.alipay.sdk.m.w.a). Report: (1) the simple static enum field name on com.alipay.sdk.m.l.c selected when java.io.IOException is caught, (2) the exact category string passed as the 2nd argument to com.alipay.sdk.m.m.a.a(...) in the IOException catch block, (3) the exact event string passed as the 3rd argument to com.alipay.sdk.m.m.a.a(...) in the general Throwable catch block, (4) the simple static enum field name on com.alipay.sdk.m.l.c used as fallback after the try/catch when the status object is still null, and (5) whether this.a() is invoked in finally / before returning on normal, IOException, Throwable, and uncaught-exception paths (boolean).",
+      "answer_schema": {
+        "io_exception_enum_field": "string",
+        "io_exception_report_tag": "string",
+        "other_throwable_report_event": "string",
+        "fallback_enum_field_when_null": "string",
+        "calls_dismiss_a_in_finally": "boolean"
+      },
+      "ground_truth": {
+        "io_exception_enum_field": {"type": "java_member", "value": "f"},
+        "io_exception_report_tag": {"type": "exact_str", "value": "net"},
+        "other_throwable_report_event": {"type": "exact_str", "value": "H5AuthDataAnalysisError"},
+        "fallback_enum_field_when_null": {"type": "java_member", "value": "d"},
+        "calls_dismiss_a_in_finally": {"type": "bool", "value": true}
+      },
+      "valid_alternatives": [
+        {
+          "io_exception_enum_field": {"type": "java_member", "value": "NETWORK_ERROR"},
+          "io_exception_report_tag": {"type": "exact_str", "value": "net"},
+          "other_throwable_report_event": {"type": "exact_str", "value": "H5AuthDataAnalysisError"},
+          "fallback_enum_field_when_null": {"type": "java_member", "value": "FAILED"},
+          "calls_dismiss_a_in_finally": {"type": "bool", "value": true}
+        }
+      ],
+      "bytecode_evidence": "classes.dex Lcom/alipay/sdk/app/AuthTask;->b(Landroid/app/Activity;Ljava/lang/String;Lcom/alipay/sdk/m/w/a;)Ljava/lang/String;: TRIES [0004..0043)->IOException->0057 (sget c.f, tag 'net'), ALL->004e (tag 'biz', event 'H5AuthDataAnalysisError'); [004f..0067)->ALL->0086 (AuthTask.a(); throw); 006d fallback sget c.d; 0043/004a/0068/0087 all call AuthTask.a()."
+    },
+    {
+      "id": "T3_M5",
+      "apk_tag": "mt",
+      "category": "skipped_stream_state_machine",
+      "prompt": "In MT2.26.4.apk, analyze com.github.luben.zstd.ZstdInputStreamNoFinalizer.readInternal(byte[], int, int). Report: (1) the full Java class name of the exception thrown when this.isClosed is true, (2) the integer returned when the underlying stream returns EOF (< 0) and this.frameFinished is true, (3) the full Java class name of the exception thrown when the underlying stream returns EOF (< 0) while this.frameFinished is false and this.isContinuous is false, and (4) the integer returned when the underlying stream returns EOF (< 0) while this.frameFinished is false, this.isContinuous is true, and 0 bytes have been written to the output buffer so far (dstPos == startOffset).",
+      "answer_schema": {
+        "closed_exception_class": "string",
+        "eof_when_frame_finished_return": "integer",
+        "eof_when_unfinished_and_not_continuous_throws": "string",
+        "eof_when_unfinished_and_continuous_no_bytes_return": "integer"
+      },
+      "ground_truth": {
+        "closed_exception_class": {"type": "java_class", "value": "java.io.IOException"},
+        "eof_when_frame_finished_return": {"type": "int", "value": -1},
+        "eof_when_unfinished_and_not_continuous_throws": {"type": "java_class", "value": "com.github.luben.zstd.ZstdIOException"},
+        "eof_when_unfinished_and_continuous_no_bytes_return": {"type": "int", "value": -1}
+      },
+      "bytecode_evidence": "classes.dex Lcom/github/luben/zstd/ZstdInputStreamNoFinalizer;->readInternal([BII)I: 0008..000a/00dc..00e3 isClosed -> throws IOException('Stream closed'); 004a..0053 EOF & frameFinished -> return -1; 0054..0065 !frameFinished & isContinuous & (dstPos-startOffset)<=0 -> return -1; 0066..0071 !frameFinished & !isContinuous -> throws ZstdIOException(errCorruptionDetected(), 'Truncated source')."
+    },
+    {
+      "id": "T3_R1",
+      "apk_tag": "reqable",
+      "category": "try_catch_finally_deserializer",
+      "prompt": "In reqable-app-android-arm64.apk, analyze the exact exception-handling and resource-cleanup semantics of com.amazon.a.a.o.c.a.a(String) (and its static whitelist array). Report: (1) whether passing null or an empty string returns null without throwing (boolean), (2) if f.readObject() throws a java.lang.Exception, does a(String) catch it and return null (boolean), (3) in that readObject() Exception path, is com.amazon.a.a.o.a.a(InputStream) called on the opened stream before returning (boolean), (4) if f.readObject() throws a non-Exception Throwable (e.g. an Error), is com.amazon.a.a.o.a.a(InputStream) called before rethrowing the Throwable (boolean), and (5) the exact number of Class entries in the static whitelist array passed to f.a(Class[]) (integer).",
+      "answer_schema": {
+        "null_or_empty_returns_null": "boolean",
+        "read_object_exception_returns_null": "boolean",
+        "closes_stream_on_read_object_exception": "boolean",
+        "rethrows_non_exception_throwable_after_close": "boolean",
+        "whitelist_class_count": "integer"
+      },
+      "ground_truth": {
+        "null_or_empty_returns_null": {"type": "bool", "value": true},
+        "read_object_exception_returns_null": {"type": "bool", "value": true},
+        "closes_stream_on_read_object_exception": {"type": "bool", "value": true},
+        "rethrows_non_exception_throwable_after_close": {"type": "bool", "value": true},
+        "whitelist_class_count": {"type": "int", "value": 4}
+      },
+      "bytecode_evidence": "classes.dex Lcom/amazon/a/a/o/c/a;->a(Ljava/lang/String;)Ljava/lang/Object;: 0000..0009 null/empty -> 005c return null; TRIES [001c..0025)->Exception->0026->002c..0049 (calls o/a.a(v2) at 0046, returns null at 0049), ALL->004a (v0=v2, calls o/a.a(v0) at 004c, throws at 004f); <clinit> 0009 new-array 4 [Ljava/lang/Class;."
+    },
+    {
+      "id": "T3_R2",
+      "apk_tag": "reqable",
+      "category": "try_catch_reflection_scope",
+      "prompt": "In reqable-app-android-arm64.apk, analyze the exact exception-handling semantics of t8.f.b(Runnable). Report: (1) whether Class.getDeclaredField(\"this$0\") and Field.get(runnable) are protected by catch handlers for both NoSuchFieldException and IllegalAccessException (boolean), (2) when either exception is caught and u8.a.a is true, does b(Runnable) throw a new RuntimeException wrapping the caught exception (boolean), (3) when either exception is caught and u8.a.a is false, does b(Runnable) fall back to returning runnable.getClass().getName() (boolean), and (4) the exact field name string passed to Class.getDeclaredField(...).",
+      "answer_schema": {
+        "get_declared_field_protected_by_catch": "boolean",
+        "rethrows_wrapped_runtime_when_flag_true": "boolean",
+        "returns_class_name_when_flag_false": "boolean",
+        "reflected_field_name": "string"
+      },
+      "ground_truth": {
+        "get_declared_field_protected_by_catch": {"type": "bool", "value": true},
+        "rethrows_wrapped_runtime_when_flag_true": {"type": "bool", "value": true},
+        "returns_class_name_when_flag_false": {"type": "bool", "value": true},
+        "reflected_field_name": {"type": "exact_str", "value": "this$0"}
+      },
+      "bytecode_evidence": "classes.dex Lt8/f;->b(Ljava/lang/Runnable;)Ljava/lang/String;: TRIES [0004..002a)->NoSuchFieldException->0037, IllegalAccessException->002b; 0018 const-string 'this$0'; both catch handlers check u8/a.a: if non-zero throw new RuntimeException(e), else return v0.getName() at 003c..0040."
+    },
+    {
+      "id": "T3_R3",
+      "apk_tag": "reqable",
+      "category": "try_catch_switch_error_mapping",
+      "prompt": "In reqable-app-android-arm64.apk, analyze com.tencent.mm.opensdk.diffdev.a.f$a.b(byte[]). Report: (1) the exact OAuthErrCode enum constant name assigned when the input byte[] is null or length 0, (2) the exact OAuthErrCode enum constant name assigned when `new String(bArr, \"utf-8\")` throws an Exception, (3) the exact OAuthErrCode enum constant name assigned when JSON `wx_errcode` is 403, (4) the exact JSON string key extracted into field `u` when `wx_errcode` is 405, and (5) the exact OAuthErrCode enum constant name assigned when `wx_errcode` is 408.",
+      "answer_schema": {
+        "null_or_empty_err_code": "string",
+        "string_build_exception_err_code": "string",
+        "code_403_err_code": "string",
+        "code_405_extracts_json_key": "string",
+        "code_408_err_code": "string"
+      },
+      "ground_truth": {
+        "null_or_empty_err_code": {"type": "exact_str", "value": "WechatAuth_Err_NetworkErr"},
+        "string_build_exception_err_code": {"type": "exact_str", "value": "WechatAuth_Err_NormalErr"},
+        "code_403_err_code": {"type": "exact_str", "value": "WechatAuth_Err_Cancel"},
+        "code_405_extracts_json_key": {"type": "exact_str", "value": "wx_code"},
+        "code_408_err_code": {"type": "exact_str", "value": "WechatAuth_Err_OK"}
+      },
+      "bytecode_evidence": "classes.dex Lcom/tencent/mm/opensdk/diffdev/a/f$a;->b([B): 0090..0097 null/empty -> WechatAuth_Err_NetworkErr; TRIES [0015..001c)->Exception->0080->008f goto 0078 -> 007b WechatAuth_Err_NormalErr; packed-switch base=0x0044: 403->005c WechatAuth_Err_Cancel, 405->004c getString('wx_code'); 003c..003e 408->0065 WechatAuth_Err_OK."
+    },
+    {
+      "id": "T3_R4",
+      "apk_tag": "reqable",
+      "category": "skipped_synchronized_config",
+      "prompt": "In reqable-app-android-arm64.apk, analyze com.revenuecat.purchases.identity.IdentityManager.configure(String). Report: (1) whether configure(String) holds the monitor on `this` (synchronized) across its body (boolean), (2) when the input String is null or blank, the ordered 3-element list of simple method names invoked in fallback order to resolve the appUserID (e.g. [\"m1\", \"m2\", \"m3\"]), (3) whether invalidateETagCacheIfNeeded(String) is invoked before committing the SharedPreferences.Editor (boolean), and (4) whether the SharedPreferences.Editor is committed via `apply()` rather than `commit()` (boolean).",
+      "answer_schema": {
+        "is_synchronized": "boolean",
+        "blank_id_fallback_order": ["string"],
+        "calls_invalidate_etag_cache": "boolean",
+        "commits_editor_via_apply": "boolean"
+      },
+      "ground_truth": {
+        "is_synchronized": {"type": "bool", "value": true},
+        "blank_id_fallback_order": {"type": "str_list_ordered", "value": ["getCachedAppUserID", "getLegacyCachedAppUserID", "generateRandomID"]},
+        "calls_invalidate_etag_cache": {"type": "bool", "value": true},
+        "commits_editor_via_apply": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/revenuecat/purchases/identity/IdentityManager;->configure(Ljava/lang/String;)V: public final synchronized, 0000 monitor-enter v6, 042e/0430 monitor-exit v6; 020e getCachedAppUserID -> 0216 getLegacyCachedAppUserID -> 021e generateRandomID; 0420 invalidateETagCacheIfNeeded; 0423 SharedPreferences$Editor.apply()."
+    },
+    {
+      "id": "T3_R5",
+      "apk_tag": "reqable",
+      "category": "skipped_billing_activity_result",
+      "prompt": "In reqable-app-android-arm64.apk, analyze com.android.billingclient.api.ProxyBillingActivity.onActivityResult(int, int, Intent). Report: (1) the sorted list of stringified integer requestCode values handled by the main billing purchase result branch (the branch that checks billing response code and sends to `this.a` or broadcasts), (2) the integer requestCode value handled by the in-app message ResultReceiver (`this.b`) branch, (3) the integer value stored under Intent extra \"RESPONSE_CODE\" when data != null but data.getExtras() == null (the \"Got null bundle!\" branch), (4) the exact boolean Intent extra key added when requestCode == 110 before sendBroadcast(...), and (5) whether finish() is called at the end of onActivityResult even for an unrecognized requestCode (boolean).",
+      "answer_schema": {
+        "billing_request_codes": ["string"],
+        "in_app_message_request_code": "integer",
+        "null_extras_response_code": "integer",
+        "code_110_extra_key": "string",
+        "always_calls_finish": "boolean"
+      },
+      "ground_truth": {
+        "billing_request_codes": {"type": "str_list_sorted", "value": ["100", "110"]},
+        "in_app_message_request_code": {"type": "int", "value": 101},
+        "null_extras_response_code": {"type": "int", "value": 6},
+        "code_110_extra_key": {"type": "exact_str", "value": "IS_FIRST_PARTY_PURCHASE"},
+        "always_calls_finish": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/android/billingclient/api/ProxyBillingActivity;->onActivityResult(IILandroid/content/Intent;)V: 0005..000f requestCode 100 or 110 -> 0043; 0010..0026 requestCode 101 -> this.b.send; 00a8..00b4 null extras -> putExtra('RESPONSE_CODE', 6); 00e4..00e9 if requestCode==110 putExtra('IS_FIRST_PARTY_PURCHASE', true); 0041 goto 00ef -> 00f1 this.finish()."
+    }
+  ]
+}
