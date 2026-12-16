@@ -20788,6 +20788,124 @@ class CheckLocks {
                 self.assertEqual(m0['confidence']['gate_status'], 'verified_zero_shifts', m0)
                 self.assertIs(m0['confidence']['has_gate_shifts'], False, m0)
 
+    def test_subtype_raw_upcast_for_generic_fields_and_invocations(self):
+        """Zero-cost raw upcast when a subtype's inherited parameterization conflicts with
+        a parameterized field, method param, or generic method's widened Object sibling arg."""
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_in = root / 'src_in' / 'pkg'
+            cls_in = root / 'cls_in'
+            dex_d = root / 'dex'
+            src_in.mkdir(parents=True)
+            cls_in.mkdir()
+            dex_d.mkdir()
+            (src_in / 'Prov.java').write_text(
+                'package pkg;\npublic interface Prov<T> { T get(); }\n',
+                encoding='utf-8',
+            )
+            (src_in / 'StrProv.java').write_text(
+                'package pkg;\npublic class StrProv implements Prov<String> { public String get() { return "ok"; } }\n',
+                encoding='utf-8',
+            )
+            (src_in / 'RawProv.java').write_text(
+                'package pkg;\n@SuppressWarnings("rawtypes")\n'
+                'public class RawProv implements Prov { public Object get() { return "raw"; } }\n',
+                encoding='utf-8',
+            )
+            (src_in / 'Box.java').write_text(
+                'package pkg;\n'
+                'public final class Box<T> implements Prov<T> {\n'
+                '    public Prov<T> inner;\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public Box(StrProv p) { this.inner = (Prov) p; }\n'
+                '    public T get() { return this.inner.get(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'Fn2.java').write_text(
+                'package pkg;\npublic interface Fn2<A, B, R> { R call(A a, B b); }\n',
+                encoding='utf-8',
+            )
+            (src_in / 'MyFn.java').write_text(
+                'package pkg;\npublic class MyFn implements Fn2<String, Integer, String> {\n'
+                '    public String call(String a, Integer b) { return a + ":" + b; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'Caller.java').write_text(
+                'package pkg;\n'
+                'public class Caller {\n'
+                '    public static String takeProv(Prov<String> p) { return p.get(); }\n'
+                '    public static <R, T> Object run(Fn2<? super R, ? super T, ?> f, R r, T t) { return f.call(r, t); }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static String demo(boolean flag) {\n'
+                '        RawProv rp = new RawProv();\n'
+                '        String s1 = takeProv((Prov) rp);\n'
+                '        MyFn fn = new MyFn();\n'
+                '        Object recv = flag ? "x" : Integer.valueOf(1);\n'
+                '        Object res = run((Fn2) fn, recv, Integer.valueOf(7));\n'
+                '        return s1 + "|" + res + "|" + new Box<String>(new StrProv()).get();\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            names = ('Prov', 'StrProv', 'RawProv', 'Box', 'Fn2', 'MyFn', 'Caller')
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in)]
+                + [str(src_in / f'{n}.java') for n in names],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(cls_in / 'pkg' / f'{n}.class') for n in names],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            srcs = {}
+            for n in names:
+                srcs[n] = h.getclass(dex, f'Lpkg/{n};')
+                (re_src / f'{n}.java').write_text(srcs[n], encoding='utf-8')
+            self.assertIn('((Prov) p', srcs['Box'], srcs['Box'])
+            self.assertIn('takeProv(((Prov)', srcs['Caller'], srcs['Caller'])
+            self.assertIn('run(((Fn2)', srcs['Caller'], srcs['Caller'])
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\npublic class Driver {\n'
+                '    public static void main(String[] args) { System.out.println(Caller.demo(true)); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{n}.java') for n in names + ('Driver',)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f"{rc.stderr}\n{srcs['Box']}\n{srcs['Caller']}")
+            run_rc = subprocess.run(['java', '-cp', str(re_cls), 'pkg.Driver'], check=True, capture_output=True, text=True)
+            self.assertEqual(run_rc.stdout.strip(), 'raw|x:7|ok')
+            # Verify ZERO checkcast instructions were introduced for the raw upcasts (Prov / Fn2)!
+            jp_box = subprocess.run(['javap', '-c', str(re_cls / 'pkg' / 'Box.class')], check=True, capture_output=True, text=True).stdout
+            ctor_blk = jp_box.split('public pkg.Box(pkg.StrProv);', 1)[1].split('public T get();', 1)[0]
+            self.assertNotIn('checkcast', ctor_blk, ctor_blk)
+            jp_cal = subprocess.run(['javap', '-c', str(re_cls / 'pkg' / 'Caller.class')], check=True, capture_output=True, text=True).stdout
+            demo_blk = jp_cal.split('public static java.lang.String demo(boolean);', 1)[1]
+            self.assertNotIn('pkg/Prov', [l for l in demo_blk.splitlines() if 'checkcast' in l], demo_blk)
+            self.assertNotIn('pkg/Fn2', [l for l in demo_blk.splitlines() if 'checkcast' in l], demo_blk)
+            self.assertEqual(demo_blk.count('checkcast'), 1, demo_blk)  # Box.get() -> String only
+
 
 if __name__ == '__main__':
     unittest.main()

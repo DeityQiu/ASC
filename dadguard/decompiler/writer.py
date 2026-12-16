@@ -375,31 +375,33 @@ class Writer:
                 todo.extend(known.above(cur) or ())
         return False
 
-    def _return_raw_upcast(self, arg):
-        """Return erased raw Java return type when returning a subtype `arg` whose
-        inherited parameterization of the method's return interface/class conflicts
-        with `raw_return_sig` (e.g. `SuspendLambda` implementing `Continuation<Object>`
-        returned from `create(...) -> Continuation<Unit>`). Emits zero JVM `checkcast`."""
-        raw_ret = getattr(self.method, 'raw_return_sig', None)
-        ret_desc = getattr(self.method, 'type', None)
+    def _subtype_raw_upcast(self, expr, target_desc, target_raw_sig, allow_raw_super=False):
+        """Return erased raw Java type when `expr` has a concrete subtype `arg_t != target_desc`
+        (`known.is_a(arg_t, target_desc) is True`) whose inherited parameterization of
+        `target_desc` conflicts with `target_raw_sig` (e.g. `SuspendLambda` implementing
+        `Continuation<Object>` flowing to `Continuation<Unit>`, `y.a__` implementing
+        `f<Concrete>` assigned to `f<T>`, or non-generic `r_` implementing raw `g_`
+        passed to `g_<Pair<...>>`). Always an upcast -> emits zero JVM `checkcast`."""
         if (
-            not raw_ret
-            or '<' not in raw_ret
-            or not ret_desc
-            or not ret_desc.startswith('L')
-            or arg is None
-            or isinstance(arg, Constant)
+            not target_raw_sig
+            or '<' not in target_raw_sig
+            or not target_desc
+            or not target_desc.startswith('L')
+            or expr is None
+            or isinstance(expr, Constant)
+            or target_raw_sig == target_desc[:-1] + '<*>;'
         ):
             return None
-        arg_t = arg.get_type()
-        if not arg_t or not arg_t.startswith('L') or arg_t == ret_desc:
+        arg_t = expr.get_type()
+        if not arg_t or not arg_t.startswith('L') or arg_t == target_desc:
             return None
         known = util.constructions
         if known is None or not hasattr(known, 'apk_signatures'):
             return None
-        if known.is_a(arg_t, ret_desc) is not True:
+        if known.is_a(arg_t, target_desc) is not True:
             return None
-        needle = ret_desc[:-1] + '<'
+        needle = target_desc[:-1] + '<'
+        own_csig = (known.apk_signatures(arg_t) or (None, {}))[0]
         todo = [arg_t]
         seen = set()
         while todo and len(seen) < 32:
@@ -409,33 +411,99 @@ class Writer:
             seen.add(cur)
             csig = (known.apk_signatures(cur) or (None, {}))[0]
             if csig and needle in csig:
-                if raw_ret not in csig:
-                    return get_type(ret_desc)
+                if target_raw_sig not in csig:
+                    return get_type(target_desc)
                 return None
             todo.extend(known.above(cur) or ())
+        if allow_raw_super and not (own_csig and own_csig.startswith('<')):
+            # Non-generic subtype implementing raw generic supertype cannot be converted
+            # directly to parameterized `target_raw_sig` in Java without an upcast to raw `target_desc`.
+            return get_type(target_desc)
         return None
+
+    def _return_raw_upcast(self, arg):
+        """Return erased raw Java return type when returning a subtype `arg` whose
+        inherited parameterization of the method's return interface/class conflicts
+        with `raw_return_sig` (e.g. `SuspendLambda` implementing `Continuation<Object>`
+        returned from `create(...) -> Continuation<Unit>`). Emits zero JVM `checkcast`."""
+        return self._subtype_raw_upcast(
+            arg,
+            getattr(self.method, 'type', None),
+            getattr(self.method, 'raw_return_sig', None),
+            allow_raw_super=True,
+        )
+
+    @staticmethod
+    def _method_sig_type_params(raw_msig: str):
+        if not raw_msig or not raw_msig.startswith('<'):
+            return (), -1
+        depth = 0
+        end = -1
+        for i, ch in enumerate(raw_msig):
+            if ch == '<':
+                depth += 1
+            elif ch == '>':
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end <= 1:
+            return (), -1
+        inner = raw_msig[1:end]
+        names = []
+        i = 0
+        n = len(inner)
+        while i < n:
+            colon = inner.find(':', i)
+            if colon <= i:
+                break
+            names.append(inner[i:colon])
+            i = colon
+            while i < n and inner[i] == ':':
+                i += 1
+                if i < n and inner[i] == ':':
+                    continue
+                d = 0
+                while i < n:
+                    ch = inner[i]
+                    if ch == '<':
+                        d += 1
+                    elif ch == '>':
+                        d -= 1
+                    elif ch == ';' and d == 0:
+                        i += 1
+                        break
+                    i += 1
+        return tuple(names), end
 
     def _expected_invoke_param_raw_sigs(self, name, args, invokeInstr):
         if not args or invokeInstr is None or not getattr(invokeInstr, 'triple', None):
             return None
-        self._init_tvar_context()
-        if not self._param_raw_sig_map:
-            return None
-        if not any(
-            isinstance(a, Param) and not isinstance(a, ThisParam) and a.v in self._param_raw_sig_map
-            for a in args
-        ):
-            return None
         known = util.constructions
         if known is None or not hasattr(known, 'apk_signatures'):
             return None
-        callee_owner = 'L%s;' % invokeInstr.triple[0]
         clean_desc = enums.key(invokeInstr.triple[2])
         end_p = clean_desc.index(')')
         call_ret = clean_desc[end_p + 1 :]
         call_params = tuple(enums._parameter_types(clean_desc))
         if len(call_params) != len(args):
             return None
+        self._init_tvar_context()
+        has_wild_param = bool(self._param_raw_sig_map) and any(
+            isinstance(a, Param) and not isinstance(a, ThisParam) and a.v in self._param_raw_sig_map
+            for a in args
+        )
+        has_subtype_ref = any(
+            p.startswith('L')
+            and a is not None
+            and not isinstance(a, Constant)
+            and (a.get_type() or '').startswith('L')
+            and a.get_type() != p
+            for a, p in zip(args, call_params)
+        )
+        if not has_wild_param and not has_subtype_ref:
+            return None
+        callee_owner = 'L%s;' % invokeInstr.triple[0]
         key = (name, call_params, call_ret)
         raw_msig = None
         todo = [callee_owner]
@@ -452,17 +520,40 @@ class Writer:
             if name == '<init>':
                 break
             todo.extend(known.above(cur) or ())
-        if not raw_msig or raw_msig.startswith('<'):
+        if not raw_msig:
             return None
-        raw_ps = split_raw_method_param_signatures(raw_msig)
+        mtvars = ()
+        sig_body = raw_msig
+        if raw_msig.startswith('<'):
+            if not has_subtype_ref:
+                return None
+            mtvars, end_tp = self._method_sig_type_params(raw_msig)
+            if not mtvars or end_tp < 0:
+                return None
+            sig_body = raw_msig[end_tp + 1 :]
+        raw_ps = split_raw_method_param_signatures(sig_body)
         if not raw_ps:
             return None
-        if len(raw_ps) == len(call_params):
-            return call_params, raw_ps
-        diff = len(call_params) - len(raw_ps)
-        if name == '<init>' and diff in (1, 2):
-            return call_params, [None] * diff + list(raw_ps)
-        return None
+        if len(raw_ps) != len(call_params):
+            diff = len(call_params) - len(raw_ps)
+            if name == '<init>' and diff in (1, 2):
+                raw_ps = [None] * diff + list(raw_ps)
+            else:
+                return None
+        if mtvars:
+            widened = {}
+            for mv in mtvars:
+                for a, ps in zip(args, raw_ps):
+                    if ps == f'T{mv};' and a is not None:
+                        at = a.get_type()
+                        if at in (None, 'Ljava/lang/Object;'):
+                            widened[mv] = None
+                        elif at.startswith('L'):
+                            widened.setdefault(mv, set()).add(at)
+            if not widened:
+                return None
+            return call_params, raw_ps, widened
+        return call_params, raw_ps, None
 
     def _can_zero_cost_cast_to_tvar(self, expr, tvar) -> bool:
         if not tvar or expr is None or isinstance(expr, Constant):
@@ -1352,7 +1443,7 @@ class Writer:
                 )
                 if self._can_zero_cost_cast_to_tvar(rhs, f_gtype):
                     cast_tvar = f_gtype
-        if cast_tvar is None and isinstance(rhs, Param) and not isinstance(rhs, ThisParam) and f_desc:
+        if cast_tvar is None and f_desc and f_desc.startswith('L'):
             f_rsig = None
             if f_cls == getattr(self.method, 'cls_name', None):
                 f_rsig = (getattr(self.method, 'own_field_raw_sigs', None) or {}).get(
@@ -1360,7 +1451,10 @@ class Writer:
                 )
             elif f_cls and util.constructions is not None and hasattr(util.constructions, 'field_signatures'):
                 f_rsig = util.constructions.field_signatures(f_cls).get((name, f_desc))
-            raw_cast = self._wildcard_param_raw_cast(rhs, f_desc, f_rsig)
+            if f_rsig and '<' in f_rsig:
+                raw_cast = self._wildcard_param_raw_cast(rhs, f_desc, f_rsig) or self._subtype_raw_upcast(
+                    rhs, f_desc, f_rsig, allow_raw_super=True
+                )
         if hidden is not None:
             # (the field of a class above, hidden by one of this name)
             writer, base = self, lhs
@@ -1775,7 +1869,32 @@ class Writer:
             if arg_tvars and idx_a < len(arg_tvars) and arg_tvars[idx_a]:
                 self._visit_with_tvar_cast(arg, arg_tvars[idx_a])
             elif invoke_raw is not None:
-                rc = self._wildcard_param_raw_cast(arg, invoke_raw[0][idx_a], invoke_raw[1][idx_a])
+                p_desc_i = invoke_raw[0][idx_a]
+                p_rsig_i = invoke_raw[1][idx_a]
+                widened_tv = invoke_raw[2]
+                if widened_tv is not None:
+                    rc = None
+                    if p_rsig_i:
+                        for mv, sib_types in widened_tv.items():
+                            if f'T{mv};' not in p_rsig_i:
+                                continue
+                            if sib_types is None:
+                                rc = self._subtype_raw_upcast(arg, p_desc_i, p_rsig_i, allow_raw_super=False)
+                            else:
+                                # Also upcast if sibling type for `mv` does not match `arg`'s inherited type arg
+                                cand = self._subtype_raw_upcast(arg, p_desc_i, p_rsig_i, allow_raw_super=False)
+                                if cand is not None:
+                                    known_c = util.constructions
+                                    at_i = arg.get_type() if arg is not None else None
+                                    csig_i = (known_c.apk_signatures(at_i) or (None, {}))[0] if (known_c and at_i) else None
+                                    if csig_i and not any(st in csig_i for st in sib_types):
+                                        rc = cand
+                            if rc is not None:
+                                break
+                else:
+                    rc = self._wildcard_param_raw_cast(arg, p_desc_i, p_rsig_i) or self._subtype_raw_upcast(
+                        arg, p_desc_i, p_rsig_i, allow_raw_super=True
+                    )
                 if rc is not None:
                     self.write('((%s) ' % rc, data="CAST")
                     arg.visit(self)
