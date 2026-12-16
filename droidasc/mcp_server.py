@@ -162,10 +162,11 @@ def _has_unstructured_locks(source: str) -> bool:
 
 
 def _compute_fidelity(conf: dict) -> str:
-    """Compute truthful tiered fidelity: 'verified', 'clean_unverified', 'synthetic', 'degraded', or 'failed'.
+    """Compute truthful tiered fidelity: 'verified', 'verified_synthetic', 'clean_unverified', 'synthetic', 'degraded', or 'failed'.
 
     Note: 'verified' means clean structuring + javac compilation + 0 shifts across all 16 static
-    equivalence gates (single-point mutation detection rate tracked in
+    equivalence gates; 'verified_synthetic' means an ASC synthetic construct that likewise compiled
+    cleanly with 0 shifts across all 16 gates (single-point mutation detection rate tracked in
     `droidasc/gates/mutation_baseline_summary.json`; heuristic static check, not a formal proof).
     """
     if not conf.get("decompiled_cleanly", True):
@@ -174,18 +175,21 @@ def _compute_fidelity(conf: dict) -> str:
     # when a surrounding state machine compiles and all checks pass.
     if conf.get("has_unstructured_locks"):
         return "degraded"
+    if conf.get("compile_status") in ("compile_error", "syntax_error") or conf.get("has_gate_shifts"):
+        return "degraded"
+    is_verified = (
+        conf.get("compile_status") == "compiled_ok"
+        and conf.get("gate_status") == "verified_zero_shifts"
+        and not conf.get("has_gate_shifts")
+    )
     if (
         conf.get("omitted_in_source")
         or conf.get("has_asc_synthetic")
         or any(conf.get(f) for f in _SPECIFIC_SYNTHETIC_FLAGS)
         or conf.get("asc_markers")
     ):
-        return "synthetic"
-    if conf.get("compile_status") in ("compile_error", "syntax_error") or conf.get("has_gate_shifts"):
-        return "degraded"
-    if conf.get("compile_status") == "compiled_ok" and conf.get("gate_status") == "verified_zero_shifts":
-        return "verified"
-    return "clean_unverified"
+        return "verified_synthetic" if is_verified else "synthetic"
+    return "verified" if is_verified else "clean_unverified"
 
 
 def _confidence_of(text: str, compile_info: dict = None) -> dict:
@@ -269,10 +273,10 @@ def _compact_confidence(
     include_markers: bool = True,
     include_positive: bool = False,
 ) -> dict:
-    """Strip default/unremarkable fields from `conf`, emitting tiered `fidelity` ('verified' or 'clean_unverified') when clean if `include_positive`."""
+    """Strip default/unremarkable fields from `conf`, emitting tiered `fidelity` ('verified', 'verified_synthetic', or 'clean_unverified') if `include_positive`."""
     out = {}
     fid = _compute_fidelity(conf)
-    if include_positive and fid in ("verified", "clean_unverified"):
+    if include_positive and fid in ("verified", "verified_synthetic", "clean_unverified"):
         out["fidelity"] = fid
     if not conf.get("decompiled_cleanly", True):
         out["decompiled_cleanly"] = False
@@ -3460,7 +3464,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": f"Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'` (`verify_compile`/cached 16 gates: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof) or `'clean_unverified'`.",
+        "description": f"Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'`|`'verified_synthetic'` (`verify_compile`/cached 16 gates: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof) or `'clean_unverified'`.",
         "inputSchema": {
             "type": "object",
             "properties": {

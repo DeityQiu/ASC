@@ -1083,6 +1083,30 @@ class McpAndJsonTests(unittest.TestCase):
                 self.assertEqual(info["fidelity"], "verified")
         synthetic = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}")
         self.assertEqual(synthetic["fidelity"], "synthetic")
+        self.assertNotIn("fidelity", ms._compact_confidence(synthetic, include_positive=True))
+
+        # Synthetic constructs that pass javac + all 16 gates are distinguished as `verified_synthetic`;
+        # unverified, unavailable-gate, or failing/shifted synthetic outputs are never promoted.
+        syn_ver = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}", clean)
+        self.assertEqual(syn_ver["fidelity"], "verified_synthetic")
+        compact_sv = ms._compact_confidence(syn_ver, include_positive=True)
+        self.assertEqual(compact_sv.get("fidelity"), "verified_synthetic")
+        self.assertTrue(compact_sv.get("has_asc_synthetic"))
+
+        for unverified_res in (
+            {"status": "compiled_ok", "gate_status": "unavailable", "has_gate_shifts": None},
+            {"status": "unavailable", "gate_status": "not_checked", "has_gate_shifts": None},
+        ):
+            syn_unv = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}", unverified_res)
+            self.assertEqual(syn_unv["fidelity"], "synthetic", unverified_res)
+
+        for bad_res in (
+            {"status": "compile_error", "gate_status": "not_checked", "has_gate_shifts": None},
+            {"status": "compiled_ok", "gate_status": "shifts_detected", "has_gate_shifts": True},
+        ):
+            syn_bad = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}", bad_res)
+            self.assertEqual(syn_bad["fidelity"], "degraded", bad_res)
+            self.assertNotIn("fidelity", ms._compact_confidence(syn_bad, include_positive=True))
         failed = ms._confidence_of("// ASC: decompile failed\n// monitor-exit(v0)")
         self.assertEqual(failed["fidelity"], "failed")
 
