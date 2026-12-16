@@ -1581,11 +1581,11 @@ class DvClass:
             flags = encoded.get_access_flags()
             if flags & 0x8:
                 continue
+            if self.method_signatures.get(encoded.get_method_idx()):
+                continue
             is_br_cand = bool(flags & 0x40)
             if not is_br_cand:
                 if (flags & 0x2) or encoded.get_name() in ('<init>', '<clinit>'):
-                    continue
-                if self.method_signatures.get(encoded.get_method_idx()):
                     continue
             desc = encoded.get_descriptor()
             if enums.instance_twin_name(self.thisclass, encoded.get_name(), desc) is not None:
@@ -1684,7 +1684,7 @@ class DvClass:
                                     if (
                                         e_ret == mr
                                         and mr.lstrip('[') == 'Ljava/lang/Object;'
-                                        and (mn, mp) != ('clone', ())
+                                        and (mn, mp) not in (('clone', ()), ('toArray', ()))
                                         and not last_targ_is_obj
                                     ):
                                         drop_sup = True

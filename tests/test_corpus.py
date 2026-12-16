@@ -20501,6 +20501,154 @@ class CheckLocks {
             invoke_blk = jp.stdout.split('public java.lang.Object invoke(', 1)[1].split('public java.lang.Object invokeSuspend(', 1)[0]
             self.assertEqual(invoke_blk.count('checkcast'), 2, invoke_blk)  # Cont + BaseCont only
 
+    def test_reconcile_generic_supers_preserves_signed_bridge_and_object_array_to_array(self):
+        """Signed ACC_BRIDGE overrides and non-generic Object[] toArray() must not strip extends AbstractList<E>."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_in = root / 'src_in' / 'pkg'
+            cls_in = root / 'cls_in'
+            dex_d = root / 'dex'
+            src_in.mkdir(parents=True)
+            cls_in.mkdir()
+            dex_d.mkdir()
+            (src_in / 'BaseList.java').write_text(
+                'package pkg;\n'
+                'import java.util.AbstractList;\n'
+                'public abstract class BaseList<E> extends AbstractList<E> {\n'
+                '    public abstract E removeAt(int idx);\n'
+                '    @Override public final E remove(int idx) { return removeAt(idx); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'DequeList.java').write_text(
+                'package pkg;\n'
+                'import java.util.Collection;\n'
+                'public final class DequeList<E> extends BaseList<E> {\n'
+                '    private final Object[] items;\n'
+                '    public DequeList(Object[] items) { this.items = items; }\n'
+                '    @Override public int size() { return items.length; }\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    @Override public E get(int idx) { return (E) items[idx]; }\n'
+                '    @Override public E removeAt(int idx) { return get(idx); }\n'
+                '    @Override public Object[] toArray() { return items.clone(); }\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    @Override public <T> T[] toArray(T[] a) { return a; }\n'
+                '    @Override public boolean removeAll(Collection<? extends Object> c) { return false; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in),
+                 str(src_in / 'BaseList.java'), str(src_in / 'DequeList.java')],
+                check=True, capture_output=True, text=True,
+            )
+            # Mark BaseList.remove(int) with ACC_BRIDGE (0x0040) as kotlinc does for AbstractMutableList.remove(int)
+            bl_cls = cls_in / 'pkg' / 'BaseList.class'
+            data = bytearray(bl_cls.read_bytes())
+            # Locate method_info for 'remove' (flags 0x0011 -> 0x0051)
+            pos = 8
+            cp_cnt = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            utf8s = {}
+            ci = 1
+            while ci < cp_cnt:
+                tag = data[pos]
+                pos += 1
+                if tag == 1:
+                    ln = struct.unpack_from('>H', data, pos)[0]
+                    pos += 2
+                    utf8s[ci] = data[pos : pos + ln]
+                    pos += ln
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    ci += 1
+                elif tag == 15:
+                    pos += 3
+                else:
+                    raise AssertionError(f'unexpected cp tag {tag}')
+                ci += 1
+            pos += 6  # access, this, super
+            ic = struct.unpack_from('>H', data, pos)[0]
+            pos += 2 + 2 * ic
+            fc = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            for _ in range(fc):
+                pos += 6
+                ac = struct.unpack_from('>H', data, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    pos += 2
+                    al = struct.unpack_from('>I', data, pos)[0]
+                    pos += 4 + al
+            mc = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            patched = False
+            for _ in range(mc):
+                m_fl, m_nm, _m_desc = struct.unpack_from('>HHH', data, pos)
+                if utf8s.get(m_nm) == b'remove':
+                    struct.pack_into('>H', data, pos, m_fl | 0x0040)
+                    patched = True
+                pos += 6
+                ac = struct.unpack_from('>H', data, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    pos += 2
+                    al = struct.unpack_from('>I', data, pos)[0]
+                    pos += 4 + al
+            self.assertTrue(patched)
+            bl_cls.write_bytes(bytes(data))
+
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d),
+                 str(bl_cls), str(cls_in / 'pkg' / 'DequeList.class')],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            bl_src = h.getclass(dex, 'Lpkg/BaseList;')
+            dq_src = h.getclass(dex, 'Lpkg/DequeList;')
+            self.assertIn('extends AbstractList<E>', bl_src, bl_src)
+            self.assertIn('extends BaseList<E>', dq_src, dq_src)
+
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            (re_src / 'BaseList.java').write_text(bl_src, encoding='utf-8')
+            (re_src / 'DequeList.java').write_text(dq_src, encoding='utf-8')
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\n'
+                'public class Driver {\n'
+                '    public static void main(String[] args) {\n'
+                '        DequeList<String> d = new DequeList<>(new Object[]{"ok"});\n'
+                '        System.out.println(d.remove(0) + ":" + d.toArray().length);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls),
+                 str(re_src / 'BaseList.java'), str(re_src / 'DequeList.java'), str(re_src / 'Driver.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{bl_src}\n{dq_src}')
+            run_rc = subprocess.run(['java', '-cp', str(re_cls), 'pkg.Driver'], check=True, capture_output=True, text=True)
+            self.assertEqual(run_rc.stdout.strip(), 'ok:1')
+
 
 if __name__ == '__main__':
     unittest.main()
