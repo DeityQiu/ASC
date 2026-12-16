@@ -1087,6 +1087,14 @@ class AgentSession:
             if orig is not None:
                 desc = orig
                 hit = self.apk_handler.get_class_dex(desc)
+        if hit is None and desc.startswith("Lasc_unnamed/"):
+            # Synthetic display package `asc_unnamed` maps back to canonical default-package DEX descriptor.
+            cand_root = "L" + desc[len("Lasc_unnamed/"):]
+            hit = self.apk_handler.get_class_dex(cand_root)
+            if hit is not None:
+                desc = cand_root
+            else:
+                desc = cand_root
         if hit is None and "." in class_name and "$" not in desc:
             # Try converting trailing package segments to `$` for dotted nested classes (`pkg.Outer.Inner` -> `Lpkg/Outer$Inner;`)
             body = desc[1:-1]

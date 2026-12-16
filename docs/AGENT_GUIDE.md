@@ -64,7 +64,7 @@ droidasc grep app.apk "Cipher.getInstance" --prefix com.example --json
 
 Every class, field, and method in `--json` and MCP responses carries **both** its rendered Java name (after keyword/collision escaping, `--mapping`, or `rename_symbol`) and its **immutable raw Dalvik descriptor** (the exact name ART/Dalvik uses at runtime for Frida / Xposed / JNI):
 
-- **Class ID**: `Lcom/example/do/a;` (Java source renders `package com.example.do_; class a_` when `do` is a Java keyword or `a` collides with a root package; **always pass the raw DEX name `com.example.do.a` to Frida `Java.use(...)`**).
+- **Class ID**: `Lcom/example/do/a;` (Java source renders `package com.example.do_; class a_` when `do` is a Java keyword or `a` collides with a root package; **always pass the raw DEX name `com.example.do.a` to Frida `Java.use(...)`**). When an APK mixes default-package classes with named packages, Java source displays default-package classes under the synthetic `package asc_unnamed;` (`asc_unnamed.x`) so named-package callers compile, while all MCP queries (`Lx;`, `Lx;->m()V`), `find_xrefs`, `search_source`, `<apk>.asc.json` project renames, and reflection string literals (`Class.forName("x")`) always keep the original raw DEX descriptors and names.
 - **Method ID**: `Lcom/example/do/a;->b(Ljava/lang/String;I)Z` (overload-unambiguous; when R8 leaves return-type twins `b()I` and `b()Ljava/lang/String;`, Java source renames the secondary twin `b_1 /* b */`, while `method_id` and `dex_name` preserve the exact DEX name `b`).
 - **Field ID**: `Lcom/example/do/a;->c:Ljava/util/ArrayList;` (Java source may render `/* c */ public ArrayList c_;`; Frida field access uses `dex_name` `"c"`).
 

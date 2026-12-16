@@ -549,7 +549,10 @@ class McpAndJsonTests(unittest.TestCase):
     def test_clinit_if_true_marker_reported_in_mcp_asc_markers(self):
         import struct
         from droidasc.mcp_server import AgentSession
-        from test_corpus import _build_custom_dex
+        try:
+            from tests.test_corpus import _build_custom_dex
+        except ImportError:
+            from test_corpus import _build_custom_dex
 
         def clinit_throw(c):
             t_err = c["t"][b"Ljava/lang/NoClassDefFoundError;"]
@@ -586,7 +589,10 @@ class McpAndJsonTests(unittest.TestCase):
         """Omitted ACC_FINAL emits // ASC: comment + /* final */ in source while list_fields keeps final."""
         import struct
         from droidasc.mcp_server import AgentSession
-        from test_corpus import _build_custom_dex
+        try:
+            from tests.test_corpus import _build_custom_dex
+        except ImportError:
+            from test_corpus import _build_custom_dex
 
         # Constructor has early return on p1 == 0 before assigning `final int count`
         def init_early_ret(c):
@@ -634,7 +640,10 @@ class McpAndJsonTests(unittest.TestCase):
         """Packages/classes starting with capital L (e.g. L2.k) normalize to LL2/k;, not L2/k;."""
         from droidasc.cli import _format_class_name
         from droidasc.mcp_server import AgentSession, _format_class_descriptor
-        from test_corpus import _build_custom_dex
+        try:
+            from tests.test_corpus import _build_custom_dex
+        except ImportError:
+            from test_corpus import _build_custom_dex
 
         for fn in (_format_class_descriptor, _format_class_name):
             self.assertEqual(fn("L2.k"), "LL2/k;")
@@ -669,7 +678,10 @@ class McpAndJsonTests(unittest.TestCase):
         """Phase 3C: DEX patch offsets/hex, full tries handlers, resource & native xrefs, import_mapping, arg guards."""
         import struct
         from droidasc.mcp_server import AgentSession, StdioMcpServer
-        from test_corpus import _build_custom_dex
+        try:
+            from tests.test_corpus import _build_custom_dex
+        except ImportError:
+            from test_corpus import _build_custom_dex
         from test_resources import _pool, _table, _type
 
         # 1. Build a custom DEX with:
@@ -890,7 +902,10 @@ class McpAndJsonTests(unittest.TestCase):
         """Tiered fidelity ('clean_unverified' -> 'verified' + disk_cache), method slicing/match/outline, and class max_bytes."""
         import struct
         from droidasc.mcp_server import AgentSession, StdioMcpServer, _find_javac
-        from test_corpus import _build_custom_dex
+        try:
+            from tests.test_corpus import _build_custom_dex
+        except ImportError:
+            from test_corpus import _build_custom_dex
 
         s1 = AgentSession(str(self.apk), threads=1)
         m_unv = s1.get_method_source(class_name="corpus.Basics", method="concat")["matches"][0]
@@ -1157,6 +1172,133 @@ class McpAndJsonTests(unittest.TestCase):
             compact_deg.get("monitor_breakdown"),
             {"structured_shift": 0, "degraded_presence": 1},
         )
+
+    def test_asc_unnamed_relocation_preserves_raw_dex_ids_and_reflection_strings(self):
+        """Synthetic `asc_unnamed` relocation is display-only: MCP IDs, queries,
+        xrefs, search, `.asc.json` rename keys, and reflection string literals
+        (`Class.forName(\"x\")`) must stay pinned to raw DEX descriptors."""
+        import struct
+        from droidasc.mcp_server import AgentSession
+        try:
+            from tests.test_corpus import _build_custom_dex
+        except ImportError:
+            from test_corpus import _build_custom_dex
+
+        def ret_7(ctx):
+            return struct.pack("<BB", 0x12, 0x70) + struct.pack("<BB", 0x0F, 0x00)
+
+        def call_x_and_forname(ctx):
+            # const-class v1, Lx;
+            # const-string v0, "x"
+            # invoke-static {v0}, Ljava/lang/Class;->forName(Ljava/lang/String;)Ljava/lang/Class;
+            # invoke-static {}, Lx;->m()I
+            # move-result v0
+            # return v0
+            return (
+                struct.pack("<BBH", 0x1C, 0x01, ctx["t"][b"Lx;"])
+                + struct.pack("<BBH", 0x1A, 0x00, ctx["s"][b"x"])
+                + struct.pack(
+                    "<BBHH",
+                    0x71,
+                    0x10,
+                    ctx["m"][(b"Ljava/lang/Class;", b"forName", b"Ljava/lang/Class;", (b"Ljava/lang/String;",))],
+                    0x0000,
+                )
+                + struct.pack(
+                    "<BBHH",
+                    0x71,
+                    0x00,
+                    ctx["m"][(b"Lx;", b"m", b"I", ())],
+                    0x0000,
+                )
+                + struct.pack("<BB", 0x0A, 0x00)
+                + struct.pack("<BB", 0x0F, 0x00)
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lx;",
+                    "access": 0x1,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [(b"m", b"I", (), 0x9, (1, 0, 0, ret_7))],
+                },
+                {
+                    "desc": b"Lx$Inner;",
+                    "access": 0x9,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [(b"k", b"I", (), 0x9, (1, 0, 0, ret_7))],
+                },
+                {
+                    "desc": b"Lp/Use;",
+                    "access": 0x1,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [(b"call", b"I", (), 0x9, (2, 0, 1, call_x_and_forname))],
+                },
+            ],
+            extra_fields=[(b"Lp/Use;", b"x", b"I")],
+            extra_methods=[
+                (b"Ljava/lang/Class;", b"forName", b"Ljava/lang/Class;", (b"Ljava/lang/String;",)),
+                (b"Lx;", b"m", b"I", ()),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            apk_file = root / "mixed.apk"
+            proj_file = root / "mixed.apk.asc.json"
+            with zipfile.ZipFile(apk_file, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("classes.dex", dex)
+
+            session = AgentSession(str(apk_file), threads=1)
+            # 1) Querying by raw DEX descriptor `Lx;` and display alias `asc_unnamed.x` both return `Lx;`
+            cls_raw = session.get_class_source("Lx;")
+            self.assertEqual(cls_raw["class_id"], "Lx;")
+            self.assertIn("package asc_unnamed;", cls_raw["source"])
+            cls_disp = session.get_class_source("asc_unnamed.x")
+            self.assertEqual(cls_disp["class_id"], "Lx;")
+            inner_disp = session.get_class_source("asc_unnamed.x.Inner")
+            self.assertEqual(inner_disp["class_id"], "Lx$Inner;")
+
+            # 2) Method query by raw descriptor keeps raw `method_id` & `class_id`
+            m_res = session.get_method_source(target="Lx;->m()I")
+            self.assertEqual(m_res["class_id"], "Lx;")
+            self.assertEqual(m_res["matched_count"], 1)
+            m0 = m_res["matches"][0]
+            self.assertEqual(m0["method_id"], "Lx;->m()I")
+
+            # 3) Named-package caller displays `asc_unnamed.x` in code, NEVER rewrites `"x"` string literal
+            use_res = session.get_class_source("Lp/Use;")
+            self.assertIn("asc_unnamed.x.m()", use_res["source"])
+            self.assertIn('Class.forName("x")', use_res["source"])
+            self.assertNotIn('Class.forName("asc_unnamed.x")', use_res["source"])
+
+            # 4) find_xrefs works with raw `Lx;` and returns raw caller IDs
+            xm = session.find_xrefs("method", "m", class_name="Lx;")
+            self.assertTrue(
+                any("Lp/Use;" in str(r) for r in xm.get("matches", xm.get("results", []))),
+                xm,
+            )
+            xt = session.find_xrefs("type", "Lx;")
+            self.assertTrue(
+                any("Lp/Use;" in str(r) for r in xt.get("matches", xt.get("results", []))),
+                xt,
+            )
+
+            # 5) search_source & list_classes report raw `Lx;`, never `Lasc_unnamed/x;`
+            sc = session.search_source("x", scope="class")
+            sc_text = json.dumps(sc)
+            self.assertIn("Lx;", sc_text)
+            self.assertNotIn("Lasc_unnamed/x;", sc_text)
+            lc = session.list_classes()
+            self.assertIn("Lx;", lc["classes"])
+            self.assertNotIn("Lasc_unnamed/x;", lc["classes"])
+
+            # 6) rename_symbol writes raw DEX descriptor `Lx;` into `<apk>.asc.json`
+            session.rename_symbol("Lx;", "com.app.RenamedX")
+            proj_data = json.loads(proj_file.read_text(encoding="utf-8"))
+            self.assertIn("Lx;", json.dumps(proj_data))
+            self.assertNotIn("Lasc_unnamed/x;", json.dumps(proj_data))
 
 
 if __name__ == "__main__":
