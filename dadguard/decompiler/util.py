@@ -564,6 +564,10 @@ def _is_external_owner(owner: str) -> bool:
         return False
     if owner.startswith(_PLATFORM):
         return True
+    if constructions is not None:
+        app = getattr(constructions, 'app', None)
+        if app is not None and app.cls(owner) is not None:
+            return False
     return _class_exists is not None and not _class_exists(owner)
 
 

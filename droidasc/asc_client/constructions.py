@@ -1002,10 +1002,9 @@ class Constructions:
         cache = self.__dict__.setdefault('_decl_field_names', {})
         names = cache.get(descriptor)
         if names is None:
-            index = self._type_index(descriptor)
-            if index is not None:
-                cls = self.dex.get_class(descriptor)
-                names = frozenset(f.name for f in cls.fields) if cls is not None else frozenset()
+            cls = self.dex.get_class(descriptor) if self._type_index(descriptor) is not None else None
+            if cls is not None:
+                names = frozenset(f.name for f in cls.fields)
             elif self.app is not None:
                 names = frozenset(self.app.field_names(descriptor))
             else:

@@ -3761,6 +3761,59 @@ class ObscuredNameTests(unittest.TestCase):
             )
             self.assertEqual(out, '11:9:3:42')
 
+    def test_sibling_dex_fields_still_suffixed_on_package_root_collision(self):
+        """A program class defined in a sibling DEX (absent from the current
+        DEX's class_defs and `app.place`, but known via `app.cls` / `app.field_names`)
+        must still be treated as program-defined so its package-root-colliding
+        fields receive the same `_` suffix at cross-DEX reference sites."""
+        from dadguard.decompiler import util
+        from droidasc.asc_client.constructions import Constructions
+
+        class FakeDex:
+            def get_class(self, desc):
+                return None
+
+        class FakeApp:
+            def cls(self, desc):
+                if desc == 'Ll/Sibling;':
+                    return ('Ljava/lang/Enum;', (), 0x4011)
+                return None
+
+            def field_names(self, desc):
+                if desc == 'Ll/Sibling;':
+                    return ('l', 'other')
+                return ()
+
+            def outline(self, desc):
+                if desc == 'Ll/Sibling;':
+                    return ('Ljava/lang/Enum;', (), ())
+                return None
+
+        cons = Constructions.__new__(Constructions)
+        cons.dex = FakeDex()
+        cons.app = FakeApp()
+        cons._type_index = lambda desc: 1 if desc == 'Ll/Sibling;' else None
+
+        saved_cons = util.constructions
+        saved_exists = util._class_exists
+        saved_roots, saved_pkgs = set(util._roots), set(util._packages)
+        try:
+            util.set_constructions(cons)
+            # Current DEX lookup does not include sibling top-level classes.
+            util.set_class_lookup(lambda desc: desc == 'Ll/Referrer;')
+            util.set_package_roots({'l'}, {'l'})
+            self.assertTrue(cons.declares_field_name('Ll/Sibling;', 'l'))
+            self.assertFalse(util._is_external_owner('Ll/Sibling;'))
+            self.assertFalse(util._field_is_external('Ll/Sibling;', 'l'))
+            self.assertEqual(util.field_name('l', 'Ll/Sibling;'), 'l_')
+            # Truly external classes (not in current DEX or sibling app) remain unsuffixed.
+            self.assertTrue(util._is_external_owner('Lext/SdkHolder;'))
+            self.assertEqual(util.field_name('l', 'Lext/SdkHolder;'), 'l')
+        finally:
+            util.set_constructions(saved_cons)
+            util.set_class_lookup(saved_exists)
+            util.set_package_roots(saved_roots, saved_pkgs)
+
     def test_a_member_class_called_like_a_field_of_its_outer_class(self):
         from dadguard.decompiler import util
 
