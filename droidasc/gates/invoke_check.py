@@ -2267,10 +2267,14 @@ def _compute_jvm_call_provenance(
 def _anonymous_callbacks(model, compiled, anonymous):
     """Identify anonymous callback bodies without relying on javac's numbering.
 
-    An enclosing method and direct supertypes must agree. The DEX method
-    must construct exactly one candidate of that shape, with no other JVM
-    class claiming it. Keep the original naming tables intact: the outer
-    method still needs the ordinary inlining and capture rules.
+    An enclosing method and direct supertypes must agree. Either the DEX method
+    constructs exactly one candidate of that shape (with no other JVM class
+    claiming it), or all `k >= 2` DEX and JVM candidates of that shape are each
+    constructed exactly once within a single straight-line basic block of the
+    enclosing method, pairing them by unambiguous basic-block construction
+    order without inspecting callback bodies. Keep the original naming tables
+    intact: the outer method still needs the ordinary inlining and capture
+    rules.
     """
     from dadguard.decompiler import util
 
@@ -2281,7 +2285,9 @@ def _anonymous_callbacks(model, compiled, anonymous):
         return _DESC_CLASS_RE.sub(lambda m: dnames.get(m[1], m[0]), md)
 
     sites = {}
+    site_blocks = {}
     claims = collections.defaultdict(list)
+    multi_groups = collections.defaultdict(list)
     for name, info in anonymous.items():
         if not _ANON_DEX_RE.search(name):
             continue
@@ -2311,6 +2317,7 @@ def _anonymous_callbacks(model, compiled, anonymous):
                 if f'({args}){ret}' == unmap(md):
                     found.append(method)
             targets = set()
+            d_blk_inits = []
             if len(found) == 1:
                 for _, target, callee, _ in scan_dex_method_invokes(dex, found[0]) or ():
                     if (callee != '<init>' or not _ANON_DEX_RE.search(target)
@@ -2319,12 +2326,69 @@ def _anonymous_callbacks(model, compiled, anonymous):
                     desc = f'L{target};'
                     if desc in records and model['bin_name_of'].get(desc) not in compiled:
                         targets.add(desc)
+                if len(targets) >= 2:
+                    for blk in scan_dex_method_order(dex, found[0]) or ():
+                        seq = []
+                        for ev in blk:
+                            if ev[0] == 'call' and ev[3] == '<init>':
+                                desc = f'L{ev[2]};'
+                                if desc in targets:
+                                    seq.append(desc)
+                        if seq:
+                            d_blk_inits.append(seq)
             sites[enclosing] = targets
+            site_blocks[enclosing] = d_blk_inits
         parents = tuple(unmap(f'L{p};') for p in (info['super'], *info['interfaces']))
         matching = [d for d in sites[enclosing] if model['supers_of'][d] == parents]
         if len(matching) == 1:
             claims[matching[0]].append(name)
-    return {names[0]: desc for desc, names in claims.items() if len(names) == 1}
+        elif len(matching) >= 2:
+            multi_groups[(enclosing, parents)].append(name)
+
+    matched = {names[0]: desc for desc, names in claims.items() if len(names) == 1}
+    parsed_owners = {}
+    for (enclosing, parents), jvm_names in multi_groups.items():
+        owner, mn, md = enclosing
+        dex_set = {d for d in sites[enclosing] if model['supers_of'][d] == parents}
+        jvm_set = set(jvm_names)
+        if len(jvm_set) != len(dex_set) or len(dex_set) < 2:
+            continue
+        # Require all `k` DEX candidates to be constructed exactly once within
+        # a single basic block of the enclosing DEX method.
+        dex_hits = []
+        for seq in site_blocks.get(enclosing, ()):
+            sub = [d for d in seq if d in dex_set]
+            if sub:
+                dex_hits.append(sub)
+        if len(dex_hits) != 1 or len(dex_hits[0]) != len(dex_set) or len(set(dex_hits[0])) != len(dex_set):
+            continue
+        # Require all `k` JVM candidates to be constructed exactly once within
+        # a single basic block of the enclosing JVM method.
+        owner_info = compiled[owner]
+        if 'order_methods' not in owner_info:
+            if owner not in parsed_owners:
+                cp = owner_info.get('class_path')
+                if cp is None:
+                    sample_cp = anonymous[jvm_names[0]].get('class_path')
+                    if sample_cp is not None:
+                        cand_cp = sample_cp.parent / f"{owner.rsplit('/', 1)[-1]}.class"
+                        if cand_cp.exists():
+                            cp = cand_cp
+                parsed_owners[owner] = parse_class_file(cp.read_bytes()) if cp is not None else {}
+            owner_info = parsed_owners[owner]
+        c_ord = owner_info.get('order_methods', {}).get((mn, md))
+        if c_ord is None:
+            continue
+        jvm_hits = []
+        for blk in c_ord[1]:
+            sub = [ev[2] for ev in blk if ev[0] == 'call' and ev[3] == '<init>' and ev[2] in jvm_set]
+            if sub:
+                jvm_hits.append(sub)
+        if len(jvm_hits) != 1 or len(jvm_hits[0]) != len(jvm_set) or len(set(jvm_hits[0])) != len(jvm_set):
+            continue
+        for c_nm, d_desc in zip(jvm_hits[0], dex_hits[0]):
+            matched[c_nm] = d_desc
+    return matched
 
 
 def _boolean_runs(code, ranges, successors):

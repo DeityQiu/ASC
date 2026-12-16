@@ -1951,6 +1951,83 @@ class Child implements Contract {
             finally:
                 _reset_util_hooks()
 
+    def test_anonymous_callbacks_pair_same_block_multi_implementations_and_catch_swaps(self):
+        import struct
+        from test_corpus import _build_custom_dex
+        from droidasc.gates import cfg_check, const_check, expr_check, invoke_check
+
+        owner, obj = b'Lp/Multi;', b'Ljava/lang/Object;'
+        iface = b'Ljava/lang/Runnable;'
+        init = (obj, b'<init>', b'V', ())
+        sink_a = (owner, b'a', b'V', (b'I',))
+        sink_b = (owner, b'b', b'V', (b'I',))
+
+        def make_all(c):
+            out = bytearray()
+            for name in (b'Lp/Multi$7;', b'Lp/Multi$8;'):
+                out.extend(struct.pack('<BBH', 0x22, 0, c['t'][name]))
+                out.extend(struct.pack('<BBHH', 0x70, 0x10, c['m'][name, b'<init>', b'V', ()], 0))
+                out.extend(struct.pack('<BBHH', 0x71, 0x10, c['m'][owner, b'reg', b'V', (iface,)], 0))
+            return bytes(out) + b'\x0e\x00'
+
+        def run_body(c, lit):
+            return (
+                struct.pack('<BB', 0x12, (lit & 0xF) << 4)
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink_a], 0)
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][sink_b], 0)
+                + b'\x0e\x00'
+            )
+
+        classes = [{
+            'desc': owner, 'access': 1, 'super': obj,
+            'directs': [
+                (b'a', b'V', (b'I',), 0x109, None),
+                (b'b', b'V', (b'I',), 0x109, None),
+                (b'reg', b'V', (iface,), 0x109, None),
+                (b'wire', b'V', (), 9, (1, 0, 1, make_all)),
+            ],
+        }]
+        for name, lit in ((b'Lp/Multi$7;', 1), (b'Lp/Multi$8;', 2)):
+            classes.append({
+                'desc': name, 'access': 0x10, 'super': obj, 'interfaces': [iface],
+                'directs': [(b'<init>', b'V', (), 0x10000, (1, 1, 1, lambda c:
+                    struct.pack('<BBHH', 0x70, 0x10, c['m'][init], 0) + b'\x0e\x00'))],
+                'virtuals': [(b'run', b'V', (), 1, (2, 1, 1, lambda c, v=lit: run_body(c, v)))],
+            })
+        dex_bytes = _build_custom_dex(classes, extra_methods=[init])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, target_path = root / 'Multi.java', root / 'classes.dex'
+            target_path.write_bytes(dex_bytes)
+            for swapped in (False, True):
+                body2 = 'b(2); a(2);' if swapped else 'a(2); b(2);'
+                src.write_text(f"""
+                    package p;
+                    public class Multi {{
+                        static native void a(int x);
+                        static native void b(int x);
+                        static native void reg(Runnable r);
+                        static void wire() {{
+                            reg(new Runnable() {{ public void run() {{ a(1); b(1); }} }});
+                            reg(new Runnable() {{ public void run() {{ {body2} }} }});
+                        }}
+                    }}
+                """, encoding='utf-8')
+                subprocess.run([JAVAC, '-d', str(root), str(src)], check=True)
+                model = _load_dex_model(str(target_path), 'classes.dex')
+                try:
+                    inv = compare_invokes(model, root)
+                    cst = const_check.compare_consts(model, root)
+                    exp = expr_check.compare_expr_and_scopes(model, root)
+                    cfg = cfg_check.compare_cfg(model, root)
+                    for r in (inv, cst, exp, cfg):
+                        self.assertEqual(r['stats']['anonymous_bodies_matched'], 2)
+                    order = {r[0] for r in inv['order_shifts']}
+                    self.assertEqual(order, {'p/Multi$2'} if swapped else set(), inv['order_shifts'])
+                finally:
+                    _reset_util_hooks()
+
     def test_evaluation_order_check_catches_call_and_write_swaps(self):
         import hashlib
         import struct
