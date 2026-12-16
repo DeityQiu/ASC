@@ -615,6 +615,111 @@ class GateMutationSensitivityTests(unittest.TestCase):
             })
         )
 
+    def test_classify_move_try_equivalent_rules_and_counterexamples(self):
+        # Positive E1: pure non-throwing local/this-field statement moved across opening `try {`
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A { boolean flag;\n  void f() {\n    this.flag = true;\n    try { work(); } finally { this.flag = false; }\n  }\n}\n',
+                'mut_source': 'class A { boolean flag;\n  void f() {\n    try { this.flag = true; work(); } finally { this.flag = false; }\n  }\n}\n',
+            }),
+            'equiv_try_nonthrowing_open',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f() {\n    int x = 0;\n    try { x = 1; work(); } catch (Throwable t) { throw t; }\n  }\n}\n',
+                'mut_source': 'class A {\n  void f() {\n    int x = 0;\n    x = 1; try { work(); } catch (Throwable t) { throw t; }\n  }\n}\n',
+            }),
+            'equiv_try_nonthrowing_open',
+        )
+        # Positive E2: pure non-throwing statement moved across closing `}` with unconditional-exit catch & no finally
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f(int n) {\n    int i = 0;\n    try { work(i); i++; } catch (IOException e) { throw new RuntimeException(e); }\n  }\n}\n',
+                'mut_source': 'class A {\n  void f(int n) {\n    int i = 0;\n    try { work(i); } catch (IOException e) { throw new RuntimeException(e); } i++;\n  }\n}\n',
+            }),
+            'equiv_try_nonthrowing_close_no_fallthrough',
+        )
+        # Positive E3: unchecked-only statement moved across opening `try {` with checked-only catch & no finally
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f(byte[] a, byte[] b) {\n    a[3] = b[3];\n    try { work(a); } catch (UnknownHostException e) { return; }\n  }\n}\n',
+                'mut_source': 'class A {\n  void f(byte[] a, byte[] b) {\n    try { a[3] = b[3]; work(a); } catch (UnknownHostException e) { return; }\n  }\n}\n',
+            }),
+            'equiv_try_checked_only_open',
+        )
+        self.assertEqual(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f(Object x) {\n    x.getClass();\n    try { work(x); } catch (IOException e) {}\n  }\n}\n',
+                'mut_source': 'class A {\n  void f(Object x) {\n    try { x.getClass(); work(x); } catch (IOException e) {}\n  }\n}\n',
+            }),
+            'equiv_try_checked_only_open',
+        )
+
+        # Negative counterexample 1: catch falls through -> closing move runs on exception path (NON-EQUIVALENT!)
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 4,
+                'orig_source': 'class A {\n  boolean f() {\n    boolean ret = false;\n    try { work(); ret = true; } catch (UnknownHostException e) {}\n    return ret;\n  }\n}\n',
+                'mut_source': 'class A {\n  boolean f() {\n    boolean ret = false;\n    try { work(); } catch (UnknownHostException e) {} ret = true;\n    return ret;\n  }\n}\n',
+            })
+        )
+        # Negative counterexample 2: closing move across `finally` (NON-EQUIVALENT!)
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 4,
+                'orig_source': 'class A { int s;\n  void f() {\n    try { work(); this.s = 1; } finally { log(this.s); }\n  }\n}\n',
+                'mut_source': 'class A { int s;\n  void f() {\n    try { work(); } finally { log(this.s); } this.s = 1;\n  }\n}\n',
+            })
+        )
+        # Negative counterexample 3: non-`this` field store across `finally` can throw NPE (NON-EQUIVALENT!)
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f(Box b) {\n    b.flag = true;\n    try { work(b); } finally { b.flag = false; }\n  }\n}\n',
+                'mut_source': 'class A {\n  void f(Box b) {\n    try { b.flag = true; work(b); } finally { b.flag = false; }\n  }\n}\n',
+            })
+        )
+        # Negative counterexample 4: array access moved into `catch (Exception)` can be caught (NON-EQUIVALENT!)
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f(byte[] a, byte[] b) {\n    a[3] = b[3];\n    try { work(a); } catch (Exception e) { return; }\n  }\n}\n',
+                'mut_source': 'class A {\n  void f(byte[] a, byte[] b) {\n    try { a[3] = b[3]; work(a); } catch (Exception e) { return; }\n  }\n}\n',
+            })
+        )
+        # Negative counterexample 5: method call moved out of `try/catch (IOException)` (NON-EQUIVALENT!)
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f() {\n    try { readFile(); work(); } catch (IOException e) { return; }\n  }\n}\n',
+                'mut_source': 'class A {\n  void f() {\n    readFile(); try { work(); } catch (IOException e) { return; }\n  }\n}\n',
+            })
+        )
+        # Negative counterexample 6: division compound assignment `/=` can throw ArithmeticException (NON-EQUIVALENT!)
+        self.assertIsNone(
+            classify_equivalent_mutation({
+                'kind': 'move_try',
+                'line': 3,
+                'orig_source': 'class A {\n  void f(int x, int y) {\n    x /= y;\n    try { work(x); } catch (Throwable t) { return; }\n  }\n}\n',
+                'mut_source': 'class A {\n  void f(int x, int y) {\n    try { x /= y; work(x); } catch (Throwable t) { return; }\n  }\n}\n',
+            })
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

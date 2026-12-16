@@ -1299,6 +1299,389 @@ _LOCAL_OR_LIT_ATOM_RE = re.compile(r'^(?:[A-Za-z_$][A-Za-z0-9_$]*|-?\d+[lL]?|tru
 _CTOR_FIELD_INIT_RE = re.compile(r'^this\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^;()\[\]+-]+);$')
 _CONST_ARR_INIT_RE = re.compile(r'^([A-Za-z_$][A-Za-z0-9_$]*)\[(\d+)\]\s*=\s*([^;()\[\]+-]+);$')
 
+_KNOWN_CHECKED_EXCEPTIONS: frozenset = frozenset(
+    {
+        'IOException',
+        'FileNotFoundException',
+        'EOFException',
+        'UnknownHostException',
+        'SocketException',
+        'SocketTimeoutException',
+        'ConnectException',
+        'BindException',
+        'MalformedURLException',
+        'URISyntaxException',
+        'ProtocolException',
+        'SSLException',
+        'ZipException',
+        'DataFormatException',
+        'ClassNotFoundException',
+        'NoSuchMethodException',
+        'NoSuchFieldException',
+        'IllegalAccessException',
+        'InstantiationException',
+        'InvocationTargetException',
+        'ParseException',
+        'InterruptedException',
+        'SQLException',
+        'CertificateException',
+        'GeneralSecurityException',
+        'NoSuchAlgorithmException',
+        'InvalidKeyException',
+        'BadPaddingException',
+        'IllegalBlockSizeException',
+        'SignatureException',
+        'CloneNotSupportedException',
+        'TimeoutException',
+        'ExecutionException',
+        'UnsupportedEncodingException',
+        'NameNotFoundException',
+        'RemoteException',
+        'JSONException',
+    }
+)
+
+_UNI_TOKEN_RE = re.compile(
+    r"""
+    (?P<WS>\s+)
+  | (?P<COMMENT>//[^\n]*|/\*[\s\S]*?\*/)
+  | (?P<STR>"(?:\\.|[^"\\])*")
+  | (?P<CHR>'(?:\\.|[^'\\])*')
+  | (?P<FLOAT>
+        0[xX][0-9a-fA-F_]*\.[0-9a-fA-F_]*[pP][+-]?[0-9_]+[fFdD]?
+      | [0-9][0-9_]*\.[0-9_]*(?:[eE][+-]?[0-9_]+)?[fFdD]?
+      | \.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?[fFdD]?
+      | [0-9][0-9_]*[eE][+-]?[0-9_]+[fFdD]?
+      | [0-9][0-9_]*[fFdD]
+    )
+  | (?P<INT>
+        0[xX][0-9a-fA-F_]+[lL]?
+      | 0[bB][01_]+[lL]?
+      | [0-9][0-9_]*[lL]?
+    )
+  | (?P<OP>
+        >>>=|<<=|>>=|>>>|<<|>>|<=|>=|==|!=|&&|\|\||\+\+|--
+      | \+=|-=|\*=|/=|%=|&=|\|=|\^=|->|::|\.\.\.
+      | [<>=\!+\-*/%&|^~?:(){}\[\];,.@]
+    )
+  | (?P<ID>[^\s<>=\!+\-*/%&|^~?:(){}\[\];,.@"']+)
+    """,
+    re.VERBOSE,
+)
+
+_NONTHROWING_COMPOUND_OPS: frozenset = frozenset(
+    {'+=', '-=', '*=', '&=', '|=', '^=', '<<=', '>>=', '>>>='}
+)
+
+
+def _tokenize_java_unicode(src: str) -> List[Tok]:
+    tokens: List[Tok] = []
+    line = 1
+    pos = 0
+    n = len(src)
+    while pos < n:
+        m = _UNI_TOKEN_RE.match(src, pos)
+        if not m:
+            if src[pos] == '\n':
+                line += 1
+            pos += 1
+            continue
+        k = m.lastgroup
+        txt = m.group(0)
+        s, e = m.start(), m.end()
+        if k not in ('WS', 'COMMENT'):
+            tokens.append(Tok(k, txt, s, e, line))
+        line += txt.count('\n')
+        pos = e
+    return tokens
+
+
+def _is_pure_nonthrowing_atom(toks: Sequence[Tok]) -> bool:
+    """True iff `toks` is a single value expression that CANNOT throw any JVM exception:
+    literal (or `-lit`), local identifier, or `this.<field>`."""
+    if not toks:
+        return False
+    if len(toks) == 1:
+        t = toks[0]
+        if t.kind in ('INT', 'FLOAT', 'STR', 'CHR'):
+            return True
+        if t.kind == 'ID' and (
+            t.text in ('true', 'false', 'null') or t.text not in JAVA_KEYWORDS
+        ):
+            return True
+        return False
+    if len(toks) == 2 and toks[0].text == '-' and toks[1].kind in ('INT', 'FLOAT'):
+        return True
+    if (
+        len(toks) == 3
+        and toks[0].text == 'this'
+        and toks[1].text == '.'
+        and toks[2].kind == 'ID'
+        and toks[2].text not in JAVA_KEYWORDS
+    ):
+        return True
+    return False
+
+
+def _is_pure_nonthrowing_stmt(toks: Sequence[Tok]) -> bool:
+    """True iff `toks` is a single standalone Java statement that CANNOT throw any JVM exception:
+    - `local = atom;`
+    - `this.field = atom;`
+    - `local++;` / `local--;` / `++local;` / `--local;`
+    - `local <non-dividing-op>= atom;` (never `/=` or `%=`)."""
+    if len(toks) < 3 or toks[-1].text != ';':
+        return False
+    body = toks[:-1]
+    # `local++;` / `local--;` / `++local;` / `--local;`
+    if len(body) == 2:
+        if (
+            body[0].kind == 'ID'
+            and body[0].text not in JAVA_KEYWORDS
+            and body[1].text in ('++', '--')
+        ):
+            return True
+        if (
+            body[0].text in ('++', '--')
+            and body[1].kind == 'ID'
+            and body[1].text not in JAVA_KEYWORDS
+        ):
+            return True
+        return False
+    # `local = atom;` or `local += atom;`
+    if body[0].kind == 'ID' and body[0].text not in JAVA_KEYWORDS:
+        if body[1].text == '=' or body[1].text in _NONTHROWING_COMPOUND_OPS:
+            return _is_pure_nonthrowing_atom(body[2:])
+    # `this.field = atom;`
+    if (
+        len(body) >= 5
+        and body[0].text == 'this'
+        and body[1].text == '.'
+        and body[2].kind == 'ID'
+        and body[2].text not in JAVA_KEYWORDS
+        and body[3].text == '='
+    ):
+        return _is_pure_nonthrowing_atom(body[4:])
+    return False
+
+
+def _is_unchecked_only_stmt(toks: Sequence[Tok]) -> bool:
+    """True iff `toks` is a simple statement that can ONLY throw unchecked RuntimeExceptions/Errors
+    (never any checked Exception subclass):
+    - `<local>.getClass();`
+    - simple array/field/arithmetic assignment with no method calls, `new`, or `throw`."""
+    if len(toks) < 3 or toks[-1].text != ';':
+        return False
+    body = toks[:-1]
+    if (
+        len(body) == 5
+        and body[0].kind == 'ID'
+        and body[0].text not in JAVA_KEYWORDS
+        and body[1].text == '.'
+        and body[2].text == 'getClass'
+        and body[3].text == '('
+        and body[4].text == ')'
+    ):
+        return True
+    # Must contain an assignment `=` (or compound assign), no method invocations (`ID (`),
+    # no `new`, `throw`, `return`, `class`, `super`, `::`, `->`, and no class-qualified static accesses.
+    has_assign = False
+    for idx, t in enumerate(body):
+        if t.text in ('new', 'throw', 'return', 'break', 'continue', 'try', 'catch', 'finally', 'synchronized', '::', '->', 'class', 'super'):
+            return False
+        if t.text == '(' and idx > 0 and body[idx - 1].kind == 'ID':
+            return False
+        if t.text in ('=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=', '>>>='):
+            has_assign = True
+        # Reject capitalized type-like prefix before `.` (could trigger static `<clinit>` / external call)
+        if t.text == '.' and idx > 0 and body[idx - 1].kind == 'ID':
+            prev_t = body[idx - 1].text
+            if prev_t != 'this' and prev_t[0].isupper():
+                return False
+    return has_assign
+
+
+def _parse_try_handlers(toks: Sequence[Tok], fwd: Dict[int, int], try_idx: int):
+    """Given `toks[try_idx].text == 'try'`, return `(try_close_idx, catches, has_finally, end_idx)`
+    where `catches` is a list of `(catch_types: List[str], body_open: int, body_close: int)`."""
+    n = len(toks)
+    if try_idx + 1 >= n or toks[try_idx + 1].text != '{':
+        return None
+    try_close = fwd.get(try_idx + 1)
+    if try_close is None:
+        return None
+    pos = try_close + 1
+    catches = []
+    has_finally = False
+    end_idx = try_close
+    while pos < n:
+        if toks[pos].text == 'catch':
+            if pos + 1 >= n or toks[pos + 1].text != '(':
+                return None
+            p_close = fwd.get(pos + 1)
+            if p_close is None or p_close + 1 >= n or toks[p_close + 1].text != '{':
+                return None
+            b_open = p_close + 1
+            b_close = fwd.get(b_open)
+            if b_close is None:
+                return None
+            # Extract caught exception type names (everything before the parameter name at p_close - 1)
+            type_toks = [t.text for t in toks[pos + 2 : p_close - 1] if t.text != 'final']
+            raw_types = ''.join(type_toks).split('|') if type_toks else []
+            catches.append((raw_types, b_open, b_close))
+            end_idx = b_close
+            pos = b_close + 1
+        elif toks[pos].text == 'finally':
+            if pos + 1 >= n or toks[pos + 1].text != '{':
+                return None
+            f_close = fwd.get(pos + 1)
+            if f_close is None:
+                return None
+            has_finally = True
+            end_idx = f_close
+            pos = f_close + 1
+            break
+        else:
+            break
+    if not catches and not has_finally:
+        return None
+    return try_close, catches, has_finally, end_idx
+
+
+def _catch_block_unconditionally_exits(toks: Sequence[Tok], b_open: int, b_close: int) -> bool:
+    """Conservatively return True iff the catch block `{ ... }` cannot fall through to
+    the statement immediately following the `try/catch` (its last top-level statement is
+    `throw`, `return`, `break`, or `continue`)."""
+    if b_close <= b_open + 1:
+        return False
+    # Find the start token of the last top-level statement at brace depth 0 inside `{ ... }`.
+    depth = 0
+    stmt_start = b_open + 1
+    last_stmt_start = None
+    for i in range(b_open + 1, b_close):
+        txt = toks[i].text
+        if txt in ('{', '(', '['):
+            if depth == 0 and last_stmt_start is None:
+                last_stmt_start = stmt_start
+            depth += 1
+        elif txt in ('}', ')', ']'):
+            depth -= 1
+            if depth == 0 and txt == '}':
+                stmt_start = i + 1
+        elif depth == 0 and txt == ';':
+            last_stmt_start = stmt_start
+            stmt_start = i + 1
+    if last_stmt_start is None or stmt_start != b_close:
+        return False
+    return toks[last_stmt_start].text in ('throw', 'return', 'break', 'continue')
+
+
+def _is_known_checked_exception(type_name: str) -> bool:
+    if not type_name:
+        return False
+    simple = type_name.rsplit('.', 1)[-1]
+    return simple in _KNOWN_CHECKED_EXCEPTIONS
+
+
+def _classify_move_try_equivalent(orig_txt: str, mut_txt: str) -> Optional[str]:
+    """Provably-sound equivalence classifier for `move_try` mutations (Rules E1, E2, E3)."""
+    ot = _tokenize_java_unicode(orig_txt)
+    mt = _tokenize_java_unicode(mut_txt)
+    lo = 0
+    lim = min(len(ot), len(mt))
+    while lo < lim and ot[lo].text == mt[lo].text:
+        lo += 1
+    ro, rm = len(ot) - 1, len(mt) - 1
+    while ro >= lo and rm >= lo and ot[ro].text == mt[rm].text:
+        ro -= 1
+        rm -= 1
+    if ro < lo or rm < lo:
+        return None
+    o_slice = ot[lo : ro + 1]
+    m_slice = mt[lo : rm + 1]
+
+    # Case 1: Opening-boundary move (`try { S` <-> `S try {`)
+    #   orig = `try { S` and mut = `S try {`   (moved out of try start)
+    #   orig = `S try {` and mut = `try { S`   (moved into try start)
+    moved_open = None
+    try_toks = None
+    try_idx = -1
+    if (
+        len(o_slice) >= 5
+        and o_slice[0].text == 'try'
+        and o_slice[1].text == '{'
+        and m_slice[-2].text == 'try'
+        and m_slice[-1].text == '{'
+        and [t.text for t in o_slice[2:]] == [t.text for t in m_slice[:-2]]
+    ):
+        moved_open = o_slice[2:]
+        try_toks = ot
+        try_idx = lo
+    elif (
+        len(m_slice) >= 5
+        and m_slice[0].text == 'try'
+        and m_slice[1].text == '{'
+        and o_slice[-2].text == 'try'
+        and o_slice[-1].text == '{'
+        and [t.text for t in m_slice[2:]] == [t.text for t in o_slice[:-2]]
+    ):
+        moved_open = m_slice[2:]
+        try_toks = mt
+        try_idx = lo
+
+    if moved_open is not None:
+        if _is_pure_nonthrowing_stmt(moved_open):
+            return 'equiv_try_nonthrowing_open'
+        fwd, _ = _build_matching_brackets(try_toks)
+        parsed = _parse_try_handlers(try_toks, fwd, try_idx)
+        if parsed is not None:
+            _tclose, catches, has_finally, _end = parsed
+            if (
+                not has_finally
+                and catches
+                and all(
+                    bool(ctypes) and all(_is_known_checked_exception(ct) for ct in ctypes)
+                    for ctypes, _, _ in catches
+                )
+                and _is_unchecked_only_stmt(moved_open)
+            ):
+                return 'equiv_try_checked_only_open'
+        return None
+
+    # Case 2: Closing-boundary move (`try { ... S } H` -> `try { ... } H S`)
+    # In the diff window:
+    #   o_slice = `S } H`
+    #   m_slice = `} H S`
+    if len(o_slice) >= 5 and len(m_slice) == len(o_slice) and m_slice[0].text == '}':
+        # Find where `S` ends in `o_slice`: `o_slice[k:] == m_slice[:-k]` where `o_slice[k].text == '}'`
+        for k in range(3, len(o_slice)):
+            if (
+                o_slice[k].text == '}'
+                and [t.text for t in o_slice[:k]] == [t.text for t in m_slice[len(m_slice) - k :]]
+                and [t.text for t in o_slice[k:]] == [t.text for t in m_slice[: len(m_slice) - k]]
+            ):
+                moved_close = o_slice[:k]
+                if not _is_pure_nonthrowing_stmt(moved_close):
+                    return None
+                fwd_o, rev_o = _build_matching_brackets(ot)
+                t_close_idx = lo + k
+                t_open_idx = rev_o.get(t_close_idx)
+                if t_open_idx is None or t_open_idx < 1 or ot[t_open_idx - 1].text != 'try':
+                    return None
+                parsed = _parse_try_handlers(ot, fwd_o, t_open_idx - 1)
+                if parsed is None:
+                    return None
+                _tc, catches, has_finally, end_idx = parsed
+                if end_idx != ro or has_finally or not catches:
+                    return None
+                if all(
+                    _catch_block_unconditionally_exits(ot, bo, bc)
+                    for _, bo, bc in catches
+                ):
+                    return 'equiv_try_nonthrowing_close_no_fallthrough'
+                return None
+
+    return None
+
 
 def classify_equivalent_mutation(mut_rec: dict) -> Optional[str]:
     """Conservatively classify mathematically / JLS observationally equivalent single-point mutations.
@@ -1459,6 +1842,9 @@ def classify_equivalent_mutation(mut_rec: dict) -> Optional[str]:
                                 ):
                                     return 'equiv_distinct_const_array_inits'
         return None
+
+    if kind == 'move_try':
+        return _classify_move_try_equivalent(orig_txt, mut_txt)
 
     if kind == 'delete_assign':
         m_self = re.match(r'^([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\1\s*;$', line_txt)
