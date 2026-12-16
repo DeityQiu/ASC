@@ -83,7 +83,10 @@ def grade_field(spec: Dict[str, Any], actual: Any) -> Tuple[bool, Any, Any]:
     expected = spec["value"]
 
     if ftype == "exact_str":
-        act_norm = actual.strip() if isinstance(actual, str) else actual
+        if isinstance(actual, str):
+            act_norm = actual if (isinstance(expected, str) and expected != expected.strip()) else actual.strip()
+        else:
+            act_norm = actual
         return (act_norm == expected), expected, act_norm
 
     if ftype == "java_class":

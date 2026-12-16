@@ -150,6 +150,42 @@ class TestAgentEvalSuite(unittest.TestCase):
         self.assertEqual(res["passed_fields"], 62)
         self.assertEqual(res["task_accuracy"], 1.0)
 
+    def test_tier3_tier3b_and_adversarial_questions_schema_and_exact_str_whitespace(self) -> None:
+        # Verify exact_str preserves intentional leading/trailing whitespace in expected values.
+        ok, exp, act = evaluate.grade_field({"type": "exact_str", "value": "No System TLS: "}, "No System TLS: ")
+        self.assertTrue(ok)
+        self.assertEqual(act, exp)
+        bad, _, _ = evaluate.grade_field({"type": "exact_str", "value": "No System TLS: "}, "No System TLS:")
+        self.assertFalse(bad)
+
+        specs = [
+            ("questions_tier3.json", 20, 91),
+            ("questions_tier3b.json", 32, 119),
+            ("questions_tier3b_adversarial.json", 10, 40),
+        ]
+        for fname, exp_tasks, exp_fields in specs:
+            doc = json.loads(evaluate.DEFAULT_QUESTIONS_PATH.with_name(fname).read_text(encoding="utf-8"))
+            tasks = doc["tasks"]
+            self.assertEqual(len(tasks), exp_tasks, fname)
+            canonical = {}
+            for task in tasks:
+                schema_keys = set(task["answer_schema"].keys())
+                gt_keys = set(task["ground_truth"].keys())
+                self.assertEqual(schema_keys, gt_keys, f"{fname}:{task['id']}")
+                self.assertTrue(task.get("bytecode_evidence"), f"Missing bytecode_evidence on {fname}:{task['id']}")
+                canonical[task["id"]] = {k: spec["value"] for k, spec in task["ground_truth"].items()}
+            res = evaluate.grade_answers(doc, canonical)
+            self.assertEqual(res["passed_tasks"], exp_tasks, fname)
+            self.assertEqual(res["total_fields"], exp_fields, fname)
+            self.assertEqual(res["passed_fields"], exp_fields, fname)
+            self.assertEqual(res["task_accuracy"], 1.0, fname)
+
+        manifest = json.loads(
+            evaluate.DEFAULT_QUESTIONS_PATH.with_name("tier3b_sample_manifest.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["seed"], 20261216)
+        self.assertEqual(len(manifest["samples"]), 32)
+
 
 if __name__ == "__main__":
     unittest.main()

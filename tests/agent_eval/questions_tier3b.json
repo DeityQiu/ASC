@@ -1,0 +1,625 @@
+{
+  "benchmark": "droidasc-phase3b-agent-re-eval-tier3b-neutral-v1",
+  "description": "32 behavioral Android reverse-engineering tasks sampled via fixed-seed random stratified sampling (seed=20261216, sample_tier3b.py) purely from raw Dalvik DEX structural features (try_catch, synchronized, switch, loop_large; 2 per stratum x 4 strata x 4 real APKs) without inspecting either decompiler's output during sampling or ground-truth authoring. Ground truth is derived exclusively from raw Dalvik DEX bytecode and try/catch tables.",
+  "sampling": {
+    "script": "tests/agent_eval/sample_tier3b.py",
+    "manifest": "tests/agent_eval/tier3b_sample_manifest.json",
+    "seed": 20261216,
+    "strata": ["try_catch", "synchronized", "switch", "loop_large"],
+    "per_stratum_per_apk": 2
+  },
+  "apks": {
+    "clash": {
+      "filename": "Clash.apk",
+      "package": "com.github.metacubex.clash.meta",
+      "dex_count": 1
+    },
+    "kernelsu": {
+      "filename": "KernelSU_v0.9.5_11872-release.apk",
+      "package": "me.weishu.kernelsu",
+      "dex_count": 1
+    },
+    "mt": {
+      "filename": "MT2.26.4.apk",
+      "package": "bin.mt.plus",
+      "dex_count": 4
+    },
+    "reqable": {
+      "filename": "reqable-app-android-arm64.apk",
+      "package": "com.reqable.android",
+      "dex_count": 1
+    }
+  },
+  "tasks": [
+    {
+      "id": "T3B_01",
+      "apk_tag": "clash",
+      "category": "try_catch",
+      "prompt": "In Clash.apk, inspect androidx.appcompat.widget.SearchView$SearchAutoComplete.ensureImeVisible(). Report: (1) the Android SDK_INT integer threshold separating the API 29+ path from the reflection path, (2) whether the pre-threshold reflection call passes Boolean.TRUE inside its Object[] arguments (boolean), (3) the fully qualified exception class caught around the reflective invoke (e.g. \"java.lang.Exception\"), and (4) whether that exception is swallowed and the method returns normally (boolean).",
+      "answer_schema": {
+        "api_threshold_int": "integer",
+        "pre_api_29_invokes_with_boolean_true": "boolean",
+        "caught_exception_class": "string",
+        "swallows_exception_and_returns": "boolean"
+      },
+      "ground_truth": {
+        "api_threshold_int": {"type": "int", "value": 29},
+        "pre_api_29_invokes_with_boolean_true": {"type": "bool", "value": true},
+        "caught_exception_class": {"type": "java_class", "value": "java.lang.Exception"},
+        "swallows_exception_and_returns": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Landroidx/appcompat/widget/SearchView$SearchAutoComplete;->ensureImeVisible()V: 0002 const/16 29; 0004 if-lt SDK_INT,29 -> reflection path; 0020..0027 new Object[]{Boolean.TRUE}, Method.invoke; TRIES [0020..002a) -> Ljava/lang/Exception;->002a (return-void)."
+    },
+    {
+      "id": "T3B_02",
+      "apk_tag": "clash",
+      "category": "try_catch",
+      "prompt": "In Clash.apk, analyze androidx.core.graphics.TypefaceCompatApi26Impl.createFromFontInfo(Context, FontsContractCompat$FontInfo[], int). Report: (1) the exact file-open mode string passed to ContentResolver.openFileDescriptor(...) when isFontFamilyPrivateAPIAvailable() is false, (2) whether catching IOException in that path returns null (boolean), (3) the length of the Object[] argument array passed to mAddFontFromBuffer.invoke(...) when isFontFamilyPrivateAPIAvailable() is true (integer), and (4) whether catching IllegalAccessException or InvocationTargetException from mAddFontFromBuffer.invoke(...) causes abortCreation(family) to be called and null returned (boolean).",
+      "answer_schema": {
+        "open_file_mode": "string",
+        "returns_null_on_io_exception": "boolean",
+        "add_font_from_buffer_arg_count": "integer",
+        "aborts_creation_on_reflect_exception": "boolean"
+      },
+      "ground_truth": {
+        "open_file_mode": {"type": "exact_str", "value": "r"},
+        "returns_null_on_io_exception": {"type": "bool", "value": true},
+        "add_font_from_buffer_arg_count": {"type": "int", "value": 5},
+        "aborts_creation_on_reflect_exception": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Landroidx/core/graphics/TypefaceCompatApi26Impl;->createFromFontInfo: 0017 const-string 'r'; TRIES [0015..0024),[003e..0041),[0048..004c) -> IOException->004c (return null); 00a0 new-array length 5; TRIES [0092..00ba) -> IllegalAccessException/InvocationTargetException->00bb sets v6=0 -> 00bd calls abortCreation and returns null."
+    },
+    {
+      "id": "T3B_03",
+      "apk_tag": "clash",
+      "category": "synchronized",
+      "prompt": "In Clash.apk, inspect okhttp3.Dispatcher.promoteAndExecute(). Report: (1) whether the synchronized block acquires the monitor on `this` (boolean), (2) the integer threshold compared against runningAsyncCalls.size() inside the synchronized block, (3) whether runningCallsCount() is invoked inside the synchronized block before releasing the monitor (boolean), and (4) whether executorService() is invoked outside the synchronized block after releasing the monitor (boolean).",
+      "answer_schema": {
+        "monitors_this": "boolean",
+        "max_running_async_calls_threshold": "integer",
+        "calls_running_calls_count_inside_sync": "boolean",
+        "calls_executor_service_outside_sync": "boolean"
+      },
+      "ground_truth": {
+        "monitors_this": {"type": "bool", "value": true},
+        "max_running_async_calls_threshold": {"type": "int", "value": 64},
+        "calls_running_calls_count_inside_sync": {"type": "bool", "value": true},
+        "calls_executor_service_outside_sync": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lokhttp3/Dispatcher;->promoteAndExecute()V: 0007 monitor-enter v4 (this); 0025 const/16 64 compared via if-lt against runningAsyncCalls.size(); 0033 runningCallsCount(); 0038 monitor-exit v4; 0047 executorService() after monitor-exit."
+    },
+    {
+      "id": "T3B_04",
+      "apk_tag": "clash",
+      "category": "synchronized",
+      "prompt": "In Clash.apk, inspect com.github.kr328.clash.design.databinding.AdapterFileBindingImpl.setMore(FileAdapter$$ExternalSyntheticLambda0). Report: (1) the integer bitmask OR-ed into this.mDirtyFlags inside synchronized(this), (2) the integer property ID passed to notifyPropertyChanged(int), (3) whether notifyPropertyChanged(...) is invoked outside the synchronized block (boolean), and (4) whether requestRebind() is invoked after notifyPropertyChanged(...) (boolean).",
+      "answer_schema": {
+        "dirty_flags_or_mask": "integer",
+        "notify_property_id": "integer",
+        "calls_notify_outside_sync": "boolean",
+        "calls_request_rebind": "boolean"
+      },
+      "ground_truth": {
+        "dirty_flags_or_mask": {"type": "int", "value": 2},
+        "notify_property_id": {"type": "int", "value": 19},
+        "calls_notify_outside_sync": {"type": "bool", "value": true},
+        "calls_request_rebind": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex AdapterFileBindingImpl->setMore: 0002 monitor-enter v4; 0005 const-wide/16 2; 0007 or-long; 000a monitor-exit v4; 000b const/16 19 -> notifyPropertyChanged(19); 0010 requestRebind()."
+    },
+    {
+      "id": "T3B_05",
+      "apk_tag": "clash",
+      "category": "switch",
+      "prompt": "In Clash.apk, inspect androidx.core.provider.FontRequestWorker$1.call(). It switches on this.$r8$classId. Report: (1) whether the $r8$classId == 0 branch catches Throwable around FontRequestWorker.getFontSync(...) (boolean), (2) whether the default ($r8$classId != 0) branch catches Throwable around FontRequestWorker.getFontSync(...) (boolean), and (3) the integer error code passed to new TypefaceResult(int) in the catch handler.",
+      "answer_schema": {
+        "case0_catches_throwable": "boolean",
+        "default_catches_throwable": "boolean",
+        "fallback_error_code": "integer"
+      },
+      "ground_truth": {
+        "case0_catches_throwable": {"type": "bool", "value": false},
+        "default_catches_throwable": {"type": "bool", "value": true},
+        "fallback_error_code": {"type": "int", "value": -3}
+      },
+      "bytecode_evidence": "classes.dex FontRequestWorker$1->call: packed-switch base=0002 case 0->0019 (getFontSync without try); default 0005..0011 TRIES->ALL->0012 new TypefaceResult(-3)."
+    },
+    {
+      "id": "T3B_06",
+      "apk_tag": "clash",
+      "category": "switch",
+      "prompt": "In Clash.apk, inspect androidx.fragment.app.SpecialEffectsController$1.run(). It switches on this.$r8$classId. Report: (1) whether the $r8$classId == 0 branch checks mPendingOperations.contains(val$operation) (boolean), (2) whether the $r8$classId == 0 branch invokes _applyState(View, int) when that check succeeds (boolean), and (3) whether the default ($r8$classId != 0) branch removes val$operation from both mPendingOperations and mRunningOperations (boolean).",
+      "answer_schema": {
+        "case0_checks_pending_contains": "boolean",
+        "case0_calls_apply_state": "boolean",
+        "default_removes_from_pending_and_running": "boolean"
+      },
+      "ground_truth": {
+        "case0_checks_pending_contains": {"type": "bool", "value": true},
+        "case0_calls_apply_state": {"type": "bool", "value": true},
+        "default_removes_from_pending_and_running": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex SpecialEffectsController$1->run: packed-switch base=0002 case 0->0014 checks mPendingOperations.contains(op) and calls _applyState(mView, mFinalState); default 0005..0013 calls mPendingOperations.remove(op) and mRunningOperations.remove(op)."
+    },
+    {
+      "id": "T3B_07",
+      "apk_tag": "clash",
+      "category": "loop_large",
+      "prompt": "In Clash.apk, analyze kotlinx.coroutines.JobSupport.join(Continuation). Report: (1) whether the initial state-polling loop continues retrying when startInternal(state) returns a negative integer (< 0) (boolean), (2) whether, when state is not an Incomplete instance and the continuation context contains an inactive Job, join throws that Job's getCancellationException() (boolean), (3) the integer resume-mode argument passed to new CancellableContinuationImpl(int, Continuation), and (4) whether join returns Unit.INSTANCE when the coroutine does not suspend (boolean).",
+      "answer_schema": {
+        "loops_when_start_internal_negative": "boolean",
+        "throws_cancellation_if_context_job_inactive": "boolean",
+        "continuation_mode_arg": "integer",
+        "returns_unit_when_not_suspended": "boolean"
+      },
+      "ground_truth": {
+        "loops_when_start_internal_negative": {"type": "bool", "value": true},
+        "throws_cancellation_if_context_job_inactive": {"type": "bool", "value": true},
+        "continuation_mode_arg": {"type": "int", "value": 1},
+        "returns_unit_when_not_suspended": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex JobSupport->join: 0027 startInternal(v0); 002b if-ltz v0, -02bh (branches back to 0000 when <0); 0018..0023 !isActive() -> throw getCancellationException(); 0033 const/4 v1,1 -> CancellableContinuationImpl(1, intercepted); 005b returns Unit.INSTANCE."
+    },
+    {
+      "id": "T3B_08",
+      "apk_tag": "clash",
+      "category": "loop_large",
+      "prompt": "In Clash.apk, analyze the coroutine state machine in com.github.kr328.clash.NewProfileActivity.main(Continuation). Report: (1) the highest valid integer continuation label handled without throwing IllegalStateException, (2) the integer continuation label saved before calling SelectImplementation.doSelect(...) inside the isActive loop, (3) the number of select clauses registered on SelectImplementation in each iteration of the isActive loop (integer), and (4) whether the method returns Unit.INSTANCE when JobKt.isActive(...) becomes false (boolean).",
+      "answer_schema": {
+        "max_valid_label": "integer",
+        "select_loop_label": "integer",
+        "select_clause_count": "integer",
+        "returns_unit_when_inactive": "boolean"
+      },
+      "ground_truth": {
+        "max_valid_label": {"type": "int", "value": 4},
+        "select_loop_label": {"type": "int", "value": 4},
+        "select_clause_count": {"type": "int", "value": 2},
+        "returns_unit_when_inactive": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex NewProfileActivity->main: valid labels 0,1,2,3,4 (others throw IllegalStateException at 0030); 0095..00ca isActive loop registers 2 clauses (events.getOnReceive & design.requests.getOnReceive), stores label=4, calls doSelect; 00cb returns Unit.INSTANCE."
+    },
+    {
+      "id": "T3B_09",
+      "apk_tag": "kernelsu",
+      "category": "try_catch",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, inspect B3.o.l(X509TrustManager). Report: (1) the fully qualified exception class caught around SSLContext initialization, (2) the fully qualified exception class constructed and thrown in the catch block, (3) the exact string literal prefix prepended to the caught exception in the thrown message (including trailing space if any), and (4) the length of the TrustManager[] array passed to SSLContext.init(...) (integer).",
+      "answer_schema": {
+        "caught_exception_class": "string",
+        "thrown_exception_class": "string",
+        "error_message_prefix": "string",
+        "trust_manager_array_length": "integer"
+      },
+      "ground_truth": {
+        "caught_exception_class": {"type": "java_class", "value": "java.security.GeneralSecurityException"},
+        "thrown_exception_class": {"type": "java_class", "value": "java.lang.AssertionError"},
+        "error_message_prefix": {"type": "exact_str", "value": "No System TLS: "},
+        "trust_manager_array_length": {"type": "int", "value": 1}
+      },
+      "bytecode_evidence": "classes.dex LB3/o;->l: 0004 new-array length 1 [TrustManager]; TRIES [0000..0017) -> GeneralSecurityException->0018; constructs AssertionError(\"No System TLS: \" + e, e) and throws."
+    },
+    {
+      "id": "T3B_10",
+      "apk_tag": "kernelsu",
+      "category": "try_catch",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze U0.b.s(boolean). Report: (1) the extra 4th command-line flag string passed in the first try block when the boolean parameter is true (e.g. \"-g\"), (2) the 2nd command-line flag string passed with \"su\" in the second try block when the boolean parameter is false, (3) the exact Log tag string used in both catch blocks, and (4) the final fallback shell command string invoked if both try blocks throw.",
+      "answer_schema": {
+        "true_branch_extra_flag": "string",
+        "false_branch_su_flag": "string",
+        "log_tag": "string",
+        "final_fallback_command": "string"
+      },
+      "ground_truth": {
+        "true_branch_extra_flag": {"type": "exact_str", "value": "-g"},
+        "false_branch_su_flag": {"type": "exact_str", "value": "-mm"},
+        "log_tag": {"type": "exact_str", "value": "KsuCli"},
+        "final_fallback_command": {"type": "exact_str", "value": "sh"}
+      },
+      "bytecode_evidence": "classes.dex LU0/b;->s(Z): first try [000d..002a) param==true -> [G(),\"debug\",\"su\",\"-g\"]; catch1 Log.w(\"KsuCli\",\"ksu failed: \",t); second try [0034..0049) param==false -> [\"su\",\"-mm\"]; catch2 Log.e(\"KsuCli\",\"su failed: \",t) -> [\"sh\"]."
+    },
+    {
+      "id": "T3B_11",
+      "apk_tag": "kernelsu",
+      "category": "synchronized",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, inspect i.a.Z(). Report: (1) whether the synchronized block locks on the class object i.a.class (boolean), (2) whether the static field i.a.b is checked for null both before entering the synchronized block and again inside it (double-checked locking) (boolean), and (3) the integer argument passed to the i.a(int) constructor when instantiating the singleton.",
+      "answer_schema": {
+        "synchronizes_on_class_literal": "boolean",
+        "double_checked_null_guard": "boolean",
+        "ctor_int_arg": "integer"
+      },
+      "ground_truth": {
+        "synchronizes_on_class_literal": {"type": "bool", "value": true},
+        "double_checked_null_guard": {"type": "bool", "value": true},
+        "ctor_int_arg": {"type": "int", "value": 0}
+      },
+      "bytecode_evidence": "classes.dex Li/a;->Z: 0000..0006 checks b!=null; 0007 const-class Li/a; 0009 monitor-enter; 000a..0014 re-checks b==null, new Li/a(0), sput b."
+    },
+    {
+      "id": "T3B_12",
+      "apk_tag": "kernelsu",
+      "category": "synchronized",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze t0.h1.a(t0.a, M.r, U.a). Report: (1) the fully qualified static lock field acquired by monitor-enter (\"pkg.Class.field\"), (2) whether W.o.a() is called outside the synchronized block after releasing the monitor (boolean), (3) the integer resource tag ID passed to View.getTag(int) and View.setTag(int, Object), and (4) whether viewGroup.removeAllViews() is called when viewGroup.getChildCount() <= 0 (boolean).",
+      "answer_schema": {
+        "sync_lock_owner_field": "string",
+        "calls_w_o_a_outside_sync": "boolean",
+        "view_tag_id": "integer",
+        "removes_all_views_when_empty": "boolean"
+      },
+      "ground_truth": {
+        "sync_lock_owner_field": {"type": "java_class_method", "value": "W.o.b"},
+        "calls_w_o_a_outside_sync": {"type": "bool", "value": true},
+        "view_tag_id": {"type": "int", "value": 2131034202},
+        "removes_all_views_when_empty": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lt0/h1;->a: 002b sget-object LW/o;->b; 002d monitor-enter; 0036 monitor-exit; 0037 invoke-static LW/o;->a(); 0042 if-lez getChildCount -> 0051 removeAllViews(); 007f const 2131034202 used for getTag/setTag."
+    },
+    {
+      "id": "T3B_13",
+      "apk_tag": "kernelsu",
+      "category": "switch",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, inspect i3.q.c(). It switches on this.h and passes a static field of i3.w0 to this.i.n(Object). Report the simple field name on i3.w0 passed for: (1) case 0, (2) case 1, and (3) the default branch.",
+      "answer_schema": {
+        "case0_enum_field": "string",
+        "case1_enum_field": "string",
+        "default_enum_field": "string"
+      },
+      "ground_truth": {
+        "case0_enum_field": {"type": "java_member", "value": "i"},
+        "case1_enum_field": {"type": "java_member", "value": "j"},
+        "default_enum_field": {"type": "java_member", "value": "k"}
+      },
+      "bytecode_evidence": "classes.dex Li3/q;->c: packed-switch base=0002 payload [(0,33),(1,18)]; case 0->0023 Li3/w0;->i; case 1->0014 Li3/w0;->j; default 0005 Li3/w0;->k."
+    },
+    {
+      "id": "T3B_14",
+      "apk_tag": "kernelsu",
+      "category": "switch",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, inspect J.I1.l(Object, Object). It switches on this.i. Report: (1) the class and method invoked on J.J1 in case 0 (\"pkg.Class.method\"), (2) the class and method invoked on J.J1 in the default branch (\"pkg.Class.method\"), (3) the class to which this.o is cast in case 0 (\"pkg.Class\"), and (4) the integer literal OR-ed with this.m before passing to M.p.V(int).",
+      "answer_schema": {
+        "case0_called_method": "string",
+        "default_called_method": "string",
+        "case0_cast_class": "string",
+        "m_or_mask": "integer"
+      },
+      "ground_truth": {
+        "case0_called_method": {"type": "java_class_method", "value": "J.J1.b"},
+        "default_called_method": {"type": "java_class_method", "value": "J.J1.a"},
+        "case0_cast_class": {"type": "java_class", "value": "i0.e"},
+        "m_or_mask": {"type": "int", "value": 1}
+      },
+      "bytecode_evidence": "classes.dex LJ/I1;->l: packed-switch base=0002 payload [(0,38)]; case 0->0028 casts this.o to Li0/e, calls LJ/J1;->b; default 0005 casts this.o to Lh0/c, calls LJ/J1;->a; both do or-int/lit8 this.m, 1."
+    },
+    {
+      "id": "T3B_15",
+      "apk_tag": "kernelsu",
+      "category": "loop_large",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze y2.q.v(List, K2.c). Report: (1) the fallback helper class and method invoked when the List does not implement RandomAccess and passes the mutability check (\"pkg.Class.method\"), (2) whether elements for which predicate.n(element) returns Boolean.TRUE are removed rather than kept (boolean), and (3) whether the trailing List.remove(int) cleanup loop iterates from the end index downward (step -1) (boolean).",
+      "answer_schema": {
+        "non_random_access_helper": "string",
+        "removes_when_predicate_true": "boolean",
+        "tail_removal_descending": "boolean"
+      },
+      "ground_truth": {
+        "non_random_access_helper": {"type": "java_class_method", "value": "y2.q.u"},
+        "removes_when_predicate_true": {"type": "bool", "value": true},
+        "tail_removal_descending": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Ly2/q;->v: 000a !(v6 instanceof RandomAccess) -> 001e Ly2/q;->u; 0039 if-ne v4,1 -> skips copy when predicate true (removes); 0055..005c removes from lastIndex down to writeIdx via add-int/lit8 v7, -1."
+    },
+    {
+      "id": "T3B_16",
+      "apk_tag": "kernelsu",
+      "category": "loop_large",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze T2.g.u0(char, int, int, CharSequence). Report: (1) the bitmask tested on the 3rd parameter (int) to decide whether to default the start index to T2.g.n0(charSeq), (2) whether the non-String character-scanning loop decrements the index downward toward 0 (boolean), (3) the integer returned when the character is not found, and (4) the boolean ignoreCase flag passed as the 3rd argument to T2.a.X(char, char, boolean).",
+      "answer_schema": {
+        "default_start_index_flag_mask": "integer",
+        "scans_backwards": "boolean",
+        "not_found_return_value": "integer",
+        "ignore_case_passed_to_x": "boolean"
+      },
+      "ground_truth": {
+        "default_start_index_flag_mask": {"type": "int", "value": 2},
+        "scans_backwards": {"type": "bool", "value": true},
+        "not_found_return_value": {"type": "int", "value": -1},
+        "ignore_case_passed_to_x": {"type": "bool", "value": false}
+      },
+      "bytecode_evidence": "classes.dex LT2/g;->u0: 0002 and-int/lit8 v5,2; 002e..003f loops v4 += -1 while -1 < v4, calling T2/a;->X(ch, c, 0); returns -1 when not found."
+    },
+    {
+      "id": "T3B_17",
+      "apk_tag": "mt",
+      "category": "try_catch",
+      "prompt": "In MT2.26.4.apk, inspect org.bouncycastle.jce.provider.BouncyCastleProvider.loadAlgorithms(String, CryptoServiceProperties[]). Report: (1) the fully qualified exception class caught inside the loop, (2) whether catching that exception allows the loop to continue processing subsequent elements of the array (boolean), (3) the simple field name of java.util.logging.Level checked via LOG.isLoggable(...), and (4) the exact suffix string appended after getServiceName() in the logged message (including leading space if any).",
+      "answer_schema": {
+        "caught_exception_class": "string",
+        "continues_loop_after_catch": "boolean",
+        "log_level_field": "string",
+        "log_message_suffix": "string"
+      },
+      "ground_truth": {
+        "caught_exception_class": {"type": "java_class", "value": "org.bouncycastle.crypto.CryptoServiceConstraintsException"},
+        "continues_loop_after_catch": {"type": "bool", "value": true},
+        "log_level_field": {"type": "java_member", "value": "FINE"},
+        "log_message_suffix": {"type": "exact_str", "value": " ignored due to constraints"}
+      },
+      "bytecode_evidence": "classes3.dex BouncyCastleProvider->loadAlgorithms: TRIES [0006..0010) -> CryptoServiceConstraintsException->0011; checks Level.FINE, logs 'service for ' + name + ' ignored due to constraints', then 0036 v0++ and loops to 0001."
+    },
+    {
+      "id": "T3B_18",
+      "apk_tag": "mt",
+      "category": "try_catch",
+      "prompt": "In MT2.26.4.apk, analyze com.alipay.sdk.m.m.b.a(Context). Report: (1) the integer flags argument passed to PackageManager.getPackageInfo(String, int), (2) the default placeholder string used when package name or version info is unavailable, (3) whether the already-obtained package name is still kept as the first field (rather than reset to \"-\") if getPackageInfo(...) throws an exception (boolean), and (4) the exact trailing literal string appended at the end of the returned value.",
+      "answer_schema": {
+        "package_info_flags": "integer",
+        "default_placeholder": "string",
+        "keeps_package_name_if_get_package_info_throws": "boolean",
+        "trailing_literal": "string"
+      },
+      "ground_truth": {
+        "package_info_flags": {"type": "int", "value": 64},
+        "default_placeholder": {"type": "exact_str", "value": "-"},
+        "keeps_package_name_if_get_package_info_throws": {"type": "bool", "value": true},
+        "trailing_literal": {"type": "exact_str", "value": ",-,-,-"}
+      },
+      "bytecode_evidence": "classes.dex Lcom/alipay/sdk/m/m/b;->a(Context): v0='-'; TRIES [0004..000c)->0033 (sets both '-'), [000c..0030)->0030 (v4=v0='-', v0=v1=pkgName); 0010 const/16 64; 004c const-string ',-,-,-'."
+    },
+    {
+      "id": "T3B_19",
+      "apk_tag": "mt",
+      "category": "synchronized",
+      "prompt": "In MT2.26.4.apk, inspect org.bouncycastle.asn1.ASN1ObjectIdentifier.getId(). Report: (1) whether the method synchronizes on `this` (boolean), (2) whether the parsed string is cached in the instance field `identifier` so parseContents is only called when `identifier` is null (boolean), and (3) the simple name of the static helper method called on `this.contents` to compute the string.",
+      "answer_schema": {
+        "synchronizes_on_this": "boolean",
+        "caches_parsed_identifier": "boolean",
+        "parser_method_name": "string"
+      },
+      "ground_truth": {
+        "synchronizes_on_this": {"type": "bool", "value": true},
+        "caches_parsed_identifier": {"type": "bool", "value": true},
+        "parser_method_name": {"type": "java_member", "value": "parseContents"}
+      },
+      "bytecode_evidence": "classes3.dex ASN1ObjectIdentifier->getId: public synchronized; monitor-enter this; if identifier==null -> identifier = parseContents(contents); returns identifier."
+    },
+    {
+      "id": "T3B_20",
+      "apk_tag": "mt",
+      "category": "synchronized",
+      "prompt": "In MT2.26.4.apk, analyze com.alipay.sdk.m.c0.d.a(com.alipay.sdk.m.c0.e, String, String, String, JsPromptResult). Report: (1) the exact prefix checked via startsWith(...) on the 3rd String parameter, (2) the exact substring checked via contains(...) on that parameter, (3) whether JsPromptResult.cancel() is still invoked even when those string checks fail (boolean), and (4) whether the method always returns true on normal completion regardless of those string checks (boolean).",
+      "answer_schema": {
+        "required_prefix": "string",
+        "required_substring": "string",
+        "always_calls_cancel": "boolean",
+        "always_returns_true": "boolean"
+      },
+      "ground_truth": {
+        "required_prefix": {"type": "exact_str", "value": "<head>"},
+        "required_substring": {"type": "exact_str", "value": "sdk_result_code:"},
+        "always_calls_cancel": {"type": "bool", "value": true},
+        "always_returns_true": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/alipay/sdk/m/c0/d;->a: synchronized on this; checks startsWith('<head>') and contains('sdk_result_code:'), both false branches jump to 001b which calls JsResult.cancel(), monitor-exit, and returns 1 (true)."
+    },
+    {
+      "id": "T3B_21",
+      "apk_tag": "mt",
+      "category": "switch",
+      "prompt": "In MT2.26.4.apk, analyze org.bouncycastle.crypto.engines.AEADBaseEngine.getOutputSize(int len), which switches on this.m_state.ord. Assume m_bufPos = 4 and MAC_SIZE = 16. Report: (1) the integer return value when m_state.ord == 3 and len == 10, (2) the integer return value when m_state.ord == 5 and len == 10, (3) the integer return value when m_state.ord == 0 (default) and len == 10, and (4) whether negative `len` inputs are clamped to 0 at entry via Math.max(0, len) (boolean).",
+      "answer_schema": {
+        "result_ord3_len10_buf4_mac16": "integer",
+        "result_ord5_len10_buf4_mac16": "integer",
+        "result_default_len10_buf4_mac16": "integer",
+        "clamps_negative_len_to_zero": "boolean"
+      },
+      "ground_truth": {
+        "result_ord3_len10_buf4_mac16": {"type": "int", "value": 30},
+        "result_ord5_len10_buf4_mac16": {"type": "int", "value": 0},
+        "result_default_len10_buf4_mac16": {"type": "int", "value": 26},
+        "clamps_negative_len_to_zero": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes2.dex AEADBaseEngine->getOutputSize: 0001 Math.max(0, len); packed-switch base=0009 cases 3,4->001b (len+bufPos+MAC=30); cases 5..8->0010 (Math.max(0, len+bufPos-MAC)=0); default->000c (len+MAC=26)."
+    },
+    {
+      "id": "T3B_22",
+      "apk_tag": "mt",
+      "category": "switch",
+      "prompt": "In MT2.26.4.apk, inspect com.google.android.material.color.utilities.MaterialDynamicColors$$ExternalSyntheticLambda49.apply(Object), which switches on this.$r8$classId. Report: (1) the fully qualified return type of the MaterialDynamicColors lambda invoked when $r8$classId == 0, (2) the fully qualified return type of the MaterialDynamicColors lambda invoked in the default ($r8$classId != 0) branch, and (3) the fully qualified class to which the Object parameter is cast in both branches.",
+      "answer_schema": {
+        "case0_return_type": "string",
+        "default_return_type": "string",
+        "arg_cast_type": "string"
+      },
+      "ground_truth": {
+        "case0_return_type": {"type": "java_class", "value": "com.google.android.material.color.utilities.DynamicColor"},
+        "default_return_type": {"type": "java_class", "value": "com.google.android.material.color.utilities.ToneDeltaPair"},
+        "arg_cast_type": {"type": "java_class", "value": "com.google.android.material.color.utilities.DynamicScheme"}
+      },
+      "bytecode_evidence": "classes.dex MaterialDynamicColors$$ExternalSyntheticLambda49->apply: packed-switch base=0002 case 0->000e returns DynamicColor; default 0005 returns ToneDeltaPair; both check-cast arg to DynamicScheme."
+    },
+    {
+      "id": "T3B_23",
+      "apk_tag": "mt",
+      "category": "loop_large",
+      "prompt": "In MT2.26.4.apk, analyze the constant-time lookup loop in org.bouncycastle.math.ec.custom.sec.SecT283K1Curve$1.lookup(int). Report: (1) the upper bound of the inner loop index (the number of `long` limbs copied per coordinate, integer), (2) the constant integer offset added to the table base index when reading the Y coordinate limbs, (3) the integer stride added to the table base index at the end of each outer loop iteration, and (4) the arithmetic right-shift amount used to form the sign-extended selection mask from `((i ^ index) - 1) >> shift`.",
+      "answer_schema": {
+        "inner_loop_limit": "integer",
+        "y_table_offset": "integer",
+        "outer_table_stride": "integer",
+        "mask_shift_bits": "integer"
+      },
+      "ground_truth": {
+        "inner_loop_limit": {"type": "int", "value": 5},
+        "y_table_offset": {"type": "int", "value": 5},
+        "outer_table_stride": {"type": "int", "value": 10},
+        "mask_shift_bits": {"type": "int", "value": 31}
+      },
+      "bytecode_evidence": "classes3.dex SecT283K1Curve$1->lookup: 0012 shr-int/lit8 v4,31; 0016 inner loop <5; 0027 y offset +5; 0034 outer stride +10."
+    },
+    {
+      "id": "T3B_24",
+      "apk_tag": "mt",
+      "category": "loop_large",
+      "prompt": "In MT2.26.4.apk, analyze org.bouncycastle.pqc.crypto.falcon.FalconCodec.trim_i8_encode(byte[] out, int out_off, int max_out_len, byte[] x, int logn, int bits). Report: (1) whether the method returns 0 if any element of `x` is outside [-maxv, maxv] (boolean), (2) whether passing `out == null` skips encoding and returns the computed `out_len` (boolean), (3) whether the method returns 0 when `out != null` and `out_len > max_out_len` (boolean), and (4) the exact integer `out_len` returned for `out == null`, `logn == 3`, `bits == 5` (assuming all 8 input bytes are in range).",
+      "answer_schema": {
+        "returns_zero_on_out_of_range": "boolean",
+        "returns_out_len_when_out_is_null": "boolean",
+        "returns_zero_when_out_len_exceeds_max": "boolean",
+        "out_len_logn3_bits5": "integer"
+      },
+      "ground_truth": {
+        "returns_zero_on_out_of_range": {"type": "bool", "value": true},
+        "returns_out_len_when_out_is_null": {"type": "bool", "value": true},
+        "returns_zero_when_out_len_exceeds_max": {"type": "bool", "value": true},
+        "out_len_logn3_bits5": {"type": "int", "value": 5}
+      },
+      "bytecode_evidence": "classes3.dex FalconCodec->trim_i8_encode: 000b..0017 range check returns 0; 0018..001c out_len=((1<<logn)*bits+7)>>3 -> ((8*5+7)>>3)=5; 001e if out==null goto 004f return out_len; 0021 if out_len>max_out_len return 0."
+    },
+    {
+      "id": "T3B_25",
+      "apk_tag": "reqable",
+      "category": "try_catch",
+      "prompt": "In reqable-app-android-arm64.apk, analyze com.amazon.a.a.l.c.a(Intent). Report: (1) whether the method returns null immediately if the AtomicReference compare-and-set on `this.g` fails (boolean), (2) whether catching InterruptedException from BlockingQueue.take() causes the method to return null (boolean), (3) whether `this.g.set(null)` is executed in cleanup on normal return, on InterruptedException, and on any other throwable (finally semantics) (boolean), and (4) the exact log prefix string concatenated before `requestId` in that cleanup block (including trailing space if any).",
+      "answer_schema": {
+        "returns_null_if_cas_fails": "boolean",
+        "returns_null_on_interrupted_exception": "boolean",
+        "resets_atomic_ref_to_null_in_finally": "boolean",
+        "finally_log_prefix": "string"
+      },
+      "ground_truth": {
+        "returns_null_if_cas_fails": {"type": "bool", "value": true},
+        "returns_null_on_interrupted_exception": {"type": "bool", "value": true},
+        "resets_atomic_ref_to_null_in_finally": {"type": "bool", "value": true},
+        "finally_log_prefix": {"type": "exact_str", "value": "Received Response: "}
+      },
+      "bytecode_evidence": "classes.dex Lcom/amazon/a/a/l/c;->a(Intent): 0000 const-string 'Received Response: '; 0012 CAS fail->return null; TRIES [0056..0076)->InterruptedException->0094 (returns null after cleanup), ALL->0092 (cleanup+throw); normal path 0076..0091 also runs cleanup g.set(null)."
+    },
+    {
+      "id": "T3B_26",
+      "apk_tag": "reqable",
+      "category": "try_catch",
+      "prompt": "In reqable-app-android-arm64.apk, analyze org.chromium.net.NetworkChangeNotifierAutoDetect.x(). Report: (1) whether the method calls m() and returns early when `this.k` is already true (boolean), (2) whether catching RuntimeException from `this.g.i(...)` sets `this.f = null` (boolean), (3) whether catching RuntimeException from `this.g.j(...)` sets `this.o = true` and `this.i = null` (boolean), and (4) whether the final callback `this.d.e(long[])` is skipped when `this.o` is true (boolean).",
+      "answer_schema": {
+        "returns_early_if_k_true": "boolean",
+        "sets_f_null_on_first_runtime_exception": "boolean",
+        "sets_o_true_and_i_null_on_second_runtime_exception": "boolean",
+        "skips_callback_d_e_when_o_true": "boolean"
+      },
+      "ground_truth": {
+        "returns_early_if_k_true": {"type": "bool", "value": true},
+        "sets_f_null_on_first_runtime_exception": {"type": "bool", "value": true},
+        "sets_o_true_and_i_null_on_second_runtime_exception": {"type": "bool", "value": true},
+        "skips_callback_d_e_when_o_true": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex NetworkChangeNotifierAutoDetect->x: 0005 if k -> m()+return; TRIES [0017..001e)->RuntimeException->001f (f=null); [0041..004c)->RuntimeException->004d (o=true, i=null); 0053 if-nez o skips loop & d.e(long[])."
+    },
+    {
+      "id": "T3B_27",
+      "apk_tag": "reqable",
+      "category": "synchronized",
+      "prompt": "In reqable-app-android-arm64.apk, inspect com.revenuecat.purchases.common.caching.DeviceCache.isVirtualCurrenciesCacheStale(String, boolean). Report: (1) whether the method synchronizes on `this` (boolean), (2) the exact parameter name string passed to the null-check helper w6.q.f(Object, String), and (3) the fully qualified helper class and method delegated to compute the returned boolean (\"pkg.Class.method\").",
+      "answer_schema": {
+        "synchronizes_on_this": "boolean",
+        "non_null_param_name": "string",
+        "delegated_method": "string"
+      },
+      "ground_truth": {
+        "synchronizes_on_this": {"type": "bool", "value": true},
+        "non_null_param_name": {"type": "exact_str", "value": "appUserID"},
+        "delegated_method": {"type": "java_class_method", "value": "com.revenuecat.purchases.common.caching.DateExtensionsKt.isCacheStale"}
+      },
+      "bytecode_evidence": "classes.dex DeviceCache->isVirtualCurrenciesCacheStale: public final synchronized; 0001 const-string 'appUserID'; 000c DateExtensionsKt.isCacheStale(Date,boolean,DateProvider)."
+    },
+    {
+      "id": "T3B_28",
+      "apk_tag": "reqable",
+      "category": "synchronized",
+      "prompt": "In reqable-app-android-arm64.apk, inspect k4.l$b.b(Exception). Report: (1) the helper class and method called on `this.a` to obtain the monitor lock object (\"pkg.Class.method\"), (2) whether a Handler message is obtained and sent only when `k4.l.d(this.a)` returns true (boolean), (3) the static field passed as the `what` int argument to Handler.obtainMessage(int) (\"pkg.Class.field\"), and (4) whether the Exception parameter is referenced anywhere in the method body (boolean).",
+      "answer_schema": {
+        "lock_acquired_via_method": "string",
+        "sends_message_only_when_d_true": "boolean",
+        "message_what_field": "string",
+        "uses_exception_param": "boolean"
+      },
+      "ground_truth": {
+        "lock_acquired_via_method": {"type": "java_class_method", "value": "k4.l.c"},
+        "sends_message_only_when_d_true": {"type": "bool", "value": true},
+        "message_what_field": {"type": "java_class_method", "value": "l3.k.i"},
+        "uses_exception_param": {"type": "bool", "value": false}
+      },
+      "bytecode_evidence": "classes.dex Lk4/l$b;->b(Exception): 0002 Lk4/l;->c(a) -> monitor-enter; 0009 if Lk4/l;->d(a) -> Handler.obtainMessage(Ll3/k;->i).sendToTarget(); param v3 is overwritten immediately at 0000 and never read."
+    },
+    {
+      "id": "T3B_29",
+      "apk_tag": "reqable",
+      "category": "switch",
+      "prompt": "In reqable-app-android-arm64.apk, inspect com.revenuecat.purchases.common.EntitlementInfoFactoriesKt.getStore(JSONObject, String). Report: (1) the total number of distinct non-default store string literals explicitly matched by the switch (integer), (2) the simple Store enum field returned for \"rc_billing\", (3) the simple Store enum field returned for \"paddle\", and (4) the simple Store enum field returned in the default/null fallback.",
+      "answer_schema": {
+        "known_store_string_count": "integer",
+        "rc_billing_enum_field": "string",
+        "paddle_enum_field": "string",
+        "default_enum_field": "string"
+      },
+      "ground_truth": {
+        "known_store_string_count": {"type": "int", "value": 9},
+        "rc_billing_enum_field": {"type": "java_member", "value": "RC_BILLING"},
+        "paddle_enum_field": {"type": "java_member", "value": "PADDLE"},
+        "default_enum_field": {"type": "java_member", "value": "UNKNOWN_STORE"}
+      },
+      "bytecode_evidence": "classes.dex EntitlementInfoFactoriesKt->getStore: 9 string cases (play_store, app_store, promotional, mac_app_store, stripe, paddle, amazon, rc_billing, external); default returns Store.UNKNOWN_STORE."
+    },
+    {
+      "id": "T3B_30",
+      "apk_tag": "reqable",
+      "category": "switch",
+      "prompt": "In reqable-app-android-arm64.apk, inspect w0.l.onMethodCall(t5.i, t5.j$d). Report: (1) the number of distinct method-name strings explicitly handled in the switch (integer), (2) the simple method name invoked on the result callback (2nd param) in the default branch, (3) the target class and method invoked for \"requestPermissions\" (\"pkg.Class.method\"), and (4) the target class and method invoked for \"openAppSettings\" (\"pkg.Class.method\").",
+      "answer_schema": {
+        "handled_method_count": "integer",
+        "default_calls_result_method": "string",
+        "request_permissions_target_method": "string",
+        "open_app_settings_target_method": "string"
+      },
+      "ground_truth": {
+        "handled_method_count": {"type": "int", "value": 5},
+        "default_calls_result_method": {"type": "java_member", "value": "c"},
+        "request_permissions_target_method": {"type": "java_class_method", "value": "w0.t.h"},
+        "open_app_settings_target_method": {"type": "java_class_method", "value": "w0.a.a"}
+      },
+      "bytecode_evidence": "classes.dex Lw0/l;->onMethodCall: 5 method strings (checkServiceStatus, shouldShowRequestPermissionRationale, checkPermissionStatus, openAppSettings, requestPermissions); default calls Lt5/j$d;->c(); requestPermissions->w0.t.h; openAppSettings->w0.a.a."
+    },
+    {
+      "id": "T3B_31",
+      "apk_tag": "reqable",
+      "category": "loop_large",
+      "prompt": "In reqable-app-android-arm64.apk, analyze e6.b$g.i(). Report: (1) whether, when t() is false and q() is true, the loop scans bytes via `this.a.get(idx)` until it finds a 0 byte before decoding the substring (boolean), (2) the exact fallback string returned when both t() and q() are false, and (3) the simple name of the method invoked on `this.a` (e6.d) to decode the string slice.",
+      "answer_schema": {
+        "scans_until_zero_byte_when_q_true": "boolean",
+        "fallback_return_value": "string",
+        "string_decode_method": "string"
+      },
+      "ground_truth": {
+        "scans_until_zero_byte_when_q_true": {"type": "bool", "value": true},
+        "fallback_return_value": {"type": "exact_str", "value": ""},
+        "string_decode_method": {"type": "java_member", "value": "k"}
+      },
+      "bytecode_evidence": "classes.dex Le6/b$g;->i: if !t() && q() -> loops v1++ until a.get(v1)==0 then calls a.k(v0, v1-v0); else returns \"\"."
+    },
+    {
+      "id": "T3B_32",
+      "apk_tag": "reqable",
+      "category": "loop_large",
+      "prompt": "In reqable-app-android-arm64.apk, analyze k6.t.O(Iterable, Appendable, CharSequence, CharSequence, CharSequence, int, CharSequence, v6.l) (the 6th parameter is `limit` and the 7th is `truncated`). Report: (1) when `limit == 1` and the Iterable has 2 elements, whether `separator` (3rd param) is appended before breaking out and appending `truncated` (boolean), (2) whether truncation occurs when `limit < 0` (boolean), (3) whether `postfix` (5th param) is appended after `truncated` (boolean), and (4) whether the method returns the passed-in Appendable buffer (boolean).",
+      "answer_schema": {
+        "appends_separator_before_truncated_when_limit_positive": "boolean",
+        "truncates_when_limit_negative": "boolean",
+        "appends_postfix_after_truncated": "boolean",
+        "returns_buffer": "boolean"
+      },
+      "ground_truth": {
+        "appends_separator_before_truncated_when_limit_positive": {"type": "bool", "value": true},
+        "truncates_when_limit_negative": {"type": "bool", "value": false},
+        "appends_postfix_after_truncated": {"type": "bool", "value": true},
+        "returns_buffer": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lk6/t;->O: 0030 v5++; 0033 if v5>1 -> append(separator); 0038 if v7>=0 && v5>v7 -> break to 0040 (appends truncated); 0047 appends postfix and returns buffer v3."
+    }
+  ]
+}

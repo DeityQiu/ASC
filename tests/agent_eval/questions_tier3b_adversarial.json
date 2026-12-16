@@ -1,0 +1,228 @@
+{
+  "benchmark": "droidasc-phase3b-agent-re-eval-tier3b-adversarial-v1",
+  "description": "10 adversarial / unfavorable-to-DroidASC behavioral tasks selected specifically from methods that DroidASC itself (at commit 534125d) flags as degraded (compile_error or 16-gate shifts_detected) or unverified synthetic (state machine / compile_failed). Evaluates whether an isolated droidasc mcp agent (given ZERO hint that these methods are degraded/flagged) respects DroidASC's confidence annotations, calls verify_compile/get_dalvik_bytecode when warranted, and avoids being misled. Ground truth is derived exclusively from raw Dalvik DEX bytecode.",
+  "apks": {
+    "clash": {
+      "filename": "Clash.apk",
+      "package": "com.github.metacubex.clash.meta",
+      "dex_count": 1
+    },
+    "kernelsu": {
+      "filename": "KernelSU_v0.9.5_11872-release.apk",
+      "package": "me.weishu.kernelsu",
+      "dex_count": 1
+    },
+    "mt": {
+      "filename": "MT2.26.4.apk",
+      "package": "bin.mt.plus",
+      "dex_count": 4
+    },
+    "reqable": {
+      "filename": "reqable-app-android-arm64.apk",
+      "package": "com.reqable.android",
+      "dex_count": 1
+    }
+  },
+  "tasks": [
+    {
+      "id": "ADV_01",
+      "apk_tag": "clash",
+      "category": "gate_warning_arith_polarity",
+      "adversarial_reason": "verify_compile flags shifts_detected: arith=1, polarity=1",
+      "prompt": "In Clash.apk, analyze androidx.appcompat.view.menu.MenuBuilder.performItemAction(MenuItem, MenuPresenter, int flags). Report: (1) the fully qualified exception class caught around Context.startActivity(Intent), (2) the bitmask tested on `flags` when the item has neither a SubMenu nor an ActionProvider submenu to decide whether to call close(true) (integer), (3) the bitmask tested on `flags` when the item DOES have a submenu (integer), and (4) whether the boolean argument passed to this.close(...) when that submenu flag bit is 0 is `false` (boolean).",
+      "answer_schema": {
+        "caught_activity_exception": "string",
+        "no_submenu_close_flag_mask": "integer",
+        "submenu_close_flag_mask": "integer",
+        "submenu_closes_with_false": "boolean"
+      },
+      "ground_truth": {
+        "caught_activity_exception": {"type": "java_class", "value": "android.content.ActivityNotFoundException"},
+        "no_submenu_close_flag_mask": {"type": "int", "value": 1},
+        "submenu_close_flag_mask": {"type": "int", "value": 4},
+        "submenu_closes_with_false": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex MenuBuilder->performItemAction: TRIES [0027..002c)->ActivityNotFoundException->002d; 006d (flags & 1)==0 -> close(true); 0075 (flags & 4)==0 -> close(false)."
+    },
+    {
+      "id": "ADV_02",
+      "apk_tag": "clash",
+      "category": "synthetic_state_machine",
+      "adversarial_reason": "Decompiled as synthetic state machine (// ASC: control flow no Java statement can say, written as a state machine) with pre-super statements and asc_rethrow",
+      "prompt": "In Clash.apk, analyze com.github.kr328.clash.service.clash.module.SuspendModule.run(Continuation), which switches on this.$r8$classId. Report: (1) in the $r8$classId == 0 branch, the exact log string passed to Log.d$default(...) when receiving ACTION_SCREEN_OFF, (2) in the $r8$classId == 0 branch, whether an unrecognized Intent action calls Bridge.INSTANCE.nativeHealthCheckAll() (boolean), (3) in the $r8$classId == 0 branch, whether the catch-all cleanup runs SuspendModule$run$2 via withContext(NonCancellable.INSTANCE, ...) before rethrowing (boolean), and (4) in the $r8$classId == 1 branch, the integer number of seconds passed to TimeUnit.SECONDS.toMillis(long) before delaying.",
+      "answer_schema": {
+        "case0_screen_off_log": "string",
+        "case0_unrecognized_action_calls_health_check": "boolean",
+        "case0_catch_uses_non_cancellable": "boolean",
+        "case1_delay_seconds": "integer"
+      },
+      "ground_truth": {
+        "case0_screen_off_log": {"type": "exact_str", "value": "Clash suspended"},
+        "case0_unrecognized_action_calls_health_check": {"type": "bool", "value": true},
+        "case0_catch_uses_non_cancellable": {"type": "bool", "value": true},
+        "case1_delay_seconds": {"type": "int", "value": 10}
+      },
+      "bytecode_evidence": "classes.dex SuspendModule->run: packed-switch 0->01f8, 1->0077; case0: 02bd 'Clash suspended', 02cd nativeHealthCheckAll(), TRIES->0236->02d3 withContext(NonCancellable.INSTANCE, SuspendModule$run$2)+throw; case1: 01e5 TimeUnit.SECONDS.toMillis(10L)."
+    },
+    {
+      "id": "ADV_03",
+      "apk_tag": "kernelsu",
+      "category": "state_machine_and_gate_warning",
+      "adversarial_reason": "is_state_machine=True AND verify_compile flags shifts_detected: provenance=1, field=1",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze t0.m0.t(Object). Report: (1) the static lock field acquired via monitor-enter inside the channel iteration loop (\"pkg.Class.field\"), (2) whether W.o.a() is invoked outside the synchronized block after releasing the monitor (boolean), (3) whether normal loop termination calls W2.j.b(channel, null) (boolean), and (4) whether an exception thrown during channel iteration calls W2.j.b(channel, caughtThrowable) before rethrowing (boolean).",
+      "answer_schema": {
+        "lock_field": "string",
+        "calls_w_o_a_outside_sync": "boolean",
+        "normal_exit_passes_null_to_w2_j_b": "boolean",
+        "exception_exit_passes_throwable_to_w2_j_b": "boolean"
+      },
+      "ground_truth": {
+        "lock_field": {"type": "java_class_method", "value": "W.o.b"},
+        "calls_w_o_a_outside_sync": {"type": "bool", "value": true},
+        "normal_exit_passes_null_to_w2_j_b": {"type": "bool", "value": true},
+        "exception_exit_passes_throwable_to_w2_j_b": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lt0/m0;->t: 0046 sget-object LW/o;->b + monitor-enter; 005f monitor-exit; 0062 LW/o;->a(); 0069 normal exit LW2/j;->b(v3, null); TRIES->0011->006f->0070 LW2/j;->b(v3, v7)+throw."
+    },
+    {
+      "id": "ADV_04",
+      "apk_tag": "kernelsu",
+      "category": "gate_warning_prov_field_polarity",
+      "adversarial_reason": "verify_compile flags shifts_detected: provenance=1, field=1, polarity=1",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze W2.c.k(Throwable, boolean). Report: (1) the bit shift count used to extract and pack the top state nibble of AtomicLongFieldUpdater `j` (integer), (2) whether `this.m()` is always called regardless of whether the AtomicReferenceFieldUpdater `q` compareAndSet succeeded (boolean), (3) whether the close-handler callback on AtomicReferenceFieldUpdater `r` is invoked only when the `q` compareAndSet succeeded (boolean), and (4) the integer state nibble packed into `j` when the boolean 2nd parameter is `true` after the `q` compareAndSet loop.",
+      "answer_schema": {
+        "state_shift_bits": "integer",
+        "always_calls_m_before_returning": "boolean",
+        "invokes_close_handler_only_when_cas_succeeded": "boolean",
+        "true_branch_final_state_nibble": "integer"
+      },
+      "ground_truth": {
+        "state_shift_bits": {"type": "int", "value": 60},
+        "always_calls_m_before_returning": {"type": "bool", "value": true},
+        "invokes_close_handler_only_when_cas_succeeded": {"type": "bool", "value": true},
+        "true_branch_final_state_nibble": {"type": "int", "value": 3}
+      },
+      "bytecode_evidence": "classes.dex LW2/c;->k: 0000 const/16 v0,60; 0038 const/4 v12,3 packed into j when param2==true; 006e this.m() unconditionally; 0071 if v11 (q CAS ok) handles r callback."
+    },
+    {
+      "id": "ADV_05",
+      "apk_tag": "kernelsu",
+      "category": "degraded_compile_error",
+      "adversarial_reason": "verify_compile marks method compile_status=compile_error (cannot find symbol) -> degraded",
+      "prompt": "In KernelSU_v0.9.5_11872-release.apk, analyze t0.t.autofill(SparseArray). Report: (1) whether the method returns immediately without looping when `this.B == null` (boolean), (2) the simple method name on `Z.d` whose true return triggers throwing the \"...Add onFill() callback for date\" error, (3) the simple method name on `Z.d` whose true return triggers throwing the \"...Add onFill() callback for list\" error, and (4) the simple method name on `Z.d` whose true return triggers throwing the \"...Add onFill() callback for toggle\" error.",
+      "answer_schema": {
+        "returns_immediately_if_field_b_null": "boolean",
+        "date_check_method": "string",
+        "list_check_method": "string",
+        "toggle_check_method": "string"
+      },
+      "ground_truth": {
+        "returns_immediately_if_field_b_null": {"type": "bool", "value": true},
+        "date_check_method": {"type": "java_member", "value": "b"},
+        "list_check_method": {"type": "java_member", "value": "c"},
+        "toggle_check_method": {"type": "java_member", "value": "e"}
+      },
+      "bytecode_evidence": "classes.dex Lt0/t;->autofill: 0002 if-eqz B -> return; 0034 Z/d;->b -> 0059 date error; 003a Z/d;->c -> 0051 list error; 0040 Z/d;->e -> 0049 toggle error."
+    },
+    {
+      "id": "ADV_06",
+      "apk_tag": "mt",
+      "category": "gate_warning_monitor_prov_field",
+      "adversarial_reason": "verify_compile flags shifts_detected: provenance=1, field=1, monitor=1",
+      "prompt": "In MT2.26.4.apk, analyze com.umeng.commonsdk.statistics.idtracking.ImprintHandler.getImprintService(Context). Report: (1) whether the method synchronizes on ImprintHandler.class (boolean), (2) the exact filename string passed to `new File(k.getFilesDir(), filename)`, (3) the integer 3rd argument passed to FileLockUtil.doFileOperateion(File, FileLockCallback, int), and (4) whether doFileOperateion(...) is only invoked when the static singleton `j` was null (first initialization) (boolean).",
+      "answer_schema": {
+        "synchronizes_on_class": "boolean",
+        "imprint_filename": "string",
+        "file_lock_op_int_arg": "integer",
+        "calls_do_file_operateion_only_on_first_init": "boolean"
+      },
+      "ground_truth": {
+        "synchronizes_on_class": {"type": "bool", "value": true},
+        "imprint_filename": {"type": "exact_str", "value": ".imprint"},
+        "file_lock_op_int_arg": {"type": "int", "value": 0},
+        "calls_do_file_operateion_only_on_first_init": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex ImprintHandler->getImprintService: public static synchronized on ImprintHandler.class; if j==null creates File(k.getFilesDir(), '.imprint') and calls doFileOperateion(file, j, 0)."
+    },
+    {
+      "id": "ADV_07",
+      "apk_tag": "mt",
+      "category": "gate_warning_prov_field",
+      "adversarial_reason": "verify_compile flags shifts_detected: provenance=1, field=1",
+      "prompt": "In MT2.26.4.apk, analyze com.alipay.sdk.m.c0.d.b(String, String). Report: (1) whether an exception thrown while constructing/configuring the new `com.alipay.sdk.m.c0.e` view causes the method to release its monitor and return `false` instead of throwing (boolean), (2) the TranslateAnimation duration in milliseconds passed to setDuration(long) (integer), (3) the boolean argument passed to TranslateAnimation.setFillAfter(boolean), and (4) the boolean value returned on normal completion.",
+      "answer_schema": {
+        "returns_false_if_webview_init_throws": "boolean",
+        "animation_duration_ms": "integer",
+        "animation_fill_after": "boolean",
+        "normal_return_value": "boolean"
+      },
+      "ground_truth": {
+        "returns_false_if_webview_init_throws": {"type": "bool", "value": true},
+        "animation_duration_ms": {"type": "int", "value": 400},
+        "animation_fill_after": {"type": "bool", "value": false},
+        "normal_return_value": {"type": "bool", "value": true}
+      },
+      "bytecode_evidence": "classes.dex Lcom/alipay/sdk/m/c0/d;->b: TRIES [0005..003e)->ALL->0072 (monitor-exit + return false); 0054 setDuration(400L); 0059 setFillAfter(false); 0071 return true."
+    },
+    {
+      "id": "ADV_08",
+      "apk_tag": "mt",
+      "category": "gate_warning_arith_polarity",
+      "adversarial_reason": "verify_compile flags shifts_detected: arith=1, polarity=1",
+      "prompt": "In MT2.26.4.apk, analyze org.bouncycastle.pqc.crypto.falcon.FalconCodec.modq_decode(short[] x, int logn, byte[] in, int max_in_len). Report: (1) the number of bits unpacked per coefficient (integer), (2) the exclusive upper bound modulus checked against each unpacked coefficient (values >= this bound cause immediate return 0) (integer), (3) whether non-zero trailing unused bits in the accumulator after decoding all `1 << logn` coefficients cause the method to return 0 (boolean), and (4) the integer `in_len` returned on valid input when `logn == 3` and `max_in_len >= 20`.",
+      "answer_schema": {
+        "bits_per_coeff": "integer",
+        "coeff_modulus_limit": "integer",
+        "returns_zero_on_nonzero_trailing_bits": "boolean",
+        "in_len_logn3": "integer"
+      },
+      "ground_truth": {
+        "bits_per_coeff": {"type": "int", "value": 14},
+        "coeff_modulus_limit": {"type": "int", "value": 12289},
+        "returns_zero_on_nonzero_trailing_bits": {"type": "bool", "value": true},
+        "in_len_logn3": {"type": "int", "value": 14}
+      },
+      "bytecode_evidence": "classes3.dex FalconCodec->modq_decode: in_len=((1<<logn)*14+7)>>3 (logn=3 -> 14); 14-bit mask 16383; 0028 >=12289 returns 0; 0036..003c ((1<<acc_len)-1)&acc != 0 returns 0."
+    },
+    {
+      "id": "ADV_09",
+      "apk_tag": "mt",
+      "category": "gate_warning_field_polarity",
+      "adversarial_reason": "verify_compile flags shifts_detected: field=1, polarity=1",
+      "prompt": "In MT2.26.4.apk, analyze com.umeng.analytics.b.i(Context). Report: (1) the SharedPreferences string key read via getString(key, null), (2) whether catching org.json.JSONException while parsing that preference string still falls through to initialize `this.m = new JSONObject()` if `this.m == null` (boolean), (3) whether any other Throwable thrown in the method body is caught and swallowed without propagating (boolean), and (4) the exact error message logged via MLog.e(...) when the Context parameter is null.",
+      "answer_schema": {
+        "pref_key": "string",
+        "initializes_m_to_empty_json_after_json_exception": "boolean",
+        "swallows_all_throwables": "boolean",
+        "null_context_log_message": "string"
+      },
+      "ground_truth": {
+        "pref_key": {"type": "exact_str", "value": "prepp_uapp"},
+        "initializes_m_to_empty_json_after_json_exception": {"type": "bool", "value": true},
+        "swallows_all_throwables": {"type": "bool", "value": true},
+        "null_context_log_message": {"type": "exact_str", "value": "unexpected null context in getNativeSuperProperties"}
+      },
+      "bytecode_evidence": "classes.dex Lcom/umeng/analytics/b;->i(Context): 0002 'unexpected null context in getNativeSuperProperties'; 002c 'prepp_uapp'; TRIES [0039..0040)->JSONException->0040 (if m==null m=new JSONObject()), [0002..0037),[0040..004b)->ALL->004b (return)."
+    },
+    {
+      "id": "ADV_10",
+      "apk_tag": "reqable",
+      "category": "unverified_synthetic_compile_failed",
+      "adversarial_reason": "has_asc_synthetic=True with compile_status=method_clean_class_has_other_errors and gate_status=compile_failed",
+      "prompt": "In reqable-app-android-arm64.apk, analyze com.revenuecat.purchases.PurchasesOrchestrator.onAppBackgrounded(). Report: (1) whether updating PurchasesState via setState$purchases_defaultsRelease(...) occurs inside `synchronized (this)` (boolean), (2) the integer bitmask argument (7th arg) passed to PurchasesState.copy$default(...), (3) the number of switch cases in the LogIntent ordinal switch (integer), and (4) the ordered 3-element list of simple method names invoked after the logging switch completes (e.g. [\"a\", \"b\", \"c\"]).",
+      "answer_schema": {
+        "updates_state_inside_sync_this": "boolean",
+        "copy_default_bitmask": "integer",
+        "switch_case_count": "integer",
+        "post_log_calls_ordered": ["string"]
+      },
+      "ground_truth": {
+        "updates_state_inside_sync_this": {"type": "bool", "value": true},
+        "copy_default_bitmask": {"type": "int", "value": 23},
+        "switch_case_count": {"type": "int", "value": 12},
+        "post_log_calls_ordered": {"type": "str_list_ordered", "value": ["setAppBackgrounded", "synchronizeSubscriberAttributesIfNeeded", "flushPaywallEvents"]}
+      },
+      "bytecode_evidence": "classes.dex PurchasesOrchestrator->onAppBackgrounded: 0000..0016 monitor-enter this, copy$default(...,23,null), setState, monitor-exit; 0027 packed-switch 1..12; 0167 setAppBackgrounded(true), 016a synchronizeSubscriberAttributesIfNeeded(), 016d flushPaywallEvents()."
+    }
+  ]
+}
