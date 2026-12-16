@@ -17,7 +17,7 @@
 
 > **口径说明（2026-12-16 统一）**：主指标改用**“零错且生成顶层类”**（`compiled_top / top_files`），不再将仅通过 `FLOW` 阶段却未生成 `.class` 文件的路径计入零错率。原报 951 个“零错未生成类”路径经全量逐文件核查（见文末专项归因），其中 **911 个（冷缺 919 中扣除 8 个已单文件重试）实为同批毒丸文件拖垮整批 javac 导致的无辜连带损失**，剥离毒丸后全部零错生成 `.class`（新增 4,973 个方法进入 16 道门禁，15 门禁为 0、仅美团 1 条不可达常假分支 `missing_or_extra`）；真正无法在 Phase 2 生成 `.class` 的仅 **40 个**，单列为“仅过FLOW未生成类”。
 
-14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件至 **179,483/194,089（92.47%）**，再经 Task 2 四轮专项修复（`_unimplemented` 泛型替换 `+1,044`、`asc_unnamed` 合成包 `+1,257`、原始泛型接口补全擦除上界实参 `+3`、通配符形参零开销原始类型强转 `+1,291`）后达 **183,078/194,089（94.33%）**，全部 14 个应用均已超过 90.9%（最低为 tiktok 44.3 的 90.98%，`app-release` 96.33%，`gave_up` 为 0）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
+14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件至 **179,483/194,089（92.47%）**，再经 Task 2 五轮专项修复（`_unimplemented` 泛型替换 `+1,044`、`asc_unnamed` 合成包 `+1,257`、原始泛型接口补全擦除上界实参 `+3`、通配符形参零开销原始类型强转 `+1,291`、扩展 `_erased_field_store` 零开销接收者原始强转 `+89`）后达 **183,167/194,089（94.37%）**，全部 14 个应用均已超过 91.0%（最低为 tiktok 44.3 的 91.09%，`app-release` 96.33%，`gave_up` 为 0）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
 
 | 范围 | 零错且生成顶层类（基线） | 零错且生成顶层类（恢复批连带后） | 仅过FLOW未生成类（恢复前 → 后） | 调用比对方法（基线 / +恢复） | CFG比对方法 | 语义错误 | 分析未完成文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3419,3 +3419,17 @@ Kotlin 声明处协变/逆变集合与协程续体（如 `List<? extends Aweme>`
   - tiktok 44.3：**+405 个零错且生成顶层类**（18,067 → 18,472/20,304，88.98% → 90.98%；0 清洁回退；新增比对方法 `inv_cmp=+2,057, cfg_cmp=+2,057, arith_cmp=+2,055`，15 门禁为 0，仅新编的 `X/_0jcQ` 与 `PaymentCacheHelper` 暴露 3 处 `try_shifts`）。
   - tiktok 44.4：**+480 个零错且生成顶层类**（18,810 → 19,290/20,753，90.64% → 92.95%；0 清洁回退；新增比对方法 `inv_cmp=+2,851, cfg_cmp=+2,851, arith_cmp=+2,850`，15 门禁为 0，仅新编的 `PaymentCacheHelper` 暴露 1 处 `try_shifts`）。
   - 14 应用合计零错且生成顶层类：**181,787 → 183,078/194,089（93.66% → 94.33%，净增 +1,291）**，**全部 14 个应用均 ≥ 90.98%**。
+
+### 扩展 `_erased_field_store` 覆盖非 `void` 泛型调用与 `Object` 形参/平台集合形参接收者
+
+此前 `dadguard/decompiler/writer.py` 的 `_erased_field_store` 仅支持 `void` 返回、实例字段接收者与 `Variable` 临时实参，漏掉了 TikTok/rednote 中大量 `this.LL.invoke(Boolean.FALSE, p4)`（`Function2<Boolean, Throwable, Unit>` 返回 `Object` 且 `p4` 为擦除 `Object` `Param`）与 `p2.put(v1, v0_1)`（平台 `Map<String, List<...>>` 形参接收者）。
+
+现将 `_erased_field_store` 扩展支持：（1）`V`/基本类型/`Ljava/lang/Object;` 返回值（DEX 校验保证后续任何收窄均有显式 `check-cast`）；（2）未受型参映射的擦除 `Object` `Param` 实参（避开已由 `_expected_invoke_arg_tvars` 覆盖的位点）；（3）当前类 `own_field_raw_sigs`、跨类 `field_signatures` 以及带泛型签名的 `Param` 接收者（含平台 `Map`/`Collection` 写入方法）。对接收者输出 `/* ASC: erased store */ ((Fn2) this.cb).invoke(...)` / `((Map) p).put(...)`，**生成 0 条额外 JVM `checkcast`**。
+
+- 回归测试 `test_erased_receiver_cast_for_object_param_into_generic_field_and_param` 通过 `javac + D8` 验证 `Function2.invoke` 与 `Map.put` 重编译、运行结果（`false:boom|2`）及 `javap -c` 0 `checkcast`。
+- 在 `bst`（5 常驻 + `R, T, z`）增量复测：
+  - 五个常驻应用（Postern、Clash、KernelSU、reqable、MT2.26.4）：**0 清洁回退、0 新增门禁偏移**（reqable 5 个变更清洁文件中 `com/amazon/a/a/j/b_.a` 的 `AssertionError` `missing_or_extra` 为基线既有项）。
+  - rednote：**+38 个零错且生成顶层类**（19,299 → 19,337/21,128，91.34% → 91.52%；`inv_cmp=+663, cfg_cmp=+659, arith_cmp=+658`，16 道门禁全 **0**）。
+  - tiktok 44.3：**+23 个零错且生成顶层类**（18,472 → 18,495/20,304，90.98% → 91.09%；`inv_cmp=+72, cfg_cmp=+72, arith_cmp=+72`，16 道门禁全 **0**）。
+  - tiktok 44.4：**+28 个零错且生成顶层类**（19,290 → 19,318/20,753，92.95% → 93.09%；`inv_cmp=+235, cfg_cmp=+235, arith_cmp=+235`，16 道门禁全 **0**）。
+  - 14 应用合计零错且生成顶层类：**183,078 → 183,167/194,089（94.33% → 94.37%，+89）**。

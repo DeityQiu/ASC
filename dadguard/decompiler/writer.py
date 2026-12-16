@@ -1308,39 +1308,133 @@ class Writer:
             ('NAME_CLASS_NEW', '%s' % get_type(atype), data.type, data)
         )
 
-    @staticmethod
-    def _erased_field_store(base, name, args, invoke):
-        # A temporary holding an erased load may contain any Object. Casting
-        # that argument to a field's type argument would add a checkcast.
-        # Use the erased receiver instead, keeping both field reads in place.
-        if not isinstance(base, InstanceExpression) or not getattr(invoke, 'triple', None):
-            return False
+    _MAP2_TYPES = frozenset((
+        'Ljava/util/Map;',
+        'Ljava/util/HashMap;',
+        'Ljava/util/LinkedHashMap;',
+        'Ljava/util/TreeMap;',
+        'Ljava/util/SortedMap;',
+        'Ljava/util/NavigableMap;',
+        'Ljava/util/ConcurrentMap;',
+        'Ljava/util/concurrent/ConcurrentMap;',
+        'Ljava/util/concurrent/ConcurrentHashMap;',
+        'Ljava/util/Hashtable;',
+        'Ljava/util/IdentityHashMap;',
+        'Ljava/util/WeakHashMap;',
+    ))
+    _COLL1_TYPES = frozenset((
+        'Ljava/util/Collection;',
+        'Ljava/util/List;',
+        'Ljava/util/ArrayList;',
+        'Ljava/util/LinkedList;',
+        'Ljava/util/Vector;',
+        'Ljava/util/Stack;',
+        'Ljava/util/Set;',
+        'Ljava/util/HashSet;',
+        'Ljava/util/LinkedHashSet;',
+        'Ljava/util/TreeSet;',
+        'Ljava/util/SortedSet;',
+        'Ljava/util/NavigableSet;',
+        'Ljava/util/Queue;',
+        'Ljava/util/Deque;',
+        'Ljava/util/ArrayDeque;',
+        'Ljava/util/concurrent/CopyOnWriteArrayList;',
+        'Ljava/util/concurrent/CopyOnWriteArraySet;',
+    ))
+
+    def _erased_field_store(self, base, name, args, invoke):
+        """Return receiver descriptor when an erased `Object` temporary or param
+        flows into a generic receiver's type-variable parameter (e.g.
+        `this.LL.invoke(Boolean.FALSE, p4)` or `p2.put(v1, v0_1)`). Casting the
+        receiver to its raw type avoids adding a JVM `checkcast` on the argument."""
+        if not getattr(invoke, 'triple', None):
+            return None
         owner = 'L%s;' % invoke.triple[0]
         desc = enums.key(invoke.triple[2])
         obj = 'Ljava/lang/Object;'
-        if owner != base.ftype or not desc.endswith(')V') or obj not in desc:
-            return False
+        end_p = desc.find(')')
+        if end_p < 0 or obj not in desc[:end_p]:
+            return None
+        ret_desc = desc[end_p + 1 :]
+        if ret_desc not in ('V', 'Z', 'I', 'J', 'B', 'S', 'C', 'F', 'D', obj):
+            return None
+        self._init_tvar_context()
+        recv_sig = None
+        if isinstance(base, InstanceExpression):
+            if owner != base.ftype:
+                return None
+            if base.clsdesc == getattr(self.method, 'cls_name', None):
+                recv_sig = (getattr(self.method, 'own_field_raw_sigs', None) or {}).get(
+                    (base.name, owner)
+                )
+            if not recv_sig:
+                known = util.constructions
+                if known is not None and hasattr(known, 'field_signatures'):
+                    recv_sig = known.field_signatures(base.clsdesc).get((base.name, owner))
+        elif isinstance(base, Param) and not isinstance(base, ThisParam):
+            if owner != base.get_type():
+                return None
+            recv_sig = self._param_raw_sig_map.get(base.v)
+        else:
+            return None
+        if not recv_sig or '<' not in recv_sig:
+            return None
         params = tuple(enums._parameter_types(desc))
+        if len(params) != len(args):
+            return None
         erased = [
             i for i, (p, arg) in enumerate(zip(params, args))
-            if p == obj and type(arg) is Variable and arg.get_type() == obj
+            if p == obj
+            and arg.get_type() == obj
+            and (
+                type(arg) is Variable
+                or (
+                    isinstance(arg, Param)
+                    and not isinstance(arg, ThisParam)
+                    and arg.v not in self._param_tvar_map
+                    and arg.v not in self._param_raw_sig_map
+                )
+            )
         ]
-        known = util.constructions
-        if not erased or not hasattr(known, 'field_signatures') or not hasattr(known, 'apk_signatures'):
-            return False
-        field = known.field_signatures(base.clsdesc).get((base.name, owner))
-        parsed = parse_simple_parameterized_type(field)
+        if not erased:
+            return None
+        # Skip if existing tvar argument casts already cover all erased arguments.
+        arg_tvars = self._expected_invoke_arg_tvars(name, base, args, invoke)
+        if arg_tvars and all(
+            i < len(arg_tvars)
+            and arg_tvars[i]
+            and self._can_zero_cost_cast_to_tvar(args[i], arg_tvars[i])
+            for i in erased
+        ):
+            return None
+        parsed = parse_simple_parameterized_type(recv_sig)
         if not parsed or parsed[0] != owner:
-            return False
-        sig = known.apk_signatures(owner)
-        if not sig or not sig[0]:
-            return False
-        formals = parse_formal_bounds(sig[0])
-        raw = split_raw_method_param_signatures(sig[1].get((name, params, 'V')))
-        if not formals or len(formals) != len(parsed[1]) or not raw or len(raw) != len(params):
-            return False
-        variables = {'T%s;' % key for key, _ in formals}
-        return any(raw[i] in variables for i in erased)
+            return None
+        known = util.constructions
+        sig = (
+            known.apk_signatures(owner)
+            if (known is not None and hasattr(known, 'apk_signatures'))
+            else None
+        )
+        if sig and sig[0]:
+            formals = parse_formal_bounds(sig[0])
+            raw = split_raw_method_param_signatures(sig[1].get((name, params, ret_desc)))
+            if not formals or len(formals) != len(parsed[1]) or not raw or len(raw) != len(params):
+                return None
+            variables = {'T%s;' % key for key, _ in formals}
+            return owner if any(raw[i] in variables for i in erased) else None
+        # Platform Map / Collection stores with erased Object arguments.
+        if owner in self._MAP2_TYPES and len(parsed[1]) == 2:
+            if name in ('put', 'putIfAbsent', 'replace') and params == (obj, obj):
+                return owner
+            if name == 'replace' and params == (obj, obj, obj):
+                return owner
+        elif owner in self._COLL1_TYPES and len(parsed[1]) == 1:
+            if name in ('add', 'offer', 'push', 'addFirst', 'addLast', 'offerFirst', 'offerLast') and params == (obj,):
+                return owner
+            if name in ('add', 'set') and params == ('I', obj):
+                return owner
+        return None
 
     def visit_invoke(self, name, base, ptype, rtype, args, invokeInstr):
         if isinstance(base, ThisParam):
@@ -1479,9 +1573,9 @@ class Writer:
                 owner = base.get_type()
                 self.write('/* ASC: typed null receiver */ ', data="COMMENT_NOTE")
                 self.visit_check_cast(base, get_type(owner), owner)
-            elif self._erased_field_store(base, name, args, invokeInstr):
+            elif (erased_recv := self._erased_field_store(base, name, args, invokeInstr)):
                 self.write('/* ASC: erased store */ ', data="COMMENT_NOTE")
-                self.write('((%s) ' % get_type(base.ftype), data="CAST")
+                self.write('((%s) ' % get_type(erased_recv), data="CAST")
                 base.visit(self)
                 self.write(')', data="CAST_END")
             else:

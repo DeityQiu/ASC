@@ -20029,6 +20029,114 @@ class CheckLocks {
             )
             self.assertNotIn('checkcast', jp.stdout, jp.stdout)
 
+    def test_erased_receiver_cast_for_object_param_into_generic_field_and_param(self):
+        """Erased `Object` param/local flowing into a parameterized field receiver
+        (`Function2<Boolean, Throwable, Unit>.invoke(Boolean.FALSE, p)`) or parameterized
+        platform `Map<String, List<String>>` param (`p.put(k, v)`) casts the receiver to
+        raw (0 JVM `checkcast` on arguments)."""
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and shutil.which('javap') and os.path.isfile(r8_jar)):
+            self.skipTest('needs javac, java, javap, and r8/d8 jar')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_d = root / 'src' / 'pkg'
+            cls_d = root / 'cls'
+            dex_d = root / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            (src_d / 'Fn2.java').write_text(
+                'package pkg;\npublic interface Fn2<A, B, R> { R invoke(A a, B b); }\n',
+                encoding='utf-8',
+            )
+            (src_d / 'Caller.java').write_text(
+                'package pkg;\n'
+                'import java.util.ArrayList;\n'
+                'import java.util.List;\n'
+                'import java.util.Map;\n'
+                'public final class Caller {\n'
+                '    public final Fn2<Boolean, Throwable, String> cb;\n'
+                '    public Caller(Fn2<Boolean, Throwable, String> cb) { this.cb = cb; }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public void forward(Object err) {\n'
+                '        ((Fn2) this.cb).invoke(Boolean.FALSE, err);\n'
+                '    }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static void addEntry(Map<String, List<String>> m, String k, String v) {\n'
+                '        Object cur = m.get(k);\n'
+                '        if (cur == null) {\n'
+                '            cur = new ArrayList();\n'
+                '            ((Map) m).put(k, cur);\n'
+                '        }\n'
+                '        ((List) cur).add(v);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d), str(src_d / 'Fn2.java'), str(src_d / 'Caller.java')],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted((cls_d / 'pkg').glob('*.class'))],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            caller_src = h.getclass(dex, 'Lpkg/Caller;')
+            self.assertIn('/* ASC: erased store */ ((Fn2) this.cb).invoke(', caller_src, caller_src)
+            self.assertIn('/* ASC: erased store */ ((Map) p', caller_src, caller_src)
+
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            for nm in ('Fn2', 'Caller'):
+                (re_src / f'{nm}.java').write_text(h.getclass(dex, f'Lpkg/{nm};'), encoding='utf-8')
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\n'
+                'import java.util.HashMap;\n'
+                'import java.util.List;\n'
+                'import java.util.Map;\n'
+                'public class Driver {\n'
+                '    public static void main(String[] args) {\n'
+                '        final String[] got = new String[1];\n'
+                '        Caller c = new Caller((b, t) -> { got[0] = b + ":" + (t == null ? "null" : t.getMessage()); return "ok"; });\n'
+                '        c.forward(new RuntimeException("boom"));\n'
+                '        Map<String, List<String>> m = new HashMap<>();\n'
+                '        Caller.addEntry(m, "k", "v1");\n'
+                '        Caller.addEntry(m, "k", "v2");\n'
+                '        System.out.println(got[0] + "|" + m.get("k").size());\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{nm}.java') for nm in ('Fn2', 'Caller', 'Driver')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{caller_src}')
+            run_rc = subprocess.run(
+                ['java', '-cp', str(re_cls), 'pkg.Driver'],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(run_rc.stdout.strip(), 'false:boom|2')
+            # Verify forward() emits ZERO checkcast instructions (does not cast err to Throwable!)
+            jp = subprocess.run(
+                ['javap', '-c', str(re_cls / 'pkg' / 'Caller.class')],
+                check=True, capture_output=True, text=True,
+            )
+            fwd_block = jp.stdout.split('public void forward(java.lang.Object);', 1)[1].split('public static void addEntry', 1)[0]
+            self.assertNotIn('checkcast', fwd_block, fwd_block)
+
 
 if __name__ == '__main__':
     unittest.main()
