@@ -6728,6 +6728,96 @@ class ExprProbe {
             flagged = {m for _, m, _, _ in r_bad['try_shifts']}
             self.assertEqual(flagged, {'allocInTry', 'twoRuns'}, r_bad['try_shifts'])
 
+    def test_loop_index_pre_post_increment_off_by_one_seed_check(self):
+        """Swapping `arr[i] = v; i++;` or `sink(i); i++;` to `i++; ...` loses the initial
+        loop seed atom (`NULL_ZERO`/`PARAM`) and must be flagged with 0 FPs on faithful loops."""
+        import os
+        import shutil
+        import subprocess
+        from droidasc.gates.expr_check import compare_expr_and_scopes
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src_d = work / 'src' / 'p'
+            cls_d = work / 'cls'
+            dex_d = work / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            orig_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    public static void sink(int idx) {}\n'
+                '    public static void fillArr(int[] a, int n) {\n'
+                '        int i = 0;\n'
+                '        while (i < n) {\n'
+                '            a[i] = n;\n'
+                '            i++;\n'
+                '        }\n'
+                '    }\n'
+                '    public static void callLoop(int n) {\n'
+                '        int i = 0;\n'
+                '        while (i < n) {\n'
+                '            sink(i);\n'
+                '            i++;\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            (src_d / 'ExprProbe.java').write_text(orig_java, encoding='utf-8')
+            subprocess.run(['javac', '--release', '17', '-d', str(cls_d), str(src_d / 'ExprProbe.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d),
+                 str(cls_d / 'p' / 'ExprProbe.class')],
+                check=True,
+            )
+            dp = dex_d / 'classes.dex'
+
+            cls_ok = _compile_java(work / 'ok', orig_java)
+            m1 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r1e = compare_expr_and_scopes(m1, cls_ok)
+                r1i = compare_invokes(m1, cls_ok)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(r1e['array_shifts'], [], r1e['array_shifts'])
+            self.assertEqual(r1i['provenance_shifts'], [], r1i['provenance_shifts'])
+
+            bad_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    public static void sink(int idx) {}\n'
+                '    public static void fillArr(int[] a, int n) {\n'
+                '        int i = 0;\n'
+                '        while (i < n) {\n'
+                '            i++;\n'
+                '            a[i] = n;\n'
+                '        }\n'
+                '    }\n'
+                '    public static void callLoop(int n) {\n'
+                '        int i = 0;\n'
+                '        while (i < n) {\n'
+                '            i++;\n'
+                '            sink(i);\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            cls_bad = _compile_java(work / 'bad', bad_java)
+            m2 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r2e = compare_expr_and_scopes(m2, cls_bad)
+                r2i = compare_invokes(m2, cls_bad)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in r2e['array_shifts']}, {'fillArr'}, r2e['array_shifts'])
+            self.assertEqual({m for _, m, _, _, _ in r2i['provenance_shifts']}, {'callLoop'}, r2i['provenance_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()

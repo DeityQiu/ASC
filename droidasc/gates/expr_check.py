@@ -5703,10 +5703,39 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 (bin_name, cmname, cmdesc, ('array_multiset_shift', key_ac, len(d_sub), len(c_sub)))
                             )
                             break
+                        _LOOP_SEED_CATS = frozenset(('NULL_ZERO', 'IFIELD', 'CALL_RET', 'ARRAY_ELEM'))
+                        _LOOP_STEP_OPS = frozenset(('I_ADD', 'I_SUB', 'L_ADD', 'L_SUB'))
+
+                        def _is_loop_step(a) -> bool:
+                            if not (isinstance(a, tuple) and len(a) == 4 and a[0] == 'COMPUTED' and a[1] in _LOOP_STEP_OPS):
+                                return False
+                            for const_s, rec_s in ((a[2], a[3]), (a[3], a[2])):
+                                if const_s == ('CONST',) and isinstance(rec_s, tuple):
+                                    for sub in rec_s:
+                                        if sub == 'COMPUTED' or (isinstance(sub, tuple) and sub and sub[0] in ('COMPUTED', 'COMPUTED_CONST', 'COMPUTED_CEX')):
+                                            return True
+                            return False
+
+                        def _has_loop_seed(pset) -> bool:
+                            for a in pset:
+                                if a == 'NULL_ZERO' or (isinstance(a, tuple) and a and a[0] == 'PARAM'):
+                                    return True
+                                if _atom_cat(a) in _LOOP_SEED_CATS:
+                                    return True
+                            return False
+
+                        def _index_seed_ok(di, ci) -> bool:
+                            if not di or not ci or _prov_has_cat(di, 'SFIELD') or _prov_has_cat(ci, 'SFIELD'):
+                                return True
+                            if not (any(_is_loop_step(a) for a in di) and any(_is_loop_step(a) for a in ci)):
+                                return True
+                            return _has_loop_seed(di) == _has_loop_seed(ci)
+
                         def array_compatible(d, c):
                             return (
                                 prov_compatible(d[0], c[0], is_ref=True)
                                 and prov_compatible(d[1], c[1], is_ref=False)
+                                and _index_seed_ok(d[1], c[1])
                                 and (is_aget_k or prov_compatible(d[2], c[2], is_ref=is_ref_ek))
                             )
 

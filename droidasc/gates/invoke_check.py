@@ -7998,6 +7998,36 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             )
                             if only_hard_nonnull and 'NULL_ZERO' in pc_set and not c_sw_loop_nodes:
                                 return ('spurious_null', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
+                        elif (
+                            p_d in ('I', 'J', 'S', 'B', 'C')
+                            and not c_sw_loop_nodes
+                            and not _prov_has_cat(pd_set, 'SFIELD')
+                            and not _prov_has_cat(pc_set, 'SFIELD')
+                        ):
+                            _step_ops = ('I_ADD', 'I_SUB', 'L_ADD', 'L_SUB')
+
+                            def _is_lstep(a):
+                                if not (isinstance(a, tuple) and len(a) == 4 and a[0] == 'COMPUTED' and a[1] in _step_ops):
+                                    return False
+                                for const_s, rec_s in ((a[2], a[3]), (a[3], a[2])):
+                                    if const_s == ('CONST',) and isinstance(rec_s, tuple):
+                                        for sub in rec_s:
+                                            if sub == 'COMPUTED' or (isinstance(sub, tuple) and sub and sub[0] in ('COMPUTED', 'COMPUTED_CONST', 'COMPUTED_CEX')):
+                                                return True
+                                return False
+
+                            if any(_is_lstep(a) for a in pd_set) and any(_is_lstep(a) for a in pc_set):
+                                _seed_cats = ('NULL_ZERO', 'IFIELD', 'CALL_RET', 'ARRAY_ELEM')
+                                d_seed = any(
+                                    (isinstance(a, tuple) and a and a[0] == 'PARAM') or _atom_cat(a) in _seed_cats
+                                    for a in pd_set
+                                )
+                                c_seed = any(
+                                    (isinstance(a, tuple) and a and a[0] == 'PARAM') or _atom_cat(a) in _seed_cats
+                                    for a in pc_set
+                                )
+                                if d_seed != c_seed:
+                                    return ('loop_index_seed_shift', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
                         return None
 
                     def _call_site_shift(d_site, c_site):
