@@ -4309,6 +4309,111 @@ class Child implements Contract {
             for i in range(70):
                 self.assertTrue((out / 'p' / f'Good{i}.class').exists())
 
+    def test_same_sig_literal_order_and_explicit_stringbuilder_order(self):
+        """Gate 2 catches swapping repeated same-signature calls/aputs with distinct literal
+        arguments and explicit StringBuilder append/toString swaps while preserving 0 FPs."""
+        import os
+        import shutil
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            src_d = work / 'src' / 'p'
+            cls_d = work / 'cls'
+            dex_d = work / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            orig_java = (
+                'package p;\n'
+                'public class LitOrderProbe {\n'
+                '    public void set(int k, int v) {}\n'
+                '    public void bindLong(int idx, long v) {}\n'
+                '    public void twoSets() { set(12, 0); set(13, 0); }\n'
+                '    public void twoBinds(long a, long b) { bindLong(9, a); bindLong(10, b); }\n'
+                '    public void twoAputs(int[] arr) { arr[48] = 551; arr[69] = 550; }\n'
+                '    public String sbSwap(String a) {\n'
+                '        StringBuilder sb = new StringBuilder();\n'
+                '        sb.append("[");\n'
+                '        sb.append(a);\n'
+                '        return sb.toString();\n'
+                '    }\n'
+                '    public String sbAppendToString(String a) {\n'
+                '        StringBuilder sb = new StringBuilder();\n'
+                '        sb.append(a);\n'
+                '        String res = sb.toString();\n'
+                '        return res;\n'
+                '    }\n'
+                '}\n'
+            )
+            (src_d / 'LitOrderProbe.java').write_text(orig_java, encoding='utf-8')
+            subprocess.run([JAVAC, '--release', '17', '-d', str(cls_d), str(src_d / 'LitOrderProbe.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d),
+                 str(cls_d / 'p' / 'LitOrderProbe.class')],
+                check=True,
+            )
+            dp = dex_d / 'classes.dex'
+
+            # 1) Faithful Java -> 0 order shifts
+            s_ok = work / 'ok_src' / 'p'
+            o_ok = work / 'ok_out'
+            s_ok.mkdir(parents=True)
+            o_ok.mkdir()
+            (s_ok / 'LitOrderProbe.java').write_text(orig_java, encoding='utf-8')
+            subprocess.run([JAVAC, '--release', '17', '-d', str(o_ok), str(s_ok / 'LitOrderProbe.java')], check=True)
+            m1 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_ok = compare_invokes(m1, o_ok)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(r_ok['order_shifts'], [], r_ok['order_shifts'])
+
+            # 2) Swapped Java -> ALL FIVE methods must be flagged!
+            bad_java = (
+                'package p;\n'
+                'public class LitOrderProbe {\n'
+                '    public void set(int k, int v) {}\n'
+                '    public void bindLong(int idx, long v) {}\n'
+                '    public void twoSets() { set(13, 0); set(12, 0); }\n'
+                '    public void twoBinds(long a, long b) { bindLong(10, b); bindLong(9, a); }\n'
+                '    public void twoAputs(int[] arr) { arr[69] = 550; arr[48] = 551; }\n'
+                '    public String sbSwap(String a) {\n'
+                '        StringBuilder sb = new StringBuilder();\n'
+                '        sb.append(a);\n'
+                '        sb.append("[");\n'
+                '        return sb.toString();\n'
+                '    }\n'
+                '    public String sbAppendToString(String a) {\n'
+                '        StringBuilder sb = new StringBuilder();\n'
+                '        String res = sb.toString();\n'
+                '        sb.append(a);\n'
+                '        return res;\n'
+                '    }\n'
+                '}\n'
+            )
+            s_bad = work / 'bad_src' / 'p'
+            o_bad = work / 'bad_out'
+            s_bad.mkdir(parents=True)
+            o_bad.mkdir()
+            (s_bad / 'LitOrderProbe.java').write_text(bad_java, encoding='utf-8')
+            subprocess.run([JAVAC, '--release', '17', '-d', str(o_bad), str(s_bad / 'LitOrderProbe.java')], check=True)
+            m2 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_bad = compare_invokes(m2, o_bad)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in r_bad['order_shifts']}
+            self.assertEqual(
+                flagged,
+                {'twoSets', 'twoBinds', 'twoAputs', 'sbSwap', 'sbAppendToString'},
+                r_bad['order_shifts'],
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

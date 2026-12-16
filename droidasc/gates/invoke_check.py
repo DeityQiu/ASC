@@ -921,6 +921,7 @@ def parse_class_file(data: bytes):
         bridges.update(_shared_defaults(raw_methods, this_cls, resolve_ref))
     methods = {}
     order_methods = {}
+    order_lits = {}
     boolean_runs = {}
     prov_methods = {}
     str_info_methods = {}
@@ -931,6 +932,7 @@ def parse_class_file(data: bytes):
         if code_bytes is None:
             methods[(mname, mdesc)] = (mflags, invokes)
             order_methods[(mname, mdesc)] = (mflags, [], {}, frozenset())
+            order_lits[(mname, mdesc)] = []
             prov_methods[(mname, mdesc)] = ()
             str_info_methods[(mname, mdesc)] = (frozenset(), False)
             continue
@@ -1092,6 +1094,7 @@ def parse_class_file(data: bytes):
 
         cur_bi = 0
         stk = []
+        block_lits = [{} for _ in b_ranges]
         slot0_untouched = not (mflags & 0x0008)
         switch_bis = set()
 
@@ -1119,7 +1122,10 @@ def parse_class_file(data: bytes):
                 top = stk[-1] if stk else 'O'
                 stk.append('DUP_INIT_ARR' if top == 'NEW_ARR' else top)
             elif 0x4F <= op <= 0x56:
-                pop_n(2 if op in (0x50, 0x52) else 1)
+                w_av = 2 if op in (0x50, 0x52) else 1
+                val_tag = stk[-w_av] if len(stk) >= w_av else 'O'
+                idx_tag = stk[-(w_av + 1)] if len(stk) >= w_av + 1 else 'O'
+                pop_n(w_av)
                 pop_n(1)
                 arr_tag = stk.pop() if stk else 'O'
                 if arr_tag != 'DUP_INIT_ARR':
@@ -1132,6 +1138,10 @@ def parse_class_file(data: bytes):
                         0x56: 'S',
                     }[op]
                     blocks_events[cur_bi].append(('aput', acat))
+                    il = idx_tag if isinstance(idx_tag, tuple) else None
+                    vl = val_tag if isinstance(val_tag, tuple) else None
+                    if il is not None or vl is not None:
+                        block_lits[cur_bi][len(blocks_events[cur_bi]) - 1] = (il, vl)
             elif info is not None and info[0] == 'call':
                 _, kind, c_own, c_nm, desc = info
                 a_s, r_s = _desc_slots(desc)
@@ -1140,6 +1150,20 @@ def parse_class_file(data: bytes):
                     if kind != 'static' and len(stk) >= a_s + 1
                     else 'O'
                 )
+                call_lits = None
+                if a_s > 0 and len(stk) >= a_s:
+                    arg_slice = stk[len(stk) - a_s :]
+                    p_ds = split_params(desc)[0]
+                    lt = []
+                    si = 0
+                    for pd in p_ds:
+                        if si < len(arg_slice) and isinstance(arg_slice[si], tuple):
+                            lt.append(arg_slice[si])
+                        else:
+                            lt.append(None)
+                        si += 2 if pd in ('J', 'D') else 1
+                    if any(x is not None for x in lt):
+                        call_lits = tuple(lt)
                 pop_n(a_s + (0 if kind == 'static' else 1))
                 stk.extend(['O'] * r_s)
                 if (
@@ -1153,6 +1177,8 @@ def parse_class_file(data: bytes):
                     blocks_events[cur_bi].append(('this_obj_init',))
                 else:
                     blocks_events[cur_bi].append(info)
+                    if call_lits is not None:
+                        block_lits[cur_bi][len(blocks_events[cur_bi]) - 1] = call_lits
             elif info is not None and info[0] == 'indy':
                 _, _, _, dyn_desc, _, _ = info
                 a_s, r_s = _desc_slots(dyn_desc)
@@ -1177,9 +1203,33 @@ def parse_class_file(data: bytes):
                     blocks_events[cur_bi].append(('fput', 'iput', owner, fname, fdesc))
             elif op == 0x2A:
                 stk.append('THIS' if slot0_untouched else 'O')
-            elif 0x01 <= op <= 0x08 or op in (0x0B, 0x0C, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x19) or (0x1A <= op <= 0x1D) or (0x22 <= op <= 0x29) or (0x2B <= op <= 0x2D) or op == 0xBB:
+            elif 0x02 <= op <= 0x08:
+                stk.append(('I', op - 3))
+            elif op == 0x10:
+                stk.append(('I', struct.unpack_from('>b', code_bytes, pc + 1)[0]))
+            elif op == 0x11:
+                stk.append(('I', struct.unpack_from('>h', code_bytes, pc + 1)[0]))
+            elif op in (0x12, 0x13):
+                cidx = code_bytes[pc + 1] if op == 0x12 else struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                ent = cp[cidx] if cidx < len(cp) else None
+                if ent is not None and ent[0] == 3:
+                    stk.append(('I', ent[2]))
+                elif ent is not None and ent[0] == 8 and cp[ent[1]] is not None:
+                    stk.append(('S', cp[ent[1]][1]))
+                else:
+                    stk.append('O')
+            elif op in (0x09, 0x0A):
+                stk.extend([('J', op - 9), 'O'])
+            elif op == 0x14:
+                cidx = struct.unpack_from('>H', code_bytes, pc + 1)[0]
+                ent = cp[cidx] if cidx < len(cp) else None
+                if ent is not None and ent[0] == 5:
+                    stk.extend([('J', ent[2]), 'O'])
+                else:
+                    stk.extend(['O', 'O'])
+            elif op in (0x01, 0x0B, 0x0C, 0x0D, 0x15, 0x17, 0x19) or (0x1A <= op <= 0x1D) or (0x22 <= op <= 0x29) or (0x2B <= op <= 0x2D) or op == 0xBB:
                 stk.append('O')
-            elif op in (0x09, 0x0A, 0x0E, 0x0F, 0x14, 0x16, 0x18) or (0x1E <= op <= 0x21):
+            elif op in (0x0E, 0x0F, 0x16, 0x18) or (0x1E <= op <= 0x21):
                 stk.extend(['O', 'O'])
             elif op in (0x2E, 0x30, 0x32, 0x33, 0x34, 0x35):
                 pop_n(2)
@@ -1271,6 +1321,7 @@ def parse_class_file(data: bytes):
         if runs:
             boolean_runs[(mname, mdesc)] = runs
         order_methods[(mname, mdesc)] = (mflags, blocks_events, succs, frozenset(switch_loop_nodes))
+        order_lits[(mname, mdesc)] = block_lits
         prov_methods[(mname, mdesc)] = _compute_jvm_call_provenance(
             mflags, mname, mdesc, code_bytes, exc_table, insns, b_ranges, find_block, cp
         )
@@ -1284,6 +1335,7 @@ def parse_class_file(data: bytes):
         'field_cstrs': field_cstrs,
         'methods': methods,
         'order_methods': order_methods,
+        'order_lits': order_lits,
         'boolean_runs': boolean_runs,
         'prov_methods': prov_methods,
         'str_info_methods': str_info_methods,
@@ -2479,7 +2531,7 @@ def _effect_permutation(d_blocks, c_blocks, runs=()):
     return None
 
 
-def scan_dex_method_order(dex, method):
+def scan_dex_method_order(dex, method, with_lits: bool = False):
     """Return basic-block sequences of calls, field accesses and array accesses."""
     from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
 
@@ -2623,20 +2675,118 @@ def scan_dex_method_order(dex, method):
                 0x51: 'S',
             }[op]
             ev = ('aput', acat)
-        decoded.append((u, ev))
+        decoded.append((u, pos, op, ev))
         pos += ulen * 2
 
     s_leaders = sorted(l for l in leaders if 0 <= l < insns_size)
     if not s_leaders:
-        return [[]]
+        return ([[]], [{}]) if with_lits else [[]]
     blocks = [[] for _ in s_leaders]
+    block_lits = [{} for _ in s_leaders] if with_lits else None
     li = 0
-    for u, ev in decoded:
+    reg_lit = {}
+    for u, ipos, op, ev in decoded:
         while li + 1 < len(s_leaders) and u >= s_leaders[li + 1]:
             li += 1
+            if with_lits:
+                reg_lit.clear()
+        if with_lits:
+            if op == 0x12:
+                b1 = buf[ipos + 1]
+                v = b1 >> 4
+                if v >= 8:
+                    v -= 16
+                reg_lit[b1 & 0xF] = ('I', v)
+            elif op == 0x13:
+                reg_lit[buf[ipos + 1]] = ('I', _h(buf, ipos + 2)[0])
+            elif op == 0x14:
+                reg_lit[buf[ipos + 1]] = ('I', _i(buf, ipos + 2)[0])
+            elif op == 0x15:
+                reg_lit[buf[ipos + 1]] = ('I', _h(buf, ipos + 2)[0] << 16)
+            elif op == 0x16:
+                ra = buf[ipos + 1]
+                reg_lit[ra] = ('J', _h(buf, ipos + 2)[0])
+                reg_lit.pop(ra + 1, None)
+            elif op == 0x17:
+                ra = buf[ipos + 1]
+                reg_lit[ra] = ('J', _i(buf, ipos + 2)[0])
+                reg_lit.pop(ra + 1, None)
+            elif op == 0x18:
+                ra = buf[ipos + 1]
+                reg_lit[ra] = ('J', struct.unpack_from('<q', buf, ipos + 2)[0])
+                reg_lit.pop(ra + 1, None)
+            elif op == 0x19:
+                ra = buf[ipos + 1]
+                reg_lit[ra] = ('J', _h(buf, ipos + 2)[0] << 48)
+                reg_lit.pop(ra + 1, None)
+            elif op == 0x1A:
+                reg_lit[buf[ipos + 1]] = ('S', dex.get_string(_H(buf, ipos + 2)[0]))
+            elif op == 0x1B:
+                reg_lit[buf[ipos + 1]] = ('S', dex.get_string(_I(buf, ipos + 2)[0]))
+            elif op in (0x01, 0x07):
+                b1 = buf[ipos + 1]
+                lv = reg_lit.get(b1 >> 4)
+                if lv is not None:
+                    reg_lit[b1 & 0xF] = lv
+                else:
+                    reg_lit.pop(b1 & 0xF, None)
+            elif op in (0x02, 0x08):
+                lv = reg_lit.get(_H(buf, ipos + 2)[0])
+                if lv is not None:
+                    reg_lit[buf[ipos + 1]] = lv
+                else:
+                    reg_lit.pop(buf[ipos + 1], None)
+            elif op in (0x03, 0x09):
+                dst, src = _H(buf, ipos + 2)[0], _H(buf, ipos + 4)[0]
+                lv = reg_lit.get(src)
+                if lv is not None:
+                    reg_lit[dst] = lv
+                else:
+                    reg_lit.pop(dst, None)
+            elif op in (0x04, 0x05, 0x06):
+                if op == 0x04:
+                    b1 = buf[ipos + 1]
+                    dst, src = b1 & 0xF, b1 >> 4
+                elif op == 0x05:
+                    dst, src = buf[ipos + 1], _H(buf, ipos + 2)[0]
+                else:
+                    dst, src = _H(buf, ipos + 2)[0], _H(buf, ipos + 4)[0]
+                lv = reg_lit.get(src)
+                if lv is not None:
+                    reg_lit[dst] = lv
+                else:
+                    reg_lit.pop(dst, None)
+                reg_lit.pop(dst + 1, None)
+            else:
+                if ev is not None:
+                    if ev[0] == 'aput':
+                        il = reg_lit.get(buf[ipos + 3])
+                        vl = reg_lit.get(buf[ipos + 1])
+                        if il is not None or vl is not None:
+                            block_lits[li][len(blocks[li])] = (il, vl)
+                    elif ev[0] == 'call':
+                        is_st = ev[1] == 'static'
+                        p_ds = split_params(ev[4])[0]
+                        if p_ds:
+                            if op >= 0x74:
+                                r0 = _H(buf, ipos + 4)[0]
+                                arg_regs = [r0 + k for k in range(buf[ipos + 1])]
+                            else:
+                                cnt = buf[ipos + 1] >> 4
+                                w2 = _H(buf, ipos + 4)[0]
+                                arg_regs = [w2 & 0xF, (w2 >> 4) & 0xF, (w2 >> 8) & 0xF, (w2 >> 12) & 0xF, buf[ipos + 1] & 0xF][:cnt]
+                            si = 0 if is_st else 1
+                            lt = []
+                            for pd in p_ds:
+                                lt.append(reg_lit.get(arg_regs[si]) if si < len(arg_regs) else None)
+                                si += 2 if pd in ('J', 'D') else 1
+                            if any(x is not None for x in lt):
+                                block_lits[li][len(blocks[li])] = tuple(lt)
+                for dr in _dex_insn_use_def(buf, ipos, op, regs_size)[1]:
+                    reg_lit.pop(dr, None)
         if ev is not None:
             blocks[li].append(ev)
-    return blocks
+    return (blocks, block_lits) if with_lits else blocks
 
 
 def _dex_insn_use_def(buf, ipos: int, op: int, regs_size: int):
@@ -7005,9 +7155,11 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     if c_order_entry is None:
                         return
                     _, c_blocks_raw, c_succs, c_sw_loop_nodes = c_order_entry
-                    d_blocks_raw = scan_dex_method_order(dex, dm)
-                    if d_blocks_raw is None:
+                    c_lits_raw = cinfo.get('order_lits', {}).get((cmname, cmdesc), ())
+                    d_order_res = scan_dex_method_order(dex, dm, with_lits=True)
+                    if d_order_res is None:
                         return
+                    d_blocks_raw, d_lits_raw = d_order_res
 
                     o_has_indy_concat = any(
                         ev[0] == 'indy' and ev[1] == 'java/lang/invoke/StringConcatFactory'
@@ -7443,6 +7595,84 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if shift:
                             read_shift = ('read_order', *shift[1:])
                             order_shifts.append((bin_name, cmname, cmdesc, read_shift))
+
+                    # Same-block repeated-signature literal-argument order check
+                    # (e.g. `set(12, 0); set(13, 0);`, `put(k1, 1); put(k2, 2);`,
+                    # `bindLong(9, a); bindLong(10, b);`, `arr[48] = 551; arr[69] = 550;`).
+                    if len(order_shifts) == prior_order and d_lits_raw and c_lits_raw:
+                        c_lits_eff = c_lits_raw
+                        c_raw_eff = c_blocks_raw
+                        if cmname == '<clinit>' and asc_static_bin in anon_compiled:
+                            as_m = anon_compiled[asc_static_bin].get('order_methods', {}).get(('<clinit>', '()V'))
+                            if as_m is not None and as_m[1]:
+                                c_raw_eff = as_m[1]
+                                c_lits_eff = anon_compiled[asc_static_bin].get('order_lits', {}).get(('<clinit>', '()V'), ())
+                        d_lit_by_sig = collections.defaultdict(list)
+                        for bi_l, blk_l in enumerate(d_blocks_raw):
+                            bl_map = d_lits_raw[bi_l] if bi_l < len(d_lits_raw) else {}
+                            for ei_l, raw_ev in enumerate(blk_l):
+                                if raw_ev[0] in ('fget', 'aget', 'length', 'fput', 'indy', 'this_obj_init'):
+                                    continue
+                                nev = _norm_d_ev(raw_ev)
+                                if nev is not None and nev[0] in ('call', 'aput'):
+                                    d_lit_by_sig[_sig(nev)].append((bi_l, bl_map.get(ei_l)))
+                        c_lit_by_sig = collections.defaultdict(list)
+                        for bi_l, blk_l in enumerate(c_raw_eff):
+                            bl_map = c_lits_eff[bi_l] if bi_l < len(c_lits_eff) else {}
+                            for ei_l, raw_ev in enumerate(blk_l):
+                                if raw_ev[0] in ('fget', 'aget', 'length', 'fput', 'indy', 'this_obj_init'):
+                                    continue
+                                nev = _norm_c_ev(raw_ev)
+                                if nev is not None and nev[0] in ('call', 'aput'):
+                                    c_lit_by_sig[_sig(nev)].append((bi_l, bl_map.get(ei_l)))
+                        for s_lit, d_occ in d_lit_by_sig.items():
+                            c_occ = c_lit_by_sig.get(s_lit)
+                            if not c_occ or len(d_occ) != len(c_occ) or len(d_occ) < 2:
+                                continue
+                            if len({b for b, _ in d_occ}) != 1 or len({b for b, _ in c_occ}) != 1:
+                                continue
+                            d_seq = [l for _, l in d_occ]
+                            c_seq = [l for _, l in c_occ]
+                            if (
+                                all(l is not None for l in d_seq)
+                                and all(l is not None for l in c_seq)
+                                and collections.Counter(d_seq) == collections.Counter(c_seq)
+                                and len(set(d_seq)) >= 2
+                                and d_seq != c_seq
+                            ):
+                                order_shifts.append((bin_name, cmname, cmdesc, ('same_sig_lit_order', s_lit, d_seq, c_seq)))
+                                break
+
+                        # Explicit StringBuilder call-sequence order check (when javac did NOT lower to StringConcatFactory):
+                        # project onto java/lang/StringBuilder calls alone so interleaving with pure arg evaluations
+                        # (e.g. D8 evaluating args before <init>) never false-positives, while append/toString swaps are caught.
+                        if len(order_shifts) == prior_order and not o_has_indy_concat and o_has_sb_d and o_has_sb_c:
+                            d_sb_occ = []
+                            for bi_l, blk_l in enumerate(d_blocks_raw):
+                                bl_map = d_lits_raw[bi_l] if bi_l < len(d_lits_raw) else {}
+                                for ei_l, raw_ev in enumerate(blk_l):
+                                    if raw_ev[0] == 'call' and raw_ev[2] == 'java/lang/StringBuilder':
+                                        d_sb_occ.append((bi_l, (raw_ev[3], raw_ev[4], bl_map.get(ei_l))))
+                            c_sb_occ = []
+                            for bi_l, blk_l in enumerate(c_raw_eff):
+                                bl_map = c_lits_eff[bi_l] if bi_l < len(c_lits_eff) else {}
+                                for ei_l, raw_ev in enumerate(blk_l):
+                                    if raw_ev[0] == 'call' and raw_ev[2] == 'java/lang/StringBuilder':
+                                        c_sb_occ.append((bi_l, (raw_ev[3], raw_ev[4], bl_map.get(ei_l))))
+                            if (
+                                len(d_sb_occ) == len(c_sb_occ)
+                                and len(d_sb_occ) >= 2
+                                and len({b for b, _ in d_sb_occ}) == 1
+                                and len({b for b, _ in c_sb_occ}) == 1
+                            ):
+                                d_sb_seq = [x for _, x in d_sb_occ]
+                                c_sb_seq = [x for _, x in c_sb_occ]
+                                if (
+                                    collections.Counter(d_sb_seq) == collections.Counter(c_sb_seq)
+                                    and len(set(d_sb_seq)) >= 2
+                                    and d_sb_seq != c_sb_seq
+                                ):
+                                    order_shifts.append((bin_name, cmname, cmdesc, ('sb_call_order', d_sb_seq, c_sb_seq)))
 
                     # Gate 10: Intramethod reaching-definitions call receiver & argument provenance
                     c_prov_raw = cinfo.get('prov_methods', {}).get((cmname, cmdesc))
