@@ -2738,9 +2738,13 @@ class DvClass:
                 if raw_signature
                 else None
             ) or util.get_type(descriptor)
-            name = util.field_name(field.get_name(), self.thisclass, descriptor)
-            if name != field.get_name():
-                notes.append(field.get_name())
+            raw_name = field.get_name()
+            name = util.field_name(raw_name, self.thisclass, descriptor)
+            overload_disambiguated = (
+                name != util._base_field_name(raw_name, self.thisclass)
+            )
+            if name != raw_name and not overload_disambiguated:
+                notes.append(raw_name)
             tokens = []
             for annotation in self.field_annotations.get(
                 field.get_field_idx(), ()
@@ -2752,6 +2756,15 @@ class DvClass:
                     (
                         'COMMENT',
                         '// ASC: DEX ACC_FINAL omitted for javac definite-assignment\n',
+                    )
+                )
+                tokens.append(('FIELD_INDENT', '    '))
+            if overload_disambiguated:
+                tokens.append(
+                    (
+                        'COMMENT',
+                        '// ASC: overloaded DEX field %s:%s\n'
+                        % (raw_name, descriptor.replace(' ', '')),
                     )
                 )
                 tokens.append(('FIELD_INDENT', '    '))

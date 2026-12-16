@@ -1506,13 +1506,20 @@ class AgentSession:
 
         t0 = time.perf_counter()
         desc, dex_name, cdef = self._parse_single_class_def(class_name)
+        fields = list(cdef.get_fields())
+        ov_map = util.build_field_overload_map(
+            [(f.get_name(), f.get_descriptor().replace(" ", "")) for f in fields],
+            desc,
+        )
         items = []
-        for f in cdef.get_fields():
+        for f in fields:
             raw_name = f.get_name()
             f_desc = f.get_descriptor().replace(" ", "")
             alias = (
-                self.names.field(desc, raw_name, f_desc) if self.names else None
-            ) or util.field_name(raw_name)
+                (self.names.field(desc, raw_name, f_desc) if self.names else None)
+                or ov_map.get((raw_name, f_desc))
+                or util.field_name(raw_name)
+            )
             init_val = dec_cls.field_initializer(f)
             acc = f.get_access_flags_string()
             fid = f"{desc}->{raw_name}:{f_desc}"

@@ -426,8 +426,8 @@ class _Pass:
         # outermost package: util.field_name)
         self.field_name = field_name or java_name
 
-    def member(self, token):
-        """(the DEX name, the other name) for a token that names a member."""
+    def _member_with_meta(self, token):
+        """(dex_name, new_name, field_owner, field_type) for a token that names a member."""
         kind = token[0]
         names = self.names
         try:
@@ -435,27 +435,49 @@ class _Pass:
                 method = token[2]
                 return method.name, names.method(
                     class_descriptor(method.cls_name), method.name, method.triple[2]
-                )
+                ), None, None
             if kind == "NAME_METHOD_INVOKE":
                 invoke = token[6]
                 return invoke.name, names.method(
                     class_descriptor(invoke.triple[0]), invoke.name, invoke.triple[2]
-                )
+                ), None, None
             if kind == "NAME_FIELD":
                 field = token[3]
-                return field.get_name(), names.field(
-                    field.get_class_name(), field.get_name(), field.get_descriptor()
-                )
+                owner = field.get_class_name()
+                fdesc = _clean(field.get_descriptor())
+                return field.get_name(), names.field(owner, field.get_name(), fdesc), owner, fdesc
             if kind == "ENUM_CONSTANT":
                 # an enum constant is a field of the enum, of its type
-                return token[3], names.field(token[2], token[3], token[2])
+                return token[3], names.field(token[2], token[3], token[2]), token[2], token[2]
             if kind in ("GET_STATIC", "PUT_STATIC", "NAME_CLASS_INSTANCE", "NAME_CLASS_ASSIGNMENT"):
                 access = token[2]
                 kind_of = getattr(access, "ftype", None) or getattr(access, "atype", None)
-                return access.name, names.field(access.clsdesc, access.name, kind_of)
+                kind_clean = _clean(kind_of) if kind_of else kind_of
+                return access.name, names.field(access.clsdesc, access.name, kind_clean), access.clsdesc, kind_clean
         except (AttributeError, IndexError, TypeError):
             pass
-        return None, None
+        return None, None, None, None
+
+    def member(self, token):
+        """(the DEX name, the other name) for a token that names a member."""
+        old, new, _owner, _kind = self._member_with_meta(token)
+        return old, new
+
+    def _rendered_old_field(self, old, owner, kind):
+        if owner and kind:
+            try:
+                return self.field_name(old, owner, kind)
+            except TypeError:
+                pass
+        return self.field_name(old)
+
+    def _rendered_new_field(self, new, owner):
+        if owner:
+            try:
+                return self.field_name(new, owner, None)
+            except TypeError:
+                pass
+        return self.field_name(new)
 
     def key(self, section):
         """The comment key of the declaration a section is."""
@@ -485,10 +507,14 @@ class _Pass:
                     inner = note(inner)
                 result.append((token[0], inner) + tuple(token[2:]))
                 continue
-            old, new = self.member(token)
+            old, new, f_owner, f_kind = self._member_with_meta(token)
             if new and new != old:
-                fixed = self.field_name if token[0] in _FIELD_TOKENS else self.java_name
-                value = _replace_last(token[1], fixed(old), fixed(new))
+                if token[0] in _FIELD_TOKENS:
+                    old_shown = self._rendered_old_field(old, f_owner, f_kind)
+                    new_shown = self._rendered_new_field(new, f_owner)
+                    value = _replace_last(token[1], old_shown, new_shown)
+                else:
+                    value = _replace_last(token[1], self.java_name(old), self.java_name(new))
                 token = (token[0], value) + tuple(token[2:])
             result.append(token)
         return result

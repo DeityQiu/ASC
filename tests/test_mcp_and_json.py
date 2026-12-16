@@ -1441,6 +1441,139 @@ class McpAndJsonTests(unittest.TestCase):
             self.assertIn("Lx;", json.dumps(proj_data))
             self.assertNotIn("Lasc_unnamed/x;", json.dumps(proj_data))
 
+    def test_overloaded_fields_emit_asc_comment_preserve_raw_dex_ids_and_reflection(self):
+        """Overloaded same-class DEX fields (`a:B`, `a:I`, `a:Ljava/lang/String;`) must:
+        1) emit `// ASC:` provenance comments with original name and type descriptor,
+        2) keep raw DEX `Lcls;->name:type` IDs in list_fields, find_xrefs, search, and .asc.json renames,
+        3) rewrite disambiguated `a__f1`/`a__f2` declarations & accesses on rename_symbol,
+        4) never alter reflection string literals like `getDeclaredField("a")`."""
+        import struct
+        import tempfile
+        import zipfile
+        from droidasc.mcp_server import AgentSession
+
+        try:
+            from tests.test_corpus import _build_custom_dex
+        except ImportError:
+            from test_corpus import _build_custom_dex
+
+        def read_fields_and_reflect(ctx):
+            # v0 = Holder.a (B), v1 = Holder.a (I), v2 = Holder.a (String),
+            # v3 = Holder.class.getDeclaredField("a"), return v1
+            f_b = ctx["f"][(b"Lpkg/Holder;", b"a", b"B")]
+            f_i = ctx["f"][(b"Lpkg/Holder;", b"a", b"I")]
+            f_s = ctx["f"][(b"Lpkg/Holder;", b"a", b"Ljava/lang/String;")]
+            t_h = ctx["t"][b"Lpkg/Holder;"]
+            s_a = ctx["s"][b"a"]
+            m_gdf = ctx["m"][(b"Ljava/lang/Class;", b"getDeclaredField", b"Ljava/lang/reflect/Field;", (b"Ljava/lang/String;",))]
+            return (
+                struct.pack("<BBH", 0x60, 0x00, f_i)          # sget v0, Lpkg/Holder;->a:I
+                + struct.pack("<BBH", 0x62, 0x01, f_s)        # sget-object v1, Lpkg/Holder;->a:Ljava/lang/String;
+                + struct.pack("<BBH", 0x64, 0x02, f_b)        # sget-byte v2, Lpkg/Holder;->a:B
+                + struct.pack("<BBH", 0x1C, 0x03, t_h)        # const-class v3, Lpkg/Holder;
+                + struct.pack("<BBH", 0x1A, 0x04, s_a)        # const-string v4, "a"
+                + struct.pack("<BBHH", 0x6E, 0x20, m_gdf, 0x0043)  # invoke-virtual {v3, v4}, Class.getDeclaredField
+                + struct.pack("<BB", 0x0F, 0x00)              # return v0
+            )
+
+        dex = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lpkg/Holder;",
+                    "access": 0x1,
+                    "super": b"Ljava/lang/Object;",
+                    "sfields": [
+                        (b"a", b"B", 0x9),
+                        (b"a", b"I", 0x9),
+                        (b"a", b"Ljava/lang/String;", 0x9),
+                    ],
+                    "directs": [
+                        (b"readAll", b"I", (), 0x9, (5, 0, 2, read_fields_and_reflect)),
+                    ],
+                },
+            ],
+            extra_fields=[
+                (b"Lpkg/Holder;", b"a", b"B"),
+                (b"Lpkg/Holder;", b"a", b"I"),
+                (b"Lpkg/Holder;", b"a", b"Ljava/lang/String;"),
+            ],
+            extra_methods=[
+                (b"Ljava/lang/Class;", b"getDeclaredField", b"Ljava/lang/reflect/Field;", (b"Ljava/lang/String;",)),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            apk_file = root / "overloaded.apk"
+            proj_file = root / "overloaded.apk.asc.json"
+            with zipfile.ZipFile(apk_file, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("classes.dex", dex)
+
+            session = AgentSession(str(apk_file), threads=1)
+
+            # 1) Declarations emit `// ASC:` comments with original DEX name + type descriptor
+            cls_res = session.get_class_source("Lpkg/Holder;")
+            src = cls_res["source"]
+            self.assertIn("// ASC: overloaded DEX field a:I", src, src)
+            self.assertIn("// ASC: overloaded DEX field a:Ljava/lang/String;", src, src)
+            self.assertIn("a__f1", src, src)
+            self.assertIn("a__f2", src, src)
+            # Reflection string literal MUST stay `"a"`, never rewritten to `a__f1`/`a__f2`
+            self.assertIn('getDeclaredField("a")', src, src)
+            self.assertNotIn('getDeclaredField("a__f', src, src)
+
+            # 2) list_fields keeps raw DEX `Lcls;->name:type` in `field_id` while exposing `java_name`
+            lf = session.list_fields("Lpkg/Holder;", verbose=True)
+            by_id = {f["field_id"]: f for f in lf["fields"]}
+            self.assertEqual(
+                set(by_id.keys()),
+                {
+                    "Lpkg/Holder;->a:B",
+                    "Lpkg/Holder;->a:I",
+                    "Lpkg/Holder;->a:Ljava/lang/String;",
+                },
+            )
+            self.assertEqual(by_id["Lpkg/Holder;->a:B"]["dex_name"], "a")
+            self.assertEqual(by_id["Lpkg/Holder;->a:B"]["java_name"], "a")
+            self.assertEqual(by_id["Lpkg/Holder;->a:I"]["dex_name"], "a")
+            self.assertEqual(by_id["Lpkg/Holder;->a:I"]["java_name"], "a__f1")
+            self.assertEqual(by_id["Lpkg/Holder;->a:Ljava/lang/String;"]["dex_name"], "a")
+            self.assertEqual(by_id["Lpkg/Holder;->a:Ljava/lang/String;"]["java_name"], "a__f2")
+
+            # 3) find_xrefs uses raw DEX name + type and separates distinct overloaded fields
+            xi = session.find_xrefs("field", "Lpkg/Holder;->a:I", include_source_lines=True)
+            xs = session.find_xrefs("field", "Lpkg/Holder;->a:Ljava/lang/String;", include_source_lines=True)
+            self.assertEqual(xi["total"], 1, xi)
+            self.assertEqual(xs["total"], 1, xs)
+            self.assertEqual(xi["results"][0]["matched"], "Lpkg/Holder;->a:I")
+            self.assertEqual(xs["results"][0]["matched"], "Lpkg/Holder;->a:Ljava/lang/String;")
+            self.assertIn("a__f1", xi["results"][0].get("line_text", ""))
+            self.assertIn("a__f2", xs["results"][0].get("line_text", ""))
+            xstr = session.find_xrefs("string", "a", exact=True)
+            self.assertEqual(xstr["total"], 1, xstr)
+            ss = session.search_source("a", scope="field")
+            ss_text = json.dumps(ss)
+            self.assertIn("Lpkg/Holder;->a:I", ss_text)
+            self.assertIn("Lpkg/Holder;->a:Ljava/lang/String;", ss_text)
+            self.assertNotIn("a__f1", ss_text)
+            self.assertNotIn("a__f2", ss_text)
+
+            # 4) rename_symbol stores raw DEX `Lcls;->a:Ljava/lang/String;` in .asc.json and updates code
+            session.rename_symbol("Lpkg/Holder;->a:Ljava/lang/String;", "labelStr")
+            proj_data = json.loads(proj_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                proj_data.get("fields"),
+                {"Lpkg/Holder;->a:Ljava/lang/String;": "labelStr"},
+            )
+            self.assertNotIn("a__f2", json.dumps(proj_data))
+            src_renamed = session.get_class_source("Lpkg/Holder;")["source"]
+            self.assertIn("public static String labelStr;", src_renamed, src_renamed)
+            self.assertIn("Holder.labelStr", src_renamed, src_renamed)
+            self.assertNotIn("a__f2", src_renamed, src_renamed)
+            # Other overloads and reflection string remain intact
+            self.assertIn("a__f1", src_renamed, src_renamed)
+            self.assertIn('getDeclaredField("a")', src_renamed, src_renamed)
+
 
 if __name__ == "__main__":
     unittest.main()
