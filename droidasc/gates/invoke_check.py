@@ -5784,6 +5784,71 @@ def compile_clean_sources(
     with ThreadPoolExecutor(max(1, min(jobs, len(chunks)))) as pool:
         list(pool.map(run_chunk, enumerate(chunks)))
 
+    # Iterative poison-pill recovery against already-compiled classes + stubs.
+    # A single failing file in a javac batch aborts codegen for all clean siblings
+    # in that chunk; compile remaining files without `-sourcepath` and strip only
+    # erroring files (or bisect on crashes/line-less errors) so zero innocent files
+    # are left without `.class` output.
+    explicit = [str(src_dir / Path(f).relative_to(csrc)) for f in declarations]
+    recov_cp = os.pathsep.join([str(out_dir)] + cp_parts)
+
+    def _recover_batch(batch_files, use_sourcepath=False):
+        queue = [list(batch_files)]
+        lst = work_dir / ('gen_fallback_src.txt' if use_sourcepath else 'gen_recover.txt')
+        while queue:
+            rem = [
+                f for f in queue.pop()
+                if not (out_dir / Path(f).relative_to(src_dir).with_suffix('.class')).exists()
+            ]
+            runs = 0
+            while rem and runs < 32:
+                runs += 1
+                lst.write_text('\n'.join(with_platform(rem, explicit)), encoding='utf-8')
+                cmd = [
+                    compiler,
+                    '-J-Duser.language=en',
+                    '-J-Xmx3g',
+                    '-proc:none',
+                    '-implicit:none',
+                    '-nowarn',
+                    '-encoding',
+                    'UTF-8',
+                    '-Xmaxerrs',
+                    '1000000',
+                    '-XDdev',
+                    '-cp',
+                    full_cp if use_sourcepath else recov_cp,
+                ]
+                if use_sourcepath:
+                    cmd += ['-Xprefer:source', '--should-stop=ifError=GENERATE', '-sourcepath', str(src_dir)]
+                with generation_output(rem, explicit, src_dir, out_dir) as dest:
+                    r = subprocess.run(cmd + ['-d', str(dest), f'@{lst}'], capture_output=True, text=True)
+                done = {
+                    f for f in rem
+                    if (out_dir / Path(f).relative_to(src_dir).with_suffix('.class')).exists()
+                }
+                if len(done) == len(rem):
+                    break
+                said = r.stderr.split(CRASH)[0]
+                err_fs = {m.group(1) for m in ERROR.finditer(said)} & set(rem)
+                if not done and not err_fs:
+                    if len(rem) > 1:
+                        mid = len(rem) // 2
+                        queue.append(rem[mid:])
+                        queue.append(rem[:mid])
+                    break
+                rem = [f for f in rem if f not in done and f not in err_fs]
+        lst.unlink(missing_ok=True)
+
+    still = [
+        str(src_dir / Path(f).relative_to(csrc))
+        for f in c_files
+        if not (out_dir / Path(f).relative_to(csrc).with_suffix('.class')).exists()
+    ]
+    if still:
+        for pos in range(0, len(still), 600):
+            _recover_batch(still[pos : pos + 600], use_sourcepath=False)
+
     # Fallback against full `src_dir` for any clean file whose package shadowed java.lang in stubs
     still = [
         str(src_dir / Path(f).relative_to(csrc))
@@ -5791,35 +5856,7 @@ def compile_clean_sources(
         if not (out_dir / Path(f).relative_to(csrc).with_suffix('.class')).exists()
     ]
     if still and len(still) <= 64:
-        lst = work_dir / 'gen_fallback.txt'
-        explicit = [str(src_dir / Path(f).relative_to(csrc)) for f in declarations]
-        lst.write_text('\n'.join(with_platform(still, explicit)), encoding='utf-8')
-        with generation_output(still, explicit, src_dir, out_dir) as dest:
-            subprocess.run(
-                [
-                    compiler,
-                    '-J-Duser.language=en',
-                    '-J-Xmx3g',
-                    '-proc:none',
-                    '-implicit:none',
-                    '-Xprefer:source',
-                    '-nowarn',
-                    '-encoding',
-                    'UTF-8',
-                    '--should-stop=ifError=GENERATE',
-                    '-XDdev',
-                    '-cp',
-                    full_cp,
-                    '-sourcepath',
-                    str(src_dir),
-                    '-d',
-                    str(dest),
-                    f'@{lst}',
-                ],
-                capture_output=True,
-                text=True,
-            )
-        lst.unlink(missing_ok=True)
+        _recover_batch(still, use_sourcepath=True)
 
     missing = [
         str(Path(f).relative_to(csrc).with_suffix('.class'))

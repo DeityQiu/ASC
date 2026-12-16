@@ -4145,6 +4145,40 @@ class Child implements Contract {
                     _reset_util_hooks()
                 self.assertEqual({m_n for _, m_n, _, _, _ in res['provenance_shifts']}, expected, sub_nm)
 
+    def test_compile_clean_sources_recovers_collateral_files_past_poison_pills(self):
+        """A Phase-2 failing poison-pill file in a batch must not suppress `.class` output for clean siblings."""
+        from droidasc.gates.invoke_check import compile_clean_sources
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            src = work / 'src' / 'p'
+            src.mkdir(parents=True)
+            stubs = work / 'stubs'
+            stubs.mkdir()
+            out = work / 'classes'
+
+            # 70 clean files (> old 64-file fallback cap) + 2 poison-pill files in the same chunk.
+            clean_paths = []
+            for i in range(70):
+                fp = src / f'Good{i}.java'
+                fp.write_text(f'package p; public class Good{i} {{ public int v() {{ return {i}; }} }}\n', encoding='utf-8')
+                clean_paths.append(str(fp))
+            for i in range(2):
+                fp = src / f'Poison{i}.java'
+                fp.write_text(
+                    f'package p; public class Poison{i} {{ public int bad() {{ return missingSym{i}; }} }}\n',
+                    encoding='utf-8',
+                )
+                clean_paths.append(str(fp))
+
+            compiled, missing = compile_clean_sources(
+                JAVAC, work / 'src', clean_paths, stubs, '', out, work, jobs=1,
+            )
+            self.assertEqual(compiled, 70)
+            self.assertEqual(sorted(missing), ['p/Poison0.class', 'p/Poison1.class'])
+            for i in range(70):
+                self.assertTrue((out / 'p' / f'Good{i}.class').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
