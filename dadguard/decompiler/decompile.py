@@ -2933,16 +2933,154 @@ class DvClass:
                 continue
             take(name, loaded[2])
             interfaces.extend(loaded[1])
+        def _owner_type_envs():
+            """Map each parameterized ancestor descriptor of this class to
+            `{owner_tvar: ('concrete', desc) | ('tvar', own_tvar)}`."""
+            known = util.constructions
+            if known is None or not hasattr(known, 'apk_signatures'):
+                return {}
+            _, generic_supers, own_bounds = self._class_signature_info()
+            if not self.class_signature or not any('<' in s for s in generic_supers.values()):
+                return {}
+            declared_self = [self.superclass] + list(self.interfaces)
+            self_targs = parse_class_super_type_args(self.class_signature, declared=declared_self)
+            own_env = {
+                tv: ('tvar', (tv, '[' * dims + (base or 'Ljava/lang/Object;')))
+                for tv, (dims, base) in own_bounds.items()
+            }
+            envs = {}
+            todo = []
+            for sup_desc, targs in self_targs.items():
+                if '<' not in generic_supers.get(sup_desc, ''):
+                    continue
+                todo.append((sup_desc, targs, own_env))
+            visited = {self.thisclass}
+            while todo and len(visited) < 128:
+                cur_desc, targs, parent_env = todo.pop(0)
+                if cur_desc in visited:
+                    continue
+                visited.add(cur_desc)
+                cur_sig = known.apk_signatures(cur_desc)
+                if not cur_sig or not cur_sig[0]:
+                    continue
+                formals = parse_formal_bounds(cur_sig[0])
+                if not formals or len(formals) != len(targs):
+                    continue
+                cur_env = {}
+                for (tv_name, _), (kind, info) in zip(formals, targs):
+                    if kind == 'concrete':
+                        dims, base = info
+                        if base:
+                            cur_env[tv_name] = ('concrete', '[' * dims + base)
+                    elif kind == 'tvar':
+                        src_tv = info[0]
+                        if src_tv in parent_env:
+                            cur_env[tv_name] = parent_env[src_tv]
+                if not cur_env:
+                    continue
+                envs[cur_desc] = cur_env
+                next_targs = parse_class_super_type_args(cur_sig[0])
+                for nxt_desc, nxt_args in next_targs.items():
+                    if nxt_desc not in visited and nxt_args:
+                        todo.append((nxt_desc, nxt_args, cur_env))
+            return envs
+
+        def _subst_tvar_sig(raw_type_sig, owner_env, erased_desc, method_tvs=()):
+            if not raw_type_sig or not owner_env:
+                return None
+            dims = 0
+            while dims < len(raw_type_sig) and raw_type_sig[dims] == '[':
+                dims += 1
+            core = raw_type_sig[dims:]
+            if not (core.startswith('T') and core.endswith(';')):
+                return None
+            tv = core[1:-1]
+            if tv in method_tvs:
+                return None
+            mapped = owner_env.get(tv)
+            if mapped is None:
+                return None
+            kind, val = mapped
+            if kind == 'tvar':
+                own_tv, own_erased = val
+                return own_tv + '[]' * dims, '[' * dims + own_erased
+            sub_desc = '[' * dims + val
+            if sub_desc == erased_desc:
+                return None
+            sub_dims = len(sub_desc) - len(sub_desc.lstrip('['))
+            er_dims = len(erased_desc) - len(erased_desc.lstrip('['))
+            sub_base = sub_desc[sub_dims:]
+            er_base = erased_desc[er_dims:]
+            known = util.constructions
+            if (
+                erased_desc == 'Ljava/lang/Object;'
+                or (
+                    sub_dims == er_dims
+                    and (
+                        er_base == 'Ljava/lang/Object;'
+                        or (known is not None and known.is_a(sub_base, er_base) is True)
+                    )
+                )
+            ):
+                return util.get_type(sub_desc), sub_desc
+            return None
+
+        owner_envs = _owner_type_envs()
+        known_sigs = util.constructions if (util.constructions is not None and hasattr(util.constructions, 'apk_signatures')) else None
+        owner_bounds_cache = {}
         sections = []
         for name, written, descriptor, flags, owner in wanted:
             if signature(written, descriptor) in has:
                 continue
-            has.add(signature(written, descriptor))
             access = 'public ' if flags & 0x1 else 'protected ' if flags & 0x4 else ''
             types = util.get_params_type(descriptor)
+            dex_ps = tuple(enums._parameter_types(descriptor))
+            erased_ret = enums.key(descriptor).rsplit(')', 1)[1]
+            ret_shown = util.get_type(erased_ret)
+            param_shown = [util.get_type(_type) for _type in types]
+            subst_param_descs = list(dex_ps)
+            o_env = owner_envs.get(owner)
+            if o_env and known_sigs is not None:
+                o_sig = known_sigs.apk_signatures(owner)
+                if o_sig and o_sig[1]:
+                    raw_msig = o_sig[1].get((name, dex_ps, erased_ret))
+                    if raw_msig and ')' in raw_msig:
+                        method_tvs = (
+                            {
+                                tv
+                                for tv, _ in (
+                                    parse_formal_bounds(
+                                        raw_msig.split('(', 1)[0] + 'Ljava/lang/Object;'
+                                    )
+                                    or ()
+                                )
+                            }
+                            if raw_msig.startswith('<') and '(' in raw_msig
+                            else ()
+                        )
+                        raw_ret = raw_msig.rsplit(')', 1)[1].split('^', 1)[0]
+                        sub_ret = _subst_tvar_sig(raw_ret, o_env, erased_ret, method_tvs)
+                        if sub_ret:
+                            ret_shown = sub_ret[0]
+                        if owner not in owner_bounds_cache:
+                            owner_bounds_cache[owner] = parse_class_signature_checked(o_sig[0])[2] if o_sig[0] else {}
+                        det = parse_method_signature_details(
+                            raw_msig, descriptor=descriptor, type_bounds=owner_bounds_cache[owner]
+                        )
+                        if det is not None and det[1] and len(det[1]) == len(dex_ps):
+                            for idx_p, (rs_p, er_p) in enumerate(zip(det[1], dex_ps)):
+                                sub_p = _subst_tvar_sig(rs_p, o_env, er_p, method_tvs)
+                                if sub_p:
+                                    param_shown[idx_p] = sub_p[0]
+                                    subst_param_descs[idx_p] = sub_p[1]
+            subst_sig = (written, '(%s)' % ''.join(subst_param_descs))
+            if subst_sig in has:
+                continue
+            has.add(signature(written, descriptor))
+            has.add(subst_sig)
             parameters = ', '.join(
-                '%s p%d' % (util.get_type(_type), number)
-                for number, _type in enumerate(types, 1)
+                '%s p%d' % (p_t, number)
+                for number, p_t in enumerate(param_shown, 1)
             )
             shown = util.java_name(util.method_alias(owner, name, descriptor))
             text = (
@@ -2952,7 +3090,7 @@ class DvClass:
                 % (
                     util.get_type(owner),
                     access,
-                    util.get_type(enums.key(descriptor).rsplit(')', 1)[1]),
+                    ret_shown,
                     shown,
                     parameters,
                 )

@@ -19522,6 +19522,217 @@ class CheckLocks {
         from dadguard.decompiler.structure import _pure_cond_ins
         self.assertFalse(_pure_cond_ins(BinaryExpression('instanceof', Variable(0), BaseClass('Foo'), 'Z')))
 
+    def test_unimplemented_abstract_stub_substitutes_generic_return_and_param_types(self):
+        """Missing abstract method stubs substitute inherited class type arguments (e.g. Wire `Builder<M, B>.build() -> M`)."""
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            self.skipTest('needs javac, java, and r8/d8 jar')
+
+        def _strip_class_abstract_flag(cls_path: Path):
+            data = bytearray(cls_path.read_bytes())
+            # Walk constant pool to locate access_flags u2 immediately after cp.
+            cp_cnt = struct.unpack_from('>H', data, 8)[0]
+            pos = 10
+            idx = 1
+            while idx < cp_cnt:
+                tag = data[pos]
+                pos += 1
+                if tag == 1:
+                    pos += 2 + struct.unpack_from('>H', data, pos)[0]
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    idx += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag == 15:
+                    pos += 3
+                else:
+                    raise AssertionError(f'unexpected cp tag {tag}')
+                idx += 1
+            flags = struct.unpack_from('>H', data, pos)[0]
+            struct.pack_into('>H', data, pos, (flags & ~0x0400) | 0x0010)
+            cls_path.write_bytes(bytes(data))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_d = root / 'src' / 'pkg'
+            cls_d = root / 'cls'
+            dex_d = root / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            def _strip_bridge_methods(cls_path: Path):
+                data = bytearray(cls_path.read_bytes())
+                cp_cnt = struct.unpack_from('>H', data, 8)[0]
+                pos = 10
+                idx = 1
+                while idx < cp_cnt:
+                    tag = data[pos]
+                    pos += 1
+                    if tag == 1:
+                        pos += 2 + struct.unpack_from('>H', data, pos)[0]
+                    elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                        pos += 4
+                    elif tag in (5, 6):
+                        pos += 8
+                        idx += 1
+                    elif tag in (7, 8, 16, 19, 20):
+                        pos += 2
+                    elif tag == 15:
+                        pos += 3
+                    else:
+                        raise AssertionError(f'unexpected cp tag {tag}')
+                    idx += 1
+                # Skip access_flags(2), this(2), super(2), interfaces
+                pos += 6
+                if_cnt = struct.unpack_from('>H', data, pos)[0]
+                pos += 2 + 2 * if_cnt
+                # Skip fields
+                f_cnt = struct.unpack_from('>H', data, pos)[0]
+                pos += 2
+                for _ in range(f_cnt):
+                    pos += 6
+                    a_cnt = struct.unpack_from('>H', data, pos)[0]
+                    pos += 2
+                    for _ in range(a_cnt):
+                        pos += 2
+                        a_len = struct.unpack_from('>I', data, pos)[0]
+                        pos += 4 + a_len
+                # Filter out ACC_BRIDGE (0x0040) methods
+                m_cnt_pos = pos
+                m_cnt = struct.unpack_from('>H', data, pos)[0]
+                pos += 2
+                kept = bytearray()
+                kept_cnt = 0
+                for _ in range(m_cnt):
+                    m_start = pos
+                    m_flags = struct.unpack_from('>H', data, pos)[0]
+                    pos += 6
+                    a_cnt = struct.unpack_from('>H', data, pos)[0]
+                    pos += 2
+                    for _ in range(a_cnt):
+                        pos += 2
+                        a_len = struct.unpack_from('>I', data, pos)[0]
+                        pos += 4 + a_len
+                    if not (m_flags & 0x0040):
+                        kept.extend(data[m_start:pos])
+                        kept_cnt += 1
+                out = bytearray(data[:m_cnt_pos])
+                out.extend(struct.pack('>H', kept_cnt))
+                out.extend(kept)
+                out.extend(data[pos:])
+                cls_path.write_bytes(bytes(out))
+
+            (src_d / 'Probe.java').write_text(
+                'package pkg;\n'
+                'public class Probe {\n'
+                '    public static class Msg {}\n'
+                '    public static final class SubMsg extends Msg {}\n'
+                '    public static abstract class Base<M extends Msg, B extends Base<M, B>> {\n'
+                '        public abstract M build();\n'
+                '        public abstract void accept(M x);\n'
+                '        public abstract <M extends Msg> M shadow(M x);\n'
+                '    }\n'
+                '    public static abstract class Mid<T extends Msg, U extends Mid<T, U>> extends Base<T, U> {}\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_d / 'SubBuilder.java').write_text(
+                'package pkg;\n'
+                'public abstract class SubBuilder extends Probe.Base<Probe.SubMsg, SubBuilder> {}\n',
+                encoding='utf-8',
+            )
+            (src_d / 'DeepBuilder.java').write_text(
+                'package pkg;\n'
+                'public abstract class DeepBuilder extends Probe.Mid<Probe.SubMsg, DeepBuilder> {}\n',
+                encoding='utf-8',
+            )
+            (src_d / 'ImplBuilder.java').write_text(
+                'package pkg;\n'
+                'public final class ImplBuilder extends Probe.Base<Probe.SubMsg, ImplBuilder> {\n'
+                '    public int calls;\n'
+                '    @Override public Probe.SubMsg build() { return new Probe.SubMsg(); }\n'
+                '    @Override public void accept(Probe.SubMsg x) { if (x != null) calls++; }\n'
+                '    @Override public <X extends Probe.Msg> X shadow(X x) { return x; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d),
+                 str(src_d / 'Probe.java'), str(src_d / 'SubBuilder.java'),
+                 str(src_d / 'DeepBuilder.java'), str(src_d / 'ImplBuilder.java')],
+                check=True, capture_output=True, text=True,
+            )
+            # Simulate R8 stripping unused overrides on concrete builders and stripping synthetic bridges.
+            _strip_class_abstract_flag(cls_d / 'pkg' / 'SubBuilder.class')
+            _strip_class_abstract_flag(cls_d / 'pkg' / 'DeepBuilder.class')
+            _strip_bridge_methods(cls_d / 'pkg' / 'ImplBuilder.class')
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted((cls_d / 'pkg').glob('*.class'))],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            sub_src = h.getclass(dex, 'Lpkg/SubBuilder;')
+            deep_src = h.getclass(dex, 'Lpkg/DeepBuilder;')
+            impl_src = h.getclass(dex, 'Lpkg/ImplBuilder;')
+            self.assertIn('public Probe.SubMsg build()', sub_src, sub_src)
+            self.assertIn('public void accept(Probe.SubMsg p1)', sub_src, sub_src)
+            # Method-level `<M extends Msg>` shadows class `M`: must NOT be substituted to SubMsg.
+            self.assertIn('public Probe.Msg shadow(Probe.Msg p1)', sub_src, sub_src)
+            self.assertIn('public Probe.SubMsg build()', deep_src, deep_src)
+            self.assertIn('public void accept(Probe.SubMsg p1)', deep_src, deep_src)
+            # ImplBuilder already implements build()/accept(SubMsg); stripped bridges must NOT generate duplicate stubs.
+            self.assertNotIn('AbstractMethodError', impl_src, impl_src)
+
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            for nm in ('Probe', 'SubBuilder', 'DeepBuilder', 'ImplBuilder'):
+                (re_src / f'{nm}.java').write_text(h.getclass(dex, f'Lpkg/{nm};'), encoding='utf-8')
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\n'
+                'public class Driver {\n'
+                '    @SuppressWarnings("unchecked")\n'
+                '    public static void main(String[] args) {\n'
+                '        int caught = 0;\n'
+                '        for (Probe.Base<Probe.SubMsg, ?> b : new Probe.Base[]{new SubBuilder(), new DeepBuilder()}) {\n'
+                '            try { b.build(); } catch (AbstractMethodError e) { caught++; }\n'
+                '            try { b.accept(new Probe.SubMsg()); } catch (AbstractMethodError e) { caught++; }\n'
+                '            try { b.shadow(new Probe.Msg()); } catch (AbstractMethodError e) { caught++; }\n'
+                '        }\n'
+                '        ImplBuilder impl = new ImplBuilder();\n'
+                '        Probe.Base<Probe.SubMsg, ImplBuilder> poly = impl;\n'
+                '        Probe.SubMsg built = poly.build();\n'
+                '        poly.accept(built);\n'
+                '        Probe.Msg sh = poly.shadow(new Probe.Msg());\n'
+                '        System.out.println(caught + ":" + (built != null) + ":" + impl.calls + ":" + (sh != null));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{nm}.java') for nm in ('Probe', 'SubBuilder', 'DeepBuilder', 'ImplBuilder', 'Driver')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{sub_src}\n{deep_src}\n{impl_src}')
+            run_rc = subprocess.run(
+                ['java', '-cp', str(re_cls), 'pkg.Driver'],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(run_rc.stdout.strip(), '6:true:1:true')
+
 
 if __name__ == '__main__':
     unittest.main()

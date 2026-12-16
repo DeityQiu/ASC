@@ -17,7 +17,7 @@
 
 > **口径说明（2026-12-16 统一）**：主指标改用**“零错且生成顶层类”**（`compiled_top / top_files`），不再将仅通过 `FLOW` 阶段却未生成 `.class` 文件的路径计入零错率。原报 951 个“零错未生成类”路径经全量逐文件核查（见文末专项归因），其中 **911 个（冷缺 919 中扣除 8 个已单文件重试）实为同批毒丸文件拖垮整批 javac 导致的无辜连带损失**，剥离毒丸后全部零错生成 `.class`（新增 4,973 个方法进入 16 道门禁，15 门禁为 0、仅美团 1 条不可达常假分支 `missing_or_extra`）；真正无法在 Phase 2 生成 `.class` 的仅 **40 个**，单列为“仅过FLOW未生成类”。
 
-14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件后达 **179,483/194,089（92.47%）**，仅余 40 个“仅过FLOW未生成类”与 5 个分析未完成文件（`gave_up`）。下表保留 `c84e783` 全量基线快照，并单列剥离毒丸后的实测恢复口径：
+14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件后达 **179,483/194,089（92.47%）**，再经 Task 2 修复 `_unimplemented` 泛型实参替换恢复 1,044 个顶层类后达 **180,527/194,089（93.01%）**（tiktok 44.3 `+519` 至 88.98%、tiktok 44.4 `+525` 至 90.64%）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
 
 | 范围 | 零错且生成顶层类（基线） | 零错且生成顶层类（恢复批连带后） | 仅过FLOW未生成类（恢复前 → 后） | 调用比对方法（基线 / +恢复） | CFG比对方法 | 语义错误 | 分析未完成文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3361,3 +3361,16 @@ TikTok 44.3 的 `AutoScrollComponent.Ho(Z)Z` 在 499 执行 `const-class`、501 
 `droidasc/gates/invoke_check.py` 的 `compile_clean_sources` 现移除 64 文件上限，改为基于已生成 `out_dir` + 依赖桩的迭代剥离毒丸/二分恢复循环（`_recover_batch`），回归测试 `test_compile_clean_sources_recovers_collateral_files_past_poison_pills` 覆盖 70 零错 + 2 毒丸同批场景。
 
 **5 个分析未完成（`gave_up`）文件**全在 `app-release` 的 `com/google/android/gms/internal/mlkit_genai_speech/` 包（`zzip.java`、`zziw.java`、`zzix.java`、`zzjb.java`、`zzjr.java`）：`zzip` 位于具名包却引用 R8 压入默认包的 `ix2`（`ListenableFuture`），具名包无法导入默认包类型生成 `ErrorType`，进而触发 JDK 26.0.2.1 编译器内部崩溃 `NullPointerException at Types.sideCast(Types.java:4560)`；其余 4 个文件（`zzjb extends zzip`、`zzix extends zzjb`、`zziw extends zzix implements zzip.zze`、`zzjr extends zziw`）因继承链依赖 `zzip` 而在分块 `FLOW` 时被连带记为 `gave_up`（单独编译时 `zziw`/`zzix`/`zzjb` 均无崩溃，`zzjr` 仅报 `cannot find symbol: xe4`）。
+
+### 缺失抽象方法桩替换继承的泛型类型实参
+
+在 TikTok 44.3（519 个类）与 TikTok 44.4（525 个类）中，R8 裁去无调用的 Wire `Message.Builder<M, B>.build()` 覆盖后，`DvClass._unimplemented()` 仅按 DEX 擦除描述符输出 `public Message build()`，与具象子类 `extends Message.Builder<_0000, _00Bs>` 期望的返回类型 `_0000` 冲突，触发 `build() cannot override build(): return type Message is not compatible with _0000`。
+
+现于 `dadguard/decompiler/decompile.py` 的 `_unimplemented()` 中沿类继承链构建祖先类型变量替换表（`_owner_type_envs`），对缺失抽象方法签名中的裸类型变量（及其数组）在返回类型与参数类型上分别替换为继承实参（避开被方法级 `<T>` 遮蔽的同名类型变量，并校验替换后的类型满足擦除子类型约束）；若替换后的具体参数签名已存在于本类/父类具体实现集合 `has` 中（如 R8 仅裁去合成桥方法），则不再重复生成会引发 `name clash` 的 `AbstractMethodError` 桩。
+
+- 回归测试 `test_unimplemented_abstract_stub_substitutes_generic_return_and_param_types` 通过 `javac + D8` 构造单层/双层泛型继承缺失抽象方法、方法级类型变量遮蔽以及桥方法被裁的具象实现四类场景，重编译并运行验证：缺失实现经直接调用与基类多态调用均抛 `AbstractMethodError`，桥方法被裁的具象类不生成冲突桩且经基类多态调用正常分派到真实实现。
+- 在 `bst`（9 个应用：5 常驻 + 4 目标）增量复测：
+  - 五个常驻应用（Postern、Clash、KernelSU、reqable、MT2.26.4）及 app-release、rednote：**0 变更、0 回退**（编译顶层类数、比对方法数与 16 道门禁全不变）。
+  - tiktok 44.3：**+519 个零错且生成顶层类**（17,548 → 18,067/20,304，86.43% → 88.98%；519/519 修复、0 残余错、0 回退；新增比对方法 0，因全部 519 个 Wire `Builder` 类在 DEX 中无字节码方法，仅含默认构造与缺失 `build()` 桩；16 门禁全 0）。
+  - tiktok 44.4：**+525 个零错且生成顶层类**（18,285 → 18,810/20,753，88.11% → 90.64%；525/525 修复、0 残余错、0 回退；新增比对方法 `inv_cmp=+2, cfg_cmp=+2, arith_cmp=+2`，16 门禁全 0）。
+  - 14 应用合计零错且生成顶层类：**179,483 → 180,527/194,089（92.47% → 93.01%，+1,044）**。
