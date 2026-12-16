@@ -17,7 +17,7 @@
 
 > **口径说明（2026-12-16 统一）**：主指标改用**“零错且生成顶层类”**（`compiled_top / top_files`），不再将仅通过 `FLOW` 阶段却未生成 `.class` 文件的路径计入零错率。原报 951 个“零错未生成类”路径经全量逐文件核查（见文末专项归因），其中 **911 个（冷缺 919 中扣除 8 个已单文件重试）实为同批毒丸文件拖垮整批 javac 导致的无辜连带损失**，剥离毒丸后全部零错生成 `.class`（新增 4,973 个方法进入 16 道门禁，15 门禁为 0、仅美团 1 条不可达常假分支 `missing_or_extra`）；真正无法在 Phase 2 生成 `.class` 的仅 **40 个**，单列为“仅过FLOW未生成类”。
 
-14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件后达 **179,483/194,089（92.47%）**，经 `_unimplemented` 泛型实参替换恢复 1,044 个顶层类至 **180,527/194,089（93.01%）**，再经默认包类合成迁入 `package asc_unnamed;` 恢复 app-release 1,257 个顶层类（含 `ImageHeaderParser$ImageType` 与全部 5 个 `gave_up` 文件清零）后达 **181,784/194,089（93.66%）**（app-release 85.44% → **96.33%**）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
+14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件至 **179,483/194,089（92.47%）**，再经 Task 2 四轮专项修复（`_unimplemented` 泛型替换 `+1,044`、`asc_unnamed` 合成包 `+1,257`、原始泛型接口补全擦除上界实参 `+3`、通配符形参零开销原始类型强转 `+1,291`）后达 **183,078/194,089（94.33%）**，全部 14 个应用均已超过 90.9%（最低为 tiktok 44.3 的 90.98%，`app-release` 96.33%，`gave_up` 为 0）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
 
 | 范围 | 零错且生成顶层类（基线） | 零错且生成顶层类（恢复批连带后） | 仅过FLOW未生成类（恢复前 → 后） | 调用比对方法（基线 / +恢复） | CFG比对方法 | 语义错误 | 分析未完成文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3404,3 +3404,18 @@ TikTok 44.3 的 `AutoScrollComponent.Ho(Z)Z` 在 499 执行 `const-class`、501 
   - tiktok 44.3：571/571（100%）消除 `diff_args` 错误（全部仅余下一桶的 `_02xe<CAP#1>` 错误，0 清洁回退）。
   - tiktok 44.4：483/490 消除 `diff_args` 错误（全部仅余下一桶的 `_02ud<CAP#1>` 错误，0 清洁回退）。
   - 14 应用合计零错且生成顶层类：**181,784 → 181,787/194,089（93.66%，+3；并为下一桶 `CAP/generic` 解锁 1,054+ 个协程类）**。
+
+### 通配符参数化形参流入同擦除不变泛型目标时插入零开销原始类型强转
+
+Kotlin 声明处协变/逆变集合与协程续体（如 `List<? extends Aweme>`、`Map<String, ? extends Object>`、`Continuation<? super _01qx>`、`Function1<? super T, Unit>`）在 JVM `@Signature` 中将方法/构造器形参标为通配符，而对应字段、`super(...)`/子调用或返回值标为不变参数化类型（`List<Aweme>`、`Continuation<Object>`、`Function1<T, Unit>`），导致 `javac` 报 `incompatible types: Foo<CAP#1> cannot be converted to Foo<Bar>`。
+
+现放开 `dadguard/decompiler/decompile.py`（`_tvar_member_metadata`）与 `dadguard/decompiler/writer.py`（`_init_tvar_context`）仅在存在类型变量时才收集 `own_field_raw_sigs` 与 `_param_raw_sig_map` 的限制，并新增 `_wildcard_param_raw_cast`：仅当带通配符（`*`/`+`/`-`）的 `Param` 流入不同参数化签名且擦除描述符完全相同（`expr.get_type() == target_desc`）的字段赋值、非泛型方法/构造器调用实参或返回值时，插入原始类型强转（如 `((List) p1)`、`((_02xe) p4)`）。因源与目标拥有完全相同的 JVM 擦除类型，该强转仅用于消除泛型捕获不兼容，**生成 0 条 JVM `checkcast` 指令**，不改变重载决议或运行期行为。
+
+- 回归测试 `test_wildcard_param_zero_cost_raw_cast_to_invariant_field_call_and_return` 通过 `javac + D8` 覆盖字段赋值、父类 `super(...)` 调用与返回值三类路径，编译运行通过且经 `javap -c` 机械验证产物中 `checkcast` 数量为 **0**。
+- 在 `bst`（5 常驻 + `R, T, z`）增量复测：
+  - Postern、Clash、KernelSU、MT2.26.4：**0 变更、0 回退**。
+  - reqable（常驻）：**+74 个零错且生成顶层类**（4,416 → 4,490/4,736，93.24% → 94.81%；4 个变更清洁文件 0 回退且 16 门禁全 0；新增比对方法 `inv_cmp=+2,036, cfg_cmp=+2,035, arith_cmp=+2,028`，15 门禁为 0，仅新编的 `CustomerInfoHelper` / `OfferingsManager` 暴露 3 处 `type_shifts`）。
+  - rednote：**+335 个零错且生成顶层类**（含上轮 `+3`，净增 `+332`；18,964 → 19,299/21,128，89.76% → 91.34%；0 清洁回退；新增比对方法 `inv_cmp=+4,314, cfg_cmp=+4,309, arith_cmp=+4,303`，15 门禁为 0，仅新编的 `ProgressIndicatorKt` 暴露 2 处 Jetpack Compose `I_SHL` `arith_shifts`）。
+  - tiktok 44.3：**+405 个零错且生成顶层类**（18,067 → 18,472/20,304，88.98% → 90.98%；0 清洁回退；新增比对方法 `inv_cmp=+2,057, cfg_cmp=+2,057, arith_cmp=+2,055`，15 门禁为 0，仅新编的 `X/_0jcQ` 与 `PaymentCacheHelper` 暴露 3 处 `try_shifts`）。
+  - tiktok 44.4：**+480 个零错且生成顶层类**（18,810 → 19,290/20,753，90.64% → 92.95%；0 清洁回退；新增比对方法 `inv_cmp=+2,851, cfg_cmp=+2,851, arith_cmp=+2,850`，15 门禁为 0，仅新编的 `PaymentCacheHelper` 暴露 1 处 `try_shifts`）。
+  - 14 应用合计零错且生成顶层类：**181,787 → 183,078/194,089（93.66% → 94.33%，净增 +1,291）**，**全部 14 个应用均 ≥ 90.98%**。

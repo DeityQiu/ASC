@@ -19919,6 +19919,116 @@ class CheckLocks {
             )
             self.assertEqual(run_rc.stdout.strip(), 'base|x:42|y:7')
 
+    def test_wildcard_param_zero_cost_raw_cast_to_invariant_field_call_and_return(self):
+        """Kotlin-style wildcard parameters (`List<? extends T>`, `Box<? super Sub>`)
+        flowing into invariant parameterized fields, `super(...)`/method calls, or returns
+        of the exact same erased descriptor emit zero-cost raw casts (0 JVM `checkcast`)."""
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and shutil.which('javap') and os.path.isfile(r8_jar)):
+            self.skipTest('needs javac, java, javap, and r8/d8 jar')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_d = root / 'src' / 'pkg'
+            cls_d = root / 'cls'
+            dex_d = root / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            (src_d / 'Box.java').write_text(
+                'package pkg;\n'
+                'public class Box<T> {\n'
+                '    public final Object val;\n'
+                '    public Box(Object v) { this.val = v; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_d / 'Base.java').write_text(
+                'package pkg;\n'
+                'public abstract class Base {\n'
+                '    public final int arity;\n'
+                '    public final Box<Object> cont;\n'
+                '    public Base(int a, Box<Object> c) { this.arity = a; this.cont = c; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_d / 'Holder.java').write_text(
+                'package pkg;\n'
+                'import java.util.List;\n'
+                'public final class Holder extends Base {\n'
+                '    public final List<String> items;\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public Holder(List<? extends String> xs, Box<? super Holder> c) {\n'
+                '        super(2, (Box) c);\n'
+                '        this.items = (List) xs;\n'
+                '    }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static List<String> passThrough(List<? extends String> xs) {\n'
+                '        return (List) xs;\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d)]
+                + [str(src_d / f'{nm}.java') for nm in ('Box', 'Base', 'Holder')],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted((cls_d / 'pkg').glob('*.class'))],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            holder_src = h.getclass(dex, 'Lpkg/Holder;')
+            self.assertIn('((List) p', holder_src, holder_src)
+            self.assertIn('((Box) p', holder_src, holder_src)
+
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            for nm in ('Box', 'Base', 'Holder'):
+                (re_src / f'{nm}.java').write_text(h.getclass(dex, f'Lpkg/{nm};'), encoding='utf-8')
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\n'
+                'import java.util.Arrays;\n'
+                'import java.util.List;\n'
+                'public class Driver {\n'
+                '    public static void main(String[] args) {\n'
+                '        List<String> xs = Arrays.asList("a", "b");\n'
+                '        Box<Object> b = new Box<>("ok");\n'
+                '        Holder h = new Holder(xs, b);\n'
+                '        List<String> pt = Holder.passThrough(xs);\n'
+                '        System.out.println(h.arity + "|" + h.cont.val + "|" + h.items.size() + "|" + (pt == xs));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{nm}.java') for nm in ('Box', 'Base', 'Holder', 'Driver')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{holder_src}')
+            run_rc = subprocess.run(
+                ['java', '-cp', str(re_cls), 'pkg.Driver'],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(run_rc.stdout.strip(), '2|ok|2|true')
+            # Prove zero `checkcast` instructions emitted in Holder.class!
+            jp = subprocess.run(
+                ['javap', '-c', str(re_cls / 'pkg' / 'Holder.class')],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertNotIn('checkcast', jp.stdout, jp.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

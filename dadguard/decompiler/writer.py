@@ -265,14 +265,14 @@ class Writer:
         self._tvar_bounds = dict(getattr(self.method, 'in_scope_bounds', None) or {})
         self._param_tvar_map = {}
         self._param_raw_sig_map = {}
-        if not self._tvar_bounds:
+        raw_sigs = getattr(self.method, 'raw_param_sigs', None)
+        if not self._tvar_bounds and not raw_sigs:
             return
         access = getattr(self.method, 'access', ())
         params = list(getattr(self.method, 'lparams', ()))
         if 'static' not in access and params:
             params = params[1:]
         params_type = list(getattr(self.method, 'params_type', ()))
-        raw_sigs = getattr(self.method, 'raw_param_sigs', None)
         if self.constructor and getattr(self.method, 'enum_rebuilt', False):
             extras = self.method.enum_info[1].get(
                 enums.key(self.method.method.get_descriptor()), ()
@@ -282,7 +282,7 @@ class Writer:
             if raw_sigs and len(raw_sigs) == len(self.method.params_type):
                 raw_sigs = enums.without(raw_sigs, extras)
         generic = getattr(self.method, 'generic', None)
-        if generic and len(generic[1]) == len(params) == len(params_type):
+        if self._tvar_bounds and generic and len(generic[1]) == len(params) == len(params_type):
             for p_reg, g_type in zip(params, generic[1]):
                 if g_type and g_type.replace('[]', '') in self._tvar_bounds:
                     self._param_tvar_map[p_reg] = g_type
@@ -290,6 +290,90 @@ class Writer:
             for p_reg, r_sig in zip(params, raw_sigs):
                 if r_sig:
                     self._param_raw_sig_map[p_reg] = r_sig
+
+    @staticmethod
+    def _has_wildcard_in_sig(raw_sig) -> bool:
+        if not raw_sig or not raw_sig.startswith('L') or '<' not in raw_sig:
+            return False
+        depth = 0
+        for ch in raw_sig:
+            if ch == '<':
+                depth += 1
+            elif ch == '>':
+                depth -= 1
+            elif depth > 0 and ch in ('*', '+', '-'):
+                return True
+        return False
+
+    def _wildcard_param_raw_cast(self, expr, target_desc, target_raw_sig):
+        """Return the erased raw Java type when `expr` is a wildcard-parameterized
+        `Param` (e.g. `List<? extends T>` or `Continuation<?>`) flowing into a
+        different parameterized target of the exact same erased descriptor
+        (`List<T>`, `Continuation<Object>`). Emits zero JVM `checkcast`."""
+        if (
+            not isinstance(expr, Param)
+            or isinstance(expr, ThisParam)
+            or not target_desc
+            or not target_raw_sig
+            or '<' not in target_raw_sig
+        ):
+            return None
+        self._init_tvar_context()
+        psig = self._param_raw_sig_map.get(expr.v)
+        if not psig or psig == target_raw_sig or not self._has_wildcard_in_sig(psig):
+            return None
+        if expr.get_type() != target_desc:
+            return None
+        return get_type(target_desc)
+
+    def _expected_invoke_param_raw_sigs(self, name, args, invokeInstr):
+        if not args or invokeInstr is None or not getattr(invokeInstr, 'triple', None):
+            return None
+        self._init_tvar_context()
+        if not self._param_raw_sig_map:
+            return None
+        if not any(
+            isinstance(a, Param) and not isinstance(a, ThisParam) and a.v in self._param_raw_sig_map
+            for a in args
+        ):
+            return None
+        known = util.constructions
+        if known is None or not hasattr(known, 'apk_signatures'):
+            return None
+        callee_owner = 'L%s;' % invokeInstr.triple[0]
+        clean_desc = enums.key(invokeInstr.triple[2])
+        end_p = clean_desc.index(')')
+        call_ret = clean_desc[end_p + 1 :]
+        call_params = tuple(enums._parameter_types(clean_desc))
+        if len(call_params) != len(args):
+            return None
+        key = (name, call_params, call_ret)
+        raw_msig = None
+        todo = [callee_owner]
+        seen = set()
+        while todo and len(seen) < 32:
+            cur = todo.pop(0)
+            if not cur or cur == 'Ljava/lang/Object;' or cur in seen:
+                continue
+            seen.add(cur)
+            csig = known.apk_signatures(cur)
+            if csig and key in csig[1]:
+                raw_msig = csig[1][key]
+                break
+            if name == '<init>':
+                break
+            todo.extend(known.above(cur) or ())
+        if not raw_msig or raw_msig.startswith('<'):
+            return None
+        raw_ps = split_raw_method_param_signatures(raw_msig)
+        if not raw_ps:
+            return None
+        if len(raw_ps) == len(call_params):
+            return call_params, raw_ps
+        diff = len(call_params) - len(raw_ps)
+        if name == '<init>' and diff in (1, 2):
+            return call_params, [None] * diff + list(raw_ps)
+        return None
 
     def _can_zero_cost_cast_to_tvar(self, expr, tvar) -> bool:
         if not tvar or expr is None or isinstance(expr, Constant):
@@ -1152,18 +1236,28 @@ class Writer:
     def visit_put_instance(self, lhs, name, rhs, data=None):
         hidden = self._hidden_field(lhs, data)
         cast_tvar = None
+        raw_cast = None
+        f_cls = getattr(data, 'clsdesc', None) or getattr(self.method, 'cls_name', None)
+        f_desc = (
+            getattr(data, 'atype', None)
+            or (data if isinstance(data, str) else '')
+        ).replace(' ', '')
         if hidden is None and isinstance(lhs, ThisParam):
-            f_cls = getattr(data, 'clsdesc', None) or getattr(self.method, 'cls_name', None)
-            f_desc = (
-                getattr(data, 'atype', None)
-                or (data if isinstance(data, str) else '')
-            ).replace(' ', '')
             if f_cls == getattr(self.method, 'cls_name', None):
                 f_gtype = (getattr(self.method, 'own_field_generic_types', None) or {}).get(
                     (name, f_desc)
                 )
                 if self._can_zero_cost_cast_to_tvar(rhs, f_gtype):
                     cast_tvar = f_gtype
+        if cast_tvar is None and isinstance(rhs, Param) and not isinstance(rhs, ThisParam) and f_desc:
+            f_rsig = None
+            if f_cls == getattr(self.method, 'cls_name', None):
+                f_rsig = (getattr(self.method, 'own_field_raw_sigs', None) or {}).get(
+                    (name, f_desc)
+                )
+            elif f_cls and util.constructions is not None and hasattr(util.constructions, 'field_signatures'):
+                f_rsig = util.constructions.field_signatures(f_cls).get((name, f_desc))
+            raw_cast = self._wildcard_param_raw_cast(rhs, f_desc, f_rsig)
         if hidden is not None:
             # (the field of a class above, hidden by one of this name)
             writer, base = self, lhs
@@ -1180,6 +1274,15 @@ class Writer:
                 @staticmethod
                 def visit(_):
                     writer_ref._visit_with_tvar_cast(orig_rhs, tv)
+        elif raw_cast is not None:
+            writer_ref, orig_rhs, rc = self, rhs, raw_cast
+
+            class rhs:
+                @staticmethod
+                def visit(_):
+                    writer_ref.write('((%s) ' % rc, data="CAST")
+                    orig_rhs.visit(writer_ref)
+                    writer_ref.write(')', data="CAST_END")
 
         self.write_ind_visit_end_ext(
             lhs,
@@ -1461,6 +1564,7 @@ class Writer:
             )
         self.write('(', data="PARAM_START")
         arg_tvars = self._expected_invoke_arg_tvars(name, base, args, invokeInstr)
+        invoke_raw = self._expected_invoke_param_raw_sigs(name, args, invokeInstr)
         comma = False
         for idx_a, arg in enumerate(args):
             if comma:
@@ -1468,6 +1572,14 @@ class Writer:
             comma = True
             if arg_tvars and idx_a < len(arg_tvars) and arg_tvars[idx_a]:
                 self._visit_with_tvar_cast(arg, arg_tvars[idx_a])
+            elif invoke_raw is not None:
+                rc = self._wildcard_param_raw_cast(arg, invoke_raw[0][idx_a], invoke_raw[1][idx_a])
+                if rc is not None:
+                    self.write('((%s) ' % rc, data="CAST")
+                    arg.visit(self)
+                    self.write(')', data="CAST_END")
+                else:
+                    arg.visit(self)
             else:
                 arg.visit(self)
         self.write(')', data="PARAM_END")
@@ -1681,7 +1793,16 @@ class Writer:
             arg.visit(self)
             self.write(')', data="CHECKCAST_END")
         else:
-            if isinstance(arg, StringConcatExpression):
+            ret_rc = self._wildcard_param_raw_cast(
+                arg,
+                self.method.type,
+                getattr(self.method, 'raw_return_sig', None),
+            )
+            if ret_rc is not None:
+                self.write('((%s) ' % ret_rc, data="CAST")
+                arg.visit(self)
+                self.write(')', data="CAST_END")
+            elif isinstance(arg, StringConcatExpression):
                 self.visit_string_concat(arg.parts, bare=True)
             else:
                 arg.visit(self)

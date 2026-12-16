@@ -1989,18 +1989,21 @@ class DvClass:
         field_raw = {}
         own_m_tvars = {}
         super_raw = {}
-        if class_bounds:
-            for field in self.fields:
-                if field.get_access_flags() & 0x8:
-                    continue
-                raw_fsig = self.field_signatures.get(field.get_field_idx())
-                if not raw_fsig:
-                    continue
-                f_desc = field.get_descriptor().replace(' ', '')
+        for field in self.fields:
+            raw_fsig = self.field_signatures.get(field.get_field_idx())
+            if not raw_fsig:
+                continue
+            f_desc = field.get_descriptor().replace(' ', '')
+            if class_bounds and not (field.get_access_flags() & 0x8):
                 shown_f = parse_field_signature(raw_fsig, descriptor=f_desc, type_bounds=class_bounds)
                 if shown_f is not None:
                     field_generic[(field.get_name(), f_desc)] = shown_f
                     field_raw[(field.get_name(), f_desc)] = raw_fsig
+            elif '<' in raw_fsig:
+                f_bounds = {} if (field.get_access_flags() & 0x8) else class_bounds
+                if parse_field_signature(raw_fsig, descriptor=f_desc, type_bounds=f_bounds) is not None:
+                    field_raw[(field.get_name(), f_desc)] = raw_fsig
+        if class_bounds:
             for m_item in self.methods:
                 enc = m_item.method if isinstance(m_item, DvMethod) else m_item
                 if enc.get_access_flags() & 0x8:
@@ -2158,10 +2161,15 @@ class DvClass:
             dvmethod.raw_param_sigs = (
                 sig_details[1] if (sig_details is not None and not erased_method_params) else None
             )
+            dvmethod.raw_return_sig = (
+                raw_signature.rsplit(')', 1)[1].split('^', 1)[0]
+                if (sig_details is not None and raw_signature and ')' in raw_signature)
+                else None
+            )
+            fg, fr, omt, sr = self._tvar_member_metadata()
+            dvmethod.own_field_raw_sigs = fr
             if not is_static_method:
-                fg, fr, omt, sr = self._tvar_member_metadata()
                 dvmethod.own_field_generic_types = fg
-                dvmethod.own_field_raw_sigs = fr
                 dvmethod.own_method_param_tvars = omt
                 dvmethod.own_super_raw_sigs = sr
             dvmethod.returns_type_var = (
