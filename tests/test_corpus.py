@@ -20217,6 +20217,107 @@ class CheckLocks {
             )
             self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
 
+    def test_disjoint_generic_checkcast_via_object_and_suspend_create_return(self):
+        """Kotlin SuspendLambda pattern: `create(...)` returns `Cont<Unit>` by constructing
+        a subclass implementing `Cont<Object>` (raw upcast, 0 `checkcast`), and `invoke(...)`
+        casts `((BaseCont) this.create(...))` where `Cont<Unit>` and `BaseCont` (`Cont<Object>`)
+        are disjoint (bridged via `((Object) ...)`, single identical `checkcast BaseCont`)."""
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and shutil.which('javap') and os.path.isfile(r8_jar)):
+            self.skipTest('needs javac, java, javap, and r8/d8 jar')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_d = root / 'src' / 'pkg'
+            cls_d = root / 'cls'
+            dex_d = root / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            (src_d / 'UnitVal.java').write_text('package pkg;\npublic final class UnitVal { public static final UnitVal INST = new UnitVal(); }\n', encoding='utf-8')
+            (src_d / 'Cont.java').write_text('package pkg;\npublic interface Cont<T> {}\n', encoding='utf-8')
+            (src_d / 'BaseCont.java').write_text(
+                'package pkg;\n'
+                'public abstract class BaseCont implements Cont<Object> {\n'
+                '    public Cont<UnitVal> create(Object v, Cont<?> c) { throw new UnsupportedOperationException(); }\n'
+                '    public abstract Object invokeSuspend(Object res);\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_d / 'MyLambda.java').write_text(
+                'package pkg;\n'
+                'public final class MyLambda extends BaseCont {\n'
+                '    public final String tag;\n'
+                '    public MyLambda(String t) { this.tag = t; }\n'
+                '    @Override @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public Cont<UnitVal> create(Object v, Cont<?> c) {\n'
+                '        return (Cont) new MyLambda(this.tag + ":" + v);\n'
+                '    }\n'
+                '    @Override\n'
+                '    public Object invokeSuspend(Object res) { return this.tag + "|" + (res == UnitVal.INST); }\n'
+                '    public Object invoke(Object a, Object b) {\n'
+                '        return ((BaseCont) (Object) this.create(a, (Cont<?>) b)).invokeSuspend(UnitVal.INST);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d)]
+                + [str(src_d / f'{nm}.java') for nm in ('UnitVal', 'Cont', 'BaseCont', 'MyLambda')],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted((cls_d / 'pkg').glob('*.class'))],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            lam_src = h.getclass(dex, 'Lpkg/MyLambda;')
+            self.assertIn('return ((Cont) new MyLambda(', lam_src, lam_src)
+            self.assertIn('((BaseCont) ((Object) this.create(', lam_src, lam_src)
+
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            for nm in ('UnitVal', 'Cont', 'BaseCont', 'MyLambda'):
+                (re_src / f'{nm}.java').write_text(h.getclass(dex, f'Lpkg/{nm};'), encoding='utf-8')
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\n'
+                'public class Driver {\n'
+                '    public static void main(String[] args) {\n'
+                '        System.out.println(new MyLambda("hi").invoke("world", null));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{nm}.java') for nm in ('UnitVal', 'Cont', 'BaseCont', 'MyLambda', 'Driver')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{lam_src}')
+            run_rc = subprocess.run(
+                ['java', '-cp', str(re_cls), 'pkg.Driver'],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(run_rc.stdout.strip(), 'hi:world|true')
+            # Verify create() has 0 checkcasts and invoke() has only the original checkcasts (0 extra for Object bridge)
+            jp = subprocess.run(
+                ['javap', '-c', str(re_cls / 'pkg' / 'MyLambda.class')],
+                check=True, capture_output=True, text=True,
+            )
+            create_blk = jp.stdout.split('public pkg.Cont<pkg.UnitVal> create(', 1)[1].split('public java.lang.Object invoke(', 1)[0]
+            self.assertNotIn('checkcast', create_blk, create_blk)
+            invoke_blk = jp.stdout.split('public java.lang.Object invoke(', 1)[1].split('public java.lang.Object invokeSuspend(', 1)[0]
+            self.assertEqual(invoke_blk.count('checkcast'), 2, invoke_blk)  # Cont + BaseCont only
+
 
 if __name__ == '__main__':
     unittest.main()

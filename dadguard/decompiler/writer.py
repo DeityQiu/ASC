@@ -326,6 +326,95 @@ class Writer:
             return None
         return get_type(target_desc)
 
+    def _expr_has_parameterized_sig(self, expr) -> bool:
+        if expr is None:
+            return False
+        if isinstance(expr, Param) and not isinstance(expr, ThisParam):
+            self._init_tvar_context()
+            return '<' in (self._param_raw_sig_map.get(expr.v) or '')
+        known = util.constructions
+        if isinstance(expr, InstanceExpression):
+            f_desc = (expr.ftype or '').replace(' ', '')
+            rs = None
+            if expr.clsdesc == getattr(self.method, 'cls_name', None):
+                rs = (getattr(self.method, 'own_field_raw_sigs', None) or {}).get(
+                    (expr.name, f_desc)
+                )
+            if not rs and known is not None and hasattr(known, 'field_signatures'):
+                rs = known.field_signatures(expr.clsdesc).get((expr.name, f_desc))
+            return bool(rs and '<' in rs)
+        if (
+            isinstance(expr, (InvokeInstruction, InvokeStaticInstruction))
+            and getattr(expr, 'triple', None)
+            and known is not None
+            and hasattr(known, 'apk_signatures')
+        ):
+            callee_owner = 'L%s;' % expr.triple[0]
+            clean_desc = enums.key(expr.triple[2])
+            end_p = clean_desc.find(')')
+            if end_p < 0:
+                return False
+            call_params = tuple(enums._parameter_types(clean_desc))
+            call_ret = clean_desc[end_p + 1 :]
+            key = (expr.name, call_params, call_ret)
+            todo = [callee_owner]
+            seen = set()
+            while todo and len(seen) < 32:
+                cur = todo.pop(0)
+                if not cur or cur == 'Ljava/lang/Object;' or cur in seen:
+                    continue
+                seen.add(cur)
+                csig = known.apk_signatures(cur)
+                if csig and key in csig[1]:
+                    raw_msig = csig[1][key]
+                    if raw_msig and ')' in raw_msig:
+                        return '<' in raw_msig.rsplit(')', 1)[1].split('^', 1)[0]
+                    return False
+                if isinstance(expr, InvokeStaticInstruction) or expr.name == '<init>':
+                    break
+                todo.extend(known.above(cur) or ())
+        return False
+
+    def _return_raw_upcast(self, arg):
+        """Return erased raw Java return type when returning a subtype `arg` whose
+        inherited parameterization of the method's return interface/class conflicts
+        with `raw_return_sig` (e.g. `SuspendLambda` implementing `Continuation<Object>`
+        returned from `create(...) -> Continuation<Unit>`). Emits zero JVM `checkcast`."""
+        raw_ret = getattr(self.method, 'raw_return_sig', None)
+        ret_desc = getattr(self.method, 'type', None)
+        if (
+            not raw_ret
+            or '<' not in raw_ret
+            or not ret_desc
+            or not ret_desc.startswith('L')
+            or arg is None
+            or isinstance(arg, Constant)
+        ):
+            return None
+        arg_t = arg.get_type()
+        if not arg_t or not arg_t.startswith('L') or arg_t == ret_desc:
+            return None
+        known = util.constructions
+        if known is None or not hasattr(known, 'apk_signatures'):
+            return None
+        if known.is_a(arg_t, ret_desc) is not True:
+            return None
+        needle = ret_desc[:-1] + '<'
+        todo = [arg_t]
+        seen = set()
+        while todo and len(seen) < 32:
+            cur = todo.pop(0)
+            if not cur or cur == 'Ljava/lang/Object;' or cur in seen:
+                continue
+            seen.add(cur)
+            csig = (known.apk_signatures(cur) or (None, {}))[0]
+            if csig and needle in csig:
+                if raw_ret not in csig:
+                    return get_type(ret_desc)
+                return None
+            todo.extend(known.above(cur) or ())
+        return None
+
     def _expected_invoke_param_raw_sigs(self, name, args, invokeInstr):
         if not args or invokeInstr is None or not getattr(invokeInstr, 'triple', None):
             return None
@@ -1891,7 +1980,7 @@ class Writer:
                 arg,
                 self.method.type,
                 getattr(self.method, 'raw_return_sig', None),
-            )
+            ) or self._return_raw_upcast(arg)
             if ret_rc is not None:
                 self.write('((%s) ' % ret_rc, data="CAST")
                 arg.visit(self)
@@ -1909,10 +1998,23 @@ class Writer:
         arg.visit(self)
 
     def visit_check_cast(self, arg, atype, raw_type=None):
+        need_obj_bridge = bool(
+            raw_type
+            and isinstance(raw_type, str)
+            and raw_type.startswith('L')
+            and raw_type != 'Ljava/lang/Object;'
+            and raw_type != arg.get_type()
+            and self._expr_has_parameterized_sig(arg)
+        )
         s = '((%s) ' % atype
         self.write(s)
         self.write_ext(('CHECKCAST', s, raw_type) if raw_type else ('CHECKCAST', s))
-        arg.visit(self)
+        if need_obj_bridge:
+            self.write('((Object) ', data="CAST")
+            arg.visit(self)
+            self.write(')', data="CAST_END")
+        else:
+            arg.visit(self)
         self.write(')', data="CHECKCAST_END")
 
     def visit_aload(self, array, index):

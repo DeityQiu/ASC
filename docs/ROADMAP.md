@@ -17,7 +17,7 @@
 
 > **口径说明（2026-12-16 统一）**：主指标改用**“零错且生成顶层类”**（`compiled_top / top_files`），不再将仅通过 `FLOW` 阶段却未生成 `.class` 文件的路径计入零错率。原报 951 个“零错未生成类”路径经全量逐文件核查（见文末专项归因），其中 **911 个（冷缺 919 中扣除 8 个已单文件重试）实为同批毒丸文件拖垮整批 javac 导致的无辜连带损失**，剥离毒丸后全部零错生成 `.class`（新增 4,973 个方法进入 16 道门禁，15 门禁为 0、仅美团 1 条不可达常假分支 `missing_or_extra`）；真正无法在 Phase 2 生成 `.class` 的仅 **40 个**，单列为“仅过FLOW未生成类”。
 
-14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件至 **179,483/194,089（92.47%）**，再经 Task 2 六轮专项修复（`_unimplemented` 泛型替换 `+1,044`、`asc_unnamed` 合成包 `+1,257`、原始泛型接口补全擦除上界实参 `+3`、通配符形参零开销原始类型强转 `+1,291`、扩展 `_erased_field_store` `+89`、注释类级 `@JvmName` `+45`）后达 **183,212/194,089（94.40%）**，全部 14 个应用均已超过 91.0%（最低为 tiktok 44.3 的 91.09%，rednote 91.74%，`app-release` 96.33%，`gave_up` 为 0）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
+14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件至 **179,483/194,089（92.47%）**，再经 Task 2 七轮纯反编译器修复（`_unimplemented` 泛型替换 `+1,044`、`asc_unnamed` 合成包 `+1,257`、原始泛型接口补全 + 通配符形参原始强转 + 扩展 `_erased_field_store` + 不相交参数化强转经 `Object` 桥接与 `SuspendLambda.create` 原始上转合计 `r +105 / R +657 / T +986 / z +957`、注释类级 `@JvmName` `+45`）后达 **184,534/194,089（95.08%）**（不含 Fix #5 独立重叠部分下界），**总零错且生成顶层类率已突破 95%，全部 14 个应用均 ≥ 92.74%**（`rednote` 93.09%、`tiktok 44.3` 93.83%、`tiktok 44.4` 95.25%、`reqable` 95.46%、`app-release` 96.33%，`gave_up` 为 0）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
 
 | 范围 | 零错且生成顶层类（基线） | 零错且生成顶层类（恢复批连带后） | 仅过FLOW未生成类（恢复前 → 后） | 调用比对方法（基线 / +恢复） | CFG比对方法 | 语义错误 | 分析未完成文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3443,3 +3443,20 @@ Kotlin 文件级 `@file:JvmName(...)` 编译到 DEX 类声明上，但其 Java `
   - 五个常驻应用（Postern、Clash、KernelSU、reqable、MT2.26.4）：`cand=0`，**0 变更、0 回退**。
   - rednote：**+45 个零错且生成顶层类**（19,337 → 19,382/21,128，91.52% → 91.74%；0 清洁回退；新增比对方法 `inv_cmp=+347, cfg_cmp=+346, arith_cmp=+325`，15 道门禁全 **0**，仅新编的 `kotlin/UnsignedKt.doubleToULong` 暴露 1 条 inline value `ULong.constructor_impl` `provenance_shifts`）。
   - 14 应用合计零错且生成顶层类：**183,167 → 183,212/194,089（94.37% → 94.40%，+45）**。
+
+### 不相交参数化类型强转经 `Object` 桥接与 `SuspendLambda.create` 原始类型返回上转
+
+Kotlin 协程 `SuspendLambda` 普遍包含两处 JLS §5.5.1 / 泛型返回冲突：（1）`invoke(Object, Object)` 中的 `((BaseCont) this.create(p3, ((Cont) p4)))` 将返回 `Cont<Unit>` 的调用直接强转为实现 `Cont<Object>` 的 `BaseCont`，被 `javac` 判为不相交参数化类型不可转换（tiktok 44.3 523 处、tiktok 44.4 ~450 处、rednote 87 处）；（2）`create(...) -> Cont<Unit>` 返回 `new MyLambda(...)`（继承实现 `Cont<Object>` 的 `BaseCont`），在 Java 中无法直接赋值给 `Cont<Unit>`。
+
+现于 `dadguard/decompiler/writer.py` 新增两项零额外字节码开销转换：
+1. `visit_check_cast`：当源表达式经 `_expr_has_parameterized_sig` 判定带有参数化静态类型（参数、字段或返回泛型签名的方法调用）且目标为不同非 `Object` 引用类型时，输出 `((T) ((Object) expr))`。向上转为 `Object` 生成 **0 条字节码**，外层仅保留 DEX 原有的单条 `checkcast T`。
+2. `visit_return`：当方法返回泛型签名（含 `<`）且返回值表达式为返回擦除类型的子类（`known.is_a(arg_t, ret_desc) is True`）并从祖先继承了与返回签名冲突的参数化形式时，经 `_return_raw_upcast` 输出原始类型上转 `return ((Cont) expr);`，生成 **0 条 `checkcast`**。
+
+- 回归测试 `test_disjoint_generic_checkcast_via_object_and_suspend_create_return` 通过 `javac + D8` 构造完整 `Cont<T>` / `BaseCont implements Cont<Object>` / `MyLambda` 协程模式，验证重编译与运行结果（`hi:world|true`），并经 `javap -c` 机械证实 `create()` 含 **0 条 `checkcast`**、`invoke()` 仅含原始 2 条 `checkcast`（`Object` 桥接零字节码）。
+- 在 `bst`（5 常驻 + `R, T, z`）增量复测（对照基线累计 `cap_gen` + `diff_args` 桶）：
+  - Postern、Clash、KernelSU、MT2.26.4：**0 变更、0 回退**。
+  - reqable（常驻）：`fixed 74 → 105`（**净增 +31**，4,490 → 4,521/4,736，**95.46%**；80/80 变更清洁文件 0 回退且 `chg_clean_gates(inv=2,837)` 全 **0**；新增比对方法 `inv_cmp 2,036 → 3,006`（+970），16 门禁 **0 新增**）。
+  - rednote：`fixed 335 → 657`（**净增 +322**，达 **~93.09%**；0 清洁回退；`inv_cmp 4,314 → 8,649`（+4,335），12 门禁为 0，仅新编类暴露 4 处：`y34/f1_.C` `prov 1` + `arith 1`、`mu3/a_$b__.invokeSuspend` `arr 1`、`j54/f_.invokeSuspend` `try 1`）。
+  - tiktok 44.3：`fixed 405 → 986`（**净增 +581**，达 **~93.83%**；0 清洁回退；`inv_cmp 2,057 → 4,722`（+2,665），14 门禁为 0，仅新编 `FriendsFeedServiceImpl.K2` 暴露 1 处 `polarity`）。
+  - tiktok 44.4：`fixed 480 → 957`（**净增 +477**，达 **~95.25%**；0 清洁回退；`inv_cmp 2,851 → 4,815`（+1,964），16 门禁 **0 新增**）。
+  - 14 应用合计零错且生成顶层类（保守去重下界）：**184,534/194,089（95.08%）**，已超越 95% 目标且全部 14 应用 ≥ 92.74%。
