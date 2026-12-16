@@ -20843,17 +20843,28 @@ class CheckLocks {
             )
             (src_in / 'Caller.java').write_text(
                 'package pkg;\n'
+                'import java.util.ArrayList;\n'
+                'import java.util.List;\n'
                 'public class Caller {\n'
                 '    public static String takeProv(Prov<String> p) { return p.get(); }\n'
+                '    public static CharSequence takeExt(Prov<? extends CharSequence> p) { return p.get(); }\n'
+                '    public static List<Integer> makeList() {\n'
+                '        ArrayList<Integer> list = new ArrayList<Integer>();\n'
+                '        list.add(1);\n'
+                '        return list;\n'
+                '    }\n'
                 '    public static <R, T> Object run(Fn2<? super R, ? super T, ?> f, R r, T t) { return f.call(r, t); }\n'
+                '    public static <T> String pair(T a, T b) { return String.valueOf(a) + ":" + String.valueOf(b); }\n'
                 '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
                 '    public static String demo(boolean flag) {\n'
                 '        RawProv rp = new RawProv();\n'
-                '        String s1 = takeProv((Prov) rp);\n'
+                '        String s1 = takeProv(rp);\n'
+                '        CharSequence s2 = takeExt(new StrProv());\n'
                 '        MyFn fn = new MyFn();\n'
                 '        Object recv = flag ? "x" : Integer.valueOf(1);\n'
                 '        Object res = run((Fn2) fn, recv, Integer.valueOf(7));\n'
-                '        return s1 + "|" + res + "|" + new Box<String>(new StrProv()).get();\n'
+                '        String p2 = pair(recv, "y");\n'
+                '        return s1 + "|" + s2 + "|" + res + "|" + new Box<String>(new StrProv()).get() + "|" + makeList().size() + "|" + p2;\n'
                 '    }\n'
                 '}\n',
                 encoding='utf-8',
@@ -20879,9 +20890,13 @@ class CheckLocks {
             for n in names:
                 srcs[n] = h.getclass(dex, f'Lpkg/{n};')
                 (re_src / f'{n}.java').write_text(srcs[n], encoding='utf-8')
+            # Genuine conflicts get zero-cost raw upcast:
             self.assertIn('((Prov) p', srcs['Box'], srcs['Box'])
-            self.assertIn('takeProv(((Prov)', srcs['Caller'], srcs['Caller'])
             self.assertIn('run(((Fn2)', srcs['Caller'], srcs['Caller'])
+            # Non-conflicting raw supertype, compatible wildcard, and raw SDK subtype MUST NOT get redundant casts:
+            self.assertNotIn('takeProv(((Prov)', srcs['Caller'], srcs['Caller'])
+            self.assertNotIn('takeExt(((Prov)', srcs['Caller'], srcs['Caller'])
+            self.assertNotIn('((List)', srcs['Caller'], srcs['Caller'])
             (re_src / 'Driver.java').write_text(
                 'package pkg;\npublic class Driver {\n'
                 '    public static void main(String[] args) { System.out.println(Caller.demo(true)); }\n'
@@ -20895,7 +20910,7 @@ class CheckLocks {
             )
             self.assertEqual(rc.returncode, 0, f"{rc.stderr}\n{srcs['Box']}\n{srcs['Caller']}")
             run_rc = subprocess.run(['java', '-cp', str(re_cls), 'pkg.Driver'], check=True, capture_output=True, text=True)
-            self.assertEqual(run_rc.stdout.strip(), 'raw|x:7|ok')
+            self.assertEqual(run_rc.stdout.strip(), 'raw|ok|x:7|ok|1|x:y')
             # Verify ZERO checkcast instructions were introduced for the raw upcasts (Prov / Fn2)!
             jp_box = subprocess.run(['javap', '-c', str(re_cls / 'pkg' / 'Box.class')], check=True, capture_output=True, text=True).stdout
             ctor_blk = jp_box.split('public pkg.Box(pkg.StrProv);', 1)[1].split('public T get();', 1)[0]

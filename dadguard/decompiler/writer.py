@@ -375,13 +375,155 @@ class Writer:
                 todo.extend(known.above(cur) or ())
         return False
 
-    def _subtype_raw_upcast(self, expr, target_desc, target_raw_sig, allow_raw_super=False):
-        """Return erased raw Java type when `expr` has a concrete subtype `arg_t != target_desc`
-        (`known.is_a(arg_t, target_desc) is True`) whose inherited parameterization of
-        `target_desc` conflicts with `target_raw_sig` (e.g. `SuspendLambda` implementing
-        `Continuation<Object>` flowing to `Continuation<Unit>`, `y.a__` implementing
-        `f<Concrete>` assigned to `f<T>`, or non-generic `r_` implementing raw `g_`
-        passed to `g_<Pair<...>>`). Always an upcast -> emits zero JVM `checkcast`."""
+    @staticmethod
+    def _extract_type_args(sig: str, start: int):
+        """Extract top-level generic type arguments inside `<...>` starting at `sig[start] == '<'`.
+        Returns `(args_list, end_index_after_gt)` or `(None, -1)` if malformed."""
+        if start < 0 or start >= len(sig) or sig[start] != '<':
+            return None, -1
+        args = []
+        i = start + 1
+        n = len(sig)
+        while i < n and sig[i] != '>':
+            arg_start = i
+            if sig[i] == '*':
+                args.append('*')
+                i += 1
+                continue
+            if sig[i] in ('+', '-'):
+                i += 1
+            while i < n and sig[i] == '[':
+                i += 1
+            if i >= n:
+                return None, -1
+            ch = sig[i]
+            if ch in ('L', 'T'):
+                depth = 0
+                i += 1
+                while i < n:
+                    c = sig[i]
+                    if c == '<':
+                        depth += 1
+                    elif c == '>':
+                        depth -= 1
+                    elif c == ';' and depth == 0:
+                        i += 1
+                        break
+                    i += 1
+                args.append(sig[arg_start:i])
+            else:
+                return None, -1
+        if i >= n or sig[i] != '>':
+            return None, -1
+        return args, i + 1
+
+    @staticmethod
+    def _erased_ref(sig_arg: str):
+        """Return erased `L...;` descriptor for a non-wildcard class type arg, else None."""
+        if not sig_arg or not sig_arg.startswith('L') or not sig_arg.endswith(';'):
+            return None
+        if '<' in sig_arg:
+            return sig_arg[: sig_arg.index('<')] + ';'
+        return sig_arg
+
+    @staticmethod
+    def _find_top_level_super(csig: str, needle: str) -> int:
+        """Find `needle` (e.g. `Lm6/d_<`) ONLY as a top-level superclass or superinterface
+        in class signature `csig` (depth 0, never nested inside another interface's `<...>`)."""
+        if not csig or needle not in csig:
+            return -1
+        i = 0
+        n = len(csig)
+        # Skip optional formal type parameters `<...>` at start of class signature
+        if csig[0] == '<':
+            depth = 0
+            while i < n:
+                if csig[i] == '<':
+                    depth += 1
+                elif csig[i] == '>':
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+        while i < n:
+            if csig.startswith(needle, i):
+                return i
+            if csig[i] != 'L':
+                return -1
+            # Advance past this top-level class type signature `L...;`
+            depth = 0
+            i += 1
+            while i < n:
+                c = csig[i]
+                if c == '<':
+                    depth += 1
+                elif c == '>':
+                    depth -= 1
+                elif c == ';' and depth == 0:
+                    i += 1
+                    break
+                i += 1
+        return -1
+
+    @staticmethod
+    def _sig_has_tvar(sig_arg: str) -> bool:
+        """True if generic type argument `sig_arg` contains any type variable `Tname;`."""
+        i = 0
+        n = len(sig_arg)
+        while i < n:
+            ch = sig_arg[i]
+            if ch in ('+', '-', '[', '<'):
+                i += 1
+                continue
+            if ch == 'T':
+                return True
+            if ch == 'L':
+                i += 1
+                while i < n and sig_arg[i] not in ('<', ';'):
+                    i += 1
+                continue
+            i += 1
+        return False
+
+    @classmethod
+    def _type_arg_compatible(cls, inh: str, tgt: str, known, allow_tvar_conflict: bool = False) -> bool:
+        """Conservative check: True if inherited type argument `inh` is assignable to
+        target type argument `tgt` in Java (so no raw upcast is needed)."""
+        if inh == tgt or tgt == '*':
+            return True
+        if not allow_tvar_conflict and cls._sig_has_tvar(tgt):
+            return True
+        if tgt.startswith('+'):
+            upper = tgt[1:]
+            if inh == upper or upper == 'Ljava/lang/Object;':
+                return True
+            if not inh.startswith(('+', '-', '*')):
+                inh_e = cls._erased_ref(inh)
+                up_e = cls._erased_ref(upper)
+                if inh_e and up_e and '<' not in upper and known.is_a(inh_e, up_e) is True:
+                    return True
+            return False
+        if tgt.startswith('-'):
+            lower = tgt[1:]
+            if inh == lower or inh == 'Ljava/lang/Object;':
+                return True
+            if not inh.startswith(('+', '-', '*')):
+                inh_e = cls._erased_ref(inh)
+                lo_e = cls._erased_ref(lower)
+                if inh_e and lo_e and '<' not in inh and known.is_a(lo_e, inh_e) is True:
+                    return True
+            return False
+        return False
+
+    def _subtype_raw_upcast(self, expr, target_desc, target_raw_sig, allow_tvar_conflict: bool = False):
+        """Return erased raw Java type ONLY when `expr` has a concrete non-generic subtype
+        `arg_t != target_desc` (`known.is_a(arg_t, target_desc) is True`) whose inherited
+        parameterization of `target_desc` provably conflicts with `target_raw_sig` (e.g.
+        `SuspendLambda` implementing `Continuation<Object>` flowing to `Continuation<Unit>`,
+        or `y.a__` implementing `f<Concrete>` assigned to `f<T>`). Never casts raw generic
+        subtypes or raw supertypes (which Java already accepts via unchecked conversion).
+        Always an upcast -> emits zero JVM `checkcast`."""
         if (
             not target_raw_sig
             or '<' not in target_raw_sig
@@ -400,8 +542,16 @@ class Writer:
             return None
         if known.is_a(arg_t, target_desc) is not True:
             return None
-        needle = target_desc[:-1] + '<'
         own_csig = (known.apk_signatures(arg_t) or (None, {}))[0]
+        if own_csig and own_csig.startswith('<'):
+            # Generic subtype: raw local/expression already unchecked-converts in Java.
+            return None
+        needle = target_desc[:-1] + '<'
+        if not target_raw_sig.startswith(needle):
+            return None
+        tgt_args, _ = self._extract_type_args(target_raw_sig, len(needle) - 1)
+        if not tgt_args:
+            return None
         todo = [arg_t]
         seen = set()
         while todo and len(seen) < 32:
@@ -410,15 +560,22 @@ class Writer:
                 continue
             seen.add(cur)
             csig = (known.apk_signatures(cur) or (None, {}))[0]
-            if csig and needle in csig:
-                if target_raw_sig not in csig:
+            inh_pos = self._find_top_level_super(csig, needle) if csig else -1
+            if inh_pos >= 0:
+                if csig.startswith('<'):
+                    # Ancestor is itself generic (e.g. `AbstractList<E> implements List<E>`);
+                    # without instantiating its type params from `arg_t`, do not assume conflict.
+                    return None
+                inh_args, _ = self._extract_type_args(csig, inh_pos + len(needle) - 1)
+                if not inh_args or len(inh_args) != len(tgt_args):
                     return get_type(target_desc)
+                for inh_a, tgt_a in zip(inh_args, tgt_args):
+                    if not self._type_arg_compatible(
+                        inh_a, tgt_a, known, allow_tvar_conflict=allow_tvar_conflict
+                    ):
+                        return get_type(target_desc)
                 return None
             todo.extend(known.above(cur) or ())
-        if allow_raw_super and not (own_csig and own_csig.startswith('<')):
-            # Non-generic subtype implementing raw generic supertype cannot be converted
-            # directly to parameterized `target_raw_sig` in Java without an upcast to raw `target_desc`.
-            return get_type(target_desc)
         return None
 
     def _return_raw_upcast(self, arg):
@@ -430,7 +587,7 @@ class Writer:
             arg,
             getattr(self.method, 'type', None),
             getattr(self.method, 'raw_return_sig', None),
-            allow_raw_super=True,
+            allow_tvar_conflict=True,
         )
 
     @staticmethod
@@ -549,7 +706,8 @@ class Writer:
                         if at in (None, 'Ljava/lang/Object;'):
                             widened[mv] = None
                         elif at.startswith('L'):
-                            widened.setdefault(mv, set()).add(at)
+                            if widened.get(mv, False) is not None:
+                                widened.setdefault(mv, set()).add(at)
             if not widened:
                 return None
             return call_params, raw_ps, widened
@@ -1453,7 +1611,7 @@ class Writer:
                 f_rsig = util.constructions.field_signatures(f_cls).get((name, f_desc))
             if f_rsig and '<' in f_rsig:
                 raw_cast = self._wildcard_param_raw_cast(rhs, f_desc, f_rsig) or self._subtype_raw_upcast(
-                    rhs, f_desc, f_rsig, allow_raw_super=True
+                    rhs, f_desc, f_rsig, allow_tvar_conflict=isinstance(lhs, ThisParam)
                 )
         if hidden is not None:
             # (the field of a class above, hidden by one of this name)
@@ -1879,10 +2037,10 @@ class Writer:
                             if f'T{mv};' not in p_rsig_i:
                                 continue
                             if sib_types is None:
-                                rc = self._subtype_raw_upcast(arg, p_desc_i, p_rsig_i, allow_raw_super=False)
+                                rc = self._subtype_raw_upcast(arg, p_desc_i, p_rsig_i, allow_tvar_conflict=True)
                             else:
                                 # Also upcast if sibling type for `mv` does not match `arg`'s inherited type arg
-                                cand = self._subtype_raw_upcast(arg, p_desc_i, p_rsig_i, allow_raw_super=False)
+                                cand = self._subtype_raw_upcast(arg, p_desc_i, p_rsig_i, allow_tvar_conflict=True)
                                 if cand is not None:
                                     known_c = util.constructions
                                     at_i = arg.get_type() if arg is not None else None
@@ -1892,9 +2050,18 @@ class Writer:
                             if rc is not None:
                                 break
                 else:
-                    rc = self._wildcard_param_raw_cast(arg, p_desc_i, p_rsig_i) or self._subtype_raw_upcast(
-                        arg, p_desc_i, p_rsig_i, allow_raw_super=True
-                    )
+                    rc = self._wildcard_param_raw_cast(arg, p_desc_i, p_rsig_i)
+                    if rc is None:
+                        at_i = arg.get_type() if arg is not None else None
+                        cur_c = getattr(self.method, 'cls_name', None) or ''
+                        if (
+                            at_i
+                            and cur_c
+                            and at_i.split('$', 1)[0].rstrip(';') != cur_c.split('$', 1)[0].rstrip(';')
+                        ):
+                            rc = self._subtype_raw_upcast(
+                                arg, p_desc_i, p_rsig_i, allow_tvar_conflict=False
+                            )
                 if rc is not None:
                     self.write('((%s) ' % rc, data="CAST")
                     arg.visit(self)
