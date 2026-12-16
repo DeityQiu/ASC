@@ -3332,3 +3332,16 @@ TikTok 44.3 的 `AutoScrollComponent.Ho(Z)Z` 在 499 执行 `const-class`、501 
 2. `dadguard/decompiler/structure.py` 的 `_pure_cond_ins` 允许 `BinaryExpression` 但未排除可能触发类解析异常的 `instanceof`，现补齐与 `may_throw` 一致的检查。
 
 回归测试 `test_cascading_dce_preserves_throwing_ops_and_elides_nonzero_const_rem` 在最小 DEX 上构造并编译运行级联死代码的 `array-length`、`aget`、变量除数 `rem-int`、零除数 `div-int`、非 `this` `iget`、`check-cast` 及常量 `% 2`，逐项验证运行时异常与非零常量省略，并验证 `_pure_cond_ins` 拒绝 `instanceof`。
+
+### 门禁按“除数可证非零且结果死亡”放过未使用整除取余
+
+`droidasc/gates/expr_check.py` 的 Gate 11（`arith`）原将所有非双常量整除/取余无条件计入 `arith_ops`。BNApp64 中大量 DexGuard 插入的死代码（如 `v % 2` 紧接返回或覆盖寄存器）除数均为非零常量、不会抛 `ArithmeticException`，反编译器安全省略后导致 BNApp64 `arith` 由 3 升至 72。
+
+现于 `scan_dex_method_expr_and_scopes` 增加严格判定：仅当 DEX 整数/长整数 `/` 或 `%` 同时满足（1）除数为非零字面量（`lit8`/`lit16` 非零，或收敛后抽象状态为单一非零 `LIT_I`/`LIT_L` 常量）且（2）目标寄存器（宽类型含 `a, a+1`）经 `_dex_reg_dead_after` 沿所有正常边与异常边逆向/前向确证在被覆写前永不读取时，将其归入 `dead_nonzero_divrem`。若 `.class` 保留该运算则按 `xor1_ops` 相同方式回填匹配（仍检出保留后被篡改的变异）；若被安全省略则不再报 `op_multiset_shift`。浮点的未使用商不纳入此规则，保留为残差。
+
+- 反例单测 `test_dead_nonzero_const_divrem_exemption_and_counterexamples` 覆盖 3 组正例（`rem-int/lit8 2`、寄存器常量 `% 2`、长整数 `/ 3L`）与 5 组反例（零除数 `% 0`、变量除数 `% b`、分支合流可能为零的 `{0, 2}`、活跃结果 `return a % 2`、仅在 `catch` 块读取的结果），以及保留死取余被篡改为 `* 2` 的检出。
+- 在 `bst` 固定编译产物（`c2_test`，基于 `7b3e656` + 本规则）上实测：
+  - BNApp64（13,815 编译顶层类、`arith_cmp=103,047`）：`arith` **72 → 21**（−51），其余门禁完全不变（`array 2`、`return 7`、`monitor 0`、`try 4`、`polarity 59`）。
+  - meituan（15,488 编译顶层类、`arith_cmp=120,806`）：`arith` **7 → 4**（−3，2 处未使用浮点商保留为残差），其余门禁不变。
+  - 五个常驻应用不变：Postern（`1 → 1`，`arith_cmp=3,154`）、Clash（`1 → 1`，`arith_cmp=12,561`）、KernelSU（`1 → 1`，`arith_cmp=14,366`）、reqable（`0 → 0`，`arith_cmp=31,816`）、MT2.26.4（`8 → 8`，`arith_cmp=143,632`）。
+- 变异回归门禁 `mutation_audit.py check-regression --workers 1` 对照 D19 锁定基线（`mutVar`）四应用全过，**0 回退**：Postern 867/946、Clash 1,189/1,331、KernelSU 1,180/1,289、MT2 子集 1,111/1,256（过滤后检出率 4,300/4,758 = 90.37% 不变）。

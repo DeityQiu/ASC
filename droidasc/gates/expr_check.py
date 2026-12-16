@@ -213,6 +213,10 @@ def _tag_is_int_zero(tag) -> bool:
     return isinstance(tag, tuple) and len(tag) == 2 and tag[0] in ('LIT_I', 'LIT_L') and tag[1] == 0
 
 
+def _tag_is_nonzero_int(tag) -> bool:
+    return isinstance(tag, tuple) and len(tag) == 2 and tag[0] in ('LIT_I', 'LIT_L') and tag[1] != 0
+
+
 def _tag_is_pos_one(tag) -> bool:
     return isinstance(tag, tuple) and len(tag) == 2 and tag[0] in ('LIT_I', 'LIT_L') and tag[1] == 1
 
@@ -3184,6 +3188,7 @@ def _empty_method_scan():
         'has_switch_loop': False,
         'arith_ops': [],
         'xor1_ops': [],
+        'dead_nonzero_divrem': [],
         'array_ops': [],
         'returns': [],
         'monitor_enters': [],
@@ -3799,6 +3804,52 @@ def scan_dex_method_expr_and_scopes(
     branch_exits = {}
     int_fields = collections.defaultdict(list)
 
+    def _dex_reg_dead_after(start_bi: int, start_idx: int, def_regs: tuple) -> bool:
+        """True iff every register in ``def_regs`` is never read on any normal or
+        exceptional path after ``block_insns[start_bi][start_idx]`` before overwrite.
+        """
+        todo = []
+        seen = set()
+
+        def _scan_from(b_idx: int, from_idx: int, live: frozenset) -> bool:
+            cur = live
+            bins_cur = block_insns[b_idx]
+            for k in range(from_idx, len(bins_cur)):
+                u_k, _, ip_k, op_k, _, _ = bins_cur[k]
+                uses_k, defs_k = _dex_insn_use_def(buf, ip_k, op_k, regs_size)
+                for r in uses_k:
+                    if r in cur:
+                        return False
+                if tries_list:
+                    for ts, te, h_pairs in tries_list:
+                        if ts <= u_k < te:
+                            for tdesc, h_addr in h_pairs:
+                                hb = find_block(h_addr)
+                                if hb is not None and (hb, cur) not in seen:
+                                    seen.add((hb, cur))
+                                    todo.append((hb, cur))
+                                if tdesc in (None, 'Ljava/lang/Throwable;'):
+                                    break
+                if defs_k:
+                    cur = cur - frozenset(defs_k)
+                    if not cur:
+                        return True
+            for sb in d_norm_succs[b_idx]:
+                if (sb, cur) not in seen:
+                    seen.add((sb, cur))
+                    todo.append((sb, cur))
+            return True
+
+        if not _scan_from(start_bi, start_idx + 1, frozenset(def_regs)):
+            return False
+        while todo:
+            if len(seen) > 512:
+                return False
+            b_idx, cur = todo.pop()
+            if not _scan_from(b_idx, 0, cur):
+                return False
+        return True
+
     def sim_dex_block(bi, record_out=None):
         # The convergence pass can visit a block many times. Only its final
         # incoming definitions are valid evidence for positional constants.
@@ -4357,7 +4408,19 @@ def scan_dex_method_expr_and_scopes(
                     if record_out is not None:
                         ca = _canon_arith(op_nm, lb_it[0], rc_it[0], lb_it[1], rc_it[1])
                         if ca is not None:
-                            record_out['arith_ops'].append(ca)
+                            if (
+                                op_nm in ('I_DIV', 'I_REM', 'L_DIV', 'L_REM')
+                                and _is_single_const(rc_it[0])
+                                and _tag_is_nonzero_int(rc_it[1])
+                                and _dex_reg_dead_after(
+                                    bi,
+                                    idx_in_b,
+                                    (a, a + 1) if op_nm.startswith('L_') else (a,),
+                                )
+                            ):
+                                record_out['dead_nonzero_divrem'].append(ca)
+                            else:
+                                record_out['arith_ops'].append(ca)
                     if _is_foldable_const(lb_it[0], lb_it[1]) and _is_foldable_const(rc_it[0], rc_it[1]):
                         e = _eval_const_fold(op_nm, lb_it[1], rc_it[1])
                     elif op_nm in ('I_ADD', 'L_ADD') and _is_single_const(rc_it[0]) and _tag_is_int_zero(rc_it[1]):
@@ -4411,7 +4474,14 @@ def scan_dex_method_expr_and_scopes(
                         else:
                             ca = _canon_arith(op_nm, lb_it[0], lit_p, lb_it[1], lit_tag)
                         if ca is not None:
-                            record_out['arith_ops'].append(ca)
+                            if (
+                                op_nm in ('I_DIV', 'I_REM')
+                                and lit != 0
+                                and _dex_reg_dead_after(bi, idx_in_b, (a,))
+                            ):
+                                record_out['dead_nonzero_divrem'].append(ca)
+                            else:
+                                record_out['arith_ops'].append(ca)
                     if op_nm == 'I_ADD' and lit == 0:
                         cur_regs[a] = lb_it
                     elif _is_foldable_const(lb_it[0], lb_it[1]):
@@ -4528,6 +4598,7 @@ def scan_dex_method_expr_and_scopes(
         'has_switch_loop': has_switch_loop,
         'arith_ops': [],
         'xor1_ops': [],
+        'dead_nonzero_divrem': [],
         'array_ops': [],
         'returns': [],
         'monitor_enters': list(init_locks),
@@ -5480,6 +5551,35 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 unmatched_x1.append(item_x)
                         for item_x in (matched_x1 + unmatched_x1)[:need_x]:
                             d_arith.append(item_x)
+
+                    # Re-attach provably-dead integer/long div/rem with a provably non-zero
+                    # constant divisor only when `.class` retained them; if the decompiler
+                    # elided them, no ArithmeticException path was lost.
+                    if dm_scan.get('dead_nonzero_divrem'):
+                        c_divrem_by_op = collections.defaultdict(list)
+                        for opn, clp, crp in c_arith:
+                            if opn in ('I_DIV', 'I_REM', 'L_DIV', 'L_REM'):
+                                c_divrem_by_op[opn].append((clp, crp))
+                        d_divrem_cnt = collections.Counter(x[0] for x in d_arith)
+                        dead_by_op = collections.defaultdict(list)
+                        for opn, lp, rp in dm_scan['dead_nonzero_divrem']:
+                            dead_by_op[opn].append((opn, norm_prov_set(lp, False), norm_prov_set(rp, False)))
+                        for opn, c_list_op in c_divrem_by_op.items():
+                            need_d = len(c_list_op) - d_divrem_cnt[opn]
+                            if need_d <= 0 or not dead_by_op.get(opn):
+                                continue
+                            matched_d, unmatched_d = [], []
+                            for item_d in dead_by_op[opn]:
+                                _, dlp, drp = item_d
+                                if any(
+                                    prov_compatible(dlp, clp) and prov_compatible(drp, crp)
+                                    for clp, crp in c_list_op
+                                ):
+                                    matched_d.append(item_d)
+                                else:
+                                    unmatched_d.append(item_d)
+                            for item_d in (matched_d + unmatched_d)[:need_d]:
+                                d_arith.append(item_d)
 
                     d_op_counts = collections.Counter(x[0] for x in d_arith)
                     c_op_counts = collections.Counter(x[0] for x in c_arith)

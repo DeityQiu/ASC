@@ -6448,6 +6448,149 @@ class ExprProbe {
                     _reset_util_hooks()
                 self.assertEqual({m for _, m, _, _ in res['return_shifts']}, expected, tag)
 
+    def test_dead_nonzero_const_divrem_exemption_and_counterexamples(self):
+        """Gate 11 allows omitting a provably-dead integer/long `/` or `%` only when its divisor is a provably non-zero constant."""
+
+        def fn_dead_lit_nz(_c):
+            # regs=2 (v0, p0=v1): v0 = p0 % 2 (dead); v0 = p0 + 1; return v0
+            return struct.pack('<BBBb', 0xDC, 0, 1, 2) + struct.pack('<BBBb', 0xD8, 0, 1, 1) + b'\x0f\x00'
+
+        def fn_dead_reg_nz(_c):
+            # regs=3 (v0, v1, p0=v2): v1 = 2; v0 = p0 % v1 (dead); v0 = p0 + 1; return v0
+            return b'\x12\x21' + struct.pack('<BBBB', 0x94, 0, 2, 1) + struct.pack('<BBBb', 0xD8, 0, 2, 1) + b'\x0f\x00'
+
+        def fn_dead_long_nz(_c):
+            # regs=6 (v0..v3, p0=v4..v5): const-wide/16 v2, 3; div-long v0, v4, v2 (dead); return-wide v4
+            return struct.pack('<BBh', 0x16, 2, 3) + struct.pack('<BBBB', 0x9E, 0, 4, 2) + b'\x10\x04'
+
+        def fn_dead_zero_lit(_c):
+            # regs=2 (v0, p0=v1): v0 = p0 % 0 (CAN throw ArithmeticException!); v0 = p0 + 1; return v0
+            return struct.pack('<BBBb', 0xDC, 0, 1, 0) + struct.pack('<BBBb', 0xD8, 0, 1, 1) + b'\x0f\x00'
+
+        def fn_dead_var_div(_c):
+            # regs=3 (v0, p0=v1, p1=v2): v0 = p0 % p1 (non-constant divisor!); v0 = p0 + 1; return v0
+            return struct.pack('<BBBB', 0x94, 0, 1, 2) + struct.pack('<BBBb', 0xD8, 0, 1, 1) + b'\x0f\x00'
+
+        def fn_dead_maybe_zero(_c):
+            # regs=4 (v0, v1, p0=v2, p1=v3):
+            # 0000: if-eqz p1(v3), +4 -> 0004
+            # 0002: const/4 v1, 2; 0003: goto +2 -> 0005
+            # 0004: const/4 v1, 0
+            # 0005: rem-int v0, v2, v1 (divisor is {2, 0} -> NOT provably non-zero!)
+            # 0007: add-int/lit8 v0, v2, 1; 0009: return v0
+            return (
+                struct.pack('<BBh', 0x38, 3, 4)
+                + b'\x12\x21\x28\x02\x12\x01'
+                + struct.pack('<BBBB', 0x94, 0, 2, 1)
+                + struct.pack('<BBBb', 0xD8, 0, 2, 1)
+                + b'\x0f\x00'
+            )
+
+        def fn_live_nz(_c):
+            # regs=2 (v0, p0=v1): v0 = p0 % 2; return v0 (LIVE!)
+            return struct.pack('<BBBb', 0xDC, 0, 1, 2) + b'\x0f\x00'
+
+        def fn_noop(_c):
+            return b'\x0e\x00'
+
+        def fn_catch_live_nz(c):
+            # regs=3 (v0, v1, p0=v2):
+            # 0000 (2u): rem-int/lit8 v0, v2, 2  (used ONLY in catch handler!)
+            # 0002 (3u): invoke-static {} noop()V  [try 0002..0005 -> catchall 0006]
+            # 0005 (1u): return v2
+            # 0006 (1u): move-exception v1
+            # 0007 (1u): return v0
+            m_noop = c['m'][(b'Lp/ExprProbe;', b'noop', b'V', ())]
+            insns = (
+                struct.pack('<BBBb', 0xDC, 0, 2, 2)
+                + struct.pack('<BBHH', 0x71, 0x00, m_noop, 0)
+                + b'\x0f\x02'
+                + b'\x0d\x01'
+                + b'\x0f\x00'
+            )
+            return insns, [(2, 3, [], 6)]
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [
+                        (b'noop', b'V', (), 0x0009, (0, 0, 0, fn_noop)),
+                        (b'deadLitNz', b'I', (b'I',), 0x0009, (2, 1, 0, fn_dead_lit_nz)),
+                        (b'deadRegNz', b'I', (b'I',), 0x0009, (3, 1, 0, fn_dead_reg_nz)),
+                        (b'deadLongNz', b'J', (b'J',), 0x0009, (6, 2, 0, fn_dead_long_nz)),
+                        (b'deadZeroLit', b'I', (b'I',), 0x0009, (2, 1, 0, fn_dead_zero_lit)),
+                        (b'deadVarDiv', b'I', (b'I', b'I'), 0x0009, (3, 2, 0, fn_dead_var_div)),
+                        (b'deadMaybeZero', b'I', (b'I', b'I'), 0x0009, (4, 2, 0, fn_dead_maybe_zero)),
+                        (b'liveNz', b'I', (b'I',), 0x0009, (2, 1, 0, fn_live_nz)),
+                        (b'catchLiveNz', b'I', (b'I',), 0x0009, (3, 1, 0, fn_catch_live_nz)),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex)
+
+            # Case 1: omit ALL div/rem -> only the 3 provably-dead non-zero-const methods pass;
+            # all 5 counterexamples MUST be flagged!
+            cls_elided = _compile_java(
+                work / 'elided',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void noop() {}\n'
+                    '    public static int deadLitNz(int a) { return a + 1; }\n'
+                    '    public static int deadRegNz(int a) { return a + 1; }\n'
+                    '    public static long deadLongNz(long a) { return a; }\n'
+                    '    public static int deadZeroLit(int a) { return a + 1; }\n'
+                    '    public static int deadVarDiv(int a, int b) { return a + 1; }\n'
+                    '    public static int deadMaybeZero(int a, int b) { return a + 1; }\n'
+                    '    public static int liveNz(int a) { return a; }\n'
+                    '    public static int catchLiveNz(int a) { try { noop(); return a; } catch (Throwable t) { return 0; } }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                res = compare_expr_and_scopes(model, cls_elided)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in res['arith_shifts']}
+            self.assertEqual(
+                flagged,
+                {'deadZeroLit', 'deadVarDiv', 'deadMaybeZero', 'liveNz', 'catchLiveNz'},
+                res['arith_shifts'],
+            )
+
+            # Case 2: retain the dead non-zero-const rem (must ALSO pass, and mutating it to `* 2` must fail!)
+            cls_kept = _compile_java(
+                work / 'kept',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void noop() {}\n'
+                    '    public static int deadLitNz(int a) { int u = a % 2; return a + 1; }\n'
+                    '    public static int deadRegNz(int a) { int u = a * 2; return a + 1; }\n'
+                    '    public static long deadLongNz(long a) { long u = a / 3L; return a; }\n'
+                    '    public static int deadZeroLit(int a) { int u = a % 0; return a + 1; }\n'
+                    '    public static int deadVarDiv(int a, int b) { int u = a % b; return a + 1; }\n'
+                    '    public static int deadMaybeZero(int a, int b) { int d = b == 0 ? 0 : 2; int u = a % d; return a + 1; }\n'
+                    '    public static int liveNz(int a) { return a % 2; }\n'
+                    '    public static int catchLiveNz(int a) { int r = a % 2; try { noop(); return a; } catch (Throwable t) { return r; } }\n'
+                    '}\n'
+                ),
+            )
+            model2 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                res2 = compare_expr_and_scopes(model2, cls_kept)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual({m for _, m, _, _ in res2['arith_shifts']}, {'deadRegNz'}, res2['arith_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()
