@@ -291,6 +291,39 @@ def run_corpus_mutation_suite(seed: int = 20261208, per_kind_cap: int = 6) -> di
 
 
 class GateMutationSensitivityTests(unittest.TestCase):
+    def test_git_comparison_keeps_input_paths_relative_to_the_caller(self):
+        import os
+        import sys
+        from unittest.mock import patch
+        from droidasc.gates import mutation_audit as audit
+
+        classpath = os.pathsep.join(('libs/android.jar', 'extra classes'))
+
+        def run(cmd, **options):
+            if cmd[0] == 'git':
+                self.assertEqual(cmd[1:3], ['archive', ref])
+                return subprocess.CompletedProcess(cmd, 0, stdout=b'archive')
+            if cmd[0] == 'tar':
+                (Path(options['cwd']) / 'droidasc' / 'gates').mkdir(parents=True)
+                return subprocess.CompletedProcess(cmd, 0)
+            self.assertEqual(cmd[0], sys.executable)
+            checkout = Path(options['env']['PYTHONPATH'])
+            self.assertNotEqual(checkout, audit.ROOT)
+            self.assertEqual(Path(cmd[1]), checkout / 'droidasc' / 'gates' / 'mutation_audit.py')
+            self.assertTrue(Path(cmd[1]).is_file())
+            # The manifest can itself refer to a relative APK and compile directory.
+            self.assertEqual(Path(options.get('cwd') or '.').resolve(), Path.cwd())
+            self.assertEqual(cmd[cmd.index('--bench-dir') + 1], 'example')
+            self.assertEqual(cmd[cmd.index('--classpath') + 1], classpath)
+            self.assertEqual(cmd[cmd.index('--workers') + 1], '1')
+            Path(cmd[cmd.index('--out') + 1]).write_text('{}', encoding='utf-8')
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        for ref in ('HEAD', 'fix/comparison/branch'):
+            with self.subTest(ref=ref), patch.object(subprocess, 'run', side_effect=run):
+                result = audit.evaluate_benchmark_at_git_ref(ref, Path('example'), classpath, workers=1)
+                self.assertEqual(result, {})
+
     def test_limit_mutation_workers_for_both_sides_of_a_comparison(self):
         import contextlib
         import io

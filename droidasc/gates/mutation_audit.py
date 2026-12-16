@@ -2008,7 +2008,7 @@ def evaluate_benchmark_at_git_ref(
     workers: int = 8,
 ) -> dict:
     """Evaluate `bench_dir` using `droidasc/gates` & `dadguard` extracted from `git_ref` (e.g. `0da8687`)."""
-    with tempfile.TemporaryDirectory(prefix=f'asc_mut_ref_{git_ref}_') as tmp:
+    with tempfile.TemporaryDirectory(prefix='asc_mut_ref_') as tmp:
         tmp_path = Path(tmp)
         proc_arch = subprocess.run(
             ['git', 'archive', git_ref, 'droidasc', 'dadguard'],
@@ -2034,7 +2034,9 @@ def evaluate_benchmark_at_git_ref(
             cmd.extend(['--max-batches', str(max_batches)])
         env = dict(os.environ)
         env['PYTHONPATH'] = str(tmp_path)
-        r = subprocess.run(cmd, cwd=str(tmp_path), env=env, capture_output=True, text=True)
+        # Use the archived modules but keep the caller's directory for the
+        # benchmark, classpath and relative paths inside the manifest.
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError(f'Git ref {git_ref} evaluation failed:\n{r.stderr}\n{r.stdout}')
         return json.loads(out_json.read_text(encoding='utf-8'))
