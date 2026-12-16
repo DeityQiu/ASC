@@ -1,0 +1,160 @@
+{
+  "schema_version": 1,
+  "description": "Reusable MCP latency and full-APK export performance baseline for Droid ASC.",
+  "commit": "de1cc7e",
+  "reference_commit": "c62d350",
+  "export_threads": 8,
+  "default_regression_threshold": 0.2,
+  "min_regression_abs_ms": 50.0,
+  "min_regression_abs_sec": 0.5,
+  "current": {
+    "mcp": {
+      "Clash": {
+        "apk": "Clash.apk",
+        "class_name": "com.github.kr328.clash.MainActivity",
+        "method": "onCreate",
+        "cold_cache": {
+          "startup_ms": 51.0,
+          "first_method_ms": 699.7,
+          "total_cold_first_ms": 750.7,
+          "in_mem_method_ms": 0.13,
+          "verify_cold_ms": 3451.7,
+          "verify_warm_ms": 0.1,
+          "peak_rss_mb": 323.5
+        },
+        "warm_disk_cache": {
+          "startup_ms": 46.8,
+          "first_method_ms": 201.4,
+          "total_cold_first_ms": 248.3,
+          "in_mem_method_ms": 0.25,
+          "verify_cold_ms": 0.2,
+          "verify_warm_ms": 0.1,
+          "peak_rss_mb": 81.1
+        }
+      },
+      "MT2.26.4": {
+        "apk": "MT2.26.4.apk",
+        "class_name": "bin.mt.plus.Main",
+        "method": "onCreate",
+        "cold_cache": {
+          "startup_ms": 45.2,
+          "first_method_ms": 6168.5,
+          "total_cold_first_ms": 6213.7,
+          "in_mem_method_ms": 0.53,
+          "verify_cold_ms": 20223.4,
+          "verify_warm_ms": 0.5,
+          "peak_rss_mb": 872.2
+        },
+        "warm_disk_cache": {
+          "startup_ms": 61.8,
+          "first_method_ms": 3524.4,
+          "total_cold_first_ms": 3586.2,
+          "in_mem_method_ms": 0.42,
+          "verify_cold_ms": 0.4,
+          "verify_warm_ms": 0.4,
+          "peak_rss_mb": 307.6
+        }
+      }
+    },
+    "export": {
+      "Clash": {
+        "apk": "Clash.apk",
+        "rc": 0,
+        "wall_sec": 7.64,
+        "peak_rss_mb": 899.8,
+        "java_files": 1518
+      },
+      "KernelSU": {
+        "apk": "KernelSU_v0.9.5_11872-release.apk",
+        "rc": 0,
+        "wall_sec": 10.32,
+        "peak_rss_mb": 945.2,
+        "java_files": 3719
+      },
+      "reqable": {
+        "apk": "reqable-app-android-arm64.apk",
+        "rc": 0,
+        "wall_sec": 15.23,
+        "peak_rss_mb": 1377.5,
+        "java_files": 4736
+      },
+      "MT2.26.4": {
+        "apk": "MT2.26.4.apk",
+        "rc": 0,
+        "wall_sec": 122.27,
+        "peak_rss_mb": 2740.7,
+        "java_files": 24626
+      }
+    }
+  },
+  "reference_c62d350": {
+    "mcp": {
+      "Clash": {
+        "cold_cache": {
+          "startup_ms": 108.3,
+          "first_method_ms": 882.8,
+          "total_cold_first_ms": 991.1,
+          "in_mem_method_ms": 0.41,
+          "verify_cold_ms": 10189.0,
+          "verify_warm_ms": 0.1,
+          "peak_rss_mb": 377.5
+        },
+        "warm_disk_cache": {
+          "startup_ms": 45.7,
+          "first_method_ms": 207.0,
+          "total_cold_first_ms": 252.7,
+          "in_mem_method_ms": 0.08,
+          "verify_cold_ms": 0.1,
+          "verify_warm_ms": 0.1,
+          "peak_rss_mb": 81.4
+        }
+      },
+      "MT2.26.4": {
+        "cold_cache": {
+          "startup_ms": 51.1,
+          "first_method_ms": 6691.3,
+          "total_cold_first_ms": 6742.4,
+          "in_mem_method_ms": 0.53,
+          "verify_cold_ms": 21209.0,
+          "verify_warm_ms": 0.5,
+          "peak_rss_mb": 815.3
+        },
+        "warm_disk_cache": {
+          "startup_ms": 62.5,
+          "first_method_ms": 3666.1,
+          "total_cold_first_ms": 3728.6,
+          "in_mem_method_ms": 0.43,
+          "verify_cold_ms": 0.5,
+          "verify_warm_ms": 0.4,
+          "peak_rss_mb": 297.1
+        }
+      }
+    },
+    "export": {
+      "Clash": {
+        "rc": 0,
+        "wall_sec": 8.4,
+        "peak_rss_mb": 886.3,
+        "java_files": 1518
+      },
+      "KernelSU": {
+        "rc": 0,
+        "wall_sec": 11.14,
+        "peak_rss_mb": 932.2,
+        "java_files": 3719
+      },
+      "reqable": {
+        "rc": 0,
+        "wall_sec": 16.93,
+        "peak_rss_mb": 1276.1,
+        "java_files": 4736
+      },
+      "MT2.26.4": {
+        "rc": 0,
+        "wall_sec": 134.07,
+        "peak_rss_mb": 2424.0,
+        "java_files": 24626
+      }
+    }
+  }
+}
