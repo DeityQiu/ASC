@@ -24,8 +24,8 @@ _ASC_COMMENT_RE = re.compile(
 )
 _JAVAC_ERR_RE = re.compile(r"^(.+?\.java):(\d+):\s+error:\s+(.+)$", re.M)
 _DECLARED_TYPE_RE = re.compile(
-    r"(?m)^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|final\s+|static\s+|strictfp\s+)*"
-    r"(?:class|interface|@interface|enum)\s+([A-Za-z_$][\w$]*)\b"
+    r"(?m)^(?:\s|/\*.*?\*/)*(?:public\s+|protected\s+|private\s+|abstract\s+|final\s+|static\s+|strictfp\s+|sealed\s+|non-sealed\s+)*"
+    r"(?:class|interface|@interface|enum|record)\s+([^\s<{;(,]+)"
 )
 _JAVA_LITERAL_OR_COMMENT_RE = re.compile(
     r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/'

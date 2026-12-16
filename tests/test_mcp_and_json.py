@@ -1215,6 +1215,18 @@ class McpAndJsonTests(unittest.TestCase):
         self.assertIs(m0["confidence"]["has_gate_shifts"], False)
         self.assertEqual(m0["confidence"]["fidelity"], "verified")
 
+    def test_declared_type_re_matches_synthetic_comment_record_and_unicode(self):
+        from droidasc import mcp_server as ms
+
+        for src, expected in [
+            ("package fy3;\n/* synthetic */ public final class b_ implements Runnable {}\n", "b_"),
+            ("package p;\n/* synthetic bridge */ public record Pair(int x) {}\n", "Pair"),
+            ("package l;\npublic final class _ۙۛܺ {}\n", "_ۙۛܺ"),
+        ]:
+            m = ms._DECLARED_TYPE_RE.search(src)
+            self.assertIsNotNone(m, src)
+            self.assertEqual(m.group(1), expected)
+
     def test_mutation_disclosure_synced_with_baseline_summary_and_monitor_breakdown(self):
         from droidasc import mcp_server as ms
 
