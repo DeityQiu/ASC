@@ -19771,6 +19771,154 @@ class CheckLocks {
             )
             self.assertEqual(run_rc.stdout.strip(), '6:true:1:true')
 
+    def test_raw_generic_interface_synthesizes_matching_inherited_type_args(self):
+        """JLS §8.1.5: `@Signature`-stripped subclass of `SuspendLambda`-like base
+        (inheriting `BaseFn<Object>`) implementing raw `Fn2<P1, P2, R> extends BaseFn<R>`
+        synthesizes `implements Fn2<Object, Object, Object>` (identical erasure)."""
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            self.skipTest('needs javac, java, and r8/d8 jar')
+
+        def _strip_class_signature_attr(cls_path: Path):
+            data = bytearray(cls_path.read_bytes())
+            cp_cnt = struct.unpack_from('>H', data, 8)[0]
+            pos = 10
+            idx = 1
+            utf8s = {}
+            while idx < cp_cnt:
+                tag = data[pos]
+                pos += 1
+                if tag == 1:
+                    ln = struct.unpack_from('>H', data, pos)[0]
+                    utf8s[idx] = data[pos + 2 : pos + 2 + ln]
+                    pos += 2 + ln
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    idx += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag == 15:
+                    pos += 3
+                else:
+                    raise AssertionError(f'unexpected cp tag {tag}')
+                idx += 1
+            pos += 6
+            if_cnt = struct.unpack_from('>H', data, pos)[0]
+            pos += 2 + 2 * if_cnt
+            for _ in range(2):  # fields, methods
+                cnt = struct.unpack_from('>H', data, pos)[0]
+                pos += 2
+                for _ in range(cnt):
+                    pos += 6
+                    ac = struct.unpack_from('>H', data, pos)[0]
+                    pos += 2
+                    for _ in range(ac):
+                        pos += 2
+                        al = struct.unpack_from('>I', data, pos)[0]
+                        pos += 4 + al
+            ac_pos = pos
+            ac = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            kept = bytearray()
+            kept_cnt = 0
+            for _ in range(ac):
+                a_start = pos
+                name_idx = struct.unpack_from('>H', data, pos)[0]
+                al = struct.unpack_from('>I', data, pos + 2)[0]
+                pos += 6 + al
+                if utf8s.get(name_idx) != b'Signature':
+                    kept.extend(data[a_start:pos])
+                    kept_cnt += 1
+            out = bytearray(data[:ac_pos])
+            out.extend(struct.pack('>H', kept_cnt))
+            out.extend(kept)
+            cls_path.write_bytes(bytes(out))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_d = root / 'src' / 'pkg'
+            cls_d = root / 'cls'
+            dex_d = root / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            (src_d / 'BaseFn.java').write_text(
+                'package pkg;\npublic interface BaseFn<R> { R tag(); }\n',
+                encoding='utf-8',
+            )
+            (src_d / 'Fn2.java').write_text(
+                'package pkg;\npublic interface Fn2<P1, P2, R> extends BaseFn<R> { R invoke(P1 a, P2 b); }\n',
+                encoding='utf-8',
+            )
+            (src_d / 'SuspendBase.java').write_text(
+                'package pkg;\n'
+                'public abstract class SuspendBase implements BaseFn<Object> {\n'
+                '    @Override public Object tag() { return "base"; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_d / 'Lambda.java').write_text(
+                'package pkg;\n'
+                'public final class Lambda extends SuspendBase implements Fn2<Object, Object, Object> {\n'
+                '    @Override public Object invoke(Object a, Object b) { return String.valueOf(a) + ":" + b; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_d)]
+                + [str(src_d / f'{nm}.java') for nm in ('BaseFn', 'Fn2', 'SuspendBase', 'Lambda')],
+                check=True, capture_output=True, text=True,
+            )
+            # Simulate R8 stripping @Signature from Lambda.
+            _strip_class_signature_attr(cls_d / 'pkg' / 'Lambda.class')
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted((cls_d / 'pkg').glob('*.class'))],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            lam_src = h.getclass(dex, 'Lpkg/Lambda;')
+            self.assertIn('implements Fn2<Object, Object, Object>', lam_src, lam_src)
+
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            for nm in ('BaseFn', 'Fn2', 'SuspendBase', 'Lambda'):
+                (re_src / f'{nm}.java').write_text(h.getclass(dex, f'Lpkg/{nm};'), encoding='utf-8')
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\n'
+                'public class Driver {\n'
+                '    public static void main(String[] args) {\n'
+                '        Lambda l = new Lambda();\n'
+                '        BaseFn<Object> bf = l;\n'
+                '        Fn2<Object, Object, Object> f2 = l;\n'
+                '        System.out.println(bf.tag() + "|" + f2.invoke("x", 42) + "|" + l.invoke("y", 7));\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{nm}.java') for nm in ('BaseFn', 'Fn2', 'SuspendBase', 'Lambda', 'Driver')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{lam_src}')
+            run_rc = subprocess.run(
+                ['java', '-cp', str(re_cls), 'pkg.Driver'],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(run_rc.stdout.strip(), 'base|x:42|y:7')
+
 
 if __name__ == '__main__':
     unittest.main()

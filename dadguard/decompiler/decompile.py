@@ -1455,18 +1455,26 @@ class DvClass:
         return names
 
     def _reconcile_generic_supers(self, generic_supers):
-        if not generic_supers or not any('<' in s for s in generic_supers.values()):
-            return generic_supers
         known = util.constructions
         if known is None or not hasattr(known, 'apk_signatures'):
             return generic_supers
-        generic_supers = dict(generic_supers)
+        generic_supers = dict(generic_supers) if generic_supers else {}
         declared = [self.superclass] + list(self.interfaces)
         declared_supers = [d for d in declared if d and d != 'Ljava/lang/Object;']
 
+        has_generic_super = any('<' in s for s in generic_supers.values())
+
         # 1. Arity and formal upper-bound check against APK generic supertypes
-        super_targs = parse_class_super_type_args(self.class_signature, declared=declared)
-        own_formals = dict(parse_formal_bounds(self.class_signature) or ())
+        super_targs = (
+            parse_class_super_type_args(self.class_signature, declared=declared)
+            if has_generic_super and self.class_signature
+            else {}
+        )
+        own_formals = (
+            dict(parse_formal_bounds(self.class_signature) or ())
+            if has_generic_super and self.class_signature
+            else {}
+        )
         for sup_desc in list(generic_supers):
             if '<' not in generic_supers[sup_desc]:
                 continue
@@ -1500,9 +1508,6 @@ class DvClass:
             if bad_bound:
                 del generic_supers[sup_desc]
 
-        if not any('<' in s for s in generic_supers.values()):
-            return generic_supers
-
         # 2. JLS §4.8 / §8.1.5: raw generic supertype + parameterized supertype sharing a generic ancestor
         def ancestors_and_mentions(root_descs):
             seen_a, mentions = set(), set()
@@ -1531,26 +1536,28 @@ class DvClass:
                 todo.extend(known.above(cur) or ())
             return seen_a, mentions
 
-        raw_generic_supers = []
-        for d in declared_supers:
-            if '<' not in generic_supers.get(d, ''):
-                d_sig = known.apk_signatures(d)
-                if d_sig and d_sig[0] and d_sig[0].startswith('<'):
-                    raw_generic_supers.append(d)
-        if raw_generic_supers:
-            raw_ancs, raw_mentions = ancestors_and_mentions(raw_generic_supers)
-            for sup_desc in list(generic_supers):
-                if '<' not in generic_supers[sup_desc]:
-                    continue
-                sup_ancs, sup_mentions = ancestors_and_mentions([sup_desc])
-                all_mentions = raw_mentions | sup_mentions
-                for anc in raw_ancs & sup_ancs:
-                    anc_sig = known.apk_signatures(anc)
-                    if (anc_sig and anc_sig[0] and anc_sig[0].startswith('<')) or ((anc[:-1] + '<') in all_mentions):
-                        del generic_supers[sup_desc]
-                        break
+        if any('<' in s for s in generic_supers.values()):
+            raw_generic_supers = []
+            for d in declared_supers:
+                if '<' not in generic_supers.get(d, ''):
+                    d_sig = known.apk_signatures(d)
+                    if d_sig and d_sig[0] and d_sig[0].startswith('<'):
+                        raw_generic_supers.append(d)
+            if raw_generic_supers:
+                raw_ancs, raw_mentions = ancestors_and_mentions(raw_generic_supers)
+                for sup_desc in list(generic_supers):
+                    if '<' not in generic_supers[sup_desc]:
+                        continue
+                    sup_ancs, sup_mentions = ancestors_and_mentions([sup_desc])
+                    all_mentions = raw_mentions | sup_mentions
+                    for anc in raw_ancs & sup_ancs:
+                        anc_sig = known.apk_signatures(anc)
+                        if (anc_sig and anc_sig[0] and anc_sig[0].startswith('<')) or ((anc[:-1] + '<') in all_mentions):
+                            del generic_supers[sup_desc]
+                            break
 
         if not any('<' in s for s in generic_supers.values()):
+            self._synthesize_matching_raw_interfaces(generic_supers, declared_supers, super_targs)
             return generic_supers
 
         # 3. Unsuppressed erased ACC_BRIDGE or @Signature-stripped method clashing with a parameterized supertype
@@ -1689,7 +1696,184 @@ class DvClass:
                 if drop_sup:
                     del generic_supers[sup_desc]
 
+        self._synthesize_matching_raw_interfaces(generic_supers, declared_supers, super_targs)
         return generic_supers
+
+    def _synthesize_matching_raw_interfaces(self, generic_supers, declared_supers, super_targs):
+        """JLS §8.1.5: if a class inherits a parameterized ancestor interface
+        `A<Object>` via one supertype (e.g. Kotlin `SuspendLambda` -> `Function<Object>`)
+        and also implements a `@Signature`-stripped raw generic interface `I` (e.g.
+        `Function2<P1, P2, R> extends Function<R>`), synthesize `I<Object, ...>` when
+        every bound type argument matches `I`'s erased upper bound (identical JVM
+        erasure, zero override/bridge change)."""
+        if len(declared_supers) < 2 or not self.interfaces:
+            return
+        known = util.constructions
+        if known is None or not hasattr(known, 'apk_signatures'):
+            return
+
+        def _formal_prefix_has_nested_generics(csig):
+            if not csig or not csig.startswith('<'):
+                return False
+            depth = 0
+            for idx, ch in enumerate(csig):
+                if ch == '<':
+                    depth += 1
+                    if idx > 0 and depth >= 2:
+                        return True
+                elif ch == '>':
+                    depth -= 1
+                    if depth == 0:
+                        return False
+            return True
+
+        raw_itfs = []
+        for itf in self.interfaces:
+            if '<' in generic_supers.get(itf, ''):
+                continue
+            isig = known.apk_signatures(itf)
+            if isig and isig[0] and isig[0].startswith('<') and not _formal_prefix_has_nested_generics(isig[0]):
+                raw_itfs.append((itf, isig[0]))
+        if not raw_itfs:
+            return
+
+        # Collect parameterized ancestor interfaces inherited via each declared supertype.
+        inherited_param = {}  # anc_desc -> {root_sup: (concrete_desc, ...)}
+        for root_sup in declared_supers:
+            root_env = {}
+            if '<' in generic_supers.get(root_sup, ''):
+                targs = super_targs.get(root_sup)
+                rsig = known.apk_signatures(root_sup)
+                rformals = parse_formal_bounds(rsig[0]) if (rsig and rsig[0]) else None
+                if targs and rformals and len(targs) == len(rformals):
+                    for (tv, _), (ak, ai) in zip(rformals, targs):
+                        if ak == 'concrete' and ai[1]:
+                            root_env[tv] = '[' * ai[0] + ai[1]
+            else:
+                rsig = known.apk_signatures(root_sup)
+                if rsig and rsig[0] and rsig[0].startswith('<'):
+                    # Raw use of a generic supertype erases all inherited type args (JLS §4.8).
+                    continue
+            todo = [(root_sup, root_env)]
+            visited = set()
+            while todo and len(visited) < 64:
+                cur, cur_env = todo.pop(0)
+                if not cur or cur == 'Ljava/lang/Object;' or cur in visited:
+                    continue
+                visited.add(cur)
+                csig = (known.apk_signatures(cur) or (None, {}))[0]
+                handled_next = set()
+                if csig:
+                    next_targs = parse_class_super_type_args(csig)
+                    for nxt, nargs in next_targs.items():
+                        handled_next.add(nxt)
+                        if nxt in visited or nxt == 'Ljava/lang/Object;':
+                            continue
+                        if nargs:
+                            resolved = []
+                            for ak, ai in nargs:
+                                if ak == 'concrete' and ai[1]:
+                                    resolved.append('[' * ai[0] + ai[1])
+                                elif ak == 'tvar' and ai[0] in cur_env:
+                                    resolved.append(cur_env[ai[0]])
+                                else:
+                                    resolved.append(None)
+                            if all(resolved):
+                                inherited_param.setdefault(nxt, {})[root_sup] = tuple(resolved)
+                            nsig = (known.apk_signatures(nxt) or (None, {}))[0]
+                            nformals = parse_formal_bounds(nsig) if nsig else None
+                            nenv = {}
+                            if nformals and len(nformals) == len(resolved):
+                                for (tv, _), rdesc in zip(nformals, resolved):
+                                    if rdesc:
+                                        nenv[tv] = rdesc
+                            todo.append((nxt, nenv))
+                        else:
+                            nsig = (known.apk_signatures(nxt) or (None, {}))[0]
+                            if not (nsig and nsig.startswith('<')):
+                                todo.append((nxt, {}))
+                for nxt in known.above(cur) or ():
+                    if nxt in visited or nxt in handled_next or nxt == 'Ljava/lang/Object;':
+                        continue
+                    nsig = (known.apk_signatures(nxt) or (None, {}))[0]
+                    if not (nsig and nsig.startswith('<')):
+                        todo.append((nxt, {}))
+
+        if not inherited_param:
+            return
+
+        for itf, isig in raw_itfs:
+            i_formals = parse_formal_bounds(isig)
+            if not i_formals:
+                continue
+            erased_bounds = {
+                tv: (fb[0] if fb else 'Ljava/lang/Object;')
+                for tv, fb in i_formals
+            }
+            # Walk `itf`'s superinterfaces propagating `itf`'s formal type vars.
+            todo = [(itf, {tv: ('tvar', tv) for tv, _ in i_formals})]
+            visited = set()
+            bindings = {}
+            conflict = False
+            while todo and len(visited) < 32 and not conflict:
+                cur, cur_map = todo.pop(0)
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                csig = (known.apk_signatures(cur) or (None, {}))[0]
+                if not csig:
+                    continue
+                for nxt, nargs in parse_class_super_type_args(csig).items():
+                    if not nargs:
+                        continue
+                    mapped = []
+                    for ak, ai in nargs:
+                        if ak == 'tvar' and ai[0] in cur_map:
+                            mapped.append(cur_map[ai[0]])
+                        elif ak == 'concrete' and ai[1]:
+                            mapped.append(('concrete', '[' * ai[0] + ai[1]))
+                        else:
+                            mapped.append(('other', None))
+                    other_targets = inherited_param.get(nxt)
+                    if other_targets:
+                        for root_sup, tgt_descs in other_targets.items():
+                            if root_sup == itf or len(tgt_descs) != len(mapped):
+                                continue
+                            for (mk, mv), td in zip(mapped, tgt_descs):
+                                if mk == 'tvar':
+                                    prev = bindings.get(mv)
+                                    if prev is not None and prev != td:
+                                        conflict = True
+                                        break
+                                    bindings[mv] = td
+                                elif mk == 'concrete' and mv != td:
+                                    conflict = True
+                                    break
+                            if conflict:
+                                break
+                    if conflict or nxt in visited:
+                        continue
+                    nsig = (known.apk_signatures(nxt) or (None, {}))[0]
+                    nformals = parse_formal_bounds(nsig) if nsig else None
+                    if nformals and len(nformals) == len(mapped):
+                        n_map = {
+                            tv: mitem
+                            for (tv, _), mitem in zip(nformals, mapped)
+                            if mitem[0] in ('tvar', 'concrete')
+                        }
+                        if n_map:
+                            todo.append((nxt, n_map))
+            if conflict or not bindings:
+                continue
+            # Only synthesize when every bound argument equals the formal's erased upper bound
+            # so method signatures, overrides, and bridges remain 100% unchanged.
+            if any(td != erased_bounds.get(tv) for tv, td in bindings.items()):
+                continue
+            arg_descs = [erased_bounds[tv] for tv, _ in i_formals]
+            generic_supers[itf] = '%s<%s>' % (
+                util.get_type(itf),
+                ', '.join(util.get_type(d) for d in arg_descs),
+            )
 
     def _class_signature_info(self):
         info = getattr(self, '_cached_class_sig_info', None)

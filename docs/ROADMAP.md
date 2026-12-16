@@ -3390,3 +3390,17 @@ TikTok 44.3 的 `AutoScrollComponent.Ho(Z)Z` 在 499 执行 `const-class`、501 
   - `app-release`：零错且生成顶层类 **9,865 → 11,122/11,546（85.44% → 96.33%，+1,257）**；`ImageHeaderParser$ImageType` 恢复编译；全部 5 个 `gave_up` 文件（`zzip`、`zziw`、`zzix`、`zzjb`、`zzjr`）全部编译生成 `.class`（14 应用 `gave_up` **5 → 0**）；调用比对方法 **35,904 → 46,850（+10,946）**，CFG 比对方法 **35,598 → 46,460（+10,862）**。
   - `app-release` 16 道门禁对照：12 门禁完全不变（`overload 0`、`order 1`、`provenance 1`、`const 0`、`field_const 0`、`field 0`、`type 0`、`cond 0`、`switch 0`、`loop 0`、`path 0`、`return 0`、`monitor 3`、`polarity 13`）；新增暴露 8 处告警且 **100% 来自原未编译的新增类**（原已编译类 0 新增偏移）：`missing_or_extra 0→4`（4 个新编 Expo 模块 `NotificationsEmitter`/`NotificationsHandler`/`NotificationPermissionsModule`/`PushTokenModule.definition`）、`arith 3→4`（新编 `es0.C`）、`array 0→1`（新编 `Toolbar.onMeasure`）、`try 2→4`（新编 `Cleaner.startDrainThread$lambda$1` 合并同体空 `catch` 与新编 `e63.f`）。
   - 14 应用合计零错且生成顶层类：**180,527 → 181,784/194,089（93.01% → 93.66%，+1,257）**，`gave_up` **5 → 0**。
+
+### 为被 R8 剥离 `@Signature` 的原始泛型接口补齐与继承祖先一致的擦除上界实参
+
+在 TikTok 44.3（571 个类）、TikTok 44.4（483 个类）与 rednote（308 个类）中，Kotlin 协程类（如 `_01qx extends _0ORG implements Function2` 或 `iterator$1 extends RestrictedSuspendLambda implements Function2`）的父类继承了参数化祖先接口 `Function<Object>`（或 `_02yq<Object>`），而子类本身被 R8 剥离了 `@Signature`，导致反编译器输出原始 `implements Function2`（继承原始 `Function<>`），触发 JLS §8.1.5 `cannot be inherited with different arguments: <> and <java.lang.Object>`。
+
+现于 `dadguard/decompiler/decompile.py` 的 `_reconcile_generic_supers` 增补 `_synthesize_matching_raw_interfaces`：即使本类无 `@Signature`，也沿所有声明父类型的继承链收集已参数化的祖先接口实参；当某个原始泛型接口 `I`（无嵌套泛型上界）通过其型参映射到该祖先接口、且所有绑定实参均恰好等于 `I` 对应型参的擦除上界（如 `Object`）时，合成 `I<Object, ...>`（与原始接口拥有 100% 相同的 JVM 擦除描述符，不改变任何方法签名、重载决议或桥方法）。
+
+- 回归测试 `test_raw_generic_interface_synthesizes_matching_inherited_type_args` 通过 `javac + D8` 构造剥离类 `Signature` 属性的 `Lambda extends SuspendBase implements Fn2`，验证输出 `implements Fn2<Object, Object, Object>`、零错重编译，并运行验证经 `BaseFn<Object>`、`Fn2<Object, Object, Object>` 与 `Lambda` 三种视角调用行为完全一致。
+- 在 `bst`（5 常驻 + `R, T, z`）增量复测：
+  - 五个常驻应用（Postern、Clash、KernelSU、reqable、MT2.26.4）：**0 清洁回退**（仅 reqable `w7/r0_.java` 消除 `diff_args` 错误，余 1 处 `CAP#1` 错误）。
+  - rednote：308/330 文件消除 `diff_args` 错误（已直接零错生成顶层类 **+3**，`inv_cmp=+15, cfg_cmp=+15, arith_cmp=+15`，16 道门禁全 **0**；其余 305 个转为待后续桶修复的 `CAP#1` / `@JvmName` / `invoke` 覆盖错）。
+  - tiktok 44.3：571/571（100%）消除 `diff_args` 错误（全部仅余下一桶的 `_02xe<CAP#1>` 错误，0 清洁回退）。
+  - tiktok 44.4：483/490 消除 `diff_args` 错误（全部仅余下一桶的 `_02ud<CAP#1>` 错误，0 清洁回退）。
+  - 14 应用合计零错且生成顶层类：**181,784 → 181,787/194,089（93.66%，+3；并为下一桶 `CAP/generic` 解锁 1,054+ 个协程类）**。
