@@ -1165,6 +1165,56 @@ class McpAndJsonTests(unittest.TestCase):
                 else:
                     os.environ["DROIDASC_CACHE_DIR"] = old_env
 
+    def test_verify_compile_restores_package_root_hooks_for_suffixed_fields(self):
+        """verify_compile must restore util package-root hooks after build_stubs resets them."""
+        import struct
+
+        from droidasc.mcp_server import AgentSession, _find_javac
+        from tests.test_corpus import _build_custom_dex
+
+        if not _find_javac():
+            self.skipTest("javac unavailable")
+
+        def sup_init(c):
+            m = c["m"][(b"Ljava/lang/Object;", b"<init>", b"V", ())]
+            return struct.pack("<BBHH", 0x70, 0x10, m, 0x0000) + b"\x0e\x00"
+
+        def get_c(c):
+            f_c = c["f"][(b"Lp/Holder;", b"c", b"I")]
+            return struct.pack("<BBH", 0x52, 0x10, f_c) + b"\x0f\x00"
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lc/Marker;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [(b"<init>", b"V", (), 0x10001, (1, 1, 1, sup_init))],
+                },
+                {
+                    "desc": b"Lp/Holder;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "ifields": [(b"c", b"I", 0x0001)],
+                    "directs": [(b"<init>", b"V", (), 0x10001, (1, 1, 1, sup_init))],
+                    "virtuals": [(b"getC", b"I", (), 0x0001, (2, 1, 0, get_c))],
+                },
+            ],
+            extra_methods=[(b"Ljava/lang/Object;", b"<init>", b"V", ())],
+        )
+        apk_p = self.tmp / "pkg_root_field_verify.apk"
+        with zipfile.ZipFile(apk_p, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("classes.dex", dex_bytes)
+
+        sess = AgentSession(str(apk_p), threads=1)
+        res = sess.get_method_source(class_name="p.Holder", method="getC", verify_compile=True)
+        m0 = res["matches"][0]
+        self.assertIn("this.c_", m0["source"])
+        self.assertEqual(m0["confidence"]["compile_status"], "compiled_ok")
+        self.assertEqual(m0["confidence"]["gate_status"], "verified_zero_shifts")
+        self.assertIs(m0["confidence"]["has_gate_shifts"], False)
+        self.assertEqual(m0["confidence"]["fidelity"], "verified")
+
     def test_mutation_disclosure_synced_with_baseline_summary_and_monitor_breakdown(self):
         from droidasc import mcp_server as ms
 

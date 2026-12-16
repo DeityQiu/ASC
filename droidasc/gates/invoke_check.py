@@ -4330,10 +4330,13 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
 
     util.set_class_lookup(lambda d: d in all_defined)
     util.set_body_lookup(owners.get)
+    inner_lookup = None
+    pkg_roots = (set(), set())
     if parsed_dexes:
         inner_lookup, _, _ = handler._inner_info(parsed_dexes[0][1])
+        pkg_roots = handler._package_roots(parsed_dexes[0][1])
         util.set_inner_lookup(inner_lookup)
-        util.set_package_roots(*handler._package_roots(parsed_dexes[0][1]))
+        util.set_package_roots(*pkg_roots)
 
     fields_by_cls = {}
     cls_records = {}
@@ -4422,6 +4425,7 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
         'nested_info': nested_info,
         'thrown_table': thrown_table,
         'handler': handler,
+        'util_hooks': (all_defined, owners, inner_lookup, pkg_roots, all_fields_of),
     }
 
 
@@ -4910,7 +4914,29 @@ def _load_targeted_dex_model(
         'thrown_table': thrown_table,
         'handler': base_cache['handler'],
         'stub_descs': stub_descs,
+        'util_hooks': (
+            all_defined,
+            owners,
+            base_cache['inner_lookup'],
+            base_cache['pkg_roots'],
+            all_fields_of,
+        ),
     }
+
+
+def _apply_util_hooks(model: dict):
+    from dadguard.decompiler import util
+
+    hooks = model.get('util_hooks')
+    if not hooks:
+        return
+    all_defined, owners, inner_lookup, pkg_roots, all_fields_of = hooks
+    util.set_class_lookup(lambda d: d in all_defined)
+    util.set_body_lookup(owners.get)
+    if inner_lookup is not None:
+        util.set_inner_lookup(inner_lookup)
+        util.set_package_roots(*pkg_roots)
+    util.set_field_lookup(all_fields_of)
 
 
 def _reset_util_hooks():

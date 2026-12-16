@@ -525,6 +525,7 @@ def _run_class_gates(
     """Run all 16 bytecode, provenance, CFG, expression/scope, and branch-polarity equivalence gates against `out_dir` for `class_desc`."""
     try:
         from droidasc.gates import (
+            _apply_util_hooks,
             _load_targeted_dex_model,
             _reset_util_hooks,
             compare_cfg,
@@ -543,6 +544,7 @@ def _run_class_gates(
     if model is None:
         model = _load_targeted_dex_model(apk_path, [class_desc], base_cache=base_cache)
     try:
+        _apply_util_hooks(model)
         prefix = class_desc[:-1] + "$"
         sub_records = {
             d: rec
@@ -1743,7 +1745,7 @@ class AgentSession:
                 pass
         return info
 
-    _VERIFY_CACHE_TAG = "g16_v2"
+    _VERIFY_CACHE_TAG = "g16_v3"
 
     def _verify_cache_key(self, info: dict) -> str:
         from droidasc.asc_client import disk_cache

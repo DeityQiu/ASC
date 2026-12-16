@@ -4,6 +4,7 @@ from droidasc.gates.const_check import compare_consts
 from droidasc.gates.expr_check import compare_expr_and_scopes
 from droidasc.gates.field_type_check import compare_fields_and_types
 from droidasc.gates.invoke_check import (
+    _apply_util_hooks,
     _load_dex_model,
     _load_targeted_dex_model,
     _reset_util_hooks,
@@ -12,6 +13,7 @@ from droidasc.gates.invoke_check import (
 )
 
 __all__ = [
+    '_apply_util_hooks',
     '_load_dex_model',
     '_load_targeted_dex_model',
     '_reset_util_hooks',
