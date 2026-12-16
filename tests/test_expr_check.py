@@ -6607,6 +6607,127 @@ class ExprProbe {
                 _reset_util_hooks()
             self.assertEqual({m for _, m, _, _ in res2['arith_shifts']}, {'deadRegNz'}, res2['arith_shifts'])
 
+    def test_try_access_catches_new_array_and_interface_subtype_call(self):
+        """Gate 14 catches moving dynamic new_array and interface/subtype virtual calls
+        out of try/finally while keeping 0 FPs on faithful code and non-negative const arrays."""
+        import os
+        import shutil
+        import subprocess
+        from droidasc.gates.expr_check import compare_expr_and_scopes
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src_d = work / 'src' / 'p'
+            cls_d = work / 'cls'
+            dex_d = work / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            orig_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    public static class Task implements Runnable { public void run() {} }\n'
+                '    public static void cleanup() {}\n'
+                '    public static void innerFin() {}\n'
+                '    public static void work() {}\n'
+                '    public static byte[] allocInTry(int n) {\n'
+                '        try {\n'
+                '            byte[] b = new byte[n];\n'
+                '            work();\n'
+                '            return b;\n'
+                '        } finally {\n'
+                '            cleanup();\n'
+                '        }\n'
+                '    }\n'
+                '    public static byte[] constAllocInTry() {\n'
+                '        try {\n'
+                '            byte[] b = new byte[4];\n'
+                '            work();\n'
+                '            return b;\n'
+                '        } finally {\n'
+                '            cleanup();\n'
+                '        }\n'
+                '    }\n'
+                '    public static void twoRuns(Task t, boolean flag) {\n'
+                '        Runnable r = t;\n'
+                '        if (flag) {\n'
+                '            try { r.run(); } catch (Throwable e) { cleanup(); }\n'
+                '        } else {\n'
+                '            try { r.run(); } catch (Throwable e) { innerFin(); }\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            (src_d / 'ExprProbe.java').write_text(orig_java, encoding='utf-8')
+            subprocess.run(['javac', '--release', '17', '-d', str(cls_d), str(src_d / 'ExprProbe.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted((cls_d / 'p').glob('*.class'))],
+                check=True,
+            )
+            dp = dex_d / 'classes.dex'
+
+            # 1) Faithful Java (even calling Task.run() via subtype instead of Runnable.run()) -> 0 shifts!
+            faithful = orig_java.replace('r.run();', 't.run();')
+            cls_ok = _compile_java(work / 'ok', faithful)
+            m1 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_ok = compare_expr_and_scopes(m1, cls_ok)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(r_ok['try_shifts'], [], r_ok['try_shifts'])
+
+            # 2) Mutated Java: move dynamic new byte[n] out of try and move one t.run() out of try
+            #    -> BOTH flagged; moving non-throwing const new byte[4] is semantically equivalent!
+            mutated = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    public static class Task implements Runnable { public void run() {} }\n'
+                '    public static void cleanup() {}\n'
+                '    public static void innerFin() {}\n'
+                '    public static void work() {}\n'
+                '    public static byte[] allocInTry(int n) {\n'
+                '        byte[] b = new byte[n];\n'
+                '        try {\n'
+                '            work();\n'
+                '            return b;\n'
+                '        } finally {\n'
+                '            cleanup();\n'
+                '        }\n'
+                '    }\n'
+                '    public static byte[] constAllocInTry() {\n'
+                '        byte[] b = new byte[4];\n'
+                '        try {\n'
+                '            work();\n'
+                '            return b;\n'
+                '        } finally {\n'
+                '            cleanup();\n'
+                '        }\n'
+                '    }\n'
+                '    public static void twoRuns(Task t, boolean flag) {\n'
+                '        if (flag) {\n'
+                '            try { t.run(); } catch (Throwable e) { cleanup(); }\n'
+                '        } else {\n'
+                '            t.run();\n'
+                '            try { cleanup(); } catch (Throwable e) { innerFin(); }\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            cls_bad = _compile_java(work / 'bad', mutated)
+            m2 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_bad = compare_expr_and_scopes(m2, cls_bad)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in r_bad['try_shifts']}
+            self.assertEqual(flagged, {'allocInTry', 'twoRuns'}, r_bad['try_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()

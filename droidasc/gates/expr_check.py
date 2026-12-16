@@ -217,6 +217,10 @@ def _tag_is_nonzero_int(tag) -> bool:
     return isinstance(tag, tuple) and len(tag) == 2 and tag[0] in ('LIT_I', 'LIT_L') and tag[1] != 0
 
 
+def _tag_is_nonneg_int(tag) -> bool:
+    return isinstance(tag, tuple) and len(tag) == 2 and tag[0] == 'LIT_I' and tag[1] >= 0
+
+
 def _tag_is_pos_one(tag) -> bool:
     return isinstance(tag, tuple) and len(tag) == 2 and tag[0] in ('LIT_I', 'LIT_L') and tag[1] == 1
 
@@ -2018,6 +2022,8 @@ def _scan_jvm_method(
                 size_it = pop1()
                 if ints is not None:
                     ints.add(('length',), size_it[1])
+                if record_out is not None and not (_is_single_const(size_it[0]) and _tag_is_nonneg_int(size_it[1])):
+                    read_for_scope = ('new_array',)
                 stk.append((frozenset({'NEW'}), ('NEW_ARR', pc)))
             elif op == 0xC4:
                 sub = code_bytes[pc + 1]
@@ -4078,8 +4084,11 @@ def scan_dex_method_expr_and_scopes(
                     'SB_INST' if nt_d == 'Ljava/lang/StringBuilder;' else ('NEW_TYPE', nt_d[1:-1]),
                 )
             elif op == 0x23:
+                size_it_d = get_r(buf[ipos + 1] >> 4)
                 if ints is not None:
-                    ints.add(('length',), get_r(buf[ipos + 1] >> 4)[1])
+                    ints.add(('length',), size_it_d[1])
+                if record_out is not None and not (_is_single_const(size_it_d[0]) and _tag_is_nonneg_int(size_it_d[1])):
+                    read_for_scope = ('new_array',)
                 cur_regs[buf[ipos + 1] & 0xF] = (frozenset({'NEW'}), ('NEW_ARR', u))
             elif op in (0x24, 0x25):
                 regs = _dex_insn_use_def(buf, ipos, op, regs_size)[0]
@@ -5404,7 +5413,9 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             name = resolve_dex_method_name(owner, name, md, static)
                         if owner.startswith('@anon:'):
                             return None
-                        return 'call', static, owner, name, md
+                        if static or name == '<init>':
+                            return 'call', static, owner, name, md
+                        return 'call', False, name, md
                     if kind == 'cast' and is_class:
                         return kind, unmap_desc(event[1])
                     return event
@@ -5462,6 +5473,8 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             return False
                         if kind in ('fget', 'fput') and event[1] in ('sget', 'sput'):
                             return handler in ancestors('Ljava/lang/Error;') or 'Ljava/lang/Error;' in ancestors(handler)
+                        if kind == 'new_array':
+                            return handler in ancestors('Ljava/lang/NegativeArraySizeException;')
                         if kind == 'cast':
                             return handler in ancestors('Ljava/lang/ClassCastException;')
                         if handler in ancestors('Ljava/lang/NullPointerException;'):
