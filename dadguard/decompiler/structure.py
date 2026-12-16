@@ -297,14 +297,13 @@ def _pure_cond_ins(ins):
         ),
     ):
         return False
-    if (
-        isinstance(ins, BinaryExpression)
-        and ins.op in ('/', '%')
-        and ins.type not in ('F', 'D')
-    ):
-        divisor = (getattr(ins, 'var_map', None) or {}).get(ins.arg2)
-        if not (type(divisor) is Constant and divisor.cst2 not in (0, None)):
+    if isinstance(ins, BinaryExpression):
+        if ins.op == 'instanceof':
             return False
+        if ins.op in ('/', '%') and ins.type not in ('F', 'D'):
+            divisor = (getattr(ins, 'var_map', None) or {}).get(ins.arg2)
+            if not (type(divisor) is Constant and divisor.cst2 not in (0, None)):
+                return False
     return all(
         _pure_cond_ins(child)
         for child in (getattr(ins, 'var_map', None) or {}).values()

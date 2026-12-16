@@ -3322,3 +3322,13 @@ TikTok 44.3 的 `AutoScrollComponent.Ho(Z)Z` 在 499 执行 `const-class`、501 
 `eval --compare-git-ref` 原先把分支名拼进临时目录前缀。在 `fix/decompiler-roadmap-p0-p1` 上，分支名中的斜线会被解释成目录层级。即使用提交号指定版本，子进程切换到解包目录后也无法按原来的相对路径读取变异清单、APK、编译目录和类库。
 
 现在只把版本名交给 `git archive`。参考版本从独立目录加载 Python 模块，两个版本在同一工作目录解析输入路径。回归测试检查分层分支名和 `HEAD`、相对基准路径、包含空格的类路径以及单进程参数。门禁规则和变异分类不变。
+
+### 级联死代码消除保留可抛异常运算
+
+逐条核查 BNApp64 的 72 处 `arith` 告警对应的 DEX 字节码与反编译过程：DCE 直接省去的 73 处整数 `/` 与 `%` 除数均为非零常量（`% 2` 56 处、`/ 3` 4 处、`% 5` 4 处、`/ 5` 2 处、`/ 4` 2 处、`% 3` 2 处、`/ 2` 2 处、`% 4` 1 处），无零除数或变量除数被省去；`dead_code_elimination` 入口已通过 `may_throw` 保留直接未使用的变量/零除数整除取余、数组读取、数组长度、`check-cast`、非 `this` 实例字段读取及静态读取。
+
+但复查其余消除路径时发现两处真实缺陷：
+1. `dadguard/decompiler/dataflow.py` 的 `update_chain` 在级联删除上游新变死的指令时，只检查了 `def_ins.has_side_effect()`，漏掉了 `may_throw(def_ins)` 与带 `<clinit>` 的 `NewInstance`。当一个可抛异常运算的结果只流向另一条可删的纯运算（如 `RC6Engine.setKey` 中 `(p12.length + 3) / 4`）时，级联删除会连带删掉 `array-length`、`aget`、变量/零除数 `/` `%`、非 `this` `iget` 等异常点（在 BNApp64 的两处 `RC6Engine.setKey` 上实测命中，Clash、Postern、KernelSU、reqable 为 0）。现抽出 `_remove_dead_def` 与 `dead_code_elimination` 统一判定。
+2. `dadguard/decompiler/structure.py` 的 `_pure_cond_ins` 允许 `BinaryExpression` 但未排除可能触发类解析异常的 `instanceof`，现补齐与 `may_throw` 一致的检查。
+
+回归测试 `test_cascading_dce_preserves_throwing_ops_and_elides_nonzero_const_rem` 在最小 DEX 上构造并编译运行级联死代码的 `array-length`、`aget`、变量除数 `rem-int`、零除数 `div-int`、非 `this` `iget`、`check-cast` 及常量 `% 2`，逐项验证运行时异常与非零常量省略，并验证 `_pure_cond_ins` 拒绝 `instanceof`。

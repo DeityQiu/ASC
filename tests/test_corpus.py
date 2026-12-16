@@ -19384,6 +19384,144 @@ class CheckLocks {
                 run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
                 self.assertEqual(run.stdout, '7:7')
 
+    def test_cascading_dce_preserves_throwing_ops_and_elides_nonzero_const_rem(self):
+        """Dead-code cascade (`update_chain`) must not drop throwing defs (div/rem by non-const or 0, array-length, aget, non-this iget, check-cast)."""
+        from pathlib import Path
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        def fn_init(c):
+            m_obj = c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())]
+            return struct.pack('<BBHH', 0x70, 0x10, m_obj, 0) + b'\x0e\x00'
+
+        def fn_arrlen_dead_chain(_c):
+            # regs=3 (v0,v1, p0=v2)
+            # 0000: array-length v0, v2 (0x21, (2<<4)|0)
+            # 0001: add-int/lit8 v1, v0, 3 (0xd8, 1, 0, 3)
+            # 0003: div-int/lit8 v0, v1, 4 (0xdb, 0, 1, 4)
+            # 0005: return-void (0x0e, 0)
+            return b'\x21\x20' + struct.pack('<BBBb', 0xD8, 1, 0, 3) + struct.pack('<BBBb', 0xDB, 0, 1, 4) + b'\x0e\x00'
+
+        def fn_aget_dead_chain(_c):
+            # regs=4 (v0,v1, p0=v2 int[], p1=v3 int)
+            # 0000: aget v0, v2, v3 (0x44, 0, 2, 3)
+            # 0002: add-int/lit8 v1, v0, 1 (0xd8, 1, 0, 1)
+            # 0004: return-void
+            return struct.pack('<BBBB', 0x44, 0, 2, 3) + struct.pack('<BBBb', 0xD8, 1, 0, 1) + b'\x0e\x00'
+
+        def fn_rem_var_dead_chain(_c):
+            # regs=4 (v0,v1, p0=v2 int, p1=v3 int)
+            # 0000: rem-int v0, v2, v3 (0x94, 0, 2, 3)
+            # 0002: add-int/lit8 v1, v0, 1 (0xd8, 1, 0, 1)
+            # 0004: return-void
+            return struct.pack('<BBBB', 0x94, 0, 2, 3) + struct.pack('<BBBb', 0xD8, 1, 0, 1) + b'\x0e\x00'
+
+        def fn_div_zero_dead_chain(_c):
+            # regs=3 (v0,v1, p0=v2 int)
+            # 0000: div-int/lit8 v0, v2, 0 (0xdb, 0, 2, 0)
+            # 0002: add-int/lit8 v1, v0, 1 (0xd8, 1, 0, 1)
+            # 0004: return-void
+            return struct.pack('<BBBb', 0xDB, 0, 2, 0) + struct.pack('<BBBb', 0xD8, 1, 0, 1) + b'\x0e\x00'
+
+        def fn_iget_dead_chain(c):
+            # regs=3 (v0,v1, p0=v2 Lpkg/DceThrow;)
+            # 0000: iget v0, v2, Lpkg/DceThrow;->f I (0x52, (2<<4)|0, field_idx)
+            # 0002: add-int/lit8 v1, v0, 1 (0xd8, 1, 0, 1)
+            # 0004: return-void
+            fid = c['f'][(b'Lpkg/DceThrow;', b'f', b'I')]
+            return struct.pack('<BBH', 0x52, 0x20, fid) + struct.pack('<BBBb', 0xD8, 1, 0, 1) + b'\x0e\x00'
+
+        def fn_checkcast_dead(c):
+            # regs=2 (v0, p0=v1 Object)
+            # 0000: move-object v0, v1 (0x07, (1<<4)|0)
+            # 0001: check-cast v0, Ljava/lang/String; (0x1f, 0, type_idx)
+            # 0003: return-void
+            tid = c['t'][b'Ljava/lang/String;']
+            return b'\x07\x10' + struct.pack('<BBH', 0x1F, 0, tid) + b'\x0e\x00'
+
+        def fn_rem_const2_dead(_c):
+            # regs=2 (v0, p0=v1 int)
+            # 0000: rem-int/lit8 v0, v1, 2 (0xdc, 0, 1, 2)
+            # 0002: return-void
+            return struct.pack('<BBBb', 0xDC, 0, 1, 2) + b'\x0e\x00'
+
+        dex = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lpkg/DceThrow;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'ifields': [(b'f', b'I', 0x0001)],
+                    'directs': [
+                        (b'<init>', b'V', (), 0x10001, (1, 1, 1, fn_init)),
+                        (b'arrLen', b'V', (b'[B',), 0x0009, (3, 1, 0, fn_arrlen_dead_chain)),
+                        (b'arrGet', b'V', (b'[I', b'I'), 0x0009, (4, 2, 0, fn_aget_dead_chain)),
+                        (b'remVar', b'V', (b'I', b'I'), 0x0009, (4, 2, 0, fn_rem_var_dead_chain)),
+                        (b'divZero', b'V', (b'I',), 0x0009, (3, 1, 0, fn_div_zero_dead_chain)),
+                        (b'fieldGet', b'V', (b'Lpkg/DceThrow;',), 0x0009, (3, 1, 0, fn_iget_dead_chain)),
+                        (b'castObj', b'V', (b'Ljava/lang/Object;',), 0x0009, (2, 1, 0, fn_checkcast_dead)),
+                        (b'remConst2', b'V', (b'I',), 0x0009, (2, 1, 0, fn_rem_const2_dead)),
+                    ],
+                }
+            ],
+            extra_methods=[
+                (b'Ljava/lang/Object;', b'<init>', b'V', ()),
+                (b'Ljava/lang/String;', b'<init>', b'V', ()),
+            ],
+        )
+        src = AscHandler().getclass(dex, 'Lpkg/DceThrow;')
+        self.assertIn('.length', method(src, 'arrLen'), src)
+        self.assertIn('[', method(src, 'arrGet'), src)
+        self.assertIn('%', method(src, 'remVar'), src)
+        self.assertIn('/ 0', method(src, 'divZero'), src)
+        self.assertIn('.f', method(src, 'fieldGet'), src)
+        self.assertIn('String', method(src, 'castObj'), src)
+        self.assertNotIn('%', method(src, 'remConst2'), src)
+
+        if shutil.which('javac') and shutil.which('java'):
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp)
+                (p / 'pkg').mkdir()
+                (p / 'pkg' / 'DceThrow.java').write_text(src, encoding='utf-8')
+                (p / 'Run.java').write_text(
+                    'import pkg.DceThrow;\n'
+                    'public class Run {\n'
+                    '    static void mustThrow(Class<?> ex, Runnable r) {\n'
+                    '        try { r.run(); throw new AssertionError("expected " + ex); }\n'
+                    '        catch (Throwable t) { if (!ex.isInstance(t)) throw new AssertionError("got " + t); }\n'
+                    '    }\n'
+                    '    public static void main(String[] args) {\n'
+                    '        mustThrow(NullPointerException.class, () -> DceThrow.arrLen(null));\n'
+                    '        mustThrow(NullPointerException.class, () -> DceThrow.arrGet(null, 0));\n'
+                    '        mustThrow(ArrayIndexOutOfBoundsException.class, () -> DceThrow.arrGet(new int[1], 5));\n'
+                    '        mustThrow(ArithmeticException.class, () -> DceThrow.remVar(10, 0));\n'
+                    '        mustThrow(ArithmeticException.class, () -> DceThrow.divZero(10));\n'
+                    '        mustThrow(NullPointerException.class, () -> DceThrow.fieldGet(null));\n'
+                    '        mustThrow(ClassCastException.class, () -> DceThrow.castObj(Integer.valueOf(1)));\n'
+                    '        DceThrow.remConst2(10);\n'
+                    '        System.out.print("OK");\n'
+                    '    }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                cls_d = p / 'cls'
+                cls_d.mkdir()
+                rc = subprocess.run(
+                    ['javac', '--release', '17', '-d', str(cls_d),
+                     str(p / 'pkg' / 'DceThrow.java'), str(p / 'Run.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+                run = subprocess.run(['java', '-cp', str(cls_d), 'Run'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'OK')
+
+        # Also verify `_pure_cond_ins` does not drop `instanceof` (class resolution can throw).
+        from dadguard.decompiler.instruction import BaseClass, BinaryExpression, Variable
+        from dadguard.decompiler.structure import _pure_cond_ins
+        self.assertFalse(_pure_cond_ins(BinaryExpression('instanceof', Variable(0), BaseClass('Foo'), 'Z')))
+
 
 if __name__ == '__main__':
     unittest.main()

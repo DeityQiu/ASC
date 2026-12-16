@@ -178,6 +178,32 @@ class BasicReachDef:
                         nodes.append(suc)
 
 
+def _remove_dead_def(graph, loc, ins, du, ud):
+    if ins.is_call():
+        ins.remove_defined_var()
+    elif isinstance(ins, AssignExpression) and isinstance(
+        ins.rhs, NewInstance
+    ):
+        # R8 lowers InitClass(T) to an unused `new-instance v, T`
+        # without `<init>` when T has a `<clinit>`; otherwise an
+        # unused `new-instance` is dead inlining/outlining residue.
+        if (
+            util.constructions is None
+            or not hasattr(util.constructions, 'has_clinit')
+            or util.constructions.has_clinit(ins.rhs.type)
+        ):
+            ins.rhs.init_only = True
+            ins.remove_defined_var()
+        else:
+            update_chain(graph, loc, du, ud)
+            graph.remove_ins(loc)
+    elif ins.has_side_effect() or may_throw(ins):
+        return
+    else:
+        update_chain(graph, loc, du, ud)
+        graph.remove_ins(loc)
+
+
 def update_chain(graph, loc, du, ud):
     """
     Updates the DU chain of the instruction located at loc such that there is
@@ -200,8 +226,8 @@ def update_chain(graph, loc, du, ud):
                 ud.pop((var, loc))
             # If the DU chain of the defined variable is now empty, this means
             # that we may have created a new dead instruction, so we check that
-            # the instruction has no side effect and we update the DU chain of
-            # the new dead instruction, and we delete it.
+            # the instruction has no side effect and cannot throw before
+            # updating its DU chain and deleting it.
             # We also make sure that def_loc is not < 0. This is the case when
             # the current variable is a method parameter.
             if def_loc >= 0 and not du[var, def_loc]:
@@ -209,13 +235,7 @@ def update_chain(graph, loc, du, ud):
                 def_ins = graph.get_ins_from_loc(def_loc)
                 if def_ins is None:
                     continue
-                if def_ins.is_call():
-                    def_ins.remove_defined_var()
-                elif def_ins.has_side_effect():
-                    continue
-                else:
-                    update_chain(graph, def_loc, du, ud)
-                    graph.remove_ins(def_loc)
+                _remove_dead_def(graph, def_loc, def_ins, du, ud)
 
 
 def _keep_literal_loads(graph, du, ud):
@@ -325,34 +345,7 @@ def dead_code_elimination(graph, du, ud):
                 # Otherwise (no side effect) we can remove the instruction from
                 # the node.
                 if (reg, i) not in du:
-                    if ins.is_call():
-                        ins.remove_defined_var()
-                    elif isinstance(ins, AssignExpression) and isinstance(
-                        ins.rhs, NewInstance
-                    ):
-                        # R8 lowers InitClass(T) to an unused `new-instance v, T`
-                        # without `<init>` when T has a `<clinit>`; otherwise an
-                        # unused `new-instance` is dead inlining/outlining residue.
-                        if (
-                            util.constructions is None
-                            or not hasattr(util.constructions, 'has_clinit')
-                            or util.constructions.has_clinit(ins.rhs.type)
-                        ):
-                            ins.rhs.init_only = True
-                            ins.remove_defined_var()
-                        else:
-                            update_chain(graph, i, du, ud)
-                            graph.remove_ins(i)
-                    elif ins.has_side_effect() or may_throw(ins):
-                        continue
-                    else:
-                        # We can delete the instruction. First update the DU
-                        # chain of the variables used by the instruction to
-                        # `let them know` that they are not used anymore by the
-                        # deleted instruction.
-                        # Then remove the instruction.
-                        update_chain(graph, i, du, ud)
-                        graph.remove_ins(i)
+                    _remove_dead_def(graph, i, ins, du, ud)
 
 
 def _reads_or_may_throw(expr) -> bool:
