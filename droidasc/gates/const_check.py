@@ -1441,10 +1441,10 @@ class _IntegerUses:
             if desc in ('B', 'C', 'S', 'I', 'J'):
                 self.add(('arg', name, len(params), pos, desc), arg[1])
 
-    def field(self, kind, name, desc, tag):
+    def field(self, kind, name, desc, tag, owner=None):
         from dadguard.decompiler import util
         if desc in ('B', 'C', 'S', 'I', 'J'):
-            self.add((kind, util.field_name(name) if self.dex_side else name, desc), tag)
+            self.add((kind, util.field_name(name, owner) if self.dex_side else name, desc), tag)
 
     def array_store(self, kind, index, value):
         self.add(('aput', kind), index)
@@ -1507,7 +1507,8 @@ class _IntegerUses:
                 name = util.java_name(atom[3]) if self.dex_side else atom[3]
                 heads.add('call:' + name)
             elif atom[0] in ('IFIELD', 'SFIELD') and len(atom) == 4:
-                name = util.field_name(atom[2]) if self.dex_side else atom[2]
+                owner = atom[1] if atom[1].startswith('[') else f'L{atom[1]};'
+                name = util.field_name(atom[2], owner) if self.dex_side else atom[2]
                 heads.add(atom[0] + ':' + name)
             elif atom[0] in ('PARAM', 'COMPUTED') and len(atom) >= 2:
                 heads.add(atom[0] + ':' + str(atom[1]))

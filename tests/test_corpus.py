@@ -3631,6 +3631,136 @@ class ObscuredNameTests(unittest.TestCase):
         self.assertEqual(util.field_name('l'), 'l')
         self.assertEqual(util.get_type('Lx/y/l;'), 'x.y.l')
 
+    def test_sdk_and_external_fields_not_renamed_on_package_root_collision(self):
+        """SDK / external fields (direct or inherited into a program subclass)
+        must never receive a `_` suffix when a package root or unnamed-package
+        class shares the same identifier (e.g. `PointF.x`, `FilterInputStream.in`)."""
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc.asc_client.asc_handler import AscHandler
+
+        r8_jar = os.environ.get('R8_JAR') or os.path.expanduser('~/.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and os.path.isfile(r8_jar)):
+            self.skipTest('javac/java/r8 not available')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ext_src = root / 'ext_src'
+            ext_cls = root / 'ext_cls'
+            app_src = root / 'app_src'
+            app_cls = root / 'app_cls'
+            dex_d = root / 'dex_d'
+            recomp = root / 'recomp'
+            for d in (ext_src / 'ext', ext_cls, app_src / 'in', app_src / 'p', app_cls, dex_d, recomp):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # External library class NOT included in the DEX (simulates Android SDK PointF).
+            (ext_src / 'ext' / 'Pt.java').write_text(
+                'package ext;\n'
+                'public class Pt {\n'
+                '    public static int x = 10;\n'
+                '    public int y;\n'
+                '    public Pt(int y) { this.y = y; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(ext_cls), str(ext_src / 'ext' / 'Pt.java')],
+                check=True, capture_output=True, text=True,
+            )
+
+            # App DEX contains:
+            # - default-package class `x` and `y` (like app-release's Lx;/Ly;)
+            # - package `in` (`in.Marker`)
+            # - `p.SubIn` inheriting JDK `java.io.FilterInputStream.in`
+            # - `p.Use` reading/writing external `ext.Pt.x` / `pt.y` and its own `p.Use.x`
+            (app_src / 'x.java').write_text('public class x { public static int v() { return 1; } }\n', encoding='utf-8')
+            (app_src / 'y.java').write_text('public class y { public static int v() { return 2; } }\n', encoding='utf-8')
+            (app_src / 'in' / 'Marker.java').write_text('package in;\npublic class Marker {}\n', encoding='utf-8')
+            (app_src / 'p' / 'SubIn.java').write_text(
+                'package p;\n'
+                'import java.io.FilterInputStream;\n'
+                'import java.io.IOException;\n'
+                'import java.io.InputStream;\n'
+                'public class SubIn extends FilterInputStream {\n'
+                '    public SubIn(InputStream s) { super(s); }\n'
+                '    public int readOne() throws IOException { return this.in.read(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (app_src / 'p' / 'Use.java').write_text(
+                'package p;\n'
+                'import ext.Pt;\n'
+                'import java.io.ByteArrayInputStream;\n'
+                'public class Use {\n'
+                '    public int x;\n'
+                '    public Use(int x) { this.x = x; }\n'
+                '    public static String run() throws Exception {\n'
+                '        Pt pt = new Pt(7);\n'
+                '        Pt.x = Pt.x + 1;\n'
+                '        pt.y = pt.y + 2;\n'
+                '        Use u = new Use(3);\n'
+                '        SubIn si = new SubIn(new ByteArrayInputStream(new byte[]{42}));\n'
+                '        return Pt.x + ":" + pt.y + ":" + u.x + ":" + si.readOne();\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            app_javas = [str(p) for p in sorted(app_src.rglob('*.java'))]
+            subprocess.run(
+                ['javac', '--release', '17', '-cp', str(ext_cls), '-d', str(app_cls)] + app_javas,
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(p) for p in sorted(app_cls.rglob('*.class'))],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+
+            h = AscHandler()
+            sub_src = h.getclass(dex, 'Lp/SubIn;')
+            use_src = h.getclass(dex, 'Lp/Use;')
+
+            # Inherited JDK field `this.in` must NOT become `this.in_`
+            self.assertIn('.in.read()', sub_src, sub_src)
+            self.assertNotIn('.in_', sub_src, sub_src)
+            # External static/instance fields `Pt.x` / `pt.y` must NOT become `x_` / `y_`
+            self.assertIn('Pt.x', use_src, use_src)
+            self.assertNotIn('Pt.x_', use_src, use_src)
+            self.assertNotIn('.y_', use_src, use_src)
+            # Own program field `p.Use.x` IS still renamed `x_`
+            self.assertIn('int x_;', use_src, use_src)
+
+            # Recompile decompiled p.SubIn + p.Use against ext_cls and verify runtime output
+            dec_dir = root / 'dec' / 'p'
+            dec_dir.mkdir(parents=True)
+            (dec_dir / 'SubIn.java').write_text(sub_src, encoding='utf-8')
+            (dec_dir / 'Use.java').write_text(use_src, encoding='utf-8')
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-cp', str(ext_cls), '-d', str(recomp),
+                 str(dec_dir / 'SubIn.java'), str(dec_dir / 'Use.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{sub_src}\n{use_src}')
+            driver = root / 'Driver.java'
+            driver.write_text(
+                'public class Driver { public static void main(String[] a) throws Exception {'
+                ' System.out.print(p.Use.run()); } }\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-cp', f'{recomp}{os.pathsep}{ext_cls}', '-d', str(recomp), str(driver)],
+                check=True, capture_output=True, text=True,
+            )
+            out = subprocess.check_output(
+                ['java', '-cp', f'{recomp}{os.pathsep}{ext_cls}', 'Driver'],
+                text=True,
+            )
+            self.assertEqual(out, '11:9:3:42')
+
     def test_a_member_class_called_like_a_field_of_its_outer_class(self):
         from dadguard.decompiler import util
 

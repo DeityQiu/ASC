@@ -441,7 +441,7 @@ class StaticInstruction(IRForm):
 
     def visit(self, visitor):
         return visitor.visit_put_static(
-            self.cls, self.name, self.var_map[self.rhs]
+            self.cls, self.name, self.var_map[self.rhs], data=self
         )
 
     def replace_var(self, old, new):
@@ -492,7 +492,7 @@ class InstanceInstruction(IRForm):
     def visit(self, visitor):
         v_m = self.var_map
         return visitor.visit_put_instance(
-            v_m[self.lhs], self.name, v_m[self.rhs], data=self.atype
+            v_m[self.lhs], self.name, v_m[self.rhs], data=self
         )
 
     def replace_var(self, old, new):
@@ -1571,7 +1571,7 @@ class InstanceExpression(IRForm):
 
     def visit(self, visitor):
         return visitor.visit_get_instance(
-            self.var_map[self.arg], self.name, data=self.ftype
+            self.var_map[self.arg], self.name, data=self
         )
 
     def replace_var(self, old, new):
@@ -1613,7 +1613,7 @@ class StaticExpression(IRForm):
         return True
 
     def visit(self, visitor):
-        return visitor.visit_get_static(self.cls, self.name)
+        return visitor.visit_get_static(self.cls, self.name, data=self)
 
     def replace(self, old, new):
         pass

@@ -3476,3 +3476,16 @@ Kotlin 协程 `SuspendLambda` 普遍包含两处 JLS §5.5.1 / 泛型返回冲�
   - rednote：**+255 个既有正确源码恢复零错编译**（`clean_checked=600, true_reg=0`；`inv_cmp=+7,087, cfg_cmp=+6,999`；13/16 门禁全 **0**，仅 2 个新编类暴露 5 处：`CapaPortraitEditController.V1` `prov 1`、`LightCropController.{c2,d2}` `try 2 + pol 2`）。
   - 口径区分：反编译器本体修复累计 **184,534/194,089（95.08%）**；叠加本次纯测量桩修复后，rednote 达 **~94.30%**，14 应用合计 **184,789/194,089（95.21%）**。
 - 同期核查 Phase-2 40 个真失败文件（`only_flow_no_class=40`）：6 个为缺失外部依赖（`ImageLoader` 1、`CameraDevice$CameraDeviceSetup` 1、`ADM` 1、`ApplicationTestCase` 3），1 个为后置代码生成超限（`R` `m9d/c_` `code too large`），其余 33 个桩-源码签名冲突中，25+ 个属于测量桩保留了反编译器主动剥离的过时 `@Signature`（如 `w7.d_.p`、`a_`、`X._1Hz`、`X._1tL`、`FriendsV3FeedListViewModel`、`NowPostBaseCellAssem`、`BaseRepostCell`、`EffectEditVM` 等），并非反编译器输出语义错误。
+
+### 修复外部/SDK 字段被包根碰撞规则误加下划线（`PointF.x` / `FilterInputStream.in` 等）
+
+此前 `dadguard/decompiler/util.py::field_name(name)` 仅按字段名判断是否落在 `_roots`（顶层包名及默认包类名集合）中，未区分该字段属于程序自有 DEX 类还是外部/SDK 类。当 APK 含有同名短包或默认包类（如 `app-release` 的 `Lx;`/`Ly;`/`Lin/...;`，`KernelSU` 的 `La/...;`–`Lg/...;`，`reqable` 的 `Lx/...;`/`Ly/...;`）时，Android SDK 与 JDK 类的公开/受保护字段会被误改写为不存在的成员名（如 `PointF.x_`、`Point.y_`、`WindowManager$LayoutParams.x_`、`MotionEvent$PointerCoords.x_`、`ColorSpace$Rgb$TransferParameters.a_`、`FilterInputStream.in_`）。
+
+现为 `util.field_name(name, owner=None)` 增加 `_field_is_external(owner, name)` 判定（并配合 `Constructions.declares_field_name` 沿继承链核查声明归属）：凡直接属于平台/外部类的字段，或由程序子类继承自外部父类/接口的字段（如 `SubIn extends FilterInputStream` 访问 `this.in`），均不再追加包根碰撞 `_` 后缀；仅程序自有声明字段保留碰撞转义。同步在 `writer.py`、`instruction.py`、`sugar.py`、`droidasc/asc_core/utils/decompiler.py` 与全部 5 个门禁模块中透传 `owner`。
+
+- 回归测试 `test_sdk_and_external_fields_not_renamed_on_package_root_collision` 通过 `javac + D8` 验证默认包 `x`/`y` 与包 `in` 同时存在时，外部静态/实例字段 `Pt.x`/`pt.y` 与继承 JDK 字段 `this.in` 保持原名、程序自有字段 `p.Use.x` 保留 `x_`，零错重编译并运行输出一致（`11:9:3:42`）。
+- 在 `bst` 五个常驻应用及 `app-release` 复测：
+  - Postern、Clash、MT2.26.4：**0 变更、0 回退**。
+  - KernelSU（常驻）：**+3 个零错编译顶层类**（3,692 → 3,695/3,719，99.35%；`chg_clean=0`，`inv_cmp=+49, cfg_cmp=+49, arith_cmp=+49`，16 门禁全 **0**）。
+  - reqable（常驻）：**+7 个零错编译顶层类**（4,521 → 4,528/4,736，95.61%；`chg_clean=1` 0 回退且 `chg_clean_gates(inv=102)={}`，`inv_cmp=+206, cfg_cmp=+206, arith_cmp=+206`，16 门禁全 **0**）。
+  - `app-release`：`RecyclerView` 等类中 `PointF.x`/`PointF.y`/`Point.x`/`Point.y`/`LayoutParams.x`/`FilterInputStream.in` 全部恢复真实 SDK 成员名。

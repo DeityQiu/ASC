@@ -6466,7 +6466,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 q.append(itf)
             if sup:
                 q.append(sup)
-        res = (start_d, util.field_name(fname) if not is_cls_side else fname, fdesc, 0)
+        res = (start_d, util.field_name(fname, start_d) if not is_cls_side else fname, fdesc, 0)
         f_resolve_cache[key] = res
         return res
 

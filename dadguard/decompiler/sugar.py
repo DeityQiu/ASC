@@ -1606,7 +1606,7 @@ class EnumNumber(IRForm):
         self.label = None
         if constant is not None:
             descriptor, name = constant
-            self.label = '%s.%s' % (util.get_type(descriptor), field_name(name))
+            self.label = '%s.%s' % (util.get_type(descriptor), field_name(name, descriptor))
             if mapped:
                 self.label = 'map entry for ' + self.label
         self.v = ('enum number', number, self.label)

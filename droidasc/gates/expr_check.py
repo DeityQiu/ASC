@@ -4160,7 +4160,7 @@ def scan_dex_method_expr_and_scopes(
                     if op == 0x5B:
                         _escape_array(cur_regs.get(a), cur_regs)
                     if ints is not None:
-                        ints.field('iput', df_p.name, fd_p, get_r(a)[1])
+                        ints.field('iput', df_p.name, fd_p, get_r(a)[1], owner=f'L{fo_i};')
                     elif record_out is not None and fd_p == 'I':
                         int_fields[bi].append((('IFIELD', fo_i, df_p.name, fd_p), get_r(a)))
                     rp_f = get_r(recv_r)[0]
@@ -4194,7 +4194,7 @@ def scan_dex_method_expr_and_scopes(
                     if op == 0x69:
                         _escape_array(cur_regs.get(a), cur_regs)
                     if ints is not None:
-                        ints.field('sput', df_s.name, fd_s, get_r(a)[1])
+                        ints.field('sput', df_s.name, fd_s, get_r(a)[1], owner=fo_sd)
                     elif record_out is not None and fd_s == 'I':
                         int_fields[bi].append((('SFIELD', fo_si, df_s.name, fd_s), get_r(a)))
                     ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, mname_dex == '<clinit>' and fo_si == self_cls_int)
@@ -4850,7 +4850,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
         ans = _walk(start_d)
         if ans is None:
-            ans = (start_d, fn if is_cls_side else util.field_name(fn), 0)
+            ans = (start_d, fn if is_cls_side else util.field_name(fn, start_d), 0)
         fres_cache[key] = ans
         return ans
 

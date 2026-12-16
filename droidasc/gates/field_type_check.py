@@ -1309,7 +1309,7 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
                 def norm_dfop(fop):
                     fk, fo, fn, fd = fop
                     odesc = f'L{fo};'
-                    nfn = util.field_name(util.field_alias(odesc, fn, fd))
+                    nfn = util.field_name(util.field_alias(odesc, fn, fd), odesc)
                     return (fk, fo, nfn, fn, fd)
 
                 d_fcounter = collections.Counter(norm_dfop(x) for x in dfops)

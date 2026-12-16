@@ -996,6 +996,23 @@ class Constructions:
                 table.setdefault(class_idx, []).append((name_idx, proto_idx))
         return table.get(index, ())
 
+    def declares_field_name(self, descriptor, name):
+        """Whether `descriptor` directly declares any field (static or instance)
+        named `name` in the current DEX or a sibling DEX."""
+        cache = self.__dict__.setdefault('_decl_field_names', {})
+        names = cache.get(descriptor)
+        if names is None:
+            index = self._type_index(descriptor)
+            if index is not None:
+                cls = self.dex.get_class(descriptor)
+                names = frozenset(f.name for f in cls.fields) if cls is not None else frozenset()
+            elif self.app is not None:
+                names = frozenset(self.app.field_names(descriptor))
+            else:
+                names = frozenset()
+            cache[descriptor] = names
+        return name in names
+
     def field_names(self, descriptor):
         """The names of the fields the DEX knows of a class: those it
         declares, for a class of the DEX (or of another DEX of the app,

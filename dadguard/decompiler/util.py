@@ -559,14 +559,62 @@ def is_relocated_unnamed(cls_desc: str) -> bool:
     return _class_exists is None or bool(_class_exists(top))
 
 
-def field_name(name: str) -> str:
+def _is_external_owner(owner: str) -> bool:
+    if not owner:
+        return False
+    if owner.startswith(_PLATFORM):
+        return True
+    return _class_exists is not None and not _class_exists(owner)
+
+
+def _field_is_external(owner: str, name: str) -> bool:
+    """Whether field `name` referenced through `owner` is declared on an
+    SDK/external class (not emitted by the decompiler) and therefore must not
+    receive a `_` suffix for package-root collisions."""
+    if not owner:
+        return False
+    if _is_external_owner(owner):
+        return True
+    if constructions is None:
+        return False
+    declares = getattr(constructions, 'declares_field_name', None)
+    outline = getattr(constructions, 'outline', None)
+    if declares is None or outline is None:
+        return False
+    stack = [owner]
+    seen = set()
+    saw_external = False
+    while stack and len(seen) < 64:
+        cur = stack.pop()
+        if not cur or cur in seen or cur == 'Ljava/lang/Object;':
+            continue
+        seen.add(cur)
+        if _is_external_owner(cur):
+            saw_external = True
+            continue
+        if declares(cur, name):
+            return False
+        info = outline(cur)
+        if info:
+            sup, itfs = info[0], info[1]
+            if sup:
+                stack.append(sup)
+            stack.extend(itfs)
+    return saw_external
+
+
+def field_name(name: str, owner: str = None) -> str:
     """
     What a field is written as: java_name, and an underscore after it
-    where it is called like an outermost package. By name only, as
-    java_name is: where the field is declared and where it is read agree.
+    where it is called like an outermost package (only for program-defined
+    fields, never for SDK/external fields whose declarations we do not emit).
     """
     fixed = java_name(name)
-    return fixed + '_' if fixed in _roots else fixed
+    if fixed not in _roots:
+        return fixed
+    if owner and _field_is_external(owner, name):
+        return fixed
+    return fixed + '_'
 
 
 def class_name(name: str) -> str:

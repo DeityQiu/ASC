@@ -63,7 +63,9 @@ def _format_annotation_value(value):
         constants = getattr(dadguard_util.constructions, 'enum_constant_names', None)
         name = constants(owner).get(field) if constants and owner == kind else None
         if name is None:
-            name = dadguard_util.field_name(dadguard_util.field_alias(owner, field, kind))
+            name = dadguard_util.field_name(
+                dadguard_util.field_alias(owner, field, kind), owner
+            )
         return "%s.%s" % (_format_annotation_type(owner), name)
     if value_type == dadguard_dex.VALUE_CHAR:
         return dadguard_util.java_char_literal(raw_value)
@@ -367,7 +369,7 @@ def patched_writer_get_static(self, cls, name, data=None):
         self.write(value)
         self.write_ext(("GET_STATIC", value))
         return
-    value = f"{cls}.{dadguard_writer.field_name(name)}"
+    value = f"{cls}.{dadguard_writer.field_name(name, getattr(data, 'clsdesc', None))}"
     self.write(value)
     self.write_ext(("GET_STATIC", value, data))
 
@@ -378,7 +380,7 @@ def patched_static_expression_visit(self, visitor):
 
 def patched_writer_put_static(self, cls, name, rhs, data=None):
     self.write_ind()
-    name = dadguard_writer.field_name(name)
+    name = dadguard_writer.field_name(name, getattr(data, "clsdesc", None))
     value = f"{cls}.{name}"
     if self.method.name == "<clinit>" and cls == dadguard_writer.get_type(
         self.method.cls_name

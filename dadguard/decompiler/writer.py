@@ -856,7 +856,7 @@ class Writer:
                 self.write_ind()
                 self.write('// ASC: keep the shared enum array.\n', data='COMMENT')
                 self.write_ind()
-                name = field_name(ins.name)
+                name = field_name(ins.name, getattr(self.method, 'cls_name', None))
                 self.write(name)
                 self.write_ext(('PUT_STATIC', name, ins))
                 self.write(' = ', data='FIELD_ASSIGN')
@@ -1316,9 +1316,12 @@ class Writer:
         rhs.visit(self)
         self.end_ins()
 
-    def visit_put_static(self, cls, name, rhs):
+    def visit_put_static(self, cls, name, rhs, data=None):
         self.write_ind()
-        self.write('{}.{} = '.format(cls, field_name(name)), data="STATIC_PUT")
+        self.write(
+            '{}.{} = '.format(cls, field_name(name, getattr(data, 'clsdesc', None))),
+            data="STATIC_PUT",
+        )
         rhs.visit(self)
         self.end_ins()
 
@@ -1376,7 +1379,7 @@ class Writer:
         self.write_ind_visit_end_ext(
             lhs,
             '.',
-            '%s' % field_name(name),
+            '%s' % field_name(name, getattr(data, 'clsdesc', None)),
             ' = ',
             rhs,
             data=data,
@@ -2329,11 +2332,12 @@ class Writer:
 
     def visit_get_instance(self, arg, name, data=None):
         self._visit_base(arg, data)
-        self.write('.%s' % field_name(name))
+        shown = field_name(name, getattr(data, 'clsdesc', None))
+        self.write('.%s' % shown)
         self.write_ext(('GET_INSTANCE', '.'))
-        self.write_ext(('NAME_CLASS_INSTANCE', '%s' % field_name(name), data))
+        self.write_ext(('NAME_CLASS_INSTANCE', '%s' % shown, data))
 
-    def visit_get_static(self, cls, name):
+    def visit_get_static(self, cls, name, data=None):
         if (
             getattr(self.method, 'enum_rebuilt', False)
             and not getattr(self.method, 'expose_enum_values', False)
@@ -2344,7 +2348,10 @@ class Writer:
             # declare: what is left reading it (a second values() under
             # another name) gets a copy
             return self.write('%s.values()' % cls, data="GET_STATIC")
-        self.write('{}.{}'.format(cls, field_name(name)), data="GET_STATIC")
+        self.write(
+            '{}.{}'.format(cls, field_name(name, getattr(data, 'clsdesc', None))),
+            data="GET_STATIC",
+        )
 
 
 def default_value(descriptor):
