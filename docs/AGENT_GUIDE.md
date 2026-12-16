@@ -156,3 +156,10 @@ The filter uses `classify_equivalent_mutation` on the fixed sites. It excluded 6
 | `move_sync` | Move a statement across a synchronization boundary | 0 | `97.57%` (`241 / 247`) | `97.57%` (`241 / 247`) |
 
 Moving statements across exception boundaries and reordering adjacent effects are the two least sensitive categories after filtering. When either matters, use `get_dalvik_bytecode` to check the instruction order and branch targets, then inspect the DEX exception table for handler coverage.
+
+### End-to-End Agent Eval Calibration (`tests/agent_eval/`)
+
+In strictly isolated head-to-head agent runs (`droidasc mcp` vs `jadx 1.5.5` CLI):
+- On the fixed-seed neutral random stratified sample (**Tier-3b**, `n=32`, `seed=20261216`), both tools tied at **`32/32` (`119/119` fields)** once the `jadx` agent fell back to `--show-bad-code` / `--fallback` and full-APK `decompile`; the consistent advantages of `droidasc mcp` are **context budget** (`145 KB` incl. handshake vs `946 KB`, `6.5×` less) and **tool latency** (`9.4 s` vs `126.0 s`, `13.4×` faster).
+- On the curated differential set (**Tier-3**, `n=20`; not a general-accuracy sample), `droidasc mcp` scored **`20/20` (`91/91`)** vs `jadx 1.5.5` **`13/20` (`78/91`)**: all 7 `jadx` errors were silent corruptions with no warning emitted, discoverable only if an agent proactively runs `--fallback`.
+- On the unfavorable-to-DroidASC flagged/degraded set (**Tier-3b-adversarial**, `n=10`, zero hint given to the agent), DroidASC's confidence/synthetic/gate annotations prompted the agent to invoke `verify_compile` (`2/10`) and `get_dalvik_bytecode` (`9/10`), scoring **`10/10` (`40/40`)** (`168 KB` w/hs, `16.8 s`) vs `jadx --fallback` **`10/10` (`40/40`)** (`1,391 KB`, `25.5 s`).

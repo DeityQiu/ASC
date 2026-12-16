@@ -6,6 +6,7 @@
 >
 > 1. **第一读者是 agent，输出可被可靠地读懂、可被重编译，但硬约束是“代码含义与字节码行为等价”**——不改变程序语义的合成结构（合成 `try` / `asc_rethrow`、强转、辅助调用、局部变量拆分/拷贝、重命名等）都是受欢迎的，并以 `// ASC:` 注释标明成因；**不要为了“像手写源码”而保留编译错**。
 > 2. **反过来，任何扭曲语义的改动严格禁止**（包括把编译错藏成运行期错、改变调用分派 / 常量 / 字段 / 类型 / 求值顺序）。每次修改都要检查重编译结果和 16 道字节码等价门禁，逐项核查新增差异。
+3. **多 DEX 命名/碰撞回归规程与实测口径纪律（2026-12-16 确立）**：凡改动涉及命名、改名、字段/包根碰撞或跨类解析规则时，**必须对 `MT2.26.4`（4 DEX）做全 DEX 重反编译与全量重编译对照**（此类跨 DEX 归属与碰撞缺陷不会在单 DEX 应用暴露）；且任何未完整重跑的应用在简报与 ROADMAP 中一律标注「未测」或精确写明抽测范围，禁止外推写成「0 变更」。
 
 目标：让 ASC 从"快速检索 + 粗看"提升到可以替代 jadx、面向 agent 高可靠消费与重编译的反编译器。
 
@@ -3484,8 +3485,8 @@ Kotlin 协程 `SuspendLambda` 普遍包含两处 JLS §5.5.1 / 泛型返回冲�
 现为 `util.field_name(name, owner=None)` 增加 `_field_is_external(owner, name)` 判定（并配合 `Constructions.declares_field_name` 沿继承链核查声明归属）：凡直接属于平台/外部类的字段，或由程序子类继承自外部父类/接口的字段（如 `SubIn extends FilterInputStream` 访问 `this.in`），均不再追加包根碰撞 `_` 后缀；仅程序自有声明字段保留碰撞转义。同步在 `writer.py`、`instruction.py`、`sugar.py`、`droidasc/asc_core/utils/decompiler.py` 与全部 5 个门禁模块中透传 `owner`。
 
 - 回归测试 `test_sdk_and_external_fields_not_renamed_on_package_root_collision` 通过 `javac + D8` 验证默认包 `x`/`y` 与包 `in` 同时存在时，外部静态/实例字段 `Pt.x`/`pt.y` 与继承 JDK 字段 `this.in` 保持原名、程序自有字段 `p.Use.x` 保留 `x_`，零错重编译并运行输出一致（`11:9:3:42`）。
-- 在 `bst` 五个常驻应用及 `app-release` 复测：
-  - Postern、Clash、MT2.26.4：**0 变更、0 回退**。
-  - KernelSU（常驻）：**+3 个零错编译顶层类**（3,692 → 3,695/3,719，99.35%；`chg_clean=0`，`inv_cmp=+49, cfg_cmp=+49, arith_cmp=+49`，16 门禁全 **0**）。
-  - reqable（常驻）：**+7 个零错编译顶层类**（4,521 → 4,528/4,736，95.61%；`chg_clean=1` 0 回退且 `chg_clean_gates(inv=102)={}`，`inv_cmp=+206, cfg_cmp=+206, arith_cmp=+206`，16 门禁全 **0**）。
+- 在 `bst` 的 `47cca38` 初始定向抽测（`eval_sdk_fields_bst.py`，仅针对含 `PointF`/`LayoutParams`/`FilterInputStream` 等 SDK 字段正则命中的候选文件跑 `KernelSU`、`reqable`、`app-release`；`Postern`、`Clash`、`MT2.26.4` 当时未做全量重编）：
+  - KernelSU（定向候选）：**+3 个零错编译顶层类**（3,692 → 3,695/3,719，99.35%；`chg_clean=0`，`inv_cmp=+49, cfg_cmp=+49, arith_cmp=+49`，16 门禁全 **0**）。
+  - reqable（定向候选）：**+7 个零错编译顶层类**（4,521 → 4,528/4,736，95.61%；`chg_clean=1` 0 回退且 `chg_clean_gates(inv=102)={}`，`inv_cmp=+206, cfg_cmp=+206, arith_cmp=+206`，16 门禁全 **0**）。
   - `app-release`：`RecyclerView` 等类中 `PointF.x`/`PointF.y`/`Point.x`/`Point.y`/`LayoutParams.x`/`FilterInputStream.in` 全部恢复真实 SDK 成员名。
+  - **后续全 DEX 复测回溯与修复（`8ee038c`）**：全量多 DEX 重编 `MT2.26.4`（4 DEX）时暴露 `47cca38` 引入的 **-6 文件真实跨 DEX 回归**（`24,099 → 24,093/24,626`，`l/_֨֫ܰ` 等 6 类引用兄弟 DEX 顶层类上碰撞字段 `l_` 时误输出 `.l`）。原因系 `_is_external_owner` 未检查 `app.cls(owner)` 且 `Constructions.declares_field_name` 在本 DEX 仅有类型索引而无类定义时未回退至 `app.field_names(descriptor)`。已于 `8ee038c` 彻底修复并补充多 DEX 回归测试 `test_sibling_dex_fields_still_suffixed_on_package_root_collision`，`bst` 上 `MT2.26.4` 全量重编已完全恢复 **`24,099/24,626（97.86%）`**（`+6` 恢复、0 碰撞）。
