@@ -863,6 +863,8 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
         else:
             anon_compiled[bname] = info
 
+    relocate_unnamed = bool(model.get('relocate_unnamed'))
+
     def unmap_bin(bname: str) -> str:
         if bname.startswith('['):
             return unmap_desc(bname)
@@ -871,14 +873,13 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
             return d[1:-1]
         if bname in anon_compiled:
             return '@anon:' + bname
+        if relocate_unnamed and bname.startswith('asc_unnamed/') and '/' not in bname[12:]:
+            return bname[12:]
         return bname
 
     def unmap_desc(desc_str: str) -> str:
         return _DESC_CLASS_RE.sub(
-            lambda m: dex_desc_of_bin.get(
-                m.group(1),
-                f'L@anon:{m.group(1)};' if m.group(1) in anon_compiled else m.group(0),
-            ),
+            lambda m: f'L{unmap_bin(m.group(1))};',
             desc_str,
         )
 

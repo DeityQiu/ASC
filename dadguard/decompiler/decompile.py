@@ -2316,17 +2316,39 @@ class DvClass:
 
     def get_source_ext(self) -> list[tuple[str, list]]:
         source = []
-        if not self.inner and self.package:
-            source.append(
-                (
-                    'PACKAGE',
-                    [
-                        ('PACKAGE_START', 'package '),
-                        ('NAME_PACKAGE', '%s' % self.package),
-                        ('PACKAGE_END', ';\n'),
-                    ],
+        if not self.inner:
+            if self.package:
+                source.append(
+                    (
+                        'PACKAGE',
+                        [
+                            ('PACKAGE_START', 'package '),
+                            ('NAME_PACKAGE', '%s' % self.package),
+                            ('PACKAGE_END', ';\n'),
+                        ],
+                    )
                 )
-            )
+            elif util.unnamed_pkg_relocated():
+                orig_name = (
+                    self.thisclass[1:-1]
+                    if self.thisclass.startswith('L') and self.thisclass.endswith(';')
+                    else self.name
+                )
+                source.append(
+                    (
+                        'PACKAGE',
+                        [
+                            ('PACKAGE_START', 'package '),
+                            ('NAME_PACKAGE', util.UNNAMED_PKG_QUALIFIER),
+                            ('PACKAGE_END', ';'),
+                            (
+                                'COMMENT',
+                                ' // ASC: synthetic package for default-package DEX class %s\n'
+                                % orig_name,
+                            ),
+                        ],
+                    )
+                )
         notes, modifiers, keyword, superclass, interfaces, relation = (
             self._class_header()
         )

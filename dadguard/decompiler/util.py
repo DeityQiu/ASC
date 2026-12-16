@@ -510,16 +510,53 @@ PLATFORM_ROOTS = frozenset(
 )
 _roots = PLATFORM_ROOTS  # what a field must not be called
 _packages = PLATFORM_ROOTS  # what a class must not be called
+_relocate_unnamed = False
 
 
 def set_package_roots(packages=None, classes=None) -> None:
     """packages: the outermost packages of the program; classes: its
     classes without a package (nothing: forget both)."""
-    global _roots, _packages
-    _packages = PLATFORM_ROOTS | frozenset(packages or ())
-    _roots = _packages | frozenset(classes or ())
+    global _roots, _packages, _relocate_unnamed
+    pkgs = frozenset(packages or ())
+    clss = frozenset(classes or ())
+    _relocate_unnamed = (
+        bool(pkgs) and bool(clss) and UNNAMED_PKG_QUALIFIER not in pkgs
+    )
+    _packages = (
+        PLATFORM_ROOTS
+        | pkgs
+        | (frozenset((UNNAMED_PKG_QUALIFIER,)) if _relocate_unnamed else frozenset())
+    )
+    _roots = _packages | clss
     _parents.clear()
     _types.clear()
+
+
+def unnamed_pkg_relocated() -> bool:
+    """Whether default-package classes of the program are emitted in the
+    synthetic `UNNAMED_PKG_QUALIFIER` package so named-package code can
+    reference them in valid Java."""
+    return _relocate_unnamed
+
+
+def is_relocated_unnamed(cls_desc: str) -> bool:
+    """Whether `cls_desc` (or its array element type) is a defined
+    default-package class relocated into `UNNAMED_PKG_QUALIFIER`."""
+    if not _relocate_unnamed or not cls_desc:
+        return False
+    elem = cls_desc.lstrip('[')
+    if not (elem.startswith('L') and elem.endswith(';')):
+        return False
+    top = elem
+    while True:
+        parent = nested_parent(top)
+        if parent is None:
+            break
+        top = parent[0]
+    shown = class_alias(top) or top
+    if '/' in shown:
+        return False
+    return _class_exists is None or bool(_class_exists(top))
 
 
 def field_name(name: str) -> str:
@@ -595,14 +632,16 @@ def set_class_lookup(exists) -> None:
 _parents = {}
 _current_pkg = None
 _local_names = frozenset()
+_current_top = None
 
 
-def set_current_scope(package: str = None, local_names=None) -> None:
+def set_current_scope(package: str = None, local_names=None, top_class: str = None) -> None:
     """Set the current compilation unit's slash-separated package ('' for
     default package, None to disable) and declared class/member simple names."""
-    global _current_pkg, _local_names
+    global _current_pkg, _local_names, _current_top
     _current_pkg = package
     _local_names = frozenset(local_names or ())
+    _current_top = top_class
     _types.clear()
 
 
@@ -615,6 +654,18 @@ def _shadows_java_lang(head: str) -> bool:
         if found is not None and nested_parent(found) is None:
             return True
     return False
+
+
+def _qualify_unnamed(raw_head: str, formatted_head: str, atype: str) -> bool:
+    """Whether an unnamed-package class `atype` should be prefixed with
+    `UNNAMED_PKG_QUALIFIER` in the current compilation unit."""
+    if _relocate_unnamed and (_class_exists is None or _class_exists(atype)):
+        if _current_pkg:
+            return True
+        if _current_pkg == '' and formatted_head in _local_names and atype != _current_top:
+            return True
+        return False
+    return _shadows_unnamed(raw_head, formatted_head)
 
 
 def _shadows_unnamed(raw_head: str, formatted_head: str) -> bool:
@@ -920,14 +971,14 @@ def _get_type(atype: str, size: int = None) -> str:
                     # (called something else, and no class goes by the
                     # name of an outer one: the name as it is)
                     res = _java_class_name(alias[1:-1].replace('/', '.'), True)
-                    if '/' not in alias and _shadows_unnamed(alias[1:-1], res):
+                    if '/' not in alias and _qualify_unnamed(alias[1:-1], res, atype):
                         res = '%s.%s' % (UNNAMED_PKG_QUALIFIER, res)
                 else:
                     res = _java_class_name(
                         atype[1:-1].replace('/', '.'),
                         not atype.startswith(_PLATFORM),
                     )
-                    if '/' not in atype and _shadows_unnamed(atype[1:-1], res):
+                    if '/' not in atype and _qualify_unnamed(atype[1:-1], res, atype):
                         res = '%s.%s' % (UNNAMED_PKG_QUALIFIER, res)
             if (
                 '$' in res

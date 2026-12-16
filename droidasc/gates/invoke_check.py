@@ -4221,6 +4221,8 @@ def _decompile_entry(job):
         if '/' in name[1:-1]:
             raw_pkg = name[1:-1].rsplit('/', 1)[0]
             package = '/'.join(util.java_name(s) for s in raw_pkg.split('/'))
+        elif source.startswith(f'package {util.UNNAMED_PKG_QUALIFIER};'):
+            package = util.UNNAMED_PKG_QUALIFIER
         else:
             package = ''
         short = declared.group(1) if declared else util.java_name(name[1:-1].rsplit('/', 1)[-1])
@@ -4313,6 +4315,8 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
     dex_desc_of_bin = {}
     nested_info = {}
 
+    relocate_unnamed = util.unnamed_pkg_relocated()
+
     def get_bin_name(desc: str) -> str:
         res = bin_name_of.get(desc)
         if res is not None:
@@ -4327,6 +4331,8 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
             if '/' in desc[1:-1]:
                 raw_pkg = desc[1:-1].rsplit('/', 1)[0]
                 pkg = '/'.join(util.java_name(s) for s in raw_pkg.split('/')) + '/'
+            elif relocate_unnamed:
+                pkg = f'{util.UNNAMED_PKG_QUALIFIER}/'
             else:
                 pkg = ''
             m_name = util.member_name(desc)
@@ -4348,6 +4354,7 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
         'supers_of': supers_of,
         'bin_name_of': bin_name_of,
         'dex_desc_of_bin': dex_desc_of_bin,
+        'relocate_unnamed': relocate_unnamed,
         'nested_info': nested_info,
         'thrown_table': thrown_table,
         'handler': handler,
@@ -4593,6 +4600,8 @@ def _load_targeted_dex_model(
         dex_desc_of_bin = {}
         nested_info = {}
 
+        relocate_unnamed = util.unnamed_pkg_relocated()
+
         def get_bin_name(d: str) -> str:
             res = bin_name_of.get(d)
             if res is not None:
@@ -4607,6 +4616,8 @@ def _load_targeted_dex_model(
                 if '/' in d[1:-1]:
                     raw_pkg = d[1:-1].rsplit('/', 1)[0]
                     pkg = '/'.join(util.java_name(s) for s in raw_pkg.split('/')) + '/'
+                elif relocate_unnamed:
+                    pkg = f'{util.UNNAMED_PKG_QUALIFIER}/'
                 else:
                     pkg = ''
                 m_name = util.member_name(d)
@@ -4641,6 +4652,7 @@ def _load_targeted_dex_model(
             'all_fields_cache': all_fields_cache,
             'bin_name_of': bin_name_of,
             'dex_desc_of_bin': dex_desc_of_bin,
+            'relocate_unnamed': relocate_unnamed,
             'nested_info': nested_info,
             'children_of': children_of,
             'thrown_table': thrown_table,
@@ -4829,6 +4841,7 @@ def _load_targeted_dex_model(
         'supers_of': supers_of,
         'bin_name_of': bin_name_of,
         'dex_desc_of_bin': dex_desc_of_bin,
+        'relocate_unnamed': base_cache.get('relocate_unnamed', False),
         'nested_info': nested_info,
         'thrown_table': thrown_table,
         'handler': base_cache['handler'],
@@ -5945,6 +5958,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
         if bname not in dex_desc_of_bin
     }
 
+    relocate_unnamed = bool(model.get('relocate_unnamed'))
+
     def unmap_bin(bname: str) -> str:
         if bname.startswith('['):
             return unmap_desc(bname)
@@ -5953,6 +5968,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
             return d[1:-1]
         if bname in anon_compiled:
             return f'@anon:{bname}'
+        if relocate_unnamed and bname.startswith('asc_unnamed/') and '/' not in bname[12:]:
+            return bname[12:]
         return bname
 
     def unmap_desc(d: str) -> str:

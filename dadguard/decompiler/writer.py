@@ -1499,7 +1499,7 @@ class Writer:
     def visit_class_constant(self, cls_text, cls_desc=None):
         own_cls = getattr(self.method, 'cls_name', None)
         own_shown = util.shown_descriptor(own_cls) if own_cls else ''
-        if '/' in own_shown and cls_desc:
+        if '/' in own_shown and cls_desc and not util.is_relocated_unnamed(cls_desc):
             forname = util.unnamed_forname(cls_desc)
             if forname is not None:
                 self.write('AscClass.of(', data="CLASS_LITERAL")

@@ -738,7 +738,11 @@ class AscHandler:
                     if simple in seen_unnamed_simples:
                         return False
                     if cu_pkg_dot:
-                        same_cand = "L%s/%s;" % (cu_pkg_dot.replace(".", "/"), simple)
+                        same_cand = (
+                            ("L%s;" % simple)
+                            if cu_pkg_dot == util.UNNAMED_PKG_QUALIFIER and util.unnamed_pkg_relocated()
+                            else ("L%s/%s;" % (cu_pkg_dot.replace(".", "/"), simple))
+                        )
                         orig_same = (
                             util._class_shown_as(same_cand) if names else None
                         ) or same_cand

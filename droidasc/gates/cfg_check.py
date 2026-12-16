@@ -1070,12 +1070,16 @@ def compare_cfg(model: dict, out_dir: Path, classpath: str = None):
         bname: cinfo for bname, cinfo in compiled_classes.items() if bname not in dex_desc_of_bin
     }
 
+    relocate_unnamed = bool(model.get('relocate_unnamed'))
+
     def unmap_bin(bname: str) -> str:
         d = dex_desc_of_bin.get(bname)
         if d is not None:
             return d[1:-1]
         if bname in anon_compiled:
             return f'@anon:{bname}'
+        if relocate_unnamed and bname.startswith('asc_unnamed/') and '/' not in bname[12:]:
+            return bname[12:]
         return bname
 
     def unmap_desc(d: str) -> str:
@@ -3181,6 +3185,8 @@ def _decompile_share_cfg(job):
                 if '/' in name[1:-1]:
                     raw_pkg = name[1:-1].rsplit('/', 1)[0]
                     package = '/'.join(util.java_name(s) for s in raw_pkg.split('/'))
+                elif source.startswith(f'package {util.UNNAMED_PKG_QUALIFIER};'):
+                    package = util.UNNAMED_PKG_QUALIFIER
                 else:
                     package = ''
                 short = declared.group(1) if declared else util.java_name(name[1:-1].rsplit('/', 1)[-1])

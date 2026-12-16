@@ -17,7 +17,7 @@
 
 > **口径说明（2026-12-16 统一）**：主指标改用**“零错且生成顶层类”**（`compiled_top / top_files`），不再将仅通过 `FLOW` 阶段却未生成 `.class` 文件的路径计入零错率。原报 951 个“零错未生成类”路径经全量逐文件核查（见文末专项归因），其中 **911 个（冷缺 919 中扣除 8 个已单文件重试）实为同批毒丸文件拖垮整批 javac 导致的无辜连带损失**，剥离毒丸后全部零错生成 `.class`（新增 4,973 个方法进入 16 道门禁，15 门禁为 0、仅美团 1 条不可达常假分支 `missing_or_extra`）；真正无法在 Phase 2 生成 `.class` 的仅 **40 个**，单列为“仅过FLOW未生成类”。
 
-14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件后达 **179,483/194,089（92.47%）**，再经 Task 2 修复 `_unimplemented` 泛型实参替换恢复 1,044 个顶层类后达 **180,527/194,089（93.01%）**（tiktok 44.3 `+519` 至 88.98%、tiktok 44.4 `+525` 至 90.64%）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
+14 个样本中，**零错且生成顶层类**原联编基线为 178,572/194,089（92.01%），经剥离批内毒丸恢复 911 个连带文件后达 **179,483/194,089（92.47%）**，经 `_unimplemented` 泛型实参替换恢复 1,044 个顶层类至 **180,527/194,089（93.01%）**，再经默认包类合成迁入 `package asc_unnamed;` 恢复 app-release 1,257 个顶层类（含 `ImageHeaderParser$ImageType` 与全部 5 个 `gave_up` 文件清零）后达 **181,784/194,089（93.66%）**（app-release 85.44% → **96.33%**）。下表保留 `c84e783` 全量基线快照与批连带恢复口径，后续按桶增量见文末各专项记录：
 
 | 范围 | 零错且生成顶层类（基线） | 零错且生成顶层类（恢复批连带后） | 仅过FLOW未生成类（恢复前 → 后） | 调用比对方法（基线 / +恢复） | CFG比对方法 | 语义错误 | 分析未完成文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -3374,3 +3374,19 @@ TikTok 44.3 的 `AutoScrollComponent.Ho(Z)Z` 在 499 执行 `const-class`、501 
   - tiktok 44.3：**+519 个零错且生成顶层类**（17,548 → 18,067/20,304，86.43% → 88.98%；519/519 修复、0 残余错、0 回退；新增比对方法 0，因全部 519 个 Wire `Builder` 类在 DEX 中无字节码方法，仅含默认构造与缺失 `build()` 桩；16 门禁全 0）。
   - tiktok 44.4：**+525 个零错且生成顶层类**（18,285 → 18,810/20,753，88.11% → 90.64%；525/525 修复、0 残余错、0 回退；新增比对方法 `inv_cmp=+2, cfg_cmp=+2, arith_cmp=+2`，16 门禁全 0）。
   - 14 应用合计零错且生成顶层类：**179,483 → 180,527/194,089（92.47% → 93.01%，+1,044）**。
+
+### 将默认包类整体迁入合成包 `asc_unnamed`（解除具名包引用限制与全部 5 个 `gave_up`）
+
+此前 `dadguard/decompiler/util.py` 的 `UNNAMED_PKG_QUALIFIER = 'asc_unnamed'` 仅在具名包内发生同名遮蔽（`_shadows_unnamed`）时对个别类型词元加前缀，默认包类本身仍输出在无包名空间，导致 R8 将 8,432 个混淆类压入默认包的 `app-release` 中 1,216+ 个具名包类（含 `ImageHeaderParser$ImageType` 读 `ja2` 与触发 JDK 26 `Types.sideCast` NPE 的 `zzip` 等 5 个 `gave_up` 文件）全部因 JLS §7.5 禁止具名包引用默认包而失败。
+
+现当程序同时定义具名包类与默认包类、且程序本身不含真实 `asc_unnamed` 包（由 `util.set_package_roots` 自动判定）时：
+1. 默认包顶层类输出 `package asc_unnamed; // ASC: synthetic package for default-package DEX class <orig>`，并将 `asc_unnamed` 并入 `_packages` 防字段/类遮蔽；`export.py`、`invoke_check.py`、`cfg_check.py`、`semantic_stats.py` 同步落盘至 `asc_unnamed/`，`mcp_server.py` 将 `package asc_unnamed;` 标为合成保义。
+2. 具名包内对程序已定义默认包类的所有类型引用（含 `extends`/`implements`/字段/方法/注解/泛型实参/`const-class`）统一输出 `asc_unnamed.<Name>`；未定义外部默认包类的 `const-class` 仍保留 `AscClass.of(...)`；`asc_handler.py` 同步修正 `package asc_unnamed;` 内 `can_import_external` 同包冲突检查。
+3. 16 道门禁（`invoke_check`、`const_check`、`field_type_check`、`cfg_check`、`expr_check`）及 `build_stubs` 通过 `bin_name_of` / `dex_desc_of_bin` 与 `relocate_unnamed` 将 `asc_unnamed/<Name>` 1:1 映射回原始 DEX 描述符 `L<Name>;`。
+
+- 回归测试覆盖 `test_unnamed_package_shadowing_and_const_class`（编译运行验证 `asc_unnamed.ShadowComp.class` 与 `asc_unnamed.l` 参数、未定义外部 `AscClass.of` 以及全部 4 组门禁 0 偏移 + 篡改检出），并更新 5 个混合默认包/具名包测试夹具。
+- 在 `bst` 全量重导出 + 编译 + 16 道门禁实测：
+  - 五个常驻应用（Postern、Clash、KernelSU、reqable、MT2.26.4）默认包文件数均为 **0**，输出与门禁 **100% 不变**。
+  - `app-release`：零错且生成顶层类 **9,865 → 11,122/11,546（85.44% → 96.33%，+1,257）**；`ImageHeaderParser$ImageType` 恢复编译；全部 5 个 `gave_up` 文件（`zzip`、`zziw`、`zzix`、`zzjb`、`zzjr`）全部编译生成 `.class`（14 应用 `gave_up` **5 → 0**）；调用比对方法 **35,904 → 46,850（+10,946）**，CFG 比对方法 **35,598 → 46,460（+10,862）**。
+  - `app-release` 16 道门禁对照：12 门禁完全不变（`overload 0`、`order 1`、`provenance 1`、`const 0`、`field_const 0`、`field 0`、`type 0`、`cond 0`、`switch 0`、`loop 0`、`path 0`、`return 0`、`monitor 3`、`polarity 13`）；新增暴露 8 处告警且 **100% 来自原未编译的新增类**（原已编译类 0 新增偏移）：`missing_or_extra 0→4`（4 个新编 Expo 模块 `NotificationsEmitter`/`NotificationsHandler`/`NotificationPermissionsModule`/`PushTokenModule.definition`）、`arith 3→4`（新编 `es0.C`）、`array 0→1`（新编 `Toolbar.onMeasure`）、`try 2→4`（新编 `Cleaner.startDrainThread$lambda$1` 合并同体空 `catch` 与新编 `e63.f`）。
+  - 14 应用合计零错且生成顶层类：**180,527 → 181,784/194,089（93.01% → 93.66%，+1,257）**，`gave_up` **5 → 0**。

@@ -609,19 +609,27 @@ class ExprProbe {
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            out = _compile_java(root, """
+            def_dir = root / 'def'
+            rel_dir = root / 'rel'
+            def_dir.mkdir()
+            rel_dir.mkdir()
+            body_src = """
                 class Work { static native Object run(Object lock); }
                 class InlineLock {
                     public static Object call(Object lock) {
                         synchronized (lock) { return Work.run(lock); }
                     }
                 }
-            """)
-            (out / 'Work.class').unlink()  # external to this DEX
+            """
+            out_def = _compile_java(def_dir, body_src)
+            (out_def / 'Work.class').unlink()
+            out_rel = _compile_java(rel_dir, "package asc_unnamed;\n" + body_src)
+            (out_rel / 'asc_unnamed' / 'Work.class').unlink()
             for mode in ('empty', 'start', 'end', 'synchronized', 'initializer', 'broken', 'missing'):
                 with self.subTest(mode=mode):
                     path = root / 'classes.dex'
                     path.write_bytes(_inline_lock_fixture(mode)[0])
+                    out = out_def if mode == 'missing' else out_rel
                     try:
                         model = _load_dex_model(str(path), 'classes.dex')
                         calls = compare_invokes(model, out)
@@ -635,6 +643,7 @@ class ExprProbe {
             path.write_bytes(_inline_lock_fixture()[0])
             for body in ('', 'synchronized (lock) {}'):
                 out = _compile_java(root, """
+                    package asc_unnamed;
                     class Work { static native Object run(Object lock); }
                     class InlineLock {
                         public static Object call(Object lock) {
@@ -643,7 +652,7 @@ class ExprProbe {
                         }
                     }
                 """.replace('BODY', body))
-                (out / 'Work.class').unlink()
+                (out / 'asc_unnamed' / 'Work.class').unlink()
                 try:
                     model = _load_dex_model(str(path), 'classes.dex')
                     scope = compare_expr_and_scopes(model, out)
@@ -667,11 +676,18 @@ class ExprProbe {
                     }
                 }
             """
-            out = _compile_java(root, code)
-            (out / 'Work.class').unlink()
+            def_dir = root / 'def'
+            rel_dir = root / 'rel'
+            def_dir.mkdir()
+            rel_dir.mkdir()
+            out_def = _compile_java(def_dir, code)
+            (out_def / 'Work.class').unlink()
+            out_rel = _compile_java(rel_dir, "package asc_unnamed;\n" + code)
+            (out_rel / 'asc_unnamed' / 'Work.class').unlink()
             for mode in ('empty', 'start', 'end', 'synchronized', 'initializer', 'broken', 'missing'):
                 with self.subTest(mode=mode):
                     path.write_bytes(_inline_lock_fixture(mode, repeated=True)[0])
+                    out = out_def if mode == 'missing' else out_rel
                     try:
                         model = _load_dex_model(str(path), 'classes.dex')
                         calls = compare_invokes(model, out)
@@ -685,8 +701,8 @@ class ExprProbe {
 
             # Keep both calls, move only the second one past the release.
             path.write_bytes(_inline_lock_fixture(repeated=True)[0])
-            out = _compile_java(root, code.replace('synchronized (b)', 'synchronized (b) {}'))
-            (out / 'Work.class').unlink()
+            out = _compile_java(root, ("package asc_unnamed;\n" + code).replace('synchronized (b)', 'synchronized (b) {}'))
+            (out / 'asc_unnamed' / 'Work.class').unlink()
             try:
                 model = _load_dex_model(str(path), 'classes.dex')
                 scope = compare_expr_and_scopes(model, out)

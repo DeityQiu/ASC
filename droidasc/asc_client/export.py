@@ -187,6 +187,11 @@ def _export_worker(apk_path, entry, out_dir, prefix, share, shares, names=None):
             source = "%s%s\n// %s\n" % (FAILED, name, error)
         # (the file is called what the class is called in it)
         shown = (known.cls(name) if known else None) or name
+        if (
+            "/" not in shown[1:-1]
+            and source.startswith("package asc_unnamed;")
+        ):
+            shown = "Lasc_unnamed/" + shown[1:]
         if _write_new(source_path(out_dir, shown), source, name, root=out_dir):
             written += 1
     return written, failed

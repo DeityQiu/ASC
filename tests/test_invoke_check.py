@@ -303,8 +303,9 @@ class InvokeCheckTests(unittest.TestCase):
                     invoke_check._decompile_entry((apk, entry, case / 'calls')),
                     cfg_check._decompile_share_cfg((apk, [entry], 0, 1, case / 'cfg')),
                 ]
+                child_rel = 'src/asc_unnamed/Child.java' if local else 'src/Child.java'
                 text = [
-                    (src / 'src/Child.java').read_text(encoding='utf-8')
+                    (src / child_rel).read_text(encoding='utf-8')
                     for src in (case / 'sem', case / 'calls', case / 'cfg')
                 ]
                 self.assertEqual(text[0], text[1])
@@ -312,8 +313,9 @@ class InvokeCheckTests(unittest.TestCase):
                 compiled = case / 'classes'
                 compiled.mkdir()
                 ordinary = case / 'sem/src/Other.java'
+                child_ref = 'asc_unnamed.Child' if local else 'Child'
                 ordinary.write_text(
-                    'class Other { void use(Child c) { android.fixture.Host.take(c); } }',
+                    f'class Other {{ void use({child_ref} c) {{ android.fixture.Host.take(c); }} }}',
                     encoding='utf-8',
                 )
                 inputs = jobs[0] + [str(ordinary)]
@@ -353,7 +355,8 @@ class InvokeCheckTests(unittest.TestCase):
                     self.assertEqual([m[0] for m in semantic_stats.ERROR.findall(errors)], declared)
 
                 def superclass(folder):
-                    data = (Path(folder) / 'Child.class').read_bytes()
+                    cls_rel = 'asc_unnamed/Child.class' if local else 'Child.class'
+                    data = (Path(folder) / cls_rel).read_bytes()
                     return invoke_check.parse_class_header(data)[1]
 
                 self.assertEqual(superclass(compiled), 'android/fixture/Host$Callback')

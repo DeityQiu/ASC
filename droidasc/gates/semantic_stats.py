@@ -250,7 +250,12 @@ def _decompile(job):
         # (the file is called what the class is in the source: a name
         # Java does not take is written as another, util.java_name)
         declared = DECLARED.search(source)
-        package = name[1:-1].rsplit('/', 1)[0] if '/' in name else ''
+        if '/' in name:
+            package = name[1:-1].rsplit('/', 1)[0]
+        elif source.startswith('package asc_unnamed;'):
+            package = 'asc_unnamed'
+        else:
+            package = ''
         short = declared.group(1) if declared else name[1:-1].rsplit('/', 1)[-1]
         path = Path(work) / 'src' / package / (short + '.java')
         path.parent.mkdir(parents=True, exist_ok=True)

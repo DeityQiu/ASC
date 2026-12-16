@@ -1658,6 +1658,8 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
             else:
                 anon_compiled[bname] = parsed
 
+    relocate_unnamed = bool(model.get('relocate_unnamed'))
+
     def unmap_bin(bname: str) -> str:
         d = dex_desc_of_bin.get(bname)
         if d is not None:
@@ -1666,6 +1668,8 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
             sd = dex_desc_of_bin.get(anon_compiled[bname]['super'])
             if sd is not None:
                 return sd[1:-1]
+        if relocate_unnamed and bname.startswith('asc_unnamed/') and '/' not in bname[12:]:
+            return bname[12:]
         return bname
 
     def unmap_desc(d: str) -> str:

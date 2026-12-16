@@ -482,7 +482,9 @@ def _decompile_class(dex_bytes: bytearray, dalvik_class_fmt: str, *, enum_initia
     if own_scope:
         shown = dadguard_util.shown_descriptor(dalvik_class_fmt)
         pkg = shown[1 : shown.rfind('/')] if '/' in shown else ''
-        dadguard_util.set_current_scope(pkg, (dadguard_util.member_name(dalvik_class_fmt),))
+        dadguard_util.set_current_scope(
+            pkg, (dadguard_util.member_name(dalvik_class_fmt),), top_class=dalvik_class_fmt
+        )
     try:
         c = decompile.DvClass(target_class, dx)
         c.process(enum_initializer_only=enum_initializer_only)
@@ -670,8 +672,12 @@ def decompile_class_tree(rebuild, dalvik_class_fmt: str, members_of):
                 stack.append(sub)
     shown_root = dadguard_util.shown_descriptor(root)
     pkg = shown_root[1 : shown_root.rfind('/')] if '/' in shown_root else ''
-    prev_scope = (dadguard_util._current_pkg, dadguard_util._local_names)
-    dadguard_util.set_current_scope(pkg, local_names)
+    prev_scope = (
+        dadguard_util._current_pkg,
+        dadguard_util._local_names,
+        dadguard_util._current_top,
+    )
+    dadguard_util.set_current_scope(pkg, local_names, top_class=root)
     try:
         tree, _ = _class_tree(rebuild, dalvik_class_fmt, members_of)
         if tree:

@@ -10114,15 +10114,16 @@ class RoadmapCoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
             (p / 'io' / 'sub').mkdir(parents=True)
-            (p / 'a00.java').write_text(src_a00, encoding='utf-8')
-            (p / 'io_.java').write_text(src_io, encoding='utf-8')
+            (p / 'asc_unnamed').mkdir()
+            (p / 'asc_unnamed' / 'a00.java').write_text(src_a00, encoding='utf-8')
+            (p / 'asc_unnamed' / 'io_.java').write_text(src_io, encoding='utf-8')
             (p / 'io' / 'sub' / 'Helper.java').write_text(src_hlp, encoding='utf-8')
             (p / 'Runner.java').write_text(
                 'public class Runner {\n'
                 '    public static void main(String[] args) {\n'
-                '        new io_();\n'
-                '        new a00();\n'
-                '        System.out.print(a00.go());\n'
+                '        new asc_unnamed.io_();\n'
+                '        new asc_unnamed.a00();\n'
+                '        System.out.print(asc_unnamed.a00.go());\n'
                 '    }\n'
                 '}\n',
                 encoding='utf-8',
@@ -10132,7 +10133,7 @@ class RoadmapCoverageTests(unittest.TestCase):
             res = subprocess.run(
                 [
                     'javac', '--release', '17', '-d', str(cls_d),
-                    str(p / 'a00.java'), str(p / 'io_.java'),
+                    str(p / 'asc_unnamed' / 'a00.java'), str(p / 'asc_unnamed' / 'io_.java'),
                     str(p / 'io' / 'sub' / 'Helper.java'), str(p / 'Runner.java'),
                 ],
                 capture_output=True, text=True,
@@ -11779,11 +11780,12 @@ class Check {
                 self.assertEqual(run.stdout, '111,22')
 
     def test_unnamed_package_shadowing_and_const_class(self):
-        """Named-package classes referencing unnamed-package types must:
-        1. Resolve `const-class LFoo;` via `AscClass.of("Foo")` instead of binding to a shadowing
-           member/same-package class (`pkg.Outer$Foo.class`).
-        2. Qualify shadowed non-`const-class` unnamed-package type tokens as `asc_unnamed.Foo`
-           so `javac` never silently misbinds them to `pkg.Foo` (`Ly34/l;` vs `Ll;`).
+        """When a DEX defines both named-package and default-package classes:
+        1. Defined default-package classes are relocated into `package asc_unnamed;`
+           with an `// ASC:` marker so named-package code can compile against them
+           without JLS §7.5 errors (`asc_unnamed.ShadowComp.class`, `asc_unnamed.l p2`).
+        2. Undefined external default-package `const-class` literals still resolve
+           via `AscClass.of("ExternalUnnamed")` instead of binding to a shadowing type.
         """
         import shutil
         import struct
@@ -11794,10 +11796,17 @@ class Check {
         def sup_init(ctx):
             return struct.pack('<BBHH', 0x70, 0x10, ctx['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0x0000) + struct.pack('<BB', 0x0E, 0x00)
 
-        def target_name_fn(ctx):
-            # const-class v0, LShadowComp; invoke-virtual {v0}, Class.getName()Ljava/lang/String;; move-result-object v0; return-object v0
+        def target_cls_fn(ctx):
+            # const-class v0, LShadowComp; return-object v0
             return (
                 struct.pack('<BBH', 0x1C, 0x00, ctx['t'][b'LShadowComp;'])
+                + struct.pack('<BB', 0x11, 0x00)
+            )
+
+        def ext_name_fn(ctx):
+            # const-class v0, LExternalUnnamed; invoke-virtual {v0}, Class.getName()Ljava/lang/String;; move-result-object v0; return-object v0
+            return (
+                struct.pack('<BBH', 0x1C, 0x00, ctx['t'][b'LExternalUnnamed;'])
                 + struct.pack('<BBHH', 0x6E, 0x10, ctx['m'][(b'Ljava/lang/Class;', b'getName', b'Ljava/lang/String;', ())], 0x0000)
                 + struct.pack('<BB', 0x0C, 0x00)
                 + struct.pack('<BB', 0x11, 0x00)
@@ -11831,7 +11840,8 @@ class Check {
                     'super': b'Ljava/lang/Object;',
                     'directs': [(b'<init>', b'V', (), 0x10001, (1, 1, 1, sup_init))],
                     'virtuals': [
-                        (b'targetName', b'Ljava/lang/String;', (), 0x0001, (1, 1, 1, target_name_fn)),
+                        (b'targetClass', b'Ljava/lang/Class;', (), 0x0001, (1, 1, 1, target_cls_fn)),
+                        (b'externalName', b'Ljava/lang/String;', (), 0x0001, (1, 1, 1, ext_name_fn)),
                     ],
                 },
                 {
@@ -11851,6 +11861,7 @@ class Check {
                 },
             ],
             extra_methods=[
+                (b'LExternalUnnamed;', b'<init>', b'V', ()),
                 (b'Ljava/lang/Object;', b'<init>', b'V', ()),
                 (b'Ljava/lang/Class;', b'getName', b'Ljava/lang/String;', ()),
             ],
@@ -11859,9 +11870,13 @@ class Check {
         h = AscHandler()
         src_holder = h.getclass(dex, 'Lpkg/Holder;')
         src_shadow = h.getclass(dex, 'LShadowComp;')
+        src_l = h.getclass(dex, 'Ll;')
         src_ctor = h.getclass(dex, 'Lpkg/CtorTarget;')
 
-        self.assertIn('AscClass.of("ShadowComp").getName()', src_holder)
+        self.assertIn('package asc_unnamed; // ASC: synthetic package for default-package DEX class ShadowComp', src_shadow)
+        self.assertIn('package asc_unnamed; // ASC: synthetic package for default-package DEX class l', src_l)
+        self.assertIn('return asc_unnamed.ShadowComp.class;', src_holder)
+        self.assertIn('AscClass.of("ExternalUnnamed").getName()', src_holder)
         self.assertIn('static final class AscClass {', src_holder)
         self.assertIn('asc_unnamed.l p2', src_ctor)
 
@@ -11869,32 +11884,48 @@ class Check {
             with tempfile.TemporaryDirectory() as tmp:
                 p = Path(tmp)
                 (p / 'pkg').mkdir()
-                f_shadow = p / 'ShadowComp.java'
+                (p / 'asc_unnamed').mkdir()
+                f_shadow = p / 'asc_unnamed' / 'ShadowComp.java'
+                f_l = p / 'asc_unnamed' / 'l.java'
+                f_ext = p / 'ExternalUnnamed.java'
                 f_holder = p / 'pkg' / 'Holder.java'
+                f_ctor = p / 'pkg' / 'CtorTarget.java'
                 f_runner = p / 'Runner.java'
                 f_shadow.write_text(src_shadow, encoding='utf-8')
+                f_l.write_text(src_l, encoding='utf-8')
+                f_ext.write_text('public class ExternalUnnamed {}\n', encoding='utf-8')
                 f_holder.write_text(src_holder, encoding='utf-8')
+                f_ctor.write_text(src_ctor, encoding='utf-8')
                 f_runner.write_text(
                     'public class Runner {\n'
                     '    public static void main(String[] args) {\n'
-                    '        System.out.print(new pkg.Holder().targetName());\n'
+                    '        pkg.Holder h = new pkg.Holder();\n'
+                    '        boolean same = (h.targetClass() == new asc_unnamed.ShadowComp().getClass());\n'
+                    '        new pkg.CtorTarget(null, null);\n'
+                    '        System.out.print(same + ":" + h.externalName());\n'
                     '    }\n'
                     '}\n',
                     encoding='utf-8',
                 )
+                ext_cls = p / 'ext_cls'
+                ext_cls.mkdir()
+                subprocess.run(
+                    ['javac', '-d', str(ext_cls), str(f_ext)],
+                    check=True, capture_output=True, text=True,
+                )
                 cls_d = p / 'cls'
                 cls_d.mkdir()
                 res = subprocess.run(
-                    ['javac', '-d', str(cls_d), str(f_shadow), str(f_holder), str(f_runner)],
+                    ['javac', '-cp', str(ext_cls), '-d', str(cls_d), str(f_shadow), str(f_l), str(f_holder), str(f_ctor), str(f_runner)],
                     capture_output=True,
                     text=True,
                 )
-                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src_holder}')
-                run = subprocess.run(['java', '-cp', str(cls_d), 'Runner'], capture_output=True, text=True, check=True)
-                self.assertEqual(run.stdout, 'ShadowComp')
+                self.assertEqual(res.returncode, 0, f'{res.stderr}\n---\n{src_holder}\n---\n{src_ctor}')
+                run = subprocess.run(['java', '-cp', f'{cls_d}:{ext_cls}', 'Runner'], capture_output=True, text=True, check=True)
+                self.assertEqual(run.stdout, 'true:ExternalUnnamed')
 
-                # All 4 bytecode/CFG gate modules must verify 0 shifts on the valid AscClass.of("ShadowComp")
-                # and catch a tampered AscClass.of("WrongComp") in both const_shifts and type_shifts.
+                # All 4 bytecode/CFG gate modules must verify 0 shifts on relocated `asc_unnamed.ShadowComp.class`
+                # and `AscClass.of("ExternalUnnamed")`, and catch a tampered `AscClass.of("OtherComp")`.
                 from tests.java_invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
                 from tests.java_const_check import compare_consts
                 from tests.java_field_type_check import compare_fields_and_types
@@ -11920,9 +11951,9 @@ class Check {
                 cls_bad = p / 'cls_bad'
                 cls_bad.mkdir()
                 f_bad = p / 'pkg' / 'Holder.java'
-                f_bad.write_text(src_holder.replace('"ShadowComp"', '"OtherComp"'), encoding='utf-8')
+                f_bad.write_text(src_holder.replace('"ExternalUnnamed"', '"OtherComp"'), encoding='utf-8')
                 subprocess.run(
-                    ['javac', '-d', str(cls_bad), str(f_shadow), str(f_bad)],
+                    ['javac', '-d', str(cls_bad), str(f_shadow), str(f_l), str(f_bad)],
                     check=True,
                 )
                 model2 = _load_dex_model(str(dex_file), 'classes.dex')
@@ -13347,15 +13378,16 @@ class Check {
             with tempfile.TemporaryDirectory() as tmp:
                 p = Path(tmp)
                 (p / 'pkg').mkdir()
-                (p / 'a.java').write_text(src_a, encoding='utf-8')
-                (p / 'b_.java').write_text(h.getclass(dex, 'Lb;'), encoding='utf-8')
+                (p / 'asc_unnamed').mkdir()
+                (p / 'asc_unnamed' / 'a.java').write_text(src_a, encoding='utf-8')
+                (p / 'asc_unnamed' / 'b_.java').write_text(h.getclass(dex, 'Lb;'), encoding='utf-8')
                 (p / 'pkg' / 'b_.java').write_text(h.getclass(dex, 'Lpkg/b;'), encoding='utf-8')
                 (p / 'pkg' / 'TryFinal.java').write_text(src_tf, encoding='utf-8')
                 (p / 'Run.java').write_text(
                     'public class Run {\n'
                     '    public static void main(String[] args) {\n'
-                    '        b_ inst = new b_();\n'
-                    '        Object out = a.cast(inst);\n'
+                    '        asc_unnamed.b_ inst = new asc_unnamed.b_();\n'
+                    '        Object out = asc_unnamed.a.cast(inst);\n'
                     '        pkg.TryFinal tf = new pkg.TryFinal("ok");\n'
                     '        System.out.print((out == inst) + ":" + tf.val);\n'
                     '    }\n'
@@ -13367,7 +13399,7 @@ class Check {
                 rc = subprocess.run(
                     [
                         'javac', '--release', '17', '-d', str(cls_d),
-                        str(p / 'a.java'), str(p / 'b_.java'),
+                        str(p / 'asc_unnamed' / 'a.java'), str(p / 'asc_unnamed' / 'b_.java'),
                         str(p / 'pkg' / 'b_.java'), str(p / 'pkg' / 'TryFinal.java'),
                         str(p / 'Run.java'),
                     ],
@@ -18511,8 +18543,11 @@ class Work {
         if shutil.which('java') and shutil.which('javac'):
             with tempfile.TemporaryDirectory() as tmp:
                 base = Path(tmp)
-                (base / 'InlineLock.java').write_text(src, encoding='utf-8')
-                (base / 'Work.java').write_text("""
+                pkg_dir = base / 'asc_unnamed'
+                pkg_dir.mkdir()
+                (pkg_dir / 'InlineLock.java').write_text(src, encoding='utf-8')
+                (pkg_dir / 'Work.java').write_text("""
+package asc_unnamed;
 class Work {
     static final RuntimeException failure = new RuntimeException();
     static boolean fail;
@@ -18532,10 +18567,10 @@ class Work {
     }
 }
 """, encoding='utf-8')
-                proc = subprocess.run(['javac', '--release', '17', 'InlineLock.java', 'Work.java'],
+                proc = subprocess.run(['javac', '--release', '17', 'asc_unnamed/InlineLock.java', 'asc_unnamed/Work.java'],
                                       cwd=base, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr + src)
-                out = subprocess.check_output(['java', 'Work'], cwd=base, text=True)
+                out = subprocess.check_output(['java', 'asc_unnamed.Work'], cwd=base, text=True)
                 self.assertEqual(out, 'truetrueN')
 
     def test_distinct_inline_locks_share_the_marker_argument(self):
@@ -18574,8 +18609,11 @@ class Work {
             self.skipTest('javac/java unavailable')
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            (base / 'InlineLock.java').write_text(source, encoding='utf-8')
-            (base / 'Work.java').write_text("""
+            pkg_dir = base / 'asc_unnamed'
+            pkg_dir.mkdir()
+            (pkg_dir / 'InlineLock.java').write_text(source, encoding='utf-8')
+            (pkg_dir / 'Work.java').write_text("""
+package asc_unnamed;
 class Work {
     static final Object a = new Object(), b = new Object();
     static final RuntimeException failure = new RuntimeException();
@@ -18602,10 +18640,10 @@ class Work {
     }
 }
 """, encoding='utf-8')
-            proc = subprocess.run(['javac', '--release', '17', 'InlineLock.java', 'Work.java'],
+            proc = subprocess.run(['javac', '--release', '17', 'asc_unnamed/InlineLock.java', 'asc_unnamed/Work.java'],
                                   cwd=base, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, proc.stderr + source)
-            self.assertEqual(subprocess.check_output(['java', 'Work'], cwd=base, text=True),
+            self.assertEqual(subprocess.check_output(['java', 'asc_unnamed.Work'], cwd=base, text=True),
                              'truetruetruetrue')
 
     def test_pre_throw_kill_and_shadowed_catch_isolate_primitive_return(self):

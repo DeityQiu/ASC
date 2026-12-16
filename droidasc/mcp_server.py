@@ -222,6 +222,7 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
         or "AscClass.of(" in text
         or "class AscClass" in text
         or "asc_unnamed." in text
+        or "package asc_unnamed;" in text
         or "class AscStatic " in text
         or "asc_end: {" in text
     )
