@@ -511,12 +511,22 @@ PLATFORM_ROOTS = frozenset(
 _roots = PLATFORM_ROOTS  # what a field must not be called
 _packages = PLATFORM_ROOTS  # what a class must not be called
 _relocate_unnamed = False
+_roots_gen = 0
+_field_overload_lookup = None
+
+
+def set_field_overload_lookup(lookup) -> None:
+    """Register `lookup(owner_desc, raw_name, ftype_desc) -> Optional[str]`
+    for disambiguating same-class fields that share a DEX name with distinct
+    type descriptors (e.g. ProGuard `-overloadaggressively`)."""
+    global _field_overload_lookup
+    _field_overload_lookup = lookup
 
 
 def set_package_roots(packages=None, classes=None) -> None:
     """packages: the outermost packages of the program; classes: its
     classes without a package (nothing: forget both)."""
-    global _roots, _packages, _relocate_unnamed
+    global _roots, _packages, _relocate_unnamed, _roots_gen
     pkgs = frozenset(packages or ())
     clss = frozenset(classes or ())
     _relocate_unnamed = (
@@ -528,6 +538,7 @@ def set_package_roots(packages=None, classes=None) -> None:
         | (frozenset((UNNAMED_PKG_QUALIFIER,)) if _relocate_unnamed else frozenset())
     )
     _roots = _packages | clss
+    _roots_gen += 1
     _parents.clear()
     _types.clear()
 
@@ -607,18 +618,68 @@ def _field_is_external(owner: str, name: str) -> bool:
     return saw_external
 
 
-def field_name(name: str, owner: str = None) -> str:
-    """
-    What a field is written as: java_name, and an underscore after it
-    where it is called like an outermost package (only for program-defined
-    fields, never for SDK/external fields whose declarations we do not emit).
-    """
+def _base_field_name(name: str, owner: str = None) -> str:
     fixed = java_name(name)
     if fixed not in _roots:
         return fixed
     if owner and _field_is_external(owner, name):
         return fixed
     return fixed + '_'
+
+
+def build_field_overload_map(fields, owner: str = None) -> dict:
+    """Given `(raw_name, ftype_desc)` pairs declared directly on one class,
+    return `{(raw_name, ftype_desc): disambiguated_name}` ONLY when at least
+    two distinct `(raw_name, ftype_desc)` entries share the same Java base name.
+    Fast path: returns `{}` for the >99% of classes with no overloaded fields."""
+    by_base = {}
+    for raw_name, ftype in fields:
+        base = _base_field_name(raw_name, owner)
+        by_base.setdefault(base, []).append((raw_name, ftype))
+    has_dup = False
+    for entries in by_base.values():
+        if len(set(entries)) > 1:
+            has_dup = True
+            break
+    if not has_dup:
+        return {}
+    taken = set(by_base.keys())
+    result = {}
+    for base, entries in by_base.items():
+        uniq = sorted(set(entries), key=lambda x: (x[1], x[0]))
+        if len(uniq) <= 1:
+            continue
+        sep = '_f' if base.endswith('_') else '__f'
+        for idx, (rn, ft) in enumerate(uniq):
+            if idx == 0:
+                result[(rn, ft)] = base
+            else:
+                k = idx
+                cand = f'{base}{sep}{k}'
+                while cand in taken or cand in _roots:
+                    k += 1
+                    cand = f'{base}{sep}{k}'
+                taken.add(cand)
+                result[(rn, ft)] = cand
+    return result
+
+
+def field_name(name: str, owner: str = None, ftype: str = None) -> str:
+    """
+    What a field is written as: java_name, an underscore after it where it is
+    called like an outermost package (only for program-defined fields, never
+    for SDK/external fields whose declarations we do not emit), and a
+    deterministic `__f<k>` disambiguator when the declaring class defines
+    multiple fields with the same Java name and distinct types.
+    """
+    if owner and ftype and _field_overload_lookup is not None:
+        try:
+            ov = _field_overload_lookup(owner, name, ftype)
+            if ov is not None:
+                return ov
+        except Exception:
+            pass
+    return _base_field_name(name, owner)
 
 
 def class_name(name: str) -> str:

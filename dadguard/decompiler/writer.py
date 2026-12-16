@@ -856,7 +856,11 @@ class Writer:
                 self.write_ind()
                 self.write('// ASC: keep the shared enum array.\n', data='COMMENT')
                 self.write_ind()
-                name = field_name(ins.name, getattr(self.method, 'cls_name', None))
+                name = field_name(
+                    ins.name,
+                    getattr(self.method, 'cls_name', None),
+                    getattr(ins, 'ftype', None),
+                )
                 self.write(name)
                 self.write_ext(('PUT_STATIC', name, ins))
                 self.write(' = ', data='FIELD_ASSIGN')
@@ -1319,7 +1323,14 @@ class Writer:
     def visit_put_static(self, cls, name, rhs, data=None):
         self.write_ind()
         self.write(
-            '{}.{} = '.format(cls, field_name(name, getattr(data, 'clsdesc', None))),
+            '{}.{} = '.format(
+                cls,
+                field_name(
+                    name,
+                    getattr(data, 'clsdesc', None),
+                    getattr(data, 'ftype', None),
+                ),
+            ),
             data="STATIC_PUT",
         )
         rhs.visit(self)
@@ -1379,7 +1390,12 @@ class Writer:
         self.write_ind_visit_end_ext(
             lhs,
             '.',
-            '%s' % field_name(name, getattr(data, 'clsdesc', None)),
+            '%s'
+            % field_name(
+                name,
+                getattr(data, 'clsdesc', None),
+                getattr(data, 'atype', None),
+            ),
             ' = ',
             rhs,
             data=data,
@@ -2301,9 +2317,10 @@ class Writer:
             kind = getattr(access, 'ftype', None) or getattr(access, 'atype', None)
             meant = known.field_owner(owner, access.name, kind)
             # (hidden by what it is called in what is written: a mapping
-            # file may give two fields one name, or take one apart)
-            called = util.field_alias(meant, access.name, kind) if meant else None
-            found = known.field_owner(static, called, shown=util.field_alias)
+            # file or overloaded-field disambiguator may rename fields)
+            _shown = lambda c, n, k: util.field_name(util.field_alias(c, n, k), c, k)
+            called = _shown(meant, access.name, kind) if meant else None
+            found = known.field_owner(static, called, shown=_shown)
         except Exception:
             return None
         if meant is None or found is None or meant == found:
@@ -2332,7 +2349,11 @@ class Writer:
 
     def visit_get_instance(self, arg, name, data=None):
         self._visit_base(arg, data)
-        shown = field_name(name, getattr(data, 'clsdesc', None))
+        shown = field_name(
+            name,
+            getattr(data, 'clsdesc', None),
+            getattr(data, 'ftype', None),
+        )
         self.write('.%s' % shown)
         self.write_ext(('GET_INSTANCE', '.'))
         self.write_ext(('NAME_CLASS_INSTANCE', '%s' % shown, data))
@@ -2349,7 +2370,14 @@ class Writer:
             # another name) gets a copy
             return self.write('%s.values()' % cls, data="GET_STATIC")
         self.write(
-            '{}.{}'.format(cls, field_name(name, getattr(data, 'clsdesc', None))),
+            '{}.{}'.format(
+                cls,
+                field_name(
+                    name,
+                    getattr(data, 'clsdesc', None),
+                    getattr(data, 'ftype', None),
+                ),
+            ),
             data="GET_STATIC",
         )
 

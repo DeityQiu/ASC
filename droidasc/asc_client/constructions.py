@@ -1012,6 +1012,55 @@ class Constructions:
             cache[descriptor] = names
         return name in names
 
+    def declared_fields(self, descriptor):
+        """Tuple of `(name, type_descriptor)` pairs declared directly on `descriptor`
+        in the current DEX or a sibling DEX."""
+        cache = self.__dict__.setdefault('_decl_field_pairs', {})
+        found = cache.get(descriptor)
+        if found is None:
+            cls = self.dex.get_class(descriptor) if self._type_index(descriptor) is not None else None
+            if cls is not None:
+                found = tuple((f.name, f.type.descriptor) for f in cls.fields)
+            elif self.app is not None:
+                found = self.app.declared_fields(descriptor)
+            else:
+                found = ()
+            cache[descriptor] = found
+        return found
+
+    def field_overload_name(self, owner, name, ftype):
+        """Disambiguated Java field name for `(owner, name, ftype)` when the
+        declaring class defines multiple fields colliding on the same Java name,
+        else None."""
+        from dadguard.decompiler import util
+
+        if not owner or not name or not ftype:
+            return None
+        ov_cache = self.__dict__.setdefault('_field_ov_cache', {})
+        rgen = util._roots_gen
+        q = [owner]
+        seen = set()
+        while q and len(seen) < 64:
+            cur = q.pop(0)
+            if not cur or cur in seen or cur == 'Ljava/lang/Object;':
+                continue
+            seen.add(cur)
+            fields = self.declared_fields(cur)
+            if fields:
+                for fn, fd in fields:
+                    if fn == name and fd == ftype:
+                        cached = ov_cache.get(cur)
+                        if cached is None or cached[0] != rgen:
+                            ov = util.build_field_overload_map(fields, cur)
+                            ov_cache[cur] = (rgen, ov)
+                        else:
+                            ov = cached[1]
+                        return ov.get((name, ftype))
+            above = self.above(cur)
+            if above:
+                q.extend(above)
+        return None
+
     def field_names(self, descriptor):
         """The names of the fields the DEX knows of a class: those it
         declares, for a class of the DEX (or of another DEX of the app,

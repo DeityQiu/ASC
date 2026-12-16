@@ -4818,7 +4818,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
             for f in cd.fields:
                 fd = f.type.descriptor
                 al = util.field_alias(d_str, f.name, fd)
-                out_f.append((util.field_name(al), f.name, fd, f.access_flags))
+                out_f.append((util.field_name(al, d_str, fd), f.name, fd, f.access_flags))
             res = tuple(out_f)
         else:
             cph = cp_lookup.get(d_str)
@@ -4850,7 +4850,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
         ans = _walk(start_d)
         if ans is None:
-            ans = (start_d, fn if is_cls_side else util.field_name(fn, start_d), 0)
+            ans = (start_d, fn if is_cls_side else util.field_name(fn, start_d, fd), 0)
         fres_cache[key] = ans
         return ans
 

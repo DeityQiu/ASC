@@ -1175,7 +1175,7 @@ def compare_cfg(model: dict, out_dir: Path, classpath: str = None):
             seen.add(cur)
             if cur in dex_fields_map:
                 for dfn, dfd, dfl in dex_fields_map[cur]:
-                    shown = util.field_name(dfn)
+                    shown = util.field_name(dfn, cur, dfd)
                     if (shown if is_cls_side else dfn) == fname and (dfd == fdesc or is_sub_desc(dfd, fdesc) or is_sub_desc(fdesc, dfd)):
                         res = (cur, shown, dfd, dfl)
                         f_resolve_cache[key] = res
@@ -1201,7 +1201,7 @@ def compare_cfg(model: dict, out_dir: Path, classpath: str = None):
                 q.append(itf)
             if sup:
                 q.append(sup)
-        res = (start_d, util.field_name(fname, start_d) if not is_cls_side else fname, fdesc, 0)
+        res = (start_d, util.field_name(fname, start_d, fdesc) if not is_cls_side else fname, fdesc, 0)
         f_resolve_cache[key] = res
         return res
 

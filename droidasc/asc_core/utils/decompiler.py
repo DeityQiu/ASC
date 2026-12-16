@@ -369,7 +369,7 @@ def patched_writer_get_static(self, cls, name, data=None):
         self.write(value)
         self.write_ext(("GET_STATIC", value))
         return
-    value = f"{cls}.{dadguard_writer.field_name(name, getattr(data, 'clsdesc', None))}"
+    value = f"{cls}.{dadguard_writer.field_name(name, getattr(data, 'clsdesc', None), getattr(data, 'ftype', None))}"
     self.write(value)
     self.write_ext(("GET_STATIC", value, data))
 
@@ -380,7 +380,7 @@ def patched_static_expression_visit(self, visitor):
 
 def patched_writer_put_static(self, cls, name, rhs, data=None):
     self.write_ind()
-    name = dadguard_writer.field_name(name, getattr(data, "clsdesc", None))
+    name = dadguard_writer.field_name(name, getattr(data, "clsdesc", None), getattr(data, "ftype", None))
     value = f"{cls}.{name}"
     if self.method.name == "<clinit>" and cls == dadguard_writer.get_type(
         self.method.cls_name

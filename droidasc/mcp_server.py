@@ -1745,7 +1745,7 @@ class AgentSession:
                 pass
         return info
 
-    _VERIFY_CACHE_TAG = "g16_v3"
+    _VERIFY_CACHE_TAG = "g16_v4"
 
     def _verify_cache_key(self, info: dict) -> str:
         from droidasc.asc_client import disk_cache

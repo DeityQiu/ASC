@@ -4376,7 +4376,9 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
             res = all_fields_cache[d] = tuple(names)
         return res
 
+    field_overload_of = _make_model_field_overload_lookup(cls_records, supers_of)
     util.set_field_lookup(all_fields_of)
+    util.set_field_overload_lookup(field_overload_of)
 
     bin_name_of = {}
     dex_desc_of_bin = {}
@@ -4425,7 +4427,7 @@ def _load_dex_model(target: str, dex_arg: str, active_entries: set = None):
         'nested_info': nested_info,
         'thrown_table': thrown_table,
         'handler': handler,
-        'util_hooks': (all_defined, owners, inner_lookup, pkg_roots, all_fields_of),
+        'util_hooks': (all_defined, owners, inner_lookup, pkg_roots, all_fields_of, field_overload_of),
     }
 
 
@@ -4767,7 +4769,9 @@ def _load_targeted_dex_model(
             res = all_fields_cache[d] = tuple(names)
         return res
 
+    field_overload_of = _make_model_field_overload_lookup(raw_cls, supers_of)
     util.set_field_lookup(all_fields_of)
+    util.set_field_overload_lookup(field_overload_of)
 
     unit_descs = set()
     for sd in seed_descs:
@@ -4920,8 +4924,49 @@ def _load_targeted_dex_model(
             base_cache['inner_lookup'],
             base_cache['pkg_roots'],
             all_fields_of,
+            field_overload_of,
         ),
     }
+
+
+def _make_model_field_overload_lookup(cls_records: dict, supers_of: dict):
+    from dadguard.decompiler import util
+
+    ov_cache = {}
+
+    def field_overload_of(owner: str, name: str, ftype: str):
+        if not owner or not name or not ftype:
+            return None
+        rgen = util._roots_gen
+        q = [owner]
+        seen = set()
+        while q and len(seen) < 64:
+            cur = q.pop(0)
+            if not cur or cur in seen or cur == 'Ljava/lang/Object;':
+                continue
+            seen.add(cur)
+            rec = cls_records.get(cur)
+            if rec is not None:
+                cdef = rec[2]
+                if cdef.fields:
+                    for f in cdef.fields:
+                        if f.name == name and f.type.descriptor == ftype:
+                            cached = ov_cache.get(cur)
+                            if cached is None or cached[0] != rgen:
+                                ov = util.build_field_overload_map(
+                                    ((ff.name, ff.type.descriptor) for ff in cdef.fields),
+                                    cur,
+                                )
+                                ov_cache[cur] = (rgen, ov)
+                            else:
+                                ov = cached[1]
+                            return ov.get((name, ftype))
+            sups = supers_of.get(cur)
+            if sups:
+                q.extend(sups)
+        return None
+
+    return field_overload_of
 
 
 def _apply_util_hooks(model: dict):
@@ -4930,13 +4975,15 @@ def _apply_util_hooks(model: dict):
     hooks = model.get('util_hooks')
     if not hooks:
         return
-    all_defined, owners, inner_lookup, pkg_roots, all_fields_of = hooks
+    all_defined, owners, inner_lookup, pkg_roots, all_fields_of = hooks[:5]
+    field_overload_of = hooks[5] if len(hooks) > 5 else None
     util.set_class_lookup(lambda d: d in all_defined)
     util.set_body_lookup(owners.get)
     if inner_lookup is not None:
         util.set_inner_lookup(inner_lookup)
         util.set_package_roots(*pkg_roots)
     util.set_field_lookup(all_fields_of)
+    util.set_field_overload_lookup(field_overload_of)
 
 
 def _reset_util_hooks():
@@ -4946,6 +4993,7 @@ def _reset_util_hooks():
     util.set_body_lookup(None)
     util.set_inner_lookup(None)
     util.set_field_lookup(None)
+    util.set_field_overload_lookup(None)
     util.set_constructions(None)
     util.set_package_roots(set(), set())
     util.set_current_scope(None)
@@ -5426,8 +5474,8 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
         if cdef_flags & 0x4000 and sup_desc == 'Ljava/lang/Enum;' and cons is not None:
             enum_names = cons.enum_constant_names(desc)
         for f in cdef.fields:
-            fname = util.field_name(f.name)
             f_raw_desc = f.type.descriptor
+            fname = util.field_name(f.name, desc, f_raw_desc)
             fdesc = map_desc(f_raw_desc)
             if (fname, fdesc) in seen_fields:
                 continue
@@ -6525,9 +6573,10 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
             seen.add(cur)
             if cur in dex_fields_map:
                 for dfn, dfd, dfl in dex_fields_map[cur]:
-                    shown = util.field_name(util.field_alias(cur, dfn, dfd))
+                    al_n = util.field_alias(cur, dfn, dfd)
+                    shown = util.field_name(al_n, cur, dfd)
                     match_n = (
-                        (shown == fname or util.java_name(dfn) == fname)
+                        (shown == fname or (shown == util.field_name(al_n, cur) and util.java_name(dfn) == fname))
                         if is_cls_side
                         else (dfn == fname and dfd == fdesc)
                     )
@@ -6556,7 +6605,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 q.append(itf)
             if sup:
                 q.append(sup)
-        res = (start_d, util.field_name(fname, start_d) if not is_cls_side else fname, fdesc, 0)
+        res = (start_d, util.field_name(fname, start_d, fdesc) if not is_cls_side else fname, fdesc, 0)
         f_resolve_cache[key] = res
         return res
 

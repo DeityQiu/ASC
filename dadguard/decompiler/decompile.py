@@ -2063,7 +2063,7 @@ class DvClass:
         for f in self.fields:
             fn = f.get_name()
             if fn:
-                sfn = util.field_name(fn)
+                sfn = util.field_name(fn, self.thisclass, f.get_descriptor())
                 jfn = util.java_name(fn)
                 f_names.add(sfn)
                 f_names.add(jfn)
@@ -2084,7 +2084,7 @@ class DvClass:
                     for mf in getattr(m_cls, 'fields', ()):
                         mfn = mf.get_name()
                         if mfn:
-                            smfn = util.field_name(mfn)
+                            smfn = util.field_name(mfn, m_desc, mf.get_descriptor())
                             jmfn = util.java_name(mfn)
                             f_names.add(smfn)
                             f_names.add(jmfn)
@@ -2649,7 +2649,7 @@ class DvClass:
                 # (the token says which field it is: names.py)
                 runtime = self.enum_names.get(name)
                 if runtime is None:
-                    found = [('ENUM_CONSTANT', util.field_name(name), self.thisclass, name)]
+                    found = [('ENUM_CONSTANT', util.field_name(name, self.thisclass, self.thisclass), self.thisclass, name)]
                 else:
                     found = [('ASC_ENUM_NAME', runtime)]
                 if self.enum_hook and name == enum_constants[0]:
@@ -2693,7 +2693,7 @@ class DvClass:
                 field.get_access_flags() & 0x4000
             ):
                 runtime = self.enum_names.get(field.get_name())
-                shown = util.field_name(field.get_name())
+                shown = util.field_name(field.get_name(), self.thisclass, field.get_descriptor())
                 if runtime and runtime != shown:
                     source.append(('FIELD', [
                         ('COMMENT', '    // ASC: DEX field for the constant named %s.\n' % runtime),
@@ -2738,7 +2738,7 @@ class DvClass:
                 if raw_signature
                 else None
             ) or util.get_type(descriptor)
-            name = util.field_name(field.get_name())
+            name = util.field_name(field.get_name(), self.thisclass, descriptor)
             if name != field.get_name():
                 notes.append(field.get_name())
             tokens = []

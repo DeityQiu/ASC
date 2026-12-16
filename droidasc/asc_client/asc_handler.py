@@ -611,6 +611,9 @@ class AscHandler:
         util.set_field_lookup(
             constructions.all_field_names if constructions is not None else None
         )
+        util.set_field_overload_lookup(
+            constructions.field_overload_name if constructions is not None else None
+        )
         # (how resource ids are called, if whoever opened the APK said so)
         util.set_resource_names(getattr(self, "resource_names", None))
         # (what the enums of this DEX say is the same for every class of it)
@@ -788,6 +791,7 @@ class AscHandler:
             util.set_package_roots(None)
             util.set_thrown(None)
             util.set_field_lookup(None)
+            util.set_field_overload_lookup(None)
             util.set_resource_names(None)
             util.set_class_names(None)
             util.set_method_names(None)

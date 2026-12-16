@@ -840,6 +840,23 @@ class Siblings:
             cache[descriptor] = found
         return cache[descriptor]
 
+    def declared_fields(self, descriptor):
+        """Tuple of `(name, type_descriptor)` pairs declared by `descriptor`, or `()`."""
+        if self.cls(descriptor) is None:
+            return ()
+        cache = self.__dict__.setdefault('_declared_fields', {})
+        if descriptor not in cache:
+            found = ()
+            try:
+                dex = self.defining_dex(descriptor)
+                cls_obj = dex.get_class(descriptor)
+                if cls_obj is not None:
+                    found = tuple((f.name, f.type.descriptor) for f in cls_obj.fields)
+            except Exception:
+                found = ()
+            cache[descriptor] = found
+        return cache[descriptor]
+
     def _hierarchy(self):
         every, named, shared, where = {}, set(), {}, {}
         for index in range(len(self.loaders)):

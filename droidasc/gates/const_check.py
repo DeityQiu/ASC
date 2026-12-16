@@ -1485,7 +1485,7 @@ class _IntegerUses:
     def field(self, kind, name, desc, tag, owner=None):
         from dadguard.decompiler import util
         if desc in ('B', 'C', 'S', 'I', 'J'):
-            self.add((kind, util.field_name(name, owner) if self.dex_side else name, desc), tag)
+            self.add((kind, util.field_name(name, owner, desc) if self.dex_side else name, desc), tag)
 
     def array_store(self, kind, index, value):
         self.add(('aput', kind), index)
@@ -1549,7 +1549,7 @@ class _IntegerUses:
                 heads.add('call:' + name)
             elif atom[0] in ('IFIELD', 'SFIELD') and len(atom) == 4:
                 owner = atom[1] if atom[1].startswith('[') else f'L{atom[1]};'
-                name = util.field_name(atom[2], owner) if self.dex_side else atom[2]
+                name = util.field_name(atom[2], owner, atom[3]) if self.dex_side else atom[2]
                 heads.add(atom[0] + ':' + name)
             elif atom[0] in ('PARAM', 'COMPUTED') and len(atom) >= 2:
                 heads.add(atom[0] + ':' + str(atom[1]))
@@ -1759,7 +1759,7 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
         if cinfo['field_cvals'] and sv_list:
             dex_fmap = {}
             for f, dk, dv in sv_list:
-                dex_fmap[(util.field_name(f.name), map_desc_to_bin(f.type.descriptor))] = (dk, dv)
+                dex_fmap[(util.field_name(f.name, desc, f.type.descriptor), map_desc_to_bin(f.type.descriptor))] = (dk, dv)
             for (cfn, cfd), (ck, cv) in cinfo['field_cvals'].items():
                 if cfn == '$r8$clinit':
                     continue

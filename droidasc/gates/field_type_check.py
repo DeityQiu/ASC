@@ -971,7 +971,7 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
                 fn = f.name
                 fd = f.type.descriptor
                 fl = f.access_flags
-                nfn = util.field_name(util.field_alias(cur, fn, fd))
+                nfn = util.field_name(util.field_alias(cur, fn, fd), cur, fd)
                 is_cv = False
                 if f.is_static:
                     if (fl & 0x0018) == 0x0018 and (fd in ('Z', 'B', 'S', 'C', 'I', 'J', 'F', 'D', 'Ljava/lang/String;')):
@@ -1309,7 +1309,7 @@ def compare_fields_and_types(model: dict, out_dir: Path, classpath: str = None):
                 def norm_dfop(fop):
                     fk, fo, fn, fd = fop
                     odesc = f'L{fo};'
-                    nfn = util.field_name(util.field_alias(odesc, fn, fd), odesc)
+                    nfn = util.field_name(util.field_alias(odesc, fn, fd), odesc, fd)
                     return (fk, fo, nfn, fn, fd)
 
                 d_fcounter = collections.Counter(norm_dfop(x) for x in dfops)

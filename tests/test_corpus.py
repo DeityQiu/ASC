@@ -20649,6 +20649,145 @@ class CheckLocks {
             run_rc = subprocess.run(['java', '-cp', str(re_cls), 'pkg.Driver'], check=True, capture_output=True, text=True)
             self.assertEqual(run_rc.stdout.strip(), 'ok:1')
 
+    def test_overloaded_same_class_fields_disambiguated_and_verified(self):
+        """ProGuard -overloadaggressively fields sharing a DEX name with distinct types
+        must be disambiguated across declarations, subclass reads, stubs, and all 16 gates."""
+        import shutil
+        import subprocess
+        import tempfile
+        import zipfile
+        from pathlib import Path
+        from droidasc.mcp_server import AgentSession
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        def _patch_utf8_names(cls_bytes: bytes, mapping: dict) -> bytes:
+            import struct
+            data = bytearray(cls_bytes)
+            pos = 8
+            cp_cnt = struct.unpack_from('>H', data, pos)[0]
+            pos += 2
+            out = bytearray(data[:pos])
+            ci = 1
+            while ci < cp_cnt:
+                tag = data[pos]
+                if tag == 1:
+                    ln = struct.unpack_from('>H', data, pos + 1)[0]
+                    raw = data[pos + 3 : pos + 3 + ln].decode('utf-8', errors='replace')
+                    rep = mapping.get(raw, raw).encode('utf-8')
+                    out.append(1)
+                    out.extend(struct.pack('>H', len(rep)))
+                    out.extend(rep)
+                    pos += 3 + ln
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    out.extend(data[pos : pos + 5])
+                    pos += 5
+                elif tag in (5, 6):
+                    out.extend(data[pos : pos + 9])
+                    pos += 9
+                    ci += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    out.extend(data[pos : pos + 3])
+                    pos += 3
+                elif tag == 15:
+                    out.extend(data[pos : pos + 4])
+                    pos += 4
+                else:
+                    raise AssertionError(f'unexpected cp tag {tag}')
+                ci += 1
+            out.extend(data[pos:])
+            return bytes(out)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_in = root / 'src_in' / 'pkg'
+            cls_in = root / 'cls_in'
+            dex_d = root / 'dex'
+            src_in.mkdir(parents=True)
+            cls_in.mkdir()
+            dex_d.mkdir()
+            (src_in / 'Holder.java').write_text(
+                'package pkg;\n'
+                'public class Holder {\n'
+                '    public final byte f_byte;\n'
+                '    public final int f_int;\n'
+                '    public static String f_str = "hi";\n'
+                '    public Holder(byte b, int i) { this.f_byte = b; this.f_int = i; }\n'
+                '    public String describe() { return f_str + ":" + this.f_byte + ":" + this.f_int; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'SubHolder.java').write_text(
+                'package pkg;\n'
+                'public class SubHolder extends Holder {\n'
+                '    public SubHolder(byte b, int i) { super(b, i); }\n'
+                '    public int sum() { return this.f_byte + this.f_int + f_str.length(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in),
+                 str(src_in / 'Holder.java'), str(src_in / 'SubHolder.java')],
+                check=True, capture_output=True, text=True,
+            )
+            ren = {'f_byte': 'a', 'f_int': 'a', 'f_str': 'a'}
+            for nm in ('Holder.class', 'SubHolder.class'):
+                p = cls_in / 'pkg' / nm
+                p.write_bytes(_patch_utf8_names(p.read_bytes(), ren))
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d),
+                 str(cls_in / 'pkg' / 'Holder.class'), str(cls_in / 'pkg' / 'SubHolder.class')],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            apk = root / 'overload.apk'
+            with zipfile.ZipFile(apk, 'w') as zf:
+                zf.writestr('classes.dex', dex)
+
+            h = AscHandler()
+            h_src = h.getclass(dex, 'Lpkg/Holder;')
+            s_src = h.getclass(dex, 'Lpkg/SubHolder;')
+            self.assertIn('byte a;', h_src, h_src)
+            self.assertIn('int a__f1;', h_src, h_src)
+            self.assertIn('String a__f2', h_src, h_src)
+            self.assertIn('this.a__f1', s_src, s_src)
+
+            re_src = root / 're_src' / 'pkg'
+            re_cls = root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            (re_src / 'Holder.java').write_text(h_src, encoding='utf-8')
+            (re_src / 'SubHolder.java').write_text(s_src, encoding='utf-8')
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\n'
+                'public class Driver {\n'
+                '    public static void main(String[] args) {\n'
+                '        SubHolder sh = new SubHolder((byte) 3, 40);\n'
+                '        System.out.println(sh.describe() + "|" + sh.sum());\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls),
+                 str(re_src / 'Holder.java'), str(re_src / 'SubHolder.java'), str(re_src / 'Driver.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{h_src}\n{s_src}')
+            run_rc = subprocess.run(['java', '-cp', str(re_cls), 'pkg.Driver'], check=True, capture_output=True, text=True)
+            self.assertEqual(run_rc.stdout.strip(), 'hi:3:40|45')
+
+            # Verify 16-gate MCP verify_compile on both Holder and SubHolder (0 shifts!)
+            sess = AgentSession(str(apk), threads=1)
+            for cn, mn in (('pkg.Holder', 'describe'), ('pkg.SubHolder', 'sum')):
+                res = sess.get_method_source(class_name=cn, method=mn, verify_compile=True)
+                m0 = res['matches'][0]
+                self.assertEqual(m0['confidence']['compile_status'], 'compiled_ok', m0)
+                self.assertEqual(m0['confidence']['gate_status'], 'verified_zero_shifts', m0)
+                self.assertIs(m0['confidence']['has_gate_shifts'], False, m0)
+
 
 if __name__ == '__main__':
     unittest.main()
