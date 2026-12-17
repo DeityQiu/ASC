@@ -1198,9 +1198,9 @@ def _scan_jvm_method(
             and hp not in filtered and hp not in transparent
         }
         if consuming:
-            # Accept a handler only when every normal route ends in a
-            # return. Backward closure excludes rethrows, cycles and
-            # unrecognized exits, even when another branch returns.
+            # Accept a handler when every normal route ends in a return, OR when
+            # the handler discards the caught exception (pop / dead astore) so no
+            # rethrow of the caught exception to an outer catch is possible.
             returns = {
                 bi for bi, block in enumerate(block_insns)
                 if block and 0xAC <= block[-1][2] <= 0xB1
@@ -1211,7 +1211,41 @@ def _scan_jvm_method(
                     if norm_succs[pred] <= returns and block_insns[pred][-1][2] not in (0xA8, 0xA9, 0xC9):
                         returns.add(pred)
                         pending.append(pred)
-            consuming = {hp for hp in consuming if find_block(hp) in returns}
+
+            def _discards_caught_exc(hp_c: int) -> bool:
+                bi_c = find_block(hp_c)
+                if bi_c is None:
+                    return False
+                bins_c = block_insns[bi_c]
+                if not bins_c:
+                    return False
+                first_op = bins_c[0][2]
+                if first_op == 0x57:  # pop: caught Throwable immediately discarded
+                    return True
+                sl_c = _jvm_store_slot_of(bins_c[0])
+                if sl_c is None:
+                    return False
+                # Verify local slot `sl_c` is never read along any reachable path before overwrite.
+                vis_d = set()
+                stk_d = [(bi_c, 1)]
+                while stk_d:
+                    cur_b, start_i = stk_d.pop()
+                    if (cur_b, start_i) in vis_d:
+                        continue
+                    vis_d.add((cur_b, start_i))
+                    overwritten = False
+                    for ins_d in block_insns[cur_b][start_i:]:
+                        if _jvm_load_slot_of(ins_d) == sl_c:
+                            return False
+                        if _jvm_store_slot_of(ins_d) == sl_c:
+                            overwritten = True
+                            break
+                    if not overwritten:
+                        for nxt_b in norm_succs[cur_b]:
+                            stk_d.append((nxt_b, 0))
+                return True
+
+            consuming = {hp for hp in consuming if find_block(hp) in returns or _discards_caught_exc(hp)}
         routes = {hp: rethrow_exits(hp) for hp in handlers}
         # Start with no inferred coverage. Each pass proves one more
         # level of nesting. A cycle alone cannot establish a route.
@@ -2092,7 +2126,7 @@ def _scan_jvm_method(
                 elif fk == 'sput':
                     for _ in range(w):
                         escape_arr(pop1())
-                    ev_for_scope = ('fput', 'sput', f_own, f_nm, fdesc, mname == '<clinit>' and f_own == this_cls)
+                    ev_for_scope = ('fput', 'sput', f_own, f_nm, fdesc, f_own == this_cls)
                 else:
                     for _ in range(w):
                         escape_arr(pop1())
@@ -3229,19 +3263,23 @@ def _empty_method_scan():
 
 
 def _redundant_catch_type(routes, missing, retained, is_subtype):
-    """A subtype can disappear only if its immediate fallback does the same work."""
+    """A subtype can disappear only if a later same-handler supertype in the same
+    try row catches it with no intervening handler pointing elsewhere."""
     seen = False
     for row in routes:
         for i, (typ, handler) in enumerate(row):
             if typ != missing:
                 continue
-            if i + 1 == len(row):
-                return False
-            parent, other = row[i + 1]
-            if (
-                other != handler or parent not in retained
-                or not is_subtype(missing, parent)
-            ):
+            found_parent = False
+            for j in range(i + 1, len(row)):
+                parent_raw, other = row[j]
+                if other != handler:
+                    return False
+                parent = 'Ljava/lang/Throwable;' if parent_raw is None else parent_raw
+                if parent in retained and is_subtype(missing, parent):
+                    found_parent = True
+                    break
+            if not found_parent:
                 return False
             seen = True
     return seen
@@ -4214,7 +4252,7 @@ def scan_dex_method_expr_and_scopes(
                         ints.field('sput', df_s.name, fd_s, get_r(a)[1], owner=fo_sd)
                     elif record_out is not None and fd_s == 'I':
                         int_fields[bi].append((('SFIELD', fo_si, df_s.name, fd_s), get_r(a)))
-                    ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, mname_dex == '<clinit>' and fo_si == self_cls_int)
+                    ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, fo_si == self_cls_int)
             elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
                 dm_c = dex.get_method(_H(buf, ipos + 2)[0])
                 owner_desc = dm_c.cls.fullname
@@ -5514,15 +5552,25 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             return True
                         return kind == 'aput' and handler in ancestors('Ljava/lang/ArrayStoreException;')
 
+                    def is_sub_exc(sub: str, sup: str) -> bool:
+                        if sup == 'Ljava/lang/Throwable;' and sub.startswith('L'):
+                            return True
+                        return is_sub_desc(sub, sup)
+
                     def regions(scan, is_class):
                         result = collections.Counter()
+                        routes_d = () if is_class else scan.get('catch_routes', ())
                         for (event, raw), n in scan.get('access_handlers', {}).items():
                             covered = set()
                             for c in raw:
                                 caught = ('Ljava/lang/Throwable;' if c == '@FINALLY'
                                           else (unmap_desc(c) if is_class else c))
-                                if not any(is_sub_desc(caught, earlier) for earlier in covered):
+                                if not any(is_sub_exc(caught, earlier) for earlier in covered):
                                     covered.add(caught)
+                            if not is_class and routes_d and len(covered) > 1:
+                                for cand_r in list(covered):
+                                    if _redundant_catch_type(routes_d, cand_r, covered - {cand_r}, is_sub_exc):
+                                        covered.remove(cand_r)
                             region = tuple(sorted(c for c in covered & shared if relevant(event, c)))
                             result[(event, region)] += n
                         return result
@@ -5961,18 +6009,24 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             if not any(e[0] in ('call', 'athrow') for e in dt_evs):
                                 d_ct_raw.discard(dt_cand)
 
+                    d_has_any = ('Ljava/lang/Throwable;' in d_ct_raw) or dm_scan.get('has_finally_catchall', False)
+                    c_has_any = ('Ljava/lang/Throwable;' in c_ct_raw) or eff_c.get('has_finally_catchall', False)
                     d_spec = d_ct_raw - {'Ljava/lang/Throwable;'}
                     c_spec = c_ct_raw - {'Ljava/lang/Throwable;'}
                     # javac rejects multi-catch alternatives related by
                     # subclassing. Require the same target on every route,
-                    # with no intervening filter, and a surviving parent.
-                    for absent in d_spec - c_spec:
+                    # with no intervening filter, and a surviving parent (including Throwable).
+                    def _is_sub_exc(sub: str, sup: str) -> bool:
+                        if sup == 'Ljava/lang/Throwable;' and sub.startswith('L'):
+                            return True
+                        return is_sub_desc(sub, sup)
+
+                    retained_t = (d_spec & c_spec) | ({'Ljava/lang/Throwable;'} if (d_has_any and c_has_any) else set())
+                    for absent in list(d_spec - c_spec):
                         if _redundant_catch_type(
-                            dm_scan.get('catch_routes', ()), absent, d_spec & c_spec, is_sub_desc
+                            dm_scan.get('catch_routes', ()), absent, retained_t, _is_sub_exc
                         ):
                             d_spec.remove(absent)
-                    d_has_any = ('Ljava/lang/Throwable;' in d_ct_raw) or dm_scan.get('has_finally_catchall', False)
-                    c_has_any = ('Ljava/lang/Throwable;' in c_ct_raw) or eff_c.get('has_finally_catchall', False)
 
                     if d_spec or c_spec or d_has_any or c_has_any:
                         stats['try_compared_methods'] += 1

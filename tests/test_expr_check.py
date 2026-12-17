@@ -7036,6 +7036,152 @@ class ExprProbe {
             self.assertIn('aidlFinally', ret_bad | pol_bad, (r_bad['return_shifts'], r_bad['polarity_shifts']))
             self.assertIn('deadArith', arith_bad, r_bad['arith_shifts'])
 
+    def test_stage1_commit2_try_equiv_rules_and_counterexamples(self):
+        """Verify Stage-1 Commit 2 try-gate rules:
+        - multi-step same-handler redundant subtype (including Throwable catch-all)
+        - non-throwing own-class sput inside try
+        - inner catch (Throwable) discarding caught exception before loop shadows outer catch
+        and verify negative counterexamples (different handler, outer sput, rethrowing inner catch)
+        are still caught."""
+        from droidasc.gates.expr_check import _redundant_catch_type
+
+        def _sub(a, b):
+            if a == b or b == 'Ljava/lang/Throwable;':
+                return True
+            if b == 'Ljava/lang/Exception;' and a in (
+                'Ljava/io/IOException;', 'Ljava/lang/IllegalStateException;', 'Ljava/lang/NoSuchMethodException;'
+            ):
+                return True
+            return False
+
+        # Positive: multi-step sibling chain all targeting same handler 31
+        routes_same = ((('Ljava/io/IOException;', 31), ('Ljava/lang/IllegalStateException;', 31), ('Ljava/lang/Exception;', 31)),)
+        self.assertTrue(_redundant_catch_type(routes_same, 'Ljava/io/IOException;', {'Ljava/lang/Exception;'}, _sub))
+        # Positive: Exception + catch-all (None) targeting same handler 38
+        routes_all = ((('Ljava/lang/Exception;', 38), (None, 38)),)
+        self.assertTrue(_redundant_catch_type(routes_all, 'Ljava/lang/Exception;', {'Ljava/lang/Throwable;'}, _sub))
+        # Negative counterexample: intervening handler points to a DIFFERENT handler 40
+        routes_diff = ((('Ljava/io/IOException;', 31), ('Ljava/lang/IllegalStateException;', 40), ('Ljava/lang/Exception;', 31)),)
+        self.assertFalse(_redundant_catch_type(routes_diff, 'Ljava/io/IOException;', {'Ljava/lang/Exception;'}, _sub))
+        # Negative counterexample: subtype and Throwable point to DIFFERENT handlers
+        routes_diff2 = ((('Ljava/lang/Exception;', 31), (None, 40)),)
+        self.assertFalse(_redundant_catch_type(routes_diff2, 'Ljava/lang/Exception;', {'Ljava/lang/Throwable;'}, _sub))
+
+        # End-to-end javac + D8 check for own-class sput + inner catch(Throwable) before loop
+        import os
+        import shutil
+        import subprocess
+        from droidasc.gates.expr_check import compare_expr_and_scopes
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src_d = work / 'src' / 'p'
+            cls_d = work / 'cls'
+            dex_d = work / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            orig_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    static boolean done;\n'
+                '    public static void work() {}\n'
+                '    public static void cancel() {}\n'
+                '    public static void ownSput() {\n'
+                '        try { work(); } catch (Throwable t) { return; }\n'
+                '        done = true;\n'
+                '    }\n'
+                '    public static int innerConsumeLoop(int n) {\n'
+                '        try {\n'
+                '            try { work(); } catch (Throwable unused) { cancel(); }\n'
+                '            int s = 0;\n'
+                '            for (int i = 0; i < n; i++) s += i;\n'
+                '            return s;\n'
+                '        } catch (Exception e) {\n'
+                '            return -1;\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            (src_d / 'ExprProbe.java').write_text(orig_java, encoding='utf-8')
+            subprocess.run(['javac', '--release', '17', '-d', str(cls_d), str(src_d / 'ExprProbe.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d),
+                 str(cls_d / 'p' / 'ExprProbe.class')],
+                check=True,
+            )
+            dp = dex_d / 'classes.dex'
+
+            # Positive: moving own-class `done = true;` inside try is provably equivalent;
+            # inner catch(Throwable) discarding caught exc shadows outer catch(Exception).
+            ok_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    static boolean done;\n'
+                '    public static void work() {}\n'
+                '    public static void cancel() {}\n'
+                '    public static void ownSput() {\n'
+                '        try { work(); done = true; } catch (Throwable t) { return; }\n'
+                '    }\n'
+                '    public static int innerConsumeLoop(int n) {\n'
+                '        try {\n'
+                '            try { work(); } catch (Throwable unused) { cancel(); }\n'
+                '            int s = 0;\n'
+                '            for (int i = 0; i < n; i++) s += i;\n'
+                '            return s;\n'
+                '        } catch (Exception e) {\n'
+                '            return -1;\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            cls_ok = _compile_java(work / 'ok', ok_java)
+            m1 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_ok = compare_expr_and_scopes(m1, cls_ok)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(r_ok['try_shifts'], [], r_ok['try_shifts'])
+
+            # Negative counterexample: moving throwing `work()` OUTSIDE try MUST still be caught!
+            bad_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    static boolean done;\n'
+                '    public static void work() {}\n'
+                '    public static void cancel() {}\n'
+                '    public static void ownSput() {\n'
+                '        work();\n'
+                '        try { done = true; } catch (Throwable t) { return; }\n'
+                '    }\n'
+                '    public static int innerConsumeLoop(int n) {\n'
+                '        work();\n'
+                '        try {\n'
+                '            try { } catch (Throwable unused) { cancel(); }\n'
+                '            int s = 0;\n'
+                '            for (int i = 0; i < n; i++) s += i;\n'
+                '            return s;\n'
+                '        } catch (Exception e) {\n'
+                '            return -1;\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            cls_bad = _compile_java(work / 'bad', bad_java)
+            m2 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_bad = compare_expr_and_scopes(m2, cls_bad)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in r_bad['try_shifts']}
+            self.assertIn('ownSput', flagged, r_bad['try_shifts'])
+            self.assertIn('innerConsumeLoop', flagged, r_bad['try_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()
