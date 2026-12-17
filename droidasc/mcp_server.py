@@ -139,6 +139,7 @@ _SPECIFIC_SYNTHETIC_FLAGS = (
     "is_partial_state_machine",
     "has_overbroad_try",
     "has_unstructured_locks",
+    "has_native_constructor",
     "has_pre_super_statements",
 )
 
@@ -161,6 +162,15 @@ def _has_unstructured_locks(source: str) -> bool:
     )
 
 
+def _has_native_constructor(source: str) -> bool:
+    if "// ASC: DEX ACC_NATIVE constructor" not in source:
+        return False
+    return any(
+        match[0].startswith("// ASC: DEX ACC_NATIVE constructor")
+        for match in _JAVA_LITERAL_OR_COMMENT_RE.finditer(source)
+    )
+
+
 def _compute_fidelity(conf: dict) -> str:
     """Compute truthful tiered fidelity: 'verified', 'verified_synthetic', 'clean_unverified', 'synthetic', 'degraded', or 'failed'.
 
@@ -171,9 +181,10 @@ def _compute_fidelity(conf: dict) -> str:
     """
     if not conf.get("decompiled_cleanly", True):
         return "failed"
-    # A monitor left as a comment has no executable counterpart, even
-    # when a surrounding state machine compiles and all checks pass.
-    if conf.get("has_unstructured_locks"):
+    # A monitor left as a comment or a DEX ACC_NATIVE constructor compile
+    # placeholder has no behavior-equivalent Java body, even when javac compiles
+    # cleanly and gate checks skip the native/no-code method.
+    if conf.get("has_unstructured_locks") or conf.get("has_native_constructor"):
         return "degraded"
     if conf.get("compile_status") in ("compile_error", "syntax_error") or conf.get("has_gate_shifts"):
         return "degraded"
@@ -213,12 +224,14 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
         in text
     )
     has_unstructured_locks = _has_unstructured_locks(text)
+    has_native_constructor = _has_native_constructor(text)
     has_pre_super_statements = (
         "// ASC: bytecode runs statement(s) before " in text
     )
     has_asc_synthetic = bool(
         markers
         or has_unstructured_locks
+        or has_native_constructor
         or "asc_rethrow(" in text
         or "AscThrows.<" in text
         or "AscCmp.cmp" in text
@@ -239,6 +252,7 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
         "is_partial_state_machine": is_partial_state_machine,
         "has_overbroad_try": has_overbroad_try,
         "has_unstructured_locks": has_unstructured_locks,
+        "has_native_constructor": has_native_constructor,
         "has_pre_super_statements": has_pre_super_statements,
         "compile_status": "not_checked",
         "gate_status": "not_checked",
@@ -1495,6 +1509,7 @@ class AgentSession:
                         "is_state_machine": "state_machine",
                         "has_overbroad_try": "overbroad_try",
                         "has_unstructured_locks": "unstructured_locks",
+                        "has_native_constructor": "native_ctor",
                         "has_asc_synthetic": "asc_synthetic",
                     }
                     c_comp = _compact_confidence(m["confidence"], include_markers=False)

@@ -1112,6 +1112,71 @@ class McpAndJsonTests(unittest.TestCase):
         failed = ms._confidence_of("// ASC: decompile failed\n// monitor-exit(v0)")
         self.assertEqual(failed["fidelity"], "failed")
 
+    def test_native_constructors_are_degraded_and_not_gate_counted(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from droidasc import mcp_server as ms
+        from droidasc.asc_client import asc_handler
+        from droidasc.gates import invoke_check, expr_check
+        from tests.test_corpus import _build_custom_dex
+
+        clean = {"status": "compiled_ok", "gate_status": "verified_zero_shifts", "has_gate_shifts": False}
+        placeholder = (
+            "/* native */ public Foo(int p1) {\n"
+            "    // ASC: DEX ACC_NATIVE constructor; Java forbids native <init>, body is a non-equivalent compile placeholder\n"
+            '    throw new java.lang.UnsatisfiedLinkError("native <init>");\n'
+            "}\n"
+        )
+        for res in (None, clean):
+            info = ms._confidence_of(placeholder, res)
+            self.assertEqual(info["fidelity"], "degraded")
+            self.assertNotIn(info["fidelity"], ("verified", "verified_synthetic"))
+            self.assertTrue(info["has_native_constructor"])
+            compact = ms._compact_confidence(info, include_positive=True)
+            self.assertTrue(compact["has_native_constructor"])
+            self.assertNotIn("fidelity", compact)
+
+        # String literal or non-marker text must not trigger has_native_constructor.
+        lit_info = ms._confidence_of('String s = "// ASC: DEX ACC_NATIVE constructor";', clean)
+        self.assertFalse(lit_info["has_native_constructor"])
+        self.assertNotEqual(lit_info["fidelity"], "degraded")
+
+        # End-to-end: decompile ACC_NATIVE <init>, compile with javac, verify gates skip it (compared_methods == 0).
+        dex = _build_custom_dex([
+            {
+                "desc": b"Lpkg/NativeCtorOnly;", "access": 1, "super": b"Ljava/lang/Object;",
+                "directs": [
+                    (b"<init>", b"V", (b"I",), 0x10101, None),  # ACC_PUBLIC | ACC_NATIVE | ACC_CONSTRUCTOR
+                ],
+            },
+        ])
+        h = asc_handler.AscHandler()
+        src = h.getclass(dex, "Lpkg/NativeCtorOnly;")
+        self.assertIn("body is a non-equivalent compile placeholder", src)
+        self.assertEqual(ms._confidence_of(src, clean)["fidelity"], "degraded")
+        if shutil.which("javac"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                dex_path = root / "classes.dex"
+                dex_path.write_bytes(dex)
+                pkg = root / "pkg"
+                pkg.mkdir()
+                jf = pkg / "NativeCtorOnly.java"
+                jf.write_text(src, encoding="utf-8")
+                out_cls = root / "cls"
+                out_cls.mkdir()
+                rc = subprocess.run(
+                    ["javac", "-J-Duser.language=en", "-d", str(out_cls), str(jf)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f"{rc.stderr}\n{src}")
+                model = invoke_check._load_dex_model(str(dex_path), "all")
+                inv = invoke_check.compare_invokes(model, out_cls)
+                exp = expr_check.compare_expr_and_scopes(model, out_cls)
+                self.assertEqual(inv["stats"]["compared_methods"], 0)
+                self.assertEqual(exp["stats"]["compared_methods"], 0)
+
     def test_verify_cache_schema_bump_invalidates_pre_upgrade_entries(self):
         import hashlib
         from droidasc import mcp_server as ms

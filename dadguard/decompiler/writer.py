@@ -1360,7 +1360,10 @@ class Writer:
             sup_line = '%ssuper(%s);\n' % (self.space(), ', '.join(sup_args))
             self.write(sup_line)
             self.write_ext(('SUPER', sup_line))
-        note = '%s// ASC: DEX ACC_NATIVE constructor\n' % self.space()
+        note = (
+            '%s// ASC: DEX ACC_NATIVE constructor; Java forbids native <init>, '
+            'body is a non-equivalent compile placeholder\n' % self.space()
+        )
         self.write(note)
         self.write_ext(('COMMENT', note))
         stmt = '%sthrow new java.lang.UnsatisfiedLinkError("native <init>");\n' % self.space()
