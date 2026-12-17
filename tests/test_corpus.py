@@ -21280,6 +21280,51 @@ class CheckLocks {
             )
             self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_v}')
 
+    def test_hidden_platform_overload_casts_widened_param_type(self):
+        """android-all.jar exposes @hide narrower-subtype overloads (such as
+        ShortcutManager.disableShortcuts(List, String)) absent from public
+        platform_api.bin; passing a String to (List, CharSequence) must emit
+        an explicit (CharSequence) cast so javac binds the DEX target."""
+        dis_cs = (
+            b'Landroid/content/pm/ShortcutManager;',
+            b'disableShortcuts',
+            b'V',
+            (b'Ljava/util/List;', b'Ljava/lang/CharSequence;'),
+        )
+        dex = _build_custom_dex([
+            {
+                'desc': b'Lp/SC;', 'access': 1, 'super': b'Ljava/lang/Object;',
+                'directs': [
+                    # static void run(ShortcutManager p0, List p1, String p2)
+                    (
+                        b'run', b'V',
+                        (b'Landroid/content/pm/ShortcutManager;', b'Ljava/util/List;', b'Ljava/lang/String;'),
+                        9,
+                        (3, 3, 3, lambda c: (
+                            b'\x6e\x30' + c['m'][dis_cs].to_bytes(2, 'little') + b'\x10\x02\x0e\x00',
+                            [],
+                        )),
+                    ),
+                    # static void runCs(ShortcutManager p0, List p1, CharSequence p2)
+                    (
+                        b'runCs', b'V',
+                        (b'Landroid/content/pm/ShortcutManager;', b'Ljava/util/List;', b'Ljava/lang/CharSequence;'),
+                        9,
+                        (3, 3, 3, lambda c: (
+                            b'\x6e\x30' + c['m'][dis_cs].to_bytes(2, 'little') + b'\x10\x02\x0e\x00',
+                            [],
+                        )),
+                    ),
+                ],
+            },
+        ], extra_methods=[dis_cs])
+        h = AscHandler()
+        src = h.getclass(dex, 'Lp/SC;')
+        m_str = src.split('void run(', 1)[1].split('void runCs(', 1)[0]
+        m_cs = src.split('void runCs(', 1)[1]
+        self.assertIn('(CharSequence)', m_str, src)
+        self.assertNotIn('(CharSequence)', m_cs, src)
+
 
 if __name__ == '__main__':
     unittest.main()

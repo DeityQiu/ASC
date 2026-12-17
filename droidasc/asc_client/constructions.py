@@ -412,6 +412,23 @@ def dex_poly_methods(dex, index_or_desc):
     )
 
 
+_HIDDEN_PLATFORM_OVERLOADS = {
+    # @hide narrower-subtype overloads present in android-all.jar (hidden API)
+    # but omitted from public android.jar / platform_api.bin. Without knowing
+    # them, passing a String to ShortcutManager.disableShortcuts(List, CharSequence)
+    # resolves to the hidden (List, String) overload under android-all.jar.
+    'Landroid/content/pm/ShortcutManager;': (
+        ('disableShortcuts', ('Ljava/util/List;', 'Ljava/lang/String;'), 'V', ''),
+    ),
+    'Landroid/graphics/Paint;': (
+        ('getTextRunCursor', ('Ljava/lang/String;', 'I', 'I', 'Z', 'I', 'I'), 'I', ''),
+    ),
+    'Landroid/net/ipsec/ike/IkeSessionCallback;': (
+        ('onError', ('Landroid/net/ipsec/ike/exceptions/IkeProtocolException;',), 'V', ''),
+    ),
+}
+
+
 class Constructions:
     def __init__(self, dex, manager):
         """dex: the parsed DEX (tinydex); manager: a FindRefManager of it."""
@@ -1302,6 +1319,8 @@ class Constructions:
                         ]
             else:
                 listed = self.platform.methods(current)
+                if listed is not None and current in _HIDDEN_PLATFORM_OVERLOADS:
+                    listed = list(listed) + list(_HIDDEN_PLATFORM_OVERLOADS[current])
                 if listed is None:
                     # (a class of another DEX of the app: a call there
                     # that Java reads as of another method is not seen
