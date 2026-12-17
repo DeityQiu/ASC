@@ -2126,7 +2126,7 @@ def _scan_jvm_method(
                 elif fk == 'sput':
                     for _ in range(w):
                         escape_arr(pop1())
-                    ev_for_scope = ('fput', 'sput', f_own, f_nm, fdesc, f_own == this_cls)
+                    ev_for_scope = ('fput', 'sput', f_own, f_nm, fdesc, mname == '<clinit>' and f_own == this_cls)
                 else:
                     for _ in range(w):
                         escape_arr(pop1())
@@ -4252,7 +4252,7 @@ def scan_dex_method_expr_and_scopes(
                         ints.field('sput', df_s.name, fd_s, get_r(a)[1], owner=fo_sd)
                     elif record_out is not None and fd_s == 'I':
                         int_fields[bi].append((('SFIELD', fo_si, df_s.name, fd_s), get_r(a)))
-                    ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, fo_si == self_cls_int)
+                    ev_for_scope = ('fput', 'sput', fo_si, df_s.name, fd_s, mname_dex == '<clinit>' and fo_si == self_cls_int)
             elif op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
                 dm_c = dex.get_method(_H(buf, ipos + 2)[0])
                 owner_desc = dm_c.cls.fullname
@@ -5575,7 +5575,27 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             result[(event, region)] += n
                         return result
 
-                    return _coverage_shift(regions(dm_scan, False), regions(eff_c, True), access_key)
+                    sh = _coverage_shift(regions(dm_scan, False), regions(eff_c, True), access_key)
+                    if sh is not None:
+                        ev_k, d_cnts, c_cnts = sh
+                        # One-way sound equivalence: JVM §5.5 guarantees own-class `sput`
+                        # cannot throw once the class is initialized, so moving it INTO a
+                        # try block (`DEX = 100% uncaught -> javac = caught`, same site count)
+                        # is behavior-preserving. Moving it OUT of a try block (`DEX = caught
+                        # -> javac = uncaught`, e.g. Clash #1135) can alter catch-fallthrough
+                        # execution and MUST still be flagged.
+                        if (
+                            isinstance(ev_k, tuple)
+                            and len(ev_k) >= 2
+                            and ev_k[0] == 'sput'
+                            and ev_k[1] == desc
+                            and len(d_cnts) == 1
+                            and d_cnts[0][0] == ()
+                            and sum(c for _, c in c_cnts) == d_cnts[0][1]
+                            and all(bool(r) for r, _ in c_cnts)
+                        ):
+                            return None
+                    return sh
 
                 handler_shift = None
                 if dm_scan.get('access_handlers') and eff_c.get('access_handlers'):
@@ -6092,6 +6112,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                     )
                                 ):
                                     diff_c_only = set()
+                                diff_c_only = {
+                                    ev for ev in diff_c_only
+                                    if not (isinstance(ev, tuple) and len(ev) >= 3 and ev[0] == 'fput' and ev[1] == 'sput' and ev[2] == desc)
+                                }
                                 if diff_d_only or diff_c_only:
                                     try_shifts.append(
                                         (
@@ -6105,13 +6129,18 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                                 # Exclude synthetic `athrow` inside catch/rethrow wrapper blocks on finally/catchall
                                 d_af = d_any_evs - {('athrow',)}
                                 c_af = c_any_evs - {('athrow',)}
-                                if d_af != c_af:
+                                d_only_af = d_af - c_af
+                                c_only_af = {
+                                    ev for ev in (c_af - d_af)
+                                    if not (isinstance(ev, tuple) and len(ev) >= 3 and ev[0] == 'fput' and ev[1] == 'sput' and ev[2] == desc)
+                                }
+                                if d_only_af or c_only_af:
                                     try_shifts.append(
                                         (
                                             bin_name,
                                             cmname,
                                             cmdesc,
-                                            ('try_covered_events_shift', sorted(d_af - c_af), sorted(c_af - d_af)),
+                                            ('try_covered_events_shift', sorted(d_only_af), sorted(c_only_af)),
                                         )
                                     )
 

@@ -7096,6 +7096,9 @@ class ExprProbe {
                 '        try { work(); } catch (Throwable t) { return; }\n'
                 '        done = true;\n'
                 '    }\n'
+                '    public static void ownSputInTry() {\n'
+                '        try { work(); done = true; } catch (Exception e) { cancel(); }\n'
+                '    }\n'
                 '    public static int innerConsumeLoop(int n) {\n'
                 '        try {\n'
                 '            try { work(); } catch (Throwable unused) { cancel(); }\n'
@@ -7128,6 +7131,9 @@ class ExprProbe {
                 '    public static void ownSput() {\n'
                 '        try { work(); done = true; } catch (Throwable t) { return; }\n'
                 '    }\n'
+                '    public static void ownSputInTry() {\n'
+                '        try { work(); done = true; } catch (Exception e) { cancel(); }\n'
+                '    }\n'
                 '    public static int innerConsumeLoop(int n) {\n'
                 '        try {\n'
                 '            try { work(); } catch (Throwable unused) { cancel(); }\n'
@@ -7159,6 +7165,10 @@ class ExprProbe {
                 '        work();\n'
                 '        try { done = true; } catch (Throwable t) { return; }\n'
                 '    }\n'
+                '    public static void ownSputInTry() {\n'
+                '        try { work(); } catch (Exception e) { cancel(); }\n'
+                '        done = true;\n'
+                '    }\n'
                 '    public static int innerConsumeLoop(int n) {\n'
                 '        work();\n'
                 '        try {\n'
@@ -7180,6 +7190,7 @@ class ExprProbe {
                 _reset_util_hooks()
             flagged = {m for _, m, _, _ in r_bad['try_shifts']}
             self.assertIn('ownSput', flagged, r_bad['try_shifts'])
+            self.assertIn('ownSputInTry', flagged, r_bad['try_shifts'])
             self.assertIn('innerConsumeLoop', flagged, r_bad['try_shifts'])
 
 
