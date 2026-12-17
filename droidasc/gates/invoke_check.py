@@ -8012,7 +8012,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                 for const_s, rec_s in ((a[2], a[3]), (a[3], a[2])):
                                     if const_s == ('CONST',) and isinstance(rec_s, tuple):
                                         for sub in rec_s:
-                                            if sub == 'COMPUTED' or (isinstance(sub, tuple) and sub and sub[0] in ('COMPUTED', 'COMPUTED_CONST', 'COMPUTED_CEX')):
+                                            if (
+                                                isinstance(sub, tuple)
+                                                and len(sub) >= 2
+                                                and sub[0] in ('COMPUTED', 'COMPUTED_CONST', 'COMPUTED_CEX')
+                                                and sub[1] == a[1]
+                                            ):
                                                 return True
                                 return False
 

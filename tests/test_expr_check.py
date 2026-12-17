@@ -6818,6 +6818,86 @@ class ExprProbe {
             self.assertEqual({m for _, m, _, _ in r2e['array_shifts']}, {'fillArr'}, r2e['array_shifts'])
             self.assertEqual({m for _, m, _, _, _ in r2i['provenance_shifts']}, {'callLoop'}, r2i['provenance_shifts'])
 
+    def test_loop_step_same_op_recurrence_no_fp(self):
+        """Non-recurrent arithmetic such as `arr.length - 2` (I_SUB over ARR_LEN) or
+        `a[i - 1]` inside an `i++` loop (I_SUB over I_ADD) must NOT be treated as a
+        loop-step recurrence by the loop-index seed check (MT2.26.4 FP regression)."""
+        import os
+        import shutil
+        import subprocess
+        from droidasc.gates.expr_check import compare_expr_and_scopes
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src_d = work / 'src' / 'p'
+            cls_d = work / 'cls'
+            dex_d = work / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            orig_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    public static void sink(int idx) {}\n'
+                '    public static void clampedLenSub(byte[] a) {\n'
+                '        if (a.length < 2) return;\n'
+                '        int idx = a.length - 2;\n'
+                '        if (idx < 0) idx = 0;\n'
+                '        sink(idx);\n'
+                '    }\n'
+                '    public static void shiftedLoopIdx(int[] a, int n) {\n'
+                '        int i = 1;\n'
+                '        while (i < n) {\n'
+                '            int j = i - 1;\n'
+                '            if (j < 0) j = 0;\n'
+                '            a[j] = n;\n'
+                '            i++;\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            (src_d / 'ExprProbe.java').write_text(orig_java, encoding='utf-8')
+            subprocess.run(['javac', '--release', '17', '-d', str(cls_d), str(src_d / 'ExprProbe.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d),
+                 str(cls_d / 'p' / 'ExprProbe.class')],
+                check=True,
+            )
+            dp = dex_d / 'classes.dex'
+
+            equiv_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    public static void sink(int idx) {}\n'
+                '    public static void clampedLenSub(byte[] a) {\n'
+                '        if (a.length < 2) return;\n'
+                '        int idx = a.length - 2;\n'
+                '        sink(idx);\n'
+                '    }\n'
+                '    public static void shiftedLoopIdx(int[] a, int n) {\n'
+                '        int i = 1;\n'
+                '        while (i < n) {\n'
+                '            a[i - 1] = n;\n'
+                '            i++;\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            cls_eq = _compile_java(work / 'eq', equiv_java)
+            m = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                re = compare_expr_and_scopes(m, cls_eq)
+                ri = compare_invokes(m, cls_eq)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(re['array_shifts'], [], re['array_shifts'])
+            self.assertEqual(ri['provenance_shifts'], [], ri['provenance_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()
