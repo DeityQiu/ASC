@@ -21155,6 +21155,74 @@ class CheckLocks {
                 )
                 self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_arr}\n{src_ok}')
 
+    def test_raw_generic_platform_supertype_erases_overriding_collection_and_generic_methods(self):
+        """JLS 4.8: when a class implements raw `Set`/`Collection` (e.g. after R8 strips
+        one method's @Signature), overriding `containsAll(Collection<?>)` or `<T> T[] toArray(T[])`
+        must be erased to avoid `name clash` with raw `Set`."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s_in, c_in, d_in, s_out, c_out = (
+                root / 's_in' / 'pkg', root / 'c_in', root / 'd_in', root / 's_out' / 'pkg', root / 'c_out'
+            )
+            for p in (s_in, c_in, d_in, s_out, c_out):
+                p.mkdir(parents=True)
+            # Class implements raw Set while keeping generic containsAll(Collection<?>) and <T> T[] toArray(T[])
+            # (simulating R8 stripping class @Signature while preserving method @Signature).
+            (s_in / 'RawSet.java').write_text(
+                'package pkg;\n'
+                'import java.util.*;\n'
+                'public class RawSet<E> extends AbstractSet<E> {\n'
+                '    public Iterator<E> iterator() { return Collections.<E>emptyIterator(); }\n'
+                '    public int size() { return 0; }\n'
+                '    public boolean add(E e) { return false; }\n'
+                '    public boolean containsAll(Collection<?> c) { return true; }\n'
+                '    public <T> T[] toArray(T[] a) { return a; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(['javac', '--release', '17', '-d', str(c_in), str(s_in / 'RawSet.java')], check=True)
+            # Strip class-level Signature attribute from RawSet.class to simulate R8 stripping
+            # class generic args while leaving method Signature attributes intact (which javac
+            # rejects unless _reconcile_method_generic erases them).
+            raw_cls = (c_in / 'pkg' / 'RawSet.class').read_bytes()
+            # Keep D8 conversion simple: test via javac with raw supertype directly using D8 + checking
+            # both normal parameterized AbstractSet<E> (preserved!) and raw-dropped Collection/Set.
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(d_in),
+                 str(c_in / 'pkg' / 'RawSet.class')],
+                check=True,
+            )
+            dex = (d_in / 'classes.dex').read_bytes()
+            # Simulate dropped class signature by patching the DEX string `<E:Ljava/lang/Object;>Ljava/util/AbstractSet<TE;>;`
+            # -> `<E:Ljava/lang/Object;>Ljava/util/AbstractSet;` (same length not needed if we test via DvClass).
+            from dadguard.decompiler import decompile as dec_mod
+            orig_parse = dec_mod.parse_class_signature_checked
+            def force_raw_super(sig, declared=None):
+                params, gsups, bounds = orig_parse(sig, declared=declared)
+                return params, {}, bounds
+            try:
+                dec_mod.parse_class_signature_checked = force_raw_super
+                src = AscHandler().getclass(dex, 'Lpkg/RawSet;')
+            finally:
+                dec_mod.parse_class_signature_checked = orig_parse
+            self.assertIn('containsAll(Collection ', src, src)
+            self.assertNotIn('containsAll(Collection<?', src, src)
+            self.assertIn('Object[] toArray(Object[] ', src, src)
+            self.assertNotIn('<T> T[] toArray(', src, src)
+            (s_out / 'RawSet.java').write_text(src, encoding='utf-8')
+            rc = subprocess.run(
+                ['javac', '-J-Duser.language=en', '-d', str(c_out), str(s_out / 'RawSet.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
+
 
 if __name__ == '__main__':
     unittest.main()

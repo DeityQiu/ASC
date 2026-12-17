@@ -118,6 +118,62 @@ _NON_GENERIC_PLATFORM_OBJECT_PARAM_METHODS = frozenset((
     'removeLastOccurrence',
 ))
 
+# Generic Android/JDK platform classes & interfaces whose raw use erases all
+# instance method signatures per JLS §4.8 (including `<T> T[] toArray(T[])`
+# and `containsAll(Collection<?>)`).
+_GENERIC_PLATFORM_TYPES = frozenset((
+    'Ljava/lang/Comparable;',
+    'Ljava/lang/Iterable;',
+    'Ljava/util/Collection;',
+    'Ljava/util/Set;',
+    'Ljava/util/SortedSet;',
+    'Ljava/util/NavigableSet;',
+    'Ljava/util/List;',
+    'Ljava/util/Queue;',
+    'Ljava/util/Deque;',
+    'Ljava/util/Map;',
+    'Ljava/util/SortedMap;',
+    'Ljava/util/NavigableMap;',
+    'Ljava/util/Map$Entry;',
+    'Ljava/util/Iterator;',
+    'Ljava/util/ListIterator;',
+    'Ljava/util/Comparator;',
+    'Ljava/util/AbstractCollection;',
+    'Ljava/util/AbstractList;',
+    'Ljava/util/AbstractSequentialList;',
+    'Ljava/util/AbstractSet;',
+    'Ljava/util/AbstractQueue;',
+    'Ljava/util/AbstractMap;',
+    'Ljava/util/ArrayList;',
+    'Ljava/util/LinkedList;',
+    'Ljava/util/HashSet;',
+    'Ljava/util/LinkedHashSet;',
+    'Ljava/util/TreeSet;',
+    'Ljava/util/HashMap;',
+    'Ljava/util/LinkedHashMap;',
+    'Ljava/util/TreeMap;',
+    'Ljava/util/WeakHashMap;',
+    'Ljava/util/IdentityHashMap;',
+    'Ljava/util/concurrent/ConcurrentMap;',
+    'Ljava/util/concurrent/ConcurrentNavigableMap;',
+    'Ljava/util/concurrent/ConcurrentHashMap;',
+    'Ljava/util/concurrent/BlockingQueue;',
+    'Ljava/util/concurrent/BlockingDeque;',
+    'Ljava/util/concurrent/Future;',
+    'Ljava/util/concurrent/Callable;',
+    'Ljava/util/function/Function;',
+    'Ljava/util/function/BiFunction;',
+    'Ljava/util/function/Consumer;',
+    'Ljava/util/function/BiConsumer;',
+    'Ljava/util/function/Predicate;',
+    'Ljava/util/function/BiPredicate;',
+    'Ljava/util/function/Supplier;',
+    'Landroid/util/SparseArray;',
+    'Landroid/util/LongSparseArray;',
+    'Landroid/util/LruCache;',
+    'Landroid/os/AsyncTask;',
+))
+
 
 def _debug_type_compatible(dbg_type: Union[str, None], var_type: Union[str, None]) -> bool:
     if not dbg_type or not var_type:
@@ -1935,6 +1991,15 @@ class DvClass:
         raw_supers = [d for d in declared_supers if '<' not in generic_supers.get(d, '')]
         param_ancs = _collect_ancs(param_supers) if param_supers else set()
         raw_only_ancs = (_collect_ancs(raw_supers) - param_ancs) if raw_supers else set()
+        orig_generic_supers = getattr(self, '_orig_generic_supers', None) or {}
+        orig_param_raw_supers = [
+            d for d in raw_supers if '<' in orig_generic_supers.get(d, '')
+        ]
+        orig_param_raw_ancs = (
+            (_collect_ancs(orig_param_raw_supers) - param_ancs)
+            if orig_param_raw_supers
+            else set()
+        )
 
         dex_params = tuple(enums._parameter_types(method.get_descriptor()))
         m_name = method.get_name()
@@ -1967,12 +2032,14 @@ class DvClass:
                             must_erase = True
                         elif apk_sig is not None and apk_sig[0] and apk_sig[0].startswith('<'):
                             must_erase = True
-                        elif (
-                            apk_sig is None
-                            and 'Ljava/lang/Object;' in mp
-                            and mn not in _NON_GENERIC_PLATFORM_OBJECT_PARAM_METHODS
-                        ):
-                            must_erase = True
+                        elif apk_sig is None:
+                            if anc in orig_param_raw_ancs or anc in _GENERIC_PLATFORM_TYPES:
+                                must_erase = True
+                            elif (
+                                'Ljava/lang/Object;' in mp
+                                and mn not in _NON_GENERIC_PLATFORM_OBJECT_PARAM_METHODS
+                            ):
+                                must_erase = True
                     if must_erase:
                         if m_tparams:
                             return None
