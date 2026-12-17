@@ -24,28 +24,47 @@ pip install .
 After installation, the `droidasc` CLI command is available globally:
 
 ```
-usage: droidasc [-h] {getclass,listclass,getmanifest,getres,export,grep,rename,comment,names,findrefs} ...
+usage: droidasc [-h] [--no-cache]
+                {getclass,listclass,getmanifest,getres,export,grep,mcp,rename,comment,names,findrefs,cache}
+                ...
 
 ASC tooling entry.
 
 positional arguments:
-  {getclass,listclass,getmanifest,getres,export,grep,rename,comment,names,findrefs}
-    getclass            Locate the target class in APK, extract one DEX in memory, then decompile.
-    listclass           List classes defined across all DEX entries in APK.
-    getmanifest         Decode AndroidManifest.xml from APK and print it as XML.
-    getres              List the resources of resources.arsc: id, type/name and simple values.
-    export              Decompile every class and write sources, manifest and resources to a directory.
-    grep                Search the decompiled source of every class (decompiles them all: slow, nothing is indexed).
-    rename              Give a class, field or method another name; kept in <input>.asc.json.
-    comment             Put a comment on a class, field or method; kept in <input>.asc.json.
+  {getclass,listclass,getmanifest,getres,export,grep,mcp,rename,comment,names,findrefs,cache}
+    getclass            Locate the target class in APK, extract one DEX in
+                        memory, then decompile.
+    listclass           List classes across all DEX entries; use --prefix to
+                        filter by package/class prefix.
+    getmanifest         Decode AndroidManifest.xml from APK and print it as
+                        XML.
+    getres              List the resources of resources.arsc: id, type/name
+                        and simple values.
+    export              Decompile every class and write sources, manifest and
+                        resources to a directory.
+    grep                Search the decompiled source of every class
+                        (decompiles them all: slow, nothing is indexed).
+    mcp                 Start a persistent headless JSON-RPC 2.0 MCP server
+                        over stdio for AI agents.
+    rename              Give a class, field or method another name; kept in
+                        <input>.asc.json.
+    comment             Put a comment on a class, field or method; kept in
+                        <input>.asc.json.
     names               List the names and comments kept for an input.
-    findrefs            Find code references for string/type/method/field across all DEX entries in APK.
+    findrefs            Find code references for string/type/method/field
+                        across all DEX entries in APK.
+    cache               Inspect or clear the user-private cross-DEX disk cache
+                        (~/.cache/droidasc).
 
 options:
   -h, --help            show this help message and exit
+  --no-cache            Disable reading and writing the user-private cross-DEX
+                        disk cache.
 
 examples:
   droidasc app.apk --gui
+  droidasc mcp app.apk
+  droidasc cache
   droidasc getclass app.apk Lcom/poc/Main; -o Main.java
   droidasc getclass app.apk com.poc.Main --threads 16
   droidasc listclass app.apk -o classes.txt

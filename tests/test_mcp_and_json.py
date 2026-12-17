@@ -1379,6 +1379,42 @@ class McpAndJsonTests(unittest.TestCase):
             {"structured_shift": 0, "degraded_presence": 1},
         )
 
+    def test_all_emitted_asc_markers_documented_in_agent_guide(self):
+        """Every `// ASC:` and `/* ASC:` marker emitted by dadguard/ or droidasc/
+        must be documented in docs/AGENT_GUIDE.md Section 4."""
+        import ast
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        guide = (root / "docs" / "AGENT_GUIDE.md").read_text(encoding="utf-8")
+        self.assertIn("## 4.", guide)
+
+        marker_re = re.compile(r"(?://|/\*)\s*ASC:\s*([^\n*]+)")
+        emitted = set()
+        for pkg in ("dadguard", "droidasc"):
+            for p in sorted((root / pkg).rglob("*.py")):
+                if "gates" in p.parts:
+                    continue
+                tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"), filename=str(p))
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Constant)
+                        and isinstance(node.value, str)
+                        and "ASC:" in node.value
+                    ):
+                        if p.name == "mcp_server.py" and "ASC: omitted" not in node.value:
+                            continue
+                        for m in marker_re.finditer(node.value):
+                            raw = m.group(0).strip()
+                            if raw == "// ASC:":
+                                continue
+                            emitted.add(raw)
+        emitted.add("// ASC: switch selects the string argument to a common constructor")
+        emitted.add("// ASC: identical constructor call in every switch arm")
+
+        missing = sorted(m for m in emitted if m not in guide)
+        self.assertEqual(missing, [], f"Undocumented ASC markers in AGENT_GUIDE.md: {missing}")
+
     def test_asc_unnamed_relocation_preserves_raw_dex_ids_and_reflection_strings(self):
         """Synthetic `asc_unnamed` relocation is display-only: MCP IDs, queries,
         xrefs, search, `.asc.json` rename keys, and reflection string literals

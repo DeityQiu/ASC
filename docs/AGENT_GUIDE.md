@@ -83,9 +83,9 @@ In default compact mode (`verbose=false`), `confidence` **omits all fields that 
 - **`"fidelity": "verified"`** requires clean structuring without synthetic markers or state machines, successful javac compilation (`compiled_ok`) and zero shifts across 16 gates (`verified_zero_shifts`). Use `verify_compile=true` to request a check. A matching `disk_cache` record can supply the result. The key includes the APK fingerprint, code hash, class ID and source hash. The 16 gates check compiled bytecode and control flow. A clean result still permits semantic errors. Across the four-APK benchmark they detect **`91.78%` (`4,333 / 4,721`)** of the mutations left after equivalence filtering and **`90.83%` (`4,380 / 4,822`)** overall. Sensitivity after filtering is `94.83%` for `int_literal_delta` and `82.96%` for `replace_call_arg`. Check the original instructions with `get_dalvik_bytecode` when precise arguments, constants or exception boundaries matter.
 - **`"fidelity": "verified_synthetic"`** means the output uses an explicit `// ASC:` synthetic construct (such as pre-super statements, `asc_rethrow`, `AscCmp`, `asc_unnamed`, or a state machine, with no unstructured lock comments), **and** passed `javac` compilation (`compiled_ok`) with zero shifts across all 16 gates (`verified_zero_shifts`). Unverified synthetic outputs remain `"synthetic"` (never promoted without gate verification); synthetic outputs that fail compilation or trigger any gate shift drop to `"degraded"`.
 - **`"fidelity": "clean_unverified"`** means the source has no reported fallback or synthetic marker, but compilation or the gate checks are still unconfirmed. A sibling in the same top-level Java file can prevent compilation. See [measured method counts by APK](measurements/apk-stages.tsv) for the separate emitted and concrete method totals.
-- **Unverified synthetic & degraded outputs (`"synthetic"`, `"degraded"`, `"failed"`)**: In compact mode, `fidelity` is omitted and exact flags (`has_asc_synthetic`, `is_state_machine`, `is_partial_state_machine`, `has_overbroad_try`, `has_unstructured_locks`, `has_pre_super_statements`, `decompiled_cleanly=false`, `compile_status`, `gate_shifts`, `asc_markers`) are emitted explicitly.
+- **Unverified synthetic & degraded outputs (`"synthetic"`, `"degraded"`, `"failed"`)**: In compact mode, `fidelity` is omitted and exact flags (`has_asc_synthetic`, `is_state_machine`, `is_partial_state_machine`, `has_overbroad_try`, `has_unstructured_locks`, `has_native_constructor`, `has_pre_super_statements`, `decompiled_cleanly=false`, `compile_status`, `gate_shifts`, `asc_markers`) are emitted explicitly.
 
-Pass `verbose=true` to receive the full 13-field dictionary:
+Pass `verbose=true` to receive the full 14-field dictionary:
 
 ```json
 {
@@ -97,6 +97,7 @@ Pass `verbose=true` to receive the full 13-field dictionary:
   "is_partial_state_machine": false,
   "has_overbroad_try": false,
   "has_unstructured_locks": false,
+  "has_native_constructor": false,
   "has_pre_super_statements": false,
   "compile_status": "not_checked",
   "gate_status": "not_checked",
@@ -106,6 +107,7 @@ Pass `verbose=true` to receive the full 13-field dictionary:
 ```
 
 - `decompiled_cleanly = false`: Method hit an internal fallback (`// ASC: decompile failed`); raw Dalvik instructions are embedded directly in the comment block (or inspectable via `get_dalvik_bytecode`).
+- `has_native_constructor = true`: DEX declared an `ACC_NATIVE <init>` method (`// ASC: DEX ACC_NATIVE constructor; Java forbids native <init>, body is a non-equivalent compile placeholder`); always reports `fidelity = "degraded"` even when `javac` compiles cleanly, and equivalence gates skip the no-code native constructor (`compared_methods` excludes it).
 - `is_missing_abstract_stub = true`: Concrete subclass inherited an unimplemented `abstract` method after R8 class merging (`/* not in the DEX: the class has no code for this method of <Owner>, which it would have to */` + `throw new AbstractMethodError()`).
 - `has_asc_synthetic = true`: Source uses one or more `// ASC:` or `AscRethrow`/`AscThrows`/`AscCmp`/`AscStatic` constructs listed in Section 4 to preserve Dalvik execution semantics where plain Java syntax is more restrictive than DEX bytecode.
 - `is_state_machine = true` / `is_partial_state_machine = true`: Irreducible multi-entry loop CFG rendered via an explicit `switch` dispatcher. Basic-block transitions match DEX control flow, though loop nesting is flattened into `case` transitions.
@@ -163,3 +165,87 @@ In strictly isolated head-to-head agent runs (`droidasc mcp` vs `jadx 1.5.5` CLI
 - On the fixed-seed neutral random stratified sample (**Tier-3b**, `n=32`, `seed=20261216`), both tools tied at **`32/32` (`119/119` fields)** once the `jadx` agent fell back to `--show-bad-code` / `--fallback` and full-APK `decompile`; the consistent advantages of `droidasc mcp` are **context budget** (`145 KB` incl. handshake vs `946 KB`, `6.5×` less) and **tool latency** (`9.4 s` vs `126.0 s`, `13.4×` faster).
 - On the curated differential set (**Tier-3**, `n=20`; not a general-accuracy sample), `droidasc mcp` scored **`20/20` (`91/91`)** vs `jadx 1.5.5` **`13/20` (`78/91`)**: all 7 `jadx` errors were silent corruptions with no warning emitted, discoverable only if an agent proactively runs `--fallback`.
 - On the unfavorable-to-DroidASC flagged/degraded set (**Tier-3b-adversarial**, `n=10`, zero hint given to the agent), DroidASC's confidence/synthetic/gate annotations prompted the agent to invoke `verify_compile` (`2/10`) and `get_dalvik_bytecode` (`9/10`), scoring **`10/10` (`40/40`)** (`168 KB` w/hs, `16.8 s`) vs `jadx --fallback` **`10/10` (`40/40`)** (`1,391 KB`, `25.5 s`).
+
+---
+
+## 4. Reference of `// ASC:` and `/* ASC:` Synthetic Constructs & Markers
+
+Every synthetic helper, fallback, or non-standard Dalvik construct emitted by Droid ASC is labeled inline with a `// ASC:` or `/* ASC:` marker. Behavior-preserving constructs compile cleanly and remain eligible for `"verified_synthetic"` once `javac` and all 16 gates pass; non-equivalent fallbacks (`decompile failed`, `class failed`, `has_unstructured_locks`, `has_native_constructor`) always report `"failed"` or `"degraded"`.
+
+### 4.1 Decompile Fallbacks, Warnings & Omitted Methods
+
+| Marker | Meaning & Agent Guidance |
+|---|---|
+| `// ASC: decompile failed` | Method body could not be structured; raw Dalvik instructions follow inline (`decompiled_cleanly=false`, `fidelity="failed"`). Inspect via `get_dalvik_bytecode`. |
+| `// ASC: class failed:` | Top-level class export failed with an error (`decompiled_cleanly=false`, `fidelity="failed"`). |
+| `// ASC: member class %s failed: %s` | Nested inner/member class failed while enclosing outer class succeeded; inspect member class directly via `get_dalvik_bytecode`. |
+| `// ASC: warning:` | Non-fatal decompiler warning emitted at the top of a class (e.g. unresolved rename/mapping conflict). |
+| `// ASC: omitted` | Synthetic erasure bridge (`ACC_BRIDGE`) or Kotlin `-Xjvm-default=all-compatibility` forwarding bridge omitted from `.java` text so `javac` accepts the class; full metadata and `forwards_to` remain indexed in `list_methods` / `get_method_source` / `get_dalvik_bytecode`. |
+
+### 4.2 Control Flow, State Machines, Constructors & Exception Handling
+
+| Marker | Meaning & Agent Guidance |
+|---|---|
+| `// ASC: control flow no Java statement can say, written as a state machine` | Irreducible CFG (e.g. jumps into `try` interiors or truly overlapping `try` regions) lowered to an `asc_pc` `while (true) { switch (asc_pc) { ... } }` dispatcher (`is_state_machine=true`). Preserves exact DEX block transitions. |
+| `// ASC: a loop here is entered at several places, which no Java statement can say: written as a state machine` | Single multi-entry loop lowered to an inline state machine while surrounding code stays structured (`is_partial_state_machine=true`). |
+| `// ASC: a try block here also covers code the bytecode does not protect` | Multi-entry `try` widened over preceding code (`has_overbroad_try=true`); check DEX `tries` via `get_dalvik_bytecode` when exact exception boundaries matter. |
+| `// ASC: catches undeclared checked exception(s) thrown by bytecode` | Method catches a checked exception whose `try` body does not declare it in Java signatures; paired with `AscThrows.<T>declared(); // ASC: keep catch` so `javac` accepts the `catch` clause. |
+| `// ASC: keep catch` | Inline tag on `AscThrows.<T>declared()` keeping a DEX `catch` clause reachable under JLS §11.2.3. |
+| `// ASC: retry this call with the new exception if it throws` | Self-protecting synchronized cleanup hook whose re-thrown exception re-enters the same monitor-exit handler while the lock is still held. |
+| `// ASC: unconditional <clinit> throw wrapped for javac (JLS 14.21)` | Static initializer ends with an unconditional `throw`; wrapped in `if (true) { ... }` because JLS §14.21 rejects statically non-completing `<clinit>` blocks. |
+| `// ASC: unreachable throw null follows a helper that always throws` | Elided dead `throw null` sentinel after a Kotlin/R8 never-returning helper (`Intrinsics.throwUninitializedPropertyAccessException` etc.). |
+| `// ASC: omitted empty Kotlin finallyStart/finallyEnd pairs` | Elided no-op `kotlin.jvm.internal.InlineMarker.finallyStart/finallyEnd` instrumentation pairs. |
+| `// ASC: bytecode runs statement(s) before %s(...)` | DEX executes statements before `super(...)` / `this(...)` (`has_pre_super_statements=true`; compiled with JDK 25+ flexible constructor bodies, JEP 513). |
+| `// ASC: switch computes arguments for a common superclass constructor` | Multi-arm DEX constructor `switch` lifted to compute shared `super(...)` arguments before calling `super(...)`. |
+| `// ASC: switch selects the string argument to a common constructor` | Constructor `switch` selecting a string argument for a common `super(...)` / `this(...)` call. |
+| `// ASC: identical constructor call in every switch arm` | Every `switch` arm invoked the identical constructor target; lifted before the `switch`. |
+| `// ASC: the dispatch ends at the constructor call` | Marks the terminal constructor delegation at the end of a lifted constructor dispatch block. |
+| `// ASC: run the original initializer hook before any constant is visible.` | Synthetic `<clinit>` helper preserving DEX static initializer side effects before `static final` constants are evaluated. |
+| `// ASC: accept the hook result and delegate to the DEX constructor.` | Synthetic constructor overload accepting a pre-`super(...)` hook result before delegating to the original DEX constructor. |
+
+### 4.3 Non-Equivalent Locks & Native Constructors (`fidelity = "degraded"`)
+
+| Marker | Meaning & Agent Guidance |
+|---|---|
+| `// ASC: second release in DEX. Java cannot release a caller-held lock here.` | DEX executes an extra `monitor-exit` on a caller-held lock; left as `// monitor-exit(...)` comment (`has_unstructured_locks=true`, `fidelity="degraded"`). |
+| `// ASC: DEX ACC_NATIVE constructor; Java forbids native <init>, body is a non-equivalent compile placeholder` | DEX obfuscator emitted `ACC_NATIVE <init>` (illegal in Java); rendered as `/* native */` with a throwing placeholder (`has_native_constructor=true`, `fidelity="degraded"`, excluded from equivalence gate counts). |
+
+### 4.4 Synthetic Helper Classes (`// ASC: not in the DEX...`)
+
+| Marker | Meaning & Agent Guidance |
+|---|---|
+| `// ASC: not in the DEX. Throws t as it is: the bytecode rethrows an` | `asc_rethrow(Throwable)` generic sneaky-throw helper letting `javac` rethrow a `Throwable` local without a `throws` clause. |
+| `// ASC: not in the DEX. Lets javac accept a catch of T where the` | `AscThrows.<T>declared()` helper allowing `catch (CheckedException)` when DEX throws checked exceptions without Java `throws` declarations. |
+| `// ASC: not in the DEX. Exact Dalvik cmpl/cmpg (-0.0 == 0.0; NaN -> -1/+1).` | `AscCmp.cmpl`/`cmpg` helper preserving exact Dalvik floating-point `NaN` and `-0.0`/`+0.0` comparison semantics. |
+| `// ASC: not in the DEX. Resolves an unnamed-package class literal from a packaged class (JLS 7.5).` | `AscClass.of("Name")` helper resolving a default-package DEX class literal from inside a named package (`package asc_unnamed;` classes cannot be referenced directly as `Name.class` without a package prefix). |
+
+### 4.5 Register Splitting, Naming, Packages, Inheritance, Enums & Interfaces
+
+| Marker | Meaning & Agent Guidance |
+|---|---|
+| `// ASC: parameter register reused for another type` | Parameter copied to a typed local because DEX overwrote the parameter register with an incompatible type. |
+| `// ASC: split mixed primitive/reference register` | Single Dalvik register held both primitive and reference values on different paths; split into separate typed Java locals. |
+| `// ASC: renamed registers to avoid shadowing static access` | Local variable renamed so it does not shadow an unqualified static field or class reference in the same scope. |
+| `// ASC: synthetic package for default-package DEX class %s` | Default-package DEX class placed under `package asc_unnamed;` so named-package callers compile; raw DEX ID (`Lx;`) and reflection strings remain unchanged. |
+| `// ASC: DEX ACC_FINAL omitted for javac definite-assignment` | `final` modifier omitted on a field written along DEX paths `javac`'s JLS §16 definite-assignment rules reject. |
+| `// ASC: overloaded DEX field %s:%s` | DEX class defines two fields with the same name and different types (illegal in Java); disambiguated with a suffix while preserving the raw DEX field name in comments and metadata. |
+| `// ASC: DEX field for the constant named %s.` | Disambiguated static field backing a DEX enum constant name collision. |
+| `// ASC: keep the shared enum array.` | Preserves DEX enum's shared `$VALUES` array semantics when `values()` / `asc_values()` is reconstructed. |
+| `// ASC: DEX %s has custom behavior. Java reserves the original enum method.` | Enum `values()` / `valueOf()` had custom DEX bytecode; emitted as `asc_values()` / `asc_valueOf()` because Java reserves those signatures on `enum`. |
+| `// ASC: invoke-super must bypass overrides of this default.` | Helper / bridge preserving `invoke-super` dispatch to an interface `default` method without triggering subclass overrides. |
+| `// ASC: preserve the receiver of invoke-super.` | Synthetic bridge preserving the exact `invoke-super` receiver type when Java's `super.m()` would resolve differently. |
+| `/* ASC: invoke-super on the original receiver */` | Inline call-site annotation on a call routed through the `invoke-super` receiver-preserving bridge. |
+| `/* ASC: typed null receiver */` | Inline annotation noting a typed `((Cls) null)` receiver cast preserved for overload resolution or exact NPE/dispatch semantics. |
+| `/* ASC: erased store */` | Inline annotation noting an erased cast needed on a field/array store due to JVM generic erasure. |
+| `/* ASC: class initialization */` | Inline `Class.forName(T.class.getName())` statement preserving a DEX `sget` whose sole observable effect is triggering `<clinit>`. |
+| `// ASC: read the default zero so uses initialize this interface.` | Interface field initialized via a non-constant helper read so JLS §15.28 does not inline the constant and skip `<clinit>`. |
+| `// ASC: keep reads of this field active for class initialization.` | Prevents `javac` constant-inlining of a static field whose read triggers class initialization in DEX. |
+| `// ASC: initialize the holder when the interface is initialized.` | Links a synthetic `AscStatic` holder class so interface `<clinit>` executes its bytecode faithfully. |
+| `/* ASC: %s */` | Inline enum-ordinal / constant annotation (e.g. `if (n == 2 /* ASC: Color.BLUE */)`) mapping a numeric ordinal back to its enum constant name without altering the compiled integer. |
+
+### 4.6 Annotations Incompatible with Java Targets
+
+| Marker | Meaning & Agent Guidance |
+|---|---|
+| `/* ASC: Kotlin @file:JvmName is not a Java TYPE annotation: %s */` | Kotlin file-level `@JvmName` retained in DEX class annotations but illegal as a Java `TYPE` annotation; commented out so `javac` compiles cleanly. |
+| `/* ASC: Kotlin property annotation target not valid on Java METHOD: %s */` | Kotlin `@Target(AnnotationTarget.PROPERTY)` annotation placed on synthetic `static void *$annotations()` holder methods (Java `@Target({})`); commented out while preserving `@Deprecated` and all normal method annotations. |
