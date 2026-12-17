@@ -544,6 +544,18 @@ class Siblings:
                 for above in (found[0],) + found[1]:
                     if above in h_every and above not in kept:
                         queue.append(above)
+                enc_info = enclosing.get(name)
+                if enc_info is not None:
+                    outer = enc_info[0]
+                    if outer in h_every and outer not in kept:
+                        queue.append(outer)
+                start = max(1, name.rfind('/') + 1)
+                cut = name.find('$', start)
+                while cut > 0:
+                    outer = name[:cut] + ';'
+                    if outer in h_every and outer not in kept:
+                        queue.append(outer)
+                    cut = name.find('$', cut + 1)
             self._where = {name: h_where[name] for name in kept}
             self._classes = kept
 
@@ -872,6 +884,7 @@ class Siblings:
                         where[name] = place
                 named |= others
         kept, queue = {}, [name for name in named if name in every]
+        enc_map = self._inner[0] if self._inner is not None else {}
         while queue:
             name = queue.pop()
             if name in kept:
@@ -880,6 +893,18 @@ class Siblings:
             for above in (found[0],) + found[1]:
                 if above in every and above not in kept:
                     queue.append(above)
+            enc_info = enc_map.get(name)
+            if enc_info is not None:
+                outer = enc_info[0]
+                if outer in every and outer not in kept:
+                    queue.append(outer)
+            start = max(1, name.rfind('/') + 1)
+            cut = name.find('$', start)
+            while cut > 0:
+                outer = name[:cut] + ';'
+                if outer in every and outer not in kept:
+                    queue.append(outer)
+                cut = name.find('$', cut + 1)
         self._where = {name: where[name] for name in kept}
         return kept
 

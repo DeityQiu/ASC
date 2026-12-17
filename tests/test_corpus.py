@@ -20921,6 +20921,79 @@ class CheckLocks {
             self.assertNotIn('pkg/Fn2', [l for l in demo_blk.splitlines() if 'checkcast' in l], demo_blk)
             self.assertEqual(demo_blk.count('checkcast'), 1, demo_blk)  # Box.get() -> String only
 
+    def test_cross_dex_inner_class_includes_outer_fields_for_member_disambiguation(self):
+        """DEX 1 referencing only Outer$b (never Outer directly) must still see
+        Outer's declared fields in DEX 2 so member_name agrees with DEX 2 and stubs."""
+        import shutil
+        import subprocess
+        import tempfile
+        import zipfile
+        from droidasc.asc_client import siblings
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s1, s2 = root / 's1' / 'p', root / 's2' / 'p'
+            c1, c2 = root / 'c1', root / 'c2'
+            d1, d2 = root / 'd1', root / 'd2'
+            for p in (s1, s2, c1, c2, d1, d2):
+                p.mkdir(parents=True)
+            # DEX 2 defines Outer with field `b` AND nested interface `Outer$b`
+            (s2 / 'Outer.java').write_text(
+                'package p;\npublic class Outer {\n'
+                '    public int b;\n'
+                '    public interface b { int call(); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            # DEX 1 implements ONLY Outer.b (never mentions Outer in field/method/type_ids directly)
+            (s1 / 'Impl.java').write_text(
+                'package p;\npublic class Impl implements Outer.b {\n'
+                '    public int call() { return 42; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(['javac', '--release', '17', '-d', str(c2), str(s2 / 'Outer.java')], check=True)
+            subprocess.run(['javac', '--release', '17', '-cp', str(c2), '-d', str(c1), str(s1 / 'Impl.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(d2),
+                 str(c2 / 'p' / 'Outer.class'), str(c2 / 'p' / 'Outer$b.class')],
+                check=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(d1),
+                 str(c1 / 'p' / 'Impl.class')],
+                check=True,
+            )
+            apk = root / 'two.apk'
+            with zipfile.ZipFile(apk, 'w') as zf:
+                zf.write(d1 / 'classes.dex', 'classes.dex')
+                zf.write(d2 / 'classes.dex', 'classes2.dex')
+            dex1 = (d1 / 'classes.dex').read_bytes()
+            dex2 = (d2 / 'classes.dex').read_bytes()
+            app = siblings.of_apk(str(apk))
+            self.assertIsNotNone(app.cls('Lp/Outer;'))
+            self.assertIn('b', app.field_names('Lp/Outer;'))
+            h = AscHandler()
+            h.siblings = app
+            src_outer = h.getclass(dex2, 'Lp/Outer;')
+            src_impl = h.getclass(dex1, 'Lp/Impl;')
+            self.assertIn('interface b_', src_outer, src_outer)
+            self.assertIn('Outer.b_', src_impl, src_impl)
+            re_s = root / 're' / 'p'
+            re_c = root / 're_c'
+            re_s.mkdir(parents=True)
+            re_c.mkdir()
+            (re_s / 'Outer.java').write_text(src_outer, encoding='utf-8')
+            (re_s / 'Impl.java').write_text(src_impl, encoding='utf-8')
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_c), str(re_s / 'Outer.java'), str(re_s / 'Impl.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_outer}\n{src_impl}')
+
 
 if __name__ == '__main__':
     unittest.main()
