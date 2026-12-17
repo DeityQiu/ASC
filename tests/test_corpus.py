@@ -21325,6 +21325,31 @@ class CheckLocks {
         self.assertIn('(CharSequence)', m_str, src)
         self.assertNotIn('(CharSequence)', m_cs, src)
 
+    def test_kotlin_property_annotations_holder_comments_out_non_method_annotations(self):
+        """Kotlin places @Target(AnnotationTarget.PROPERTY) annotations (Java @Target({}))
+        onto synthetic `static void getFoo$annotations()` methods; commenting out non-@Deprecated
+        annotations on those synthetic holders keeps javac happy while preserving @Deprecated."""
+        from types import SimpleNamespace
+        from droidasc.asc_core.utils import decompiler as asc_dec
+
+        class _FakeMethod:
+            def __init__(self, flags):
+                self._flags = flags
+            def get_access_flags(self):
+                return self._flags
+
+        holder = SimpleNamespace(name='getHeaders$annotations', type='V', method=_FakeMethod(0x1009))
+        normal = SimpleNamespace(name='getHeaders', type='V', method=_FakeMethod(0x0001))
+        non_synth = SimpleNamespace(name='getHeaders$annotations', type='V', method=_FakeMethod(0x0009))
+
+        self.assertIn(
+            '/* ASC: Kotlin property annotation target not valid on Java METHOD: @Field */',
+            asc_dec._format_method_annotation(holder, '@Field'),
+        )
+        self.assertEqual(asc_dec._format_method_annotation(holder, '@Deprecated'), '@Deprecated')
+        self.assertEqual(asc_dec._format_method_annotation(normal, '@Field'), '@Field')
+        self.assertEqual(asc_dec._format_method_annotation(non_synth, '@Field'), '@Field')
+
 
 if __name__ == '__main__':
     unittest.main()

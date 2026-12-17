@@ -319,13 +319,42 @@ def patched_dvclass_process_method(self, num: int) -> None:
 
 decompile.DvClass.process_method = patched_dvclass_process_method
 
+def _is_kotlin_property_annotations_holder(dvmethod) -> bool:
+    """Kotlin emits synthetic `static void *$annotations(...)` holder methods for
+    `@Target(AnnotationTarget.PROPERTY)` annotations (Java `@Target({})`), which
+    javac rejects when placed on a Java method declaration."""
+    name = getattr(dvmethod, "name", "") or ""
+    if not name.endswith("$annotations"):
+        return False
+    if getattr(dvmethod, "type", None) != "V":
+        return False
+    m = getattr(dvmethod, "method", None)
+    raw_flags = m.get_access_flags() if (m is not None and hasattr(m, "get_access_flags")) else 0
+    return (raw_flags & 0x1008) == 0x1008
+
+
+def _format_method_annotation(dvmethod, annotation: str) -> str:
+    if _is_kotlin_property_annotations_holder(dvmethod) and not (
+        annotation in ("@Deprecated", "@java.lang.Deprecated")
+        or annotation.startswith(("@Deprecated(", "@java.lang.Deprecated("))
+    ):
+        return (
+            "/* ASC: Kotlin property annotation target not valid on Java METHOD: %s */"
+            % annotation
+        )
+    return annotation
+
+
 _orig_dvmethod_get_source = decompile.DvMethod.get_source
 def patched_dvmethod_get_source(self) -> str:
     source = _orig_dvmethod_get_source(self)
     annotations = getattr(self, "_asc_annotations", None)
     if not annotations or not source:
         return source
-    return "".join("\n    %s" % annotation for annotation in annotations) + source
+    return "".join(
+        "\n    %s" % _format_method_annotation(self, annotation)
+        for annotation in annotations
+    ) + source
 
 decompile.DvMethod.get_source = patched_dvmethod_get_source
 _orig_dvmethod_get_source_ext = decompile.DvMethod.get_source_ext
@@ -334,7 +363,10 @@ def patched_dvmethod_get_source_ext(self) -> list[tuple]:
     annotations = getattr(self, "_asc_annotations", None)
     if not annotations:
         return source
-    prefix = "".join("\n    %s" % annotation for annotation in annotations)
+    prefix = "".join(
+        "\n    %s" % _format_method_annotation(self, annotation)
+        for annotation in annotations
+    )
     return [("ASC_ANNOTATIONS", prefix)] + source
 
 decompile.DvMethod.get_source_ext = patched_dvmethod_get_source_ext
