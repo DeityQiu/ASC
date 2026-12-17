@@ -896,19 +896,32 @@ def parse_class_file(data: bytes):
             if (name, desc) != ('<clinit>', '()V') or flags != 8 or not code or handlers:
                 continue
             if (
-                len(code) < 7 or (len(code) - 7) % 6 or code[-7::3] != b'\xb8\xb3\xb1'
+                len(code) < 7 or code[-7::3] != b'\xb8\xb3\xb1'
                 or resolve_ref(struct.unpack_from('>H', code, -6)[0]) != (this_cls + '$AscStatic', 'done', '()Z')
                 or resolve_ref(struct.unpack_from('>H', code, -3)[0]) != (this_cls, 'ASC_INITIALISED', 'Z')
             ):
                 continue
             markers = set()
-            for pc in range(0, len(code) - 7, 6):
-                if code[pc:pc + 6:3] != b'\xb2\xb3' or code[pc + 1:pc + 3] != code[pc + 4:pc + 6]:
+            pc_t = 0
+            end_t = len(code) - 7
+            while pc_t < end_t:
+                if (
+                    pc_t + 6 <= end_t
+                    and code[pc_t : pc_t + 6 : 3] == b'\xb2\xb3'
+                    and code[pc_t + 1 : pc_t + 3] == code[pc_t + 4 : pc_t + 6]
+                ):
+                    owner, field, fd = resolve_ref(struct.unpack_from('>H', code, pc_t + 1)[0])
+                    if owner != this_cls or fd != 'I' or (field, fd, 0x19) not in decl_fields or field in markers:
+                        break
+                    markers.add(field)
+                    pc_t += 6
+                elif pc_t + 4 <= end_t and code[pc_t : pc_t + 2] == b'\x01\xb3':
+                    owner, field, fd = resolve_ref(struct.unpack_from('>H', code, pc_t + 2)[0])
+                    if owner != this_cls or not fd.startswith(('L', '[')) or (field, fd, 0x19) not in decl_fields:
+                        break
+                    pc_t += 4
+                else:
                     break
-                owner, field, fd = resolve_ref(struct.unpack_from('>H', code, pc + 1)[0])
-                if owner != this_cls or fd != 'I' or (field, fd, 0x19) not in decl_fields or field in markers:
-                    break
-                markers.add(field)
             else:
                 asc_trigger_fields = frozenset(markers)
     elif this_cls.endswith('$AscStatic') and cflags & 0x10 and sup_cls == 'java/lang/Object' and not itfs:
@@ -3869,6 +3882,543 @@ def scan_dex_method_invokes(dex, method):
     return invokes
 
 
+def _dex_has_monitor_exit(dex, method) -> bool:
+    """Return True if a DEX method contains at least one monitor-exit (0x1E)."""
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    off = method._code_off
+    if off == 0:
+        return False
+    buf = dex.buf
+    insns_size = _I(buf, off + 12)[0]
+    pos = off + 16
+    end = pos + insns_size * 2
+    while pos < end:
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            if kind == 1:
+                units = count * 2 + 4
+            elif kind == 2:
+                units = count * 4 + 2
+            else:
+                units = (_I(buf, pos + 4)[0] * count + 1) // 2 + 4
+            pos += units * 2
+            continue
+        if op == 0x1E:
+            return True
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        pos += known.oplen * 2
+    return False
+
+
+def _read_uleb128(buf, pos: int):
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _s32_val(v: int) -> int:
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _s64_val(v: int) -> int:
+    v &= 0xFFFFFFFFFFFFFFFF
+    return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
+
+
+def _scan_dex_reachable_invokes(dex, method, const_sfield_fn, is_checked_exc_fn):
+    """Return (reachable_invokes, all_invokes) using sound JLS constant-folding & checked-catch reachability.
+
+    Only prunes:
+      1. Branch arms statically proven unreachable from literal constants or JLS §15.28
+         compile-time constant `static final` primitive fields (never written in `<clinit>`
+         and never live-read via `getstatic` in `.class`).
+      2. Catch handlers for provably checked exceptions whose reachable `try` instructions
+         contain zero `invoke-*` or `athrow` opcodes (non-invoke/non-athrow Dalvik ops
+         cannot throw checked exceptions).
+    """
+    import math
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    off = method._code_off
+    if off == 0:
+        return [], []
+    buf = dex.buf
+    tries_size = _H(buf, off + 6)[0]
+    insns_size = _I(buf, off + 12)[0]
+    if insns_size == 0:
+        return [], []
+    start = off + 16
+    end = start + insns_size * 2
+
+    leaders = {0}
+    tries_list = []
+    if tries_size > 0:
+        pad = 2 if (insns_size & 1) else 0
+        t_pos = end + pad
+        h_base = t_pos + tries_size * 8
+        for ti in range(tries_size):
+            s_addr = _I(buf, t_pos + ti * 8)[0]
+            i_cnt, h_off = struct.unpack_from('<HH', buf, t_pos + ti * 8 + 4)
+            hp = h_base + h_off
+            b0 = buf[hp]
+            if b0 < 0x80:
+                h_size = b0 - 0x80 if (b0 & 0x40) else b0
+                hp += 1
+            else:
+                v, sh = 0, 0
+                while True:
+                    bb = buf[hp]
+                    hp += 1
+                    v |= (bb & 0x7F) << sh
+                    sh += 7
+                    if not (bb & 0x80):
+                        if sh < 64 and (bb & 0x40):
+                            v |= -(1 << sh)
+                        break
+                h_size = v
+            h_pairs = []
+            for _ in range(abs(h_size)):
+                t_idx, hp = _read_uleb128(buf, hp)
+                h_addr, hp = _read_uleb128(buf, hp)
+                h_pairs.append((dex.get_type(t_idx).descriptor, h_addr))
+                leaders.add(h_addr)
+            if h_size <= 0:
+                ca_addr, hp = _read_uleb128(buf, hp)
+                h_pairs.append((None, ca_addr))
+                leaders.add(ca_addr)
+            leaders.add(s_addr)
+            if s_addr + i_cnt < insns_size:
+                leaders.add(s_addr + i_cnt)
+            tries_list.append((s_addr, s_addr + i_cnt, tuple(h_pairs)))
+
+    insns = []
+    pos = start
+    while pos < end:
+        u = (pos - start) // 2
+        op = buf[pos]
+        if op == 0x00 and buf[pos + 1] in (1, 2, 3):
+            kind, count = buf[pos + 1], _H(buf, pos + 2)[0]
+            if kind == 1:
+                units = count * 2 + 4
+            elif kind == 2:
+                units = count * 4 + 2
+            else:
+                units = (_I(buf, pos + 4)[0] * count + 1) // 2 + 4
+            pos += units * 2
+            continue
+        known = dvm_opcodes.get(op)
+        if known is None:
+            break
+        nu = u + known.oplen
+        insns.append((u, nu, op, pos))
+        if op == 0x28:
+            t = u + _b(buf, pos + 1)[0]
+            leaders.add(t)
+            if nu < insns_size:
+                leaders.add(nu)
+        elif op == 0x29:
+            t = u + _h(buf, pos + 2)[0]
+            leaders.add(t)
+            if nu < insns_size:
+                leaders.add(nu)
+        elif op == 0x2A:
+            t = u + _i(buf, pos + 2)[0]
+            leaders.add(t)
+            if nu < insns_size:
+                leaders.add(nu)
+        elif 0x32 <= op <= 0x3D:
+            t = u + _h(buf, pos + 2)[0]
+            leaders.add(t)
+            if nu < insns_size:
+                leaders.add(nu)
+        elif op in (0x2B, 0x2C):
+            rel = _i(buf, pos + 2)[0]
+            p_off = start + (u + rel) * 2
+            if start <= p_off < end:
+                cnt = _H(buf, p_off + 2)[0]
+                if op == 0x2B:
+                    for k in range(cnt):
+                        if p_off + 8 + 4 * k + 4 <= end:
+                            leaders.add(u + _i(buf, p_off + 8 + 4 * k)[0])
+                else:
+                    for k in range(cnt):
+                        if p_off + 4 + 4 * cnt + 4 * k + 4 <= end:
+                            leaders.add(u + _i(buf, p_off + 4 + 4 * cnt + 4 * k)[0])
+            if nu < insns_size:
+                leaders.add(nu)
+        elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27):
+            if nu < insns_size:
+                leaders.add(nu)
+        pos += known.oplen * 2
+
+    unit_to_idx = {u: idx for idx, (u, _, _, _) in enumerate(insns)}
+    sorted_leaders = sorted(u for u in leaders if u in unit_to_idx)
+    if not sorted_leaders:
+        return [], []
+    leader_to_bi = {u: bi for bi, u in enumerate(sorted_leaders)}
+    blocks = []
+    for bi, lu in enumerate(sorted_leaders):
+        lo = unit_to_idx[lu]
+        hi = unit_to_idx[sorted_leaders[bi + 1]] if bi + 1 < len(sorted_leaders) else len(insns)
+        blocks.append(insns[lo:hi])
+
+    def _kill_dst(st, op, ipos):
+        if op in (0x0A, 0x0C, 0x0D, 0x1A, 0x1B, 0x1C, 0x1F, 0x22, 0x23, 0x26):
+            st.pop(buf[ipos + 1], None)
+        elif op == 0x0B:
+            r = buf[ipos + 1]
+            st.pop(r, None)
+            st.pop(r + 1, None)
+        elif op in (0x20, 0x21):
+            st.pop(buf[ipos + 1] & 0xF, None)
+        elif 0x44 <= op <= 0x4A:
+            r = buf[ipos + 1]
+            st.pop(r, None)
+            if op == 0x45:
+                st.pop(r + 1, None)
+        elif 0x52 <= op <= 0x58:
+            r = buf[ipos + 1] & 0xF
+            st.pop(r, None)
+            if op == 0x53:
+                st.pop(r + 1, None)
+        elif 0x7B <= op <= 0x8F:
+            r = buf[ipos + 1] & 0xF
+            st.pop(r, None)
+            if op in (0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x89, 0x8B):
+                st.pop(r + 1, None)
+        elif 0x90 <= op <= 0xAF:
+            r = buf[ipos + 1]
+            st.pop(r, None)
+            if (0x9B <= op <= 0xA5) or (0xAB <= op <= 0xAF):
+                st.pop(r + 1, None)
+        elif 0xB0 <= op <= 0xCF:
+            r = buf[ipos + 1] & 0xF
+            st.pop(r, None)
+            if (0xBB <= op <= 0xC5) or (0xCB <= op <= 0xCF):
+                st.pop(r + 1, None)
+        elif 0xD0 <= op <= 0xE2:
+            st.pop(buf[ipos + 1] & 0xF, None)
+
+    def _f32_from_i32(iv: int) -> float:
+        return struct.unpack('<f', struct.pack('<I', iv & 0xFFFFFFFF))[0]
+
+    def _f64_from_i64(lv: int) -> float:
+        return struct.unpack('<d', struct.pack('<Q', lv & 0xFFFFFFFFFFFFFFFF))[0]
+
+    def _i32_from_f32(fv: float) -> int:
+        return _s32_val(struct.unpack('<I', struct.pack('<f', fv))[0])
+
+    def _i64_from_f64(dv: float) -> int:
+        return _s64_val(struct.unpack('<Q', struct.pack('<d', dv))[0])
+
+    entry_state = {}
+    reachable_bis = set()
+    worklist = collections.deque()
+
+    def _enqueue(target_u, out_st):
+        bi = leader_to_bi.get(target_u)
+        if bi is None:
+            return
+        if bi not in entry_state:
+            entry_state[bi] = dict(out_st)
+            reachable_bis.add(bi)
+            worklist.append(bi)
+        else:
+            prev = entry_state[bi]
+            changed = False
+            for r in list(prev.keys()):
+                if r not in out_st or out_st[r] != prev[r]:
+                    del prev[r]
+                    changed = True
+            if changed:
+                worklist.append(bi)
+
+    _enqueue(0, {})
+    while worklist:
+        bi = worklist.popleft()
+        st = dict(entry_state[bi])
+        blk = blocks[bi]
+        falls_through = True
+        for u, nu, op, ipos in blk:
+            # Propagate exception edges for any active try range covering unit u.
+            if tries_list:
+                can_throw_checked = (0x6E <= op <= 0x78) or op == 0x27
+                for s_a, e_a, h_pairs in tries_list:
+                    if s_a <= u < e_a:
+                        for etype, h_u in h_pairs:
+                            if etype is None or not is_checked_exc_fn(etype):
+                                _enqueue(h_u, {})
+                            elif can_throw_checked:
+                                _enqueue(h_u, {})
+            # Abstract constant transfer.
+            if op == 0x12:
+                b1 = buf[ipos + 1]
+                r = b1 & 0xF
+                val = (b1 >> 4)
+                if val >= 8:
+                    val -= 16
+                st[r] = ('I', val)
+            elif op == 0x13:
+                st[buf[ipos + 1]] = ('I', _h(buf, ipos + 2)[0])
+            elif op == 0x14:
+                st[buf[ipos + 1]] = ('I', _i(buf, ipos + 2)[0])
+            elif op == 0x15:
+                st[buf[ipos + 1]] = ('I', _s32_val(_H(buf, ipos + 2)[0] << 16))
+            elif op == 0x16:
+                r = buf[ipos + 1]
+                st[r] = ('J', _h(buf, ipos + 2)[0])
+                st.pop(r + 1, None)
+            elif op == 0x17:
+                r = buf[ipos + 1]
+                st[r] = ('J', _i(buf, ipos + 2)[0])
+                st.pop(r + 1, None)
+            elif op == 0x18:
+                r = buf[ipos + 1]
+                st[r] = ('J', struct.unpack_from('<q', buf, ipos + 2)[0])
+                st.pop(r + 1, None)
+            elif op == 0x19:
+                r = buf[ipos + 1]
+                st[r] = ('J', _s64_val(_H(buf, ipos + 2)[0] << 48))
+                st.pop(r + 1, None)
+            elif op in (0x01, 0x07):
+                b1 = buf[ipos + 1]
+                dst, src = b1 & 0xF, (b1 >> 4) & 0xF
+                if src in st:
+                    st[dst] = st[src]
+                else:
+                    st.pop(dst, None)
+            elif op in (0x02, 0x08):
+                dst, src = buf[ipos + 1], _H(buf, ipos + 2)[0]
+                if src in st:
+                    st[dst] = st[src]
+                else:
+                    st.pop(dst, None)
+            elif op in (0x03, 0x09):
+                dst, src = _H(buf, ipos + 2)[0], _H(buf, ipos + 4)[0]
+                if src in st:
+                    st[dst] = st[src]
+                else:
+                    st.pop(dst, None)
+            elif op == 0x04:
+                b1 = buf[ipos + 1]
+                dst, src = b1 & 0xF, (b1 >> 4) & 0xF
+                if src in st:
+                    st[dst] = st[src]
+                else:
+                    st.pop(dst, None)
+                st.pop(dst + 1, None)
+            elif op == 0x05:
+                dst, src = buf[ipos + 1], _H(buf, ipos + 2)[0]
+                if src in st:
+                    st[dst] = st[src]
+                else:
+                    st.pop(dst, None)
+                st.pop(dst + 1, None)
+            elif op == 0x06:
+                dst, src = _H(buf, ipos + 2)[0], _H(buf, ipos + 4)[0]
+                if src in st:
+                    st[dst] = st[src]
+                else:
+                    st.pop(dst, None)
+                st.pop(dst + 1, None)
+            elif 0x60 <= op <= 0x66:
+                r = buf[ipos + 1]
+                df_s = dex.get_field(_H(buf, ipos + 2)[0])
+                fo_sd = df_s.cls.fullname
+                fo_si = fo_sd[1:-1] if fo_sd.startswith('L') else fo_sd
+                cst = const_sfield_fn(fo_si, df_s.name, df_s.type.descriptor) if const_sfield_fn else None
+                if cst is not None:
+                    st[r] = cst
+                else:
+                    st.pop(r, None)
+                if op == 0x61:
+                    st.pop(r + 1, None)
+            elif op == 0x7B:
+                b1 = buf[ipos + 1]
+                dst, src = b1 & 0xF, (b1 >> 4) & 0xF
+                sv = st.get(src)
+                if sv is not None and sv[0] == 'I':
+                    st[dst] = ('I', _s32_val(-sv[1]))
+                else:
+                    st.pop(dst, None)
+            elif op in (0x81, 0x82, 0x83, 0x84, 0x87, 0x89, 0x8A, 0x8C, 0x8D, 0x8E, 0x8F):
+                b1 = buf[ipos + 1]
+                dst, src = b1 & 0xF, (b1 >> 4) & 0xF
+                sv = st.get(src)
+                res_v = None
+                if sv is not None:
+                    if op == 0x81 and sv[0] == 'I':
+                        res_v = ('J', sv[1])
+                    elif op == 0x82 and sv[0] == 'I':
+                        res_v = ('I', _i32_from_f32(float(sv[1])))
+                    elif op == 0x83 and sv[0] == 'I':
+                        res_v = ('J', _i64_from_f64(float(sv[1])))
+                    elif op == 0x84 and sv[0] == 'J':
+                        res_v = ('I', _s32_val(sv[1]))
+                    elif op == 0x89 and sv[0] == 'I':
+                        res_v = ('J', _i64_from_f64(_f32_from_i32(sv[1])))
+                    elif op == 0x8C and sv[0] == 'J':
+                        try:
+                            res_v = ('I', _i32_from_f32(_f64_from_i64(sv[1])))
+                        except OverflowError:
+                            res_v = None
+                    elif op == 0x8D and sv[0] == 'I':
+                        b8 = sv[1] & 0xFF
+                        res_v = ('I', b8 - 256 if b8 >= 128 else b8)
+                    elif op == 0x8E and sv[0] == 'I':
+                        res_v = ('I', sv[1] & 0xFFFF)
+                    elif op == 0x8F and sv[0] == 'I':
+                        s16 = sv[1] & 0xFFFF
+                        res_v = ('I', s16 - 65536 if s16 >= 32768 else s16)
+                if res_v is not None:
+                    st[dst] = res_v
+                else:
+                    st.pop(dst, None)
+                if op in (0x81, 0x83, 0x89):
+                    st.pop(dst + 1, None)
+            elif op in (0xDD, 0xDF):
+                dst, src = buf[ipos + 1], buf[ipos + 2]
+                lit = _b(buf, ipos + 3)[0]
+                sv = st.get(src)
+                if sv is not None and sv[0] == 'I':
+                    nv = (sv[1] & lit) if op == 0xDD else (sv[1] ^ lit)
+                    st[dst] = ('I', _s32_val(nv))
+                else:
+                    st.pop(dst, None)
+            elif 0x2D <= op <= 0x31:
+                dst, r1, r2 = buf[ipos + 1], buf[ipos + 2], buf[ipos + 3]
+                v1, v2 = st.get(r1), st.get(r2)
+                cmp_res = None
+                if op in (0x2D, 0x2E) and v1 and v2 and v1[0] == 'I' and v2[0] == 'I':
+                    f1, f2 = _f32_from_i32(v1[1]), _f32_from_i32(v2[1])
+                    if math.isnan(f1) or math.isnan(f2):
+                        cmp_res = -1 if op == 0x2D else 1
+                    else:
+                        cmp_res = -1 if f1 < f2 else (1 if f1 > f2 else 0)
+                elif op in (0x2F, 0x30) and v1 and v2 and v1[0] == 'J' and v2[0] == 'J':
+                    d1, d2 = _f64_from_i64(v1[1]), _f64_from_i64(v2[1])
+                    if math.isnan(d1) or math.isnan(d2):
+                        cmp_res = -1 if op == 0x2F else 1
+                    else:
+                        cmp_res = -1 if d1 < d2 else (1 if d1 > d2 else 0)
+                elif op == 0x31 and v1 and v2 and v1[0] == 'J' and v2[0] == 'J':
+                    cmp_res = -1 if v1[1] < v2[1] else (1 if v1[1] > v2[1] else 0)
+                if cmp_res is not None:
+                    st[dst] = ('I', cmp_res)
+                else:
+                    st.pop(dst, None)
+            elif op == 0x28:
+                _enqueue(u + _b(buf, ipos + 1)[0], st)
+                falls_through = False
+            elif op == 0x29:
+                _enqueue(u + _h(buf, ipos + 2)[0], st)
+                falls_through = False
+            elif op == 0x2A:
+                _enqueue(u + _i(buf, ipos + 2)[0], st)
+                falls_through = False
+            elif 0x32 <= op <= 0x37:
+                b1 = buf[ipos + 1]
+                r1, r2 = b1 & 0xF, (b1 >> 4) & 0xF
+                tgt = u + _h(buf, ipos + 2)[0]
+                v1, v2 = st.get(r1), st.get(r2)
+                taken = None
+                if v1 is not None and v2 is not None and v1[0] == 'I' and v2[0] == 'I':
+                    a, b = v1[1], v2[1]
+                    taken = (
+                        a == b if op == 0x32 else
+                        a != b if op == 0x33 else
+                        a < b if op == 0x34 else
+                        a >= b if op == 0x35 else
+                        a > b if op == 0x36 else
+                        a <= b
+                    )
+                if taken is True:
+                    _enqueue(tgt, st)
+                    falls_through = False
+                elif taken is False:
+                    pass
+                else:
+                    _enqueue(tgt, st)
+            elif 0x38 <= op <= 0x3D:
+                r1 = buf[ipos + 1]
+                tgt = u + _h(buf, ipos + 2)[0]
+                v1 = st.get(r1)
+                taken = None
+                if v1 is not None and v1[0] == 'I':
+                    a = v1[1]
+                    taken = (
+                        a == 0 if op == 0x38 else
+                        a != 0 if op == 0x39 else
+                        a < 0 if op == 0x3A else
+                        a >= 0 if op == 0x3B else
+                        a > 0 if op == 0x3C else
+                        a <= 0
+                    )
+                if taken is True:
+                    _enqueue(tgt, st)
+                    falls_through = False
+                elif taken is False:
+                    pass
+                else:
+                    _enqueue(tgt, st)
+            elif op in (0x2B, 0x2C):
+                rel = _i(buf, ipos + 2)[0]
+                p_off = start + (u + rel) * 2
+                if start <= p_off < end:
+                    cnt = _H(buf, p_off + 2)[0]
+                    if op == 0x2B:
+                        for k in range(cnt):
+                            if p_off + 8 + 4 * k + 4 <= end:
+                                _enqueue(u + _i(buf, p_off + 8 + 4 * k)[0], st)
+                    else:
+                        for k in range(cnt):
+                            if p_off + 4 + 4 * cnt + 4 * k + 4 <= end:
+                                _enqueue(u + _i(buf, p_off + 4 + 4 * cnt + 4 * k)[0], st)
+            elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27):
+                falls_through = False
+            else:
+                _kill_dst(st, op, ipos)
+        if falls_through and blk:
+            _enqueue(blk[-1][1], st)
+
+    all_invokes = []
+    reach_invokes = []
+    for bi, blk in enumerate(blocks):
+        is_reach = bi in reachable_bis
+        for _, _, op, ipos in blk:
+            if op in (0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78):
+                midx = _H(buf, ipos + 2)[0]
+                dm_i = dex.get_method(midx)
+                owner_desc = dm_i.cls.fullname
+                owner_int = owner_desc[1:-1] if owner_desc.startswith('L') else owner_desc
+                proto = dm_i.prototype
+                p_str = ''.join(p.descriptor for p in proto.parameters_type)
+                r_str = dex.get_type(proto.return_type_idx).descriptor
+                ikind = {
+                    0x6E: 'virtual', 0x74: 'virtual',
+                    0x6F: 'super',   0x75: 'super',
+                    0x70: 'direct',  0x76: 'direct',
+                    0x71: 'static',  0x77: 'static',
+                    0x72: 'interface', 0x78: 'interface',
+                }[op]
+                item = (ikind, owner_int, dm_i.name, f'({p_str}){r_str}')
+                all_invokes.append(item)
+                if is_reach:
+                    reach_invokes.append(item)
+    return reach_invokes, all_invokes
+
+
 def _sb_segs_add_lit(segs: tuple, lit_u16: bytes) -> tuple:
     return segs + (('LIT', lit_u16),)
 
@@ -6670,6 +7220,110 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     provenance_shifts = []
     cstr_field_cache = {}
     dex_str_u16_cache = {}
+    jls_const_owner_cache = {}
+
+    def _owner_jls_consts(owner_int: str) -> dict:
+        cached = jls_const_owner_cache.get(owner_int)
+        if cached is not None:
+            return cached
+        cdesc_k = f'L{owner_int};'
+        rec_k = cls_records.get(cdesc_k)
+        if rec_k is None:
+            jls_const_owner_cache[owner_int] = {}
+            return {}
+        dx_k, _, cdef_k, _ = rec_k
+        cand_fs = [
+            f
+            for f in cdef_k.fields
+            if (f.access_flags & 0x0018) == 0x0018
+            and f.type.descriptor in ('Z', 'B', 'S', 'C', 'I', 'J', 'F', 'D')
+        ]
+        if not cand_fs:
+            jls_const_owner_cache[owner_int] = {}
+            return {}
+        from droidasc.asc_core.models.dvm_opcode import opcodes as _dvm_ops_jls
+        from droidasc.gates.const_check import parse_dex_static_values as _parse_dex_sv
+
+        clinit_written = set()
+        for m_k in cdef_k.methods:
+            if m_k.name == '<clinit>' and m_k._code_off:
+                buf_k = dx_k.buf
+                ins_sz_k = _I(buf_k, m_k._code_off + 12)[0]
+                p_k = m_k._code_off + 16
+                end_k = p_k + ins_sz_k * 2
+                while p_k < end_k:
+                    op_k = buf_k[p_k]
+                    if op_k == 0x00 and buf_k[p_k + 1] in (1, 2, 3):
+                        kd_k, cnt_k = buf_k[p_k + 1], _H(buf_k, p_k + 2)[0]
+                        un_k = (
+                            cnt_k * 2 + 4
+                            if kd_k == 1
+                            else (cnt_k * 4 + 2 if kd_k == 2 else (_I(buf_k, p_k + 4)[0] * cnt_k + 1) // 2 + 4)
+                        )
+                        p_k += un_k * 2
+                        continue
+                    kn_k = _dvm_ops_jls.get(op_k)
+                    if kn_k is None:
+                        break
+                    if 0x67 <= op_k <= 0x6D:
+                        df_w = dx_k.get_field(_H(buf_k, p_k + 2)[0])
+                        if df_w.cls.fullname == cdesc_k:
+                            clinit_written.add((df_w.name, df_w.type.descriptor))
+                    p_k += kn_k.oplen * 2
+        sv_map = {}
+        for f_sv, k_sv, v_sv in _parse_dex_sv(dx_k, cdef_k, {}):
+            sv_map[(f_sv.name, f_sv.type.descriptor)] = (k_sv, v_sv)
+        f_out = {}
+        for f_c in cand_fs:
+            fd_c = f_c.type.descriptor
+            key_c = (f_c.name, fd_c)
+            if key_c in clinit_written:
+                continue
+            _, v_c = sv_map.get(key_c, ('I', 0))
+            if fd_c == 'Z':
+                f_out[key_c] = ('I', 1 if (int(v_c) & 1) else 0)
+            elif fd_c in ('B', 'S', 'C', 'I', 'F'):
+                f_out[key_c] = ('I', _s32_val(int(v_c)))
+            elif fd_c in ('J', 'D'):
+                f_out[key_c] = ('J', _s64_val(int(v_c)))
+        jls_const_owner_cache[owner_int] = f_out
+        return f_out
+
+    def _lookup_dex_jls_const_field(owner_int: str, fname: str, fdesc: str):
+        key_f = (fname, fdesc)
+        hit = _owner_jls_consts(owner_int).get(key_f)
+        if hit is not None:
+            return hit
+        seen_a = {f'L{owner_int};'}
+        sup_a, itfs_a = get_hierarchy(f'L{owner_int};')
+        q_a = list(itfs_a) + ([sup_a] if sup_a else [])
+        while q_a and len(seen_a) < 16:
+            ad = q_a.pop(0)
+            if not ad or ad in seen_a or not ad.startswith('L'):
+                continue
+            seen_a.add(ad)
+            hit_a = _owner_jls_consts(ad[1:-1]).get(key_f)
+            if hit_a is not None:
+                return hit_a
+            s_n, i_n = get_hierarchy(ad)
+            q_a.extend(i_n)
+            if s_n:
+                q_a.append(s_n)
+        return None
+
+    def _is_checked_exc(exc_desc) -> bool:
+        if not exc_desc or exc_desc in (
+            'Ljava/lang/Throwable;',
+            'Ljava/lang/Exception;',
+            'Ljava/lang/Error;',
+            'Ljava/lang/RuntimeException;',
+        ):
+            return False
+        return (
+            is_sub_desc(exc_desc, 'Ljava/lang/Throwable;')
+            and not is_sub_desc(exc_desc, 'Ljava/lang/RuntimeException;')
+            and not is_sub_desc(exc_desc, 'Ljava/lang/Error;')
+        )
 
     def lookup_const_str_field(owner_int: str, raw_fname: str):
         key = (owner_int, raw_fname)
@@ -6813,6 +7467,15 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                             or enums.inherited_instance_twin_name(desc, mname, raw_desc)
                             or shown
                         )
+                if (
+                    is_enum and mname in ('values', 'valueOf')
+                    and not cls_mname.startswith('asc_' + mname)
+                    and any(
+                        cn == 'asc_' + mname and unmap_desc(cd) == raw_desc
+                        for cn, cd in cinfo['methods']
+                    )
+                ):
+                    cls_mname = 'asc_' + mname
                 dex_methods_by_cls_key[(cls_mname, raw_desc)] = m
                 if (
                     is_enum and mname in ('values', 'valueOf')
@@ -6931,7 +7594,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                     for (amn, amd), (amf, ainvs) in acinfo['methods'].items()
                                     if amn.startswith('lambda$') and (amf & 0x1000)
                                 }
-                                for (amn, _), (amf, ainvs) in acinfo['methods'].items():
+                                non_synth_ac = {
+                                    (amn, amd)
+                                    for (amn, amd), (amf, _) in acinfo['methods'].items()
+                                    if not (amf & 0x1000)
+                                }
+                                for (amn, amd), (amf, ainvs) in acinfo['methods'].items():
                                     if amf & 0x1000:
                                         continue
                                     if amn == '<init>':
@@ -6945,7 +7613,21 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                                                     (sub[0], unmap_bin(sub[1]), sub[2], unmap_desc(sub[3]))
                                                 )
                                     else:
-                                        expand_cinvs(ainvs, cowner, alambdas, depth + 1)
+                                        filt_ainvs = []
+                                        amn_params = split_params(amd)[0]
+                                        for sub in ainvs:
+                                            if (
+                                                sub[0] != 'indy'
+                                                and sub[1] == cowner
+                                                and (sub[2], sub[3]) in non_synth_ac
+                                                and sub[2].startswith(amn + '_')
+                                                and sub[2][len(amn) + 1 :].isdigit()
+                                                and split_params(sub[3])[0] == amn_params
+                                            ):
+                                                m_noise['bridge_or_twin_rename'] += 1
+                                                continue
+                                            filt_ainvs.append(sub)
+                                        expand_cinvs(filt_ainvs, cowner, alambdas, depth + 1)
                                 m_noise['anon_or_lambda_inline'] += 1
                             else:
                                 cinvs.append((kind, unmap_bin(cowner), cname, unmap_desc(cdesc)))
@@ -8226,6 +8908,11 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                 def same_call(call_a, call_b):
                     ka, oa, na, da = call_a
                     kb, ob, nb, db = call_b
+                    if ka == 'static' and kb == 'static' and oa == ob and da == db and f'L{oa};' not in cls_records:
+                        if (na, nb) == ('values', 'asc_values') and da == f'()[L{oa};':
+                            return 'enum_sugar'
+                        if (na, nb) == ('valueOf', 'asc_valueOf') and da == f'(Ljava/lang/String;)L{oa};':
+                            return 'enum_sugar'
                     if na != nb:
                         return None
                     if oa == 'java/lang/StringBuilder' and ob == 'java/lang/StringBuilder':
@@ -8584,6 +9271,64 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
 
                 d_left = filter_sugar(d_rem, 'dex')
                 c_left = filter_sugar(c_rem, 'javac')
+
+                if c_left:
+                    _hl_sig = ('java/lang/Thread', 'holdsLock', '(Ljava/lang/Object;)Z')
+                    _imse_sig = ('java/lang/IllegalMonitorStateException', '<init>', '()V')
+                    _cnt_hl = c_left.count(_hl_sig)
+                    _cnt_imse = c_left.count(_imse_sig)
+                    if _cnt_hl > 0 and _cnt_imse > 0 and _dex_has_monitor_exit(dex, dm):
+                        _drop_pairs = min(_cnt_hl, _cnt_imse)
+                        _rem_hl = _drop_pairs
+                        _rem_imse = _drop_pairs
+                        _new_c_left = []
+                        for _ci in c_left:
+                            if _ci == _hl_sig and _rem_hl > 0:
+                                _rem_hl -= 1
+                                m_sugar['asc_helper'] += 1
+                            elif _ci == _imse_sig and _rem_imse > 0:
+                                _rem_imse -= 1
+                                m_sugar['asc_helper'] += 1
+                            else:
+                                _new_c_left.append(_ci)
+                        c_left = _new_c_left
+
+                if d_left:
+                    _c_ord = cinfo['order_methods'].get((cmname, cmdesc))
+                    _c_sget_keys = {
+                        (ev[3], unmap_desc(ev[4]))
+                        for bl in (_c_ord[1] if _c_ord else ())
+                        for ev in bl
+                        if ev[0] == 'fget' and ev[1] == 'sget'
+                    }
+                    if cmname == '<clinit>' and as_info:
+                        _as_ord = as_info['order_methods'].get(('<clinit>', '()V'))
+                        if _as_ord:
+                            for bl in _as_ord[1]:
+                                for ev in bl:
+                                    if ev[0] == 'fget' and ev[1] == 'sget':
+                                        _c_sget_keys.add((ev[3], unmap_desc(ev[4])))
+
+                    def _m_const_sfield(o_i: str, f_n: str, f_d: str):
+                        if (f_n, f_d) in _c_sget_keys or (util.java_name(f_n), f_d) in _c_sget_keys:
+                            return None
+                        return _lookup_dex_jls_const_field(o_i, f_n, f_d)
+
+                    _r_invs, _a_invs = _scan_dex_reachable_invokes(dex, dm, _m_const_sfield, _is_checked_exc)
+                    _unreach_ctr = collections.Counter(
+                        (o, norm_dname(n, o, d), d) for _, o, n, d in _a_invs
+                    ) - collections.Counter(
+                        (o, norm_dname(n, o, d), d) for _, o, n, d in _r_invs
+                    )
+                    if _unreach_ctr:
+                        _new_d_left = []
+                        for _di in d_left:
+                            if _unreach_ctr[_di] > 0:
+                                _unreach_ctr[_di] -= 1
+                                m_sugar['dex_unreachable_branch_or_catch'] += 1
+                            else:
+                                _new_d_left.append(_di)
+                        d_left = _new_d_left
 
                 if not d_left and not c_left and indy_concats:
                     dex_chains = dex_sb_info['complete_chains']

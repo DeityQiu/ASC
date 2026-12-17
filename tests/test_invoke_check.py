@@ -4414,6 +4414,201 @@ class Child implements Contract {
                 r_bad['order_shifts'],
             )
 
+    def test_stage1_commit3_unreachable_and_synth_invoke_rules_with_counterexamples(self):
+        """Verify M1 (JLS const dead arm, literal cmp-long dead arm, unreachable checked catch) and M2 (AscStatic null ref, holdsLock guard) with negative counterexamples."""
+        import struct
+        from test_corpus import _build_custom_dex
+
+        sink_m = (b'Lp/Sink;', b'hit', b'V', ())
+        forname_m = (b'Ljava/lang/Class;', b'forName', b'Ljava/lang/Class;', (b'Ljava/lang/String;',))
+
+        # Build custom DEX with:
+        # 1) Lp/Sink; { static void hit(); static final boolean FLAG_F = false; static final boolean FLAG_T = true; static boolean MUT_F; }
+        # 2) Lp/Reach; {
+        #      deadFinal(): sget-boolean FLAG_F; if-eqz +4; invoke-static Sink.hit(); return-void
+        #      liveFinal(): sget-boolean FLAG_T; if-eqz +4; invoke-static Sink.hit(); return-void
+        #      mutField():  sget-boolean MUT_F;  if-eqz +4; invoke-static Sink.hit(); return-void
+        #      deadLong():  const-wide/16 v0,0; const-wide/16 v2,0; cmp-long v0,v0,v2; if-lez v0,+4; invoke-static Sink.hit(); return-void
+        #      deadCheckedCatch(): try [sget-boolean MUT_F] catch (ClassNotFoundException) { invoke-static Sink.hit(); }
+        #      liveCheckedCatch(): try [invoke-static Class.forName("x")] catch (ClassNotFoundException) { invoke-static Sink.hit(); }
+        #      liveRuntimeCatch(): try [sget-boolean MUT_F] catch (RuntimeException) { invoke-static Sink.hit(); }
+        #      withMonExit(Object o): monitor-enter o; monitor-exit o; return-void
+        #      noMonExit(Object o): return-void
+        #    }
+        # 3) Lp/IfaceNull; { public static final Object REF = null; <clinit> { Sink.hit(); } }
+        def _dead_final(c):
+            return (
+                struct.pack('<BBH', 0x63, 0, c['f'][(b'Lp/Sink;', b'FLAG_F', b'Z')])
+                + struct.pack('<BBh', 0x38, 0, 5)
+                + struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0)
+                + b'\x0e\x00'
+            )
+
+        def _live_final(c):
+            return (
+                struct.pack('<BBH', 0x63, 0, c['f'][(b'Lp/Sink;', b'FLAG_F', b'Z')])
+                + struct.pack('<BBh', 0x39, 0, 5)
+                + struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0)
+                + b'\x0e\x00'
+            )
+
+        def _mut_field(c):
+            return (
+                struct.pack('<BBH', 0x63, 0, c['f'][(b'Lp/Sink;', b'MUT_F', b'Z')])
+                + struct.pack('<BBh', 0x38, 0, 5)
+                + struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0)
+                + b'\x0e\x00'
+            )
+
+        def _dead_long(c):
+            return (
+                struct.pack('<BBh', 0x16, 0, 0)
+                + struct.pack('<BBh', 0x16, 2, 0)
+                + struct.pack('<BBBB', 0x31, 0, 0, 2)
+                + struct.pack('<BBh', 0x3D, 0, 5)
+                + struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0)
+                + b'\x0e\x00'
+            )
+
+        def _dead_checked_catch(c):
+            insns = (
+                struct.pack('<BBH', 0x63, 0, c['f'][(b'Lp/Sink;', b'MUT_F', b'Z')])
+                + b'\x0e\x00'
+                + b'\x0d\x00'
+                + struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0)
+                + b'\x0e\x00'
+            )
+            return (insns, [(0, 2, [(c['t'][b'Ljava/lang/ClassNotFoundException;'], 3)], None)])
+
+        def _live_checked_catch(c):
+            insns = (
+                struct.pack('<BBH', 0x1A, 0, c['s'][b'x'])
+                + struct.pack('<BBHH', 0x71, 0x10, c['m'][forname_m], 0)
+                + b'\x0e\x00'
+                + b'\x0d\x00'
+                + struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0)
+                + b'\x0e\x00'
+            )
+            return (insns, [(0, 5, [(c['t'][b'Ljava/lang/ClassNotFoundException;'], 6)], None)])
+
+        def _live_runtime_catch(c):
+            insns = (
+                struct.pack('<BBH', 0x63, 0, c['f'][(b'Lp/Sink;', b'MUT_F', b'Z')])
+                + b'\x0e\x00'
+                + b'\x0d\x00'
+                + struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0)
+                + b'\x0e\x00'
+            )
+            return (insns, [(0, 2, [(c['t'][b'Ljava/lang/RuntimeException;'], 3)], None)])
+
+        def _with_mon_exit(c):
+            return b'\x1d\x00\x1e\x00\x0e\x00'
+
+        def _no_mon_exit(c):
+            return b'\x0e\x00'
+
+        def _iface_clinit(c):
+            return struct.pack('<BBHH', 0x71, 0, c['m'][sink_m], 0) + b'\x0e\x00'
+
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/Sink;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [
+                        (b'FLAG_F', b'Z', 0x0019),
+                        (b'MUT_F', b'Z', 0x0009),
+                    ],
+                    'directs': [(b'hit', b'V', (), 0x0109, None)],
+                },
+                {
+                    'desc': b'Lp/Reach;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'extra_strings': [b'x'],
+                    'extra_types': [b'Ljava/lang/ClassNotFoundException;', b'Ljava/lang/RuntimeException;'],
+                    'directs': [
+                        (b'deadFinal', b'V', (), 0x0009, (1, 0, 0, _dead_final)),
+                        (b'liveFinal', b'V', (), 0x0009, (1, 0, 0, _live_final)),
+                        (b'mutField', b'V', (), 0x0009, (1, 0, 0, _mut_field)),
+                        (b'deadLong', b'V', (), 0x0009, (4, 0, 0, _dead_long)),
+                        (b'deadCheckedCatch', b'V', (), 0x0009, (1, 0, 0, _dead_checked_catch)),
+                        (b'liveCheckedCatch', b'V', (), 0x0009, (1, 0, 1, _live_checked_catch)),
+                        (b'liveRuntimeCatch', b'V', (), 0x0009, (1, 0, 0, _live_runtime_catch)),
+                        (b'withMonExit', b'V', (b'Ljava/lang/Object;',), 0x0009, (1, 1, 0, _with_mon_exit)),
+                        (b'noMonExit', b'V', (b'Ljava/lang/Object;',), 0x0009, (1, 1, 0, _no_mon_exit)),
+                    ],
+                },
+                {
+                    'desc': b'Lp/IfaceNull;',
+                    'access': 0x0601,
+                    'super': b'Ljava/lang/Object;',
+                    'sfields': [(b'REF', b'Ljava/lang/Object;', 0x0019)],
+                    'directs': [(b'<clinit>', b'V', (), 0x10008, (0, 0, 0, _iface_clinit))],
+                },
+            ],
+            extra_methods=[forname_m],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / 'classes.dex'
+            dex_p.write_bytes(dex_bytes)
+            src_d = t / 'src' / 'p'
+            cls_d = t / 'cls'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            (src_d / 'Test.java').write_text(
+                'package p;\n'
+                'class Sink {\n'
+                '    public static final boolean FLAG_F = false;\n'
+                '    public static final boolean FLAG_T = true;\n'
+                '    public static boolean MUT_F;\n'
+                '    public static native void hit();\n'
+                '}\n'
+                'class Reach {\n'
+                '    public static void deadFinal() { if (Sink.FLAG_F) Sink.hit(); }\n'
+                '    public static void liveFinal() { }\n'
+                '    public static void mutField() { }\n'
+                '    public static void deadLong() { if (((long) 0) > 0L) Sink.hit(); }\n'
+                '    public static void deadCheckedCatch() { boolean b = Sink.MUT_F; }\n'
+                '    public static void liveCheckedCatch() { try { Class.forName("x"); } catch (ClassNotFoundException e) {} }\n'
+                '    public static void liveRuntimeCatch() { boolean b = Sink.MUT_F; }\n'
+                '    public static void withMonExit(Object o) { if (!Thread.holdsLock(o)) throw new IllegalMonitorStateException(); }\n'
+                '    public static void noMonExit(Object o) { if (!Thread.holdsLock(o)) throw new IllegalMonitorStateException(); }\n'
+                '}\n'
+                'interface IfaceNull {\n'
+                '    public static final Object REF = null;\n'
+                '    boolean ASC_INITIALISED = AscStatic.done();\n'
+                '    final class AscStatic {\n'
+                '        static { Sink.hit(); }\n'
+                '        static boolean done() { return true; }\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-J-Duser.language=en', '-d', str(cls_d), str(src_d / 'Test.java')], check=True)
+            model = _load_dex_model(str(dex_p), 'classes.dex')
+            try:
+                res = compare_invokes(model, cls_d)
+            finally:
+                _reset_util_hooks()
+            flagged = {(c, m) for c, m, *_ in res['missing_or_extra']}
+            # Positive cases accepted: deadFinal, deadLong, deadCheckedCatch, withMonExit, IfaceNull.<clinit>
+            # Counterexamples MUST all be flagged: liveFinal, mutField, liveCheckedCatch, liveRuntimeCatch, noMonExit
+            self.assertEqual(
+                flagged,
+                {
+                    ('p/Reach', 'liveFinal'),
+                    ('p/Reach', 'mutField'),
+                    ('p/Reach', 'liveCheckedCatch'),
+                    ('p/Reach', 'liveRuntimeCatch'),
+                    ('p/Reach', 'noMonExit'),
+                },
+                res['missing_or_extra'],
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
