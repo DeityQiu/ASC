@@ -139,6 +139,14 @@ def _is_pascal_case(name: str) -> bool:
     )
 
 
+def _is_digit_escaped_class(name: str) -> bool:
+    """True for ASC digit-escaped class names like `_0TrE` or `_15SB` (from DEX
+    names starting with a digit). Android/JDK platform classes never declare
+    public/protected fields starting with `_` + digit, so importing them avoids
+    platform field shadowing of single-letter root packages such as `View.X`."""
+    return len(name) >= 2 and name[0] == "_" and name[1].isdigit()
+
+
 def simplify_imports(
     tree: list,
     root_descriptor: str,
@@ -429,7 +437,8 @@ def simplify_imports(
             if simple in cu_value_names:
                 continue
             if has_external_super and (
-                not _is_pascal_case(simple) or simple in PLATFORM_PASCAL_FIELDS
+                not (_is_pascal_case(simple) or _is_digit_escaped_class(simple))
+                or simple in PLATFORM_PASCAL_FIELDS
             ):
                 continue
         by_simple.setdefault(simple, []).append((same_pkg, top_full, top_desc, pkg))

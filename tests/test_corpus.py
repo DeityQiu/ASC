@@ -21223,6 +21223,63 @@ class CheckLocks {
             )
             self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src}')
 
+    def test_digit_escaped_class_in_package_x_imported_inside_view_subclass(self):
+        """A View subclass inherits `public static final Property X`, which shadows
+        qualified `X._0TrE.ping()` in Java unless `_0TrE` is imported."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+        # Custom DEX: package X has class `0TrE` with static method ping()I;
+        # package p has `MyView` extending `Lext/BaseView;` (external super with static field `X`),
+        # calling `LX/0TrE;->ping()I`.
+        ping_ref = (b'LX/0TrE;', b'ping', b'I', ())
+        dex = _build_custom_dex([
+            {
+                'desc': b'LX/0TrE;', 'access': 1, 'super': b'Ljava/lang/Object;',
+                'directs': [
+                    (b'ping', b'I', (), 9, (1, 0, 0, lambda c: (b'\x12\x70\x0f\x00', []))),
+                ],
+            },
+            {
+                'desc': b'Lp/MyView;', 'access': 1, 'super': b'Lext/BaseView;',
+                'directs': [
+                    (b'run', b'I', (), 9, (1, 0, 0, lambda c: (
+                        b'\x71\x00' + c['m'][ping_ref].to_bytes(2, 'little') + b'\x00\x00\x0a\x00\x0f\x00',
+                        [],
+                    ))),
+                ],
+            },
+        ])
+        h = AscHandler()
+        src_x = h.getclass(dex, 'LX/0TrE;')
+        src_v = h.getclass(dex, 'Lp/MyView;')
+        self.assertIn('import X._0TrE;', src_v, src_v)
+        self.assertIn('_0TrE.ping()', src_v, src_v)
+        self.assertNotIn('X._0TrE.ping()', src_v, src_v)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'ext').mkdir()
+            (root / 'X').mkdir()
+            (root / 'p').mkdir()
+            (root / 'ext' / 'BaseView.java').write_text(
+                'package ext;\npublic class BaseView { public static final Object X = new Object(); }\n',
+                encoding='utf-8',
+            )
+            (root / 'X' / '_0TrE.java').write_text(src_x, encoding='utf-8')
+            (root / 'p' / 'MyView.java').write_text(src_v, encoding='utf-8')
+            rc = subprocess.run(
+                ['javac', '-J-Duser.language=en', '-d', str(root),
+                 str(root / 'ext' / 'BaseView.java'),
+                 str(root / 'X' / '_0TrE.java'),
+                 str(root / 'p' / 'MyView.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_v}')
+
 
 if __name__ == '__main__':
     unittest.main()
