@@ -21503,6 +21503,206 @@ class CheckLocks {
             self.assertGreater(sync_pos, 0, dec)
             self.assertGreater(while_pos, sync_pos, f'synchronized sunk inside while:\n{dec}')
 
+    def test_ternary_pair_jls_15_25_edge_cases(self):
+        """JLS 15.25 edge cases for _ok_ternary_pair:
+        (a) boxed + primitive mixes must always be rejected (both ref and prim targets);
+        (b) Character + Integer (distinct boxed numeric) must be rejected (even nested with null),
+            whereas Boolean + Integer (non-numeric boxed) is allowed for Object target."""
+        from dadguard.decompiler import sugar
+        from dadguard.decompiler.instruction import TernaryExpression, Variable
+
+        def _var(name, ty):
+            v = Variable(name)
+            v.type = ty
+            return v
+
+        v_int = _var('i', 'I')
+        v_long = _var('j', 'J')
+        v_box_int = _var('bi', 'Ljava/lang/Integer;')
+        v_box_char = _var('bc', 'Ljava/lang/Character;')
+        v_box_bool = _var('bb', 'Ljava/lang/Boolean;')
+        v_null = _var('n', 'null')
+        v_cond = _var('c', 'Z')
+
+        # (a) Boxed + primitive mixes: rejected for Object, long, and int targets.
+        self.assertFalse(sugar._ok_ternary_pair(v_box_int, v_long, 'Ljava/lang/Object;'))
+        self.assertFalse(sugar._ok_ternary_pair(v_box_int, v_long, 'J'))
+        self.assertFalse(sugar._ok_ternary_pair(v_int, v_box_int, 'Ljava/lang/Object;'))
+        self.assertFalse(sugar._ok_ternary_pair(v_int, v_box_int, 'I'))
+
+        # (b) Character + Integer (both in _BOXED_NUMERIC_TYPES): rejected, including nested with null.
+        self.assertFalse(sugar._ok_ternary_pair(v_box_char, v_box_int, 'Ljava/lang/Object;'))
+        nested_null_char = TernaryExpression(v_cond, (), v_null, v_box_char, 'Ljava/lang/Object;')
+        self.assertFalse(sugar._ok_ternary_pair(nested_null_char, v_box_int, 'Ljava/lang/Object;'))
+
+        # (b) Boolean + Integer (Boolean is NOT numeric, JLS 15.25.3 ref conditional): allowed for Object.
+        self.assertTrue(sugar._ok_ternary_pair(v_box_bool, v_box_int, 'Ljava/lang/Object;'))
+
+    def test_synchronized_post_exit_and_external_entry_blocks_never_pulled_inside_lock(self):
+        """Negative counterexample for mark_synchronized post_prot_non_throwing promotion:
+        non-throwing work executed AFTER monitor-exit or reachable from an unlocked path
+        outside monitor-enter must never be pulled inside the synchronized block."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+        java_src = (
+            'package p;\n'
+            'public class SyncBounds {\n'
+            '    private final Object lock = new Object();\n'
+            '    public int bounded(byte[] out, int len, boolean useLock) {\n'
+            '        int acc = 0;\n'
+            '        if (useLock) {\n'
+            '            synchronized (lock) {\n'
+            '                int i = 0;\n'
+            '                while (i < len) {\n'
+            '                    out[i] = (byte) i;\n'
+            '                    i++;\n'
+            '                }\n'
+            '            }\n'
+            '            for (int j = 0; j < 2; j++) {\n'
+            '                acc += len + 100;\n'
+            '            }\n'
+            '        } else {\n'
+            '            acc = len + 200;\n'
+            '        }\n'
+            '        // Shared non-throwing post-exit tail reachable from unlocked branch too.\n'
+            '        for (int k = 0; k < 3; k++) {\n'
+            '            acc = (acc * 31) ^ k;\n'
+            '        }\n'
+            '        return acc;\n'
+            '    }\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'p').mkdir()
+            (root / 'p' / 'SyncBounds.java').write_text(java_src, encoding='utf-8')
+            cls1 = root / 'c1'; cls1.mkdir()
+            subprocess.check_call(['javac', '--release', '17', '-J-Duser.language=en', '-d', str(cls1), str(root / 'p' / 'SyncBounds.java')])
+            d8_out = root / 'd8'; d8_out.mkdir()
+            subprocess.check_call([
+                'java', '-cp', r8_jar, 'com.android.tools.r8.D8',
+                '--output', str(d8_out), str(cls1 / 'p' / 'SyncBounds.class'),
+            ])
+            dex = (d8_out / 'classes.dex').read_bytes()
+            h = AscHandler()
+            dec = h.getclass(dex, 'Lp/SyncBounds;')
+            # Extract the synchronized(...) { ... } body text.
+            sync_idx = dec.find('synchronized (')
+            self.assertGreater(sync_idx, 0, dec)
+            brace = dec.find('{', sync_idx)
+            depth = 0
+            end_brace = -1
+            for pos in range(brace, len(dec)):
+                if dec[pos] == '{':
+                    depth += 1
+                elif dec[pos] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        end_brace = pos
+                        break
+            self.assertGreater(end_brace, brace, dec)
+            sync_body = dec[brace:end_brace + 1]
+            # The inside while loop must stay inside synchronized, while post-exit +100 and shared *31 tail stay outside!
+            self.assertIn('while (', sync_body, f'while loop should stay inside synchronized:\n{dec}')
+            self.assertNotIn('100', sync_body, f'post-exit +100 leaked into synchronized:\n{dec}')
+            self.assertNotIn('31', sync_body, f'shared post-exit *31 loop leaked into synchronized:\n{dec}')
+
+    def test_synchronized_null_acquire_caught_when_further_covers_types_with_distinct_handler(self):
+        """Regression test for Stage 1 #191 (meituan b_.i):
+        When monitor-enter is protected by an Exception handler (e.g. setting
+        local defaults) distinct from the post-unlock ``further`` Exception
+        handler, mark_synchronized must record the acquisition handler in
+        marker.sync_acquire whenever ``further`` covers all of its catch types,
+        without catching broader types (such as Error/Throwable) that ``further``
+        does not cover."""
+        import shutil
+        import subprocess
+        import tempfile
+        from dadguard.decompiler import regions
+
+        # Direct unit tests of _catch_types_covered (positive & negative).
+        self.assertTrue(regions._catch_types_covered(['Ljava/lang/Exception;'], {'Ljava/lang/Exception;'}))
+        self.assertTrue(regions._catch_types_covered(['Ljava/lang/NullPointerException;'], {'Ljava/lang/Exception;'}))
+        self.assertTrue(regions._catch_types_covered(['Ljava/lang/Exception;'], {None}))
+        self.assertTrue(regions._catch_types_covered(['Ljava/lang/Exception;'], {'Ljava/lang/Throwable;'}))
+        self.assertFalse(regions._catch_types_covered(['Ljava/lang/Throwable;'], {'Ljava/lang/Exception;'}))
+        self.assertFalse(regions._catch_types_covered([None], {'Ljava/lang/Exception;'}))
+        self.assertFalse(regions._catch_types_covered(['Ljava/lang/Exception;'], set()))
+        self.assertFalse(regions._catch_types_covered(['Ljava/io/IOException;'], {'Ljava/lang/RuntimeException;'}))
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+        java_src = (
+            'package p;\n'
+            'import java.util.Map;\n'
+            'public class SyncAcq {\n'
+            '    public Map<String, Integer> map;\n'
+            '    public int run(String k, boolean boomError) {\n'
+            '        int retries = 0;\n'
+            '        try {\n'
+            '            synchronized (this.map) {\n'
+            '                if (boomError) throw new AssertionError("err");\n'
+            '                if (this.map.containsKey(k) && this.map.get(k) != null) {\n'
+            '                    retries = this.map.get(k).intValue();\n'
+            '                } else {\n'
+            '                    retries = 7;\n'
+            '                }\n'
+            '            }\n'
+            '        } catch (Exception e) {\n'
+            '            retries = -1;\n'
+            '        }\n'
+            '        return retries;\n'
+            '    }\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'p').mkdir()
+            (root / 'p' / 'SyncAcq.java').write_text(java_src, encoding='utf-8')
+            cls1 = root / 'c1'; cls1.mkdir()
+            subprocess.check_call(['javac', '--release', '17', '-J-Duser.language=en', '-d', str(cls1), str(root / 'p' / 'SyncAcq.java')])
+            d8_out = root / 'd8'; d8_out.mkdir()
+            subprocess.check_call([
+                'java', '-cp', r8_jar, 'com.android.tools.r8.D8',
+                '--output', str(d8_out), str(cls1 / 'p' / 'SyncAcq.class'),
+            ])
+            dex = (d8_out / 'classes.dex').read_bytes()
+            h = AscHandler()
+            dec = h.getclass(dex, 'Lp/SyncAcq;')
+            cls2 = root / 'c2'; cls2.mkdir()
+            (root / 'p' / 'SyncAcq.java').write_text(dec, encoding='utf-8')
+            (root / 'p' / 'Driver.java').write_text(
+                'package p;\nimport java.util.*;\npublic class Driver {\n'
+                '  public static void main(String[] a) {\n'
+                '    SyncAcq s = new SyncAcq();\n'
+                '    // 1) null lock -> NPE caught -> -1\n'
+                '    if (s.run("k", false) != -1) throw new AssertionError("null lock");\n'
+                '    // 2) normal hit -> 42\n'
+                '    s.map = new HashMap<>(); s.map.put("k", 42);\n'
+                '    if (s.run("k", false) != 42) throw new AssertionError("hit");\n'
+                '    // 3) miss -> 7\n'
+                '    if (s.run("m", false) != 7) throw new AssertionError("miss");\n'
+                '    // 4) Error inside synchronized must NOT be caught by Exception handler\n'
+                '    boolean caughtErr = false;\n'
+                '    try { s.run("k", true); } catch (AssertionError e) { caughtErr = true; }\n'
+                '    if (!caughtErr) throw new AssertionError("error swallowed");\n'
+                '    System.out.print("PASS");\n'
+                '  }\n}\n',
+                encoding='utf-8',
+            )
+            subprocess.check_call([
+                'javac', '-J-Duser.language=en', '-d', str(cls2),
+                str(root / 'p' / 'SyncAcq.java'), str(root / 'p' / 'Driver.java'),
+            ])
+            out = subprocess.check_output(['java', '-cp', str(cls2), 'p.Driver'], text=True)
+            self.assertEqual(out, 'PASS', dec)
+
 
 if __name__ == '__main__':
     unittest.main()

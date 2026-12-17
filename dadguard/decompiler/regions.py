@@ -800,6 +800,31 @@ _NPE_CATCH_TYPES = (
     'Ljava/lang/NullPointerException;',
 )
 
+_NPE_SUPER_RANK = {
+    'Ljava/lang/NullPointerException;': 0,
+    'Ljava/lang/RuntimeException;': 1,
+    'Ljava/lang/Exception;': 2,
+    'Ljava/lang/Throwable;': 3,
+    None: 3,
+}
+
+
+def _catch_types_covered(types, covering):
+    """Whether every exception type in ``types`` is caught by ``covering``."""
+    if not types or not covering:
+        return False
+    if None in covering or 'Ljava/lang/Throwable;' in covering:
+        return True
+    cov_ranks = [_NPE_SUPER_RANK[c] for c in covering if c in _NPE_SUPER_RANK]
+    max_cov = max(cov_ranks) if cov_ranks else -1
+    for t in types:
+        if t in covering:
+            continue
+        rank = _NPE_SUPER_RANK.get(t)
+        if rank is None or rank > max_cov:
+            return False
+    return True
+
 
 def redirect_sync_handler(graph, old, new):
     """Follow a replaced catch entry just as the graph's exception edges do."""
@@ -2290,8 +2315,19 @@ def mark_synchronized(graph):
                     # A released rethrow and a failed acquisition can
                     # use separate catch entries into shared cleanup.
                     # The latter must execute its own register copies.
+                    # When ``further`` already catches every type handled
+                    # by ``catcher``, no matching exception from inside
+                    # the body can escape to ``catcher`` in dispatch, so
+                    # wrapping ``Sync`` preserves null-lock semantics only.
+                    further_types = {
+                        ft
+                        for f in further
+                        for ft in (f.catch_types or [f.catch_type])
+                    }
                     if (
-                        catcher in further or (released_throws and not retry_blocks)
+                        catcher in further
+                        or _catch_types_covered(types, further_types)
+                        or (released_throws and not retry_blocks)
                         or (outside and any(catcher in graph.catch_edges.get(n, ())
                                             for n in kept_outside_nodes))
                     ):
