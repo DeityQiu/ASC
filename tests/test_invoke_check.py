@@ -4609,6 +4609,150 @@ class Child implements Contract {
                 res['missing_or_extra'],
             )
 
+    def test_build_stubs_reconciles_generic_method_and_raw_concrete_override_sigs(self):
+        """build_stubs must:
+        1) omit `<T>` method Signature on a stub method when an ancestor declares the same
+           erased method without `<T>` (preventing `reference to findViewById is ambiguous`),
+        2) strip `<...>` from a superinterface entry in a stub class Signature when that class
+           declares a concrete non-Signature method implementing the interface's class-tvar method
+           (preventing `Sub is not abstract and does not override abstract method`)."""
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, build_stubs
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+
+        def strip_method_sig_from_class(cls_bytes: bytes, target_mname: str) -> bytes:
+            mv = memoryview(cls_bytes)
+            pos = 8
+            cp_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            utf8s = {}
+            idx = 1
+            while idx < cp_cnt:
+                tag = mv[pos]
+                pos += 1
+                if tag == 1:
+                    ln = struct.unpack_from('>H', mv, pos)[0]
+                    pos += 2
+                    utf8s[idx] = bytes(mv[pos : pos + ln]).decode('utf-8', 'replace')
+                    pos += ln
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    idx += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag == 15:
+                    pos += 3
+                else:
+                    raise ValueError(f'unexpected cp tag {tag}')
+                idx += 1
+            pos += 6  # access, this, super
+            itf_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2 + 2 * itf_cnt
+            fld_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            for _ in range(fld_cnt):
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    al = struct.unpack_from('>I', mv, pos + 2)[0]
+                    pos += 6 + al
+            out = bytearray(cls_bytes[:pos])
+            m_cnt = struct.unpack_from('>H', mv, pos)[0]
+            out.extend(mv[pos : pos + 2])
+            pos += 2
+            for _ in range(m_cnt):
+                m_hdr = bytes(mv[pos : pos + 6])
+                _, name_idx, _ = struct.unpack('>HHH', m_hdr)
+                mname = utf8s.get(name_idx, '')
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                kept_attrs = []
+                for _ in range(ac):
+                    an_idx, al = struct.unpack_from('>HI', mv, pos)
+                    a_raw = bytes(mv[pos : pos + 6 + al])
+                    pos += 6 + al
+                    if mname == target_mname and utf8s.get(an_idx) == 'Signature':
+                        continue
+                    kept_attrs.append(a_raw)
+                out.extend(m_hdr)
+                out.extend(struct.pack('>H', len(kept_attrs)))
+                for a in kept_attrs:
+                    out.extend(a)
+            out.extend(mv[pos:])
+            return bytes(out)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s_in, c_in, d_in, s_use, c_use = (
+                root / 's_in' / 'p', root / 'c_in', root / 'd_in', root / 's_use' / 'p', root / 'c_use'
+            )
+            for p in (s_in, c_in, d_in, s_use, c_use):
+                p.mkdir(parents=True)
+            (s_in / 'Defs.java').write_text(
+                'package p;\n'
+                'public class Defs {\n'
+                '    public static class Base {\n'
+                '        public <T extends CharSequence> T find(int id) { return null; }\n'
+                '    }\n'
+                '    public static class Mid extends Base {\n'
+                '        @Override public <T extends CharSequence> T find(int id) { return super.find(id); }\n'
+                '    }\n'
+                '    public interface Iface<V extends CharSequence> {\n'
+                '        void accept(V v);\n'
+                '    }\n'
+                '    public static abstract class Holder<V extends CharSequence> implements Iface<V> {\n'
+                '        public V get() { return null; }\n'
+                '        @Override public void accept(V v) {}\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(['javac', '--release', '17', '-d', str(c_in), str(s_in / 'Defs.java')], check=True)
+            # Simulate R8 stripping @Signature from Base.find and Holder.accept
+            for cname, mname in (('Defs$Base.class', 'find'), ('Defs$Holder.class', 'accept')):
+                p_cls = c_in / 'p' / cname
+                p_cls.write_bytes(strip_method_sig_from_class(p_cls.read_bytes(), mname))
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(d_in)]
+                + [str(p) for p in sorted((c_in / 'p').glob('*.class'))],
+                check=True,
+            )
+            stub_jar = root / 'stubs.jar'
+            model = _load_dex_model(str(d_in / 'classes.dex'), 'classes.dex')
+            try:
+                build_stubs(model, stub_jar)
+            finally:
+                _reset_util_hooks()
+            # Now compile callers against stubs.jar:
+            # 1) Child extending Mid calling `this.find(1)` must NOT get `reference to find is ambiguous`
+            # 2) Concrete extending Holder<String> must NOT get `does not override abstract method accept(String)`
+            (s_use / 'Use.java').write_text(
+                'package p;\n'
+                'public class Use extends Defs.Mid {\n'
+                '    public String run() { return ((String) this.find(1)); }\n'
+                '    public static final class Concrete extends Defs.Holder<String> {\n'
+                '        public String check() { return this.get(); }\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '-J-Duser.language=en', '-cp', str(stub_jar), '-d', str(c_use), str(s_use / 'Use.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

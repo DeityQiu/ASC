@@ -6091,6 +6091,7 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
     bin_name_of = model['bin_name_of']
     nested_info = model['nested_info']
     thrown_table = model['thrown_table']
+    supers_of = model.get('supers_of') or {}
 
     children_of = {}
     for desc, (p_desc, m_name) in nested_info.items():
@@ -6105,6 +6106,113 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             else m.group(0),
             d,
         )
+
+    _anc_sig_cache = {}
+
+    def _anc_method_sig_info(anc_desc: str):
+        """Lazily return `(param_generic_map, cls_tvar_param_methods)` for `anc_desc`:
+        - `param_generic_map[(mname, '(params)')]`: False if any non-private instance method
+          with `(mname, params)` lacks `<...>` method type params, else True.
+        - `cls_tvar_param_methods`: set of `(mname, raw_desc)` declared non-private instance
+          methods on `anc_desc` whose DEX `@Signature` parameter list mentions a class type
+          variable `T...;`."""
+        res = _anc_sig_cache.get(anc_desc)
+        if res is not None:
+            return res
+        rec = cls_records.get(anc_desc)
+        if rec is None:
+            res = _anc_sig_cache[anc_desc] = ({}, frozenset())
+            return res
+        adex, _, acdef, _ = rec
+        acsig, _, amsigs = _dex_class_signatures(adex, acdef)
+        anc_cls_tvs = set()
+        if acsig and acsig.startswith('<'):
+            anc_cls_tvs, _ = sig_mod._prescan_formal_type_params(acsig, 0)
+            anc_cls_tvs = set(anc_cls_tvs)
+        param_gen = {}
+        tvar_params = set()
+        for am in acdef.methods:
+            if (am.access_flags & 0x000A) or am.name in ('<init>', '<clinit>'):
+                continue
+            aproto = adex.get_prototype(am.proto_idx)
+            ap_str = ''.join(p.descriptor for p in aproto.parameters_type)
+            ar_str = adex.get_type(aproto.return_type_idx).descriptor
+            ard = f'({ap_str}){ar_str}'
+            ams = amsigs.get((am.name, ard))
+            is_gen = bool(ams and ams.startswith('<'))
+            pk = (am.name, f'({ap_str})')
+            if pk not in param_gen or not is_gen:
+                param_gen[pk] = is_gen
+            if ams and anc_cls_tvs:
+                m_tvs, m_pos = sig_mod._prescan_formal_type_params(ams, 0)
+                eff_cls_tvs = anc_cls_tvs - set(m_tvs)
+                close_p = ams.find(')', m_pos)
+                if eff_cls_tvs and close_p >= 0:
+                    p_part = ams[m_pos + 1 : close_p]
+                    if any(f'T{tv};' in p_part for tv in eff_cls_tvs):
+                        tvar_params.add((am.name, ard))
+        res = _anc_sig_cache[anc_desc] = (param_gen, frozenset(tvar_params))
+        return res
+
+    def _anc_has_nongeneric_override(start_desc: str, mname: str, params_prefix: str) -> bool:
+        seen = {start_desc}
+        todo = list(supers_of.get(start_desc) or ())
+        while todo and len(seen) < 64:
+            anc = todo.pop(0)
+            if not anc or anc == 'Ljava/lang/Object;' or anc in seen:
+                continue
+            seen.add(anc)
+            pmap, _ = _anc_method_sig_info(anc)
+            if pmap.get((mname, params_prefix)) is False:
+                return True
+            todo.extend(supers_of.get(anc) or ())
+        return False
+
+    def _strip_super_type_args(cls_sig: str, drop_bins: set) -> str:
+        """Strip `<...>` type arguments from top-level supertype entries in `cls_sig`
+        whose erased binary name is in `drop_bins`, keeping formal type parameters."""
+        if not cls_sig or not drop_bins:
+            return cls_sig
+        i = 0
+        n = len(cls_sig)
+        if cls_sig[0] == '<':
+            depth = 0
+            while i < n:
+                if cls_sig[i] == '<':
+                    depth += 1
+                elif cls_sig[i] == '>':
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+        out = [cls_sig[:i]]
+        while i < n:
+            if cls_sig[i] != 'L':
+                out.append(cls_sig[i:])
+                break
+            start = i
+            depth = 0
+            i += 1
+            while i < n:
+                ch = cls_sig[i]
+                if ch == '<':
+                    depth += 1
+                elif ch == '>':
+                    depth -= 1
+                elif ch == ';' and depth == 0:
+                    i += 1
+                    break
+                i += 1
+            entry = cls_sig[start:i]
+            if '<' in entry:
+                head = entry[1 : entry.index('<')]
+                # Only drop top-level class type args (not inner `.Foo<...>` chains)
+                if '.' not in entry[entry.rindex('>') :]:
+                    if head in drop_bins:
+                        entry = f'L{head};'
+            out.append(entry)
+        return ''.join(out)
 
     prev_dex = None
     enum_headers = None
@@ -6167,6 +6275,43 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                 mapped_cls_sig, cls_tvars = _map_jvms_signature(raw_cls_sig, 'class', bin_name_of)
                 if mapped_cls_sig is not None:
                     cls_bounds = {k: v for k, v in c_bnds.items() if k in cls_tvars}
+                    if not (cdef_flags & 0x0200):
+                        # If a concrete/abstract class declares a non-abstract instance method
+                        # WITHOUT `@Signature` that implements an ancestor's class-tvar-parameterized
+                        # method (e.g. R8-stripped `0Wez.B21(ViewModel)` vs `0WwK<VM>.B21(VM)`),
+                        # drop `<...>` on that supertype entry so subclasses compile cleanly.
+                        erased_own = set()
+                        for om in cdef.methods:
+                            if (om.access_flags & 0x044A) or om.name in ('<init>', '<clinit>'):
+                                continue
+                            oproto = dex.get_prototype(om.proto_idx)
+                            op_s = ''.join(p.descriptor for p in oproto.parameters_type)
+                            or_s = dex.get_type(oproto.return_type_idx).descriptor
+                            ord_s = f'({op_s}){or_s}'
+                            if (om.name, ord_s) not in raw_method_sigs:
+                                erased_own.add((om.name, ord_s))
+                        if erased_own:
+                            drop_bins = set()
+                            for sd, s_txt in zip(declared_supers, gen_sups):
+                                if '<' not in s_txt or not sd or sd == 'Ljava/lang/Object;':
+                                    continue
+                                seen_s = set()
+                                q_s = [sd]
+                                hit = False
+                                while q_s and len(seen_s) < 64:
+                                    anc_s = q_s.pop(0)
+                                    if not anc_s or anc_s == 'Ljava/lang/Object;' or anc_s in seen_s:
+                                        continue
+                                    seen_s.add(anc_s)
+                                    _, tvar_ms = _anc_method_sig_info(anc_s)
+                                    if tvar_ms and (erased_own & tvar_ms):
+                                        hit = True
+                                        break
+                                    q_s.extend(supers_of.get(anc_s) or ())
+                                if hit:
+                                    drop_bins.add(map_desc(sd)[1:-1])
+                            if drop_bins:
+                                mapped_cls_sig = _strip_super_type_args(mapped_cls_sig, drop_bins)
 
         f_bytes = []
         seen_fields = set()
@@ -6258,6 +6403,16 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                     if dex_ps_split is not None and len(parsed_msig[1]) == len(dex_ps_split[0]):
                         inh_tv = set() if (mflags & 0x0008) else cls_tvars
                         mapped_msig, _ = _map_jvms_signature(raw_msig, 'method', bin_name_of, inh_tv)
+                        if mapped_msig is not None:
+                            if (
+                                mapped_msig.startswith('<')
+                                and not (mflags & 0x000A)
+                                and mname != '<init>'
+                                and _anc_has_nongeneric_override(
+                                    desc, orig_name or mname, mdesc_raw.split(')', 1)[0] + ')'
+                                )
+                            ):
+                                mapped_msig = None
                         if mapped_msig is not None:
                             m_attrs.append(
                                 struct.pack('>HIH', cp.utf8('Signature'), 2, cp.utf8(mapped_msig))
