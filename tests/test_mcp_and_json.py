@@ -1574,6 +1574,124 @@ class McpAndJsonTests(unittest.TestCase):
             self.assertIn("a__f1", src_renamed, src_renamed)
             self.assertIn('getDeclaredField("a")', src_renamed, src_renamed)
 
+    def test_sibling_method_isolation_verifies_clean_siblings_and_keeps_failing_degraded(self):
+        """Isolated sibling verification upgrades clean sibling methods to 'verified', catches mutated clean siblings as 'degraded', and never promotes failing methods."""
+        import struct
+        from droidasc.gates.sibling_isolate import isolate_failing_methods_for_verify
+        from droidasc.mcp_server import AgentSession, _verify_java_compile
+        from test_corpus import _build_custom_dex
+
+        # 1) Unit checks on isolate_failing_methods_for_verify
+        sample_src = (
+            "package p;\n"
+            "import missing.pkg.Ghost;\n"
+            "@GhostAnnot\n"
+            "public class Demo {\n"
+            "    public static int good(int a, int b)\n"
+            "    {\n"
+            "        return a + b;\n"
+            "    }\n"
+            "    public static int broken(int a)\n"
+            "    {\n"
+            "        return Ghost.call(a);\n"
+            "    }\n"
+            "    public static class BadInner extends MissingBase {\n"
+            "        public void innerM() {}\n"
+            "    }\n"
+            "}\n"
+        )
+        # Error on top-level class header -> must refuse isolation
+        self.assertEqual(isolate_failing_methods_for_verify(sample_src, [4]), (None, []))
+        # Errors on missing import (L2), annotation (L3), broken body (L11), and nested class header (L13)
+        iso, excl = isolate_failing_methods_for_verify(sample_src, [2, 3, 11, 13])
+        self.assertIsNotNone(iso)
+        self.assertEqual(iso.count("\n"), sample_src.count("\n"))
+        self.assertIn("return a + b;", iso)
+        self.assertIn("throw new java.lang.RuntimeException();", iso)
+        self.assertNotIn("Ghost.call", iso)
+        self.assertNotIn("BadInner", iso)
+        # Excluded ranges cover broken() [9..12] and BadInner [13..15], NEVER good() [5..8]
+        self.assertFalse(any(a <= 5 <= b or a <= 8 <= b for a, b in excl), excl)
+        self.assertTrue(any(a <= 11 <= b for a, b in excl), excl)
+        self.assertTrue(any(a <= 14 <= b for a, b in excl), excl)
+
+        # 2) End-to-end _verify_java_compile + _apply_method_verify against a real DEX
+        #    DEX has Lp/IsoProbe; with:
+        #      goodAdd(II)I  -> add-int v0, v1, v2; return v0
+        #      mutated(II)I  -> add-int v0, v1, v2; return v0   (Java mutates to a - b -> must be CAUGHT!)
+        #      broken(I)I    -> return v0                       (Java references missing symbol -> fails javac!)
+        add_body = (3, 2, 0, lambda c: struct.pack("<BBBB", 0x90, 0, 1, 2) + b"\x0f\x00")
+        id_body = (1, 1, 0, lambda c: b"\x0f\x00")
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lp/IsoProbe;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": [
+                        (b"goodAdd", b"I", (b"I", b"I"), 0x0009, add_body),
+                        (b"mutated", b"I", (b"I", b"I"), 0x0009, add_body),
+                        (b"broken", b"I", (b"I",), 0x0009, id_body),
+                    ],
+                }
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dex_p = t / "classes.dex"
+            dex_p.write_bytes(dex_bytes)
+            java_src = (
+                "package p;\n"
+                "public class IsoProbe {\n"
+                "    public static int goodAdd(int a, int b)\n"
+                "    {\n"
+                "        return a + b;\n"
+                "    }\n"
+                "    public static int mutated(int a, int b)\n"
+                "    {\n"
+                "        return a - b;\n"
+                "    }\n"
+                "    public static int broken(int a)\n"
+                "    {\n"
+                "        return MissingSymbol.nope(a);\n"
+                "    }\n"
+                "}\n"
+            )
+            cinfo = _verify_java_compile(
+                java_src,
+                apk_path=str(dex_p),
+                dex_entry="classes.dex",
+                class_desc="Lp/IsoProbe;",
+            )
+            # Class as a whole still honestly reports compile_error, while isolated sibling verify succeeded
+            self.assertEqual(cinfo["status"], "compile_error", cinfo)
+            self.assertTrue(cinfo.get("isolated_sibling_verify"), cinfo)
+            self.assertEqual(cinfo.get("gate_status"), "shifts_detected", cinfo)
+
+            # Check per-method fidelity via _apply_method_verify
+            sess = AgentSession(str(dex_p))
+            fake_info = {"class_id": "Lp/IsoProbe;", "source": java_src, "methods": []}
+            m_good = {"class_id": "Lp/IsoProbe;", "dex_name": "goodAdd", "java_name": "goodAdd", "descriptor": "(II)I", "start_line": 3, "end_line": 6}
+            m_mut = {"class_id": "Lp/IsoProbe;", "dex_name": "mutated", "java_name": "mutated", "descriptor": "(II)I", "start_line": 7, "end_line": 10}
+            m_brk = {"class_id": "Lp/IsoProbe;", "dex_name": "broken", "java_name": "broken", "descriptor": "(I)I", "start_line": 11, "end_line": 14}
+
+            c_good = {"decompiled_cleanly": True}
+            sess._apply_method_verify(fake_info, m_good, c_good, cinfo, explicit_verify=True, verbose=False)
+            self.assertEqual(c_good["fidelity"], "verified", c_good)
+            self.assertEqual(c_good["compile_status"], "compiled_ok_isolated_sibling")
+            self.assertEqual(c_good["gate_status"], "verified_zero_shifts")
+
+            c_mut = {"decompiled_cleanly": True}
+            sess._apply_method_verify(fake_info, m_mut, c_mut, cinfo, explicit_verify=True, verbose=False)
+            self.assertEqual(c_mut["fidelity"], "degraded", c_mut)
+            self.assertTrue(c_mut.get("has_gate_shifts"), c_mut)
+
+            c_brk = {"decompiled_cleanly": True}
+            sess._apply_method_verify(fake_info, m_brk, c_brk, cinfo, explicit_verify=True, verbose=False)
+            self.assertEqual(c_brk["fidelity"], "degraded", c_brk)
+            self.assertEqual(c_brk["compile_status"], "compile_error")
+            self.assertEqual(c_brk["gate_status"], "compile_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6733,6 +6733,106 @@ def compile_clean_sources(
     return len(c_files) - len(missing), missing
 
 
+def compile_isolated_failing_sources(
+    compiler: str,
+    src_dir: Path,
+    failing_err_lines: dict,
+    stubs_dir: Path,
+    classpath: str,
+    out_dir: Path,
+    work_dir: Path,
+    max_rounds: int = 3,
+):
+    """Compile isolated verification copies of partially-failing `.java` files into `out_dir`.
+
+    Only failing member bodies / failing declarations / failing nested types are stubbed
+    or commented out in a temporary directory (exported sources under `src_dir` are NEVER
+    modified). Returns `(ok_orig_files, excluded_ranges_by_orig_file)` where callers MUST
+    exclude every method intersecting `excluded_ranges_by_orig_file[orig_file]` from
+    `verified` promotion.
+    """
+    from droidasc.gates.sibling_isolate import isolate_failing_methods_for_verify
+
+    iso_src_root = work_dir / 'iso_src'
+    shutil.rmtree(iso_src_root, ignore_errors=True)
+    iso_src_root.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cp_parts = [p for p in (classpath, str(stubs_dir)) if p]
+    full_cp = os.pathsep.join(cp_parts)
+    err_re = re.compile(r'(?m)^([^\n:]+\.java):(\d+): error:')
+
+    cur_src = {}
+    acc_excl = collections.defaultdict(list)
+    dst_to_orig = {}
+    for orig_f, elines in failing_err_lines.items():
+        op = Path(orig_f)
+        if not op.exists():
+            continue
+        raw = op.read_text(encoding='utf-8', errors='replace')
+        iso, ex = isolate_failing_methods_for_verify(raw, elines)
+        if iso is None:
+            continue
+        rel = op.relative_to(src_dir)
+        dst = iso_src_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(iso, encoding='utf-8')
+        dst_s = str(dst)
+        cur_src[dst_s] = iso
+        acc_excl[orig_f].extend(ex)
+        dst_to_orig[dst_s] = orig_f
+
+    active = list(cur_src.keys())
+    ok_orig_files = set()
+    for _ in range(max_rounds):
+        if not active:
+            break
+        errs_by_dst = collections.defaultdict(list)
+        # Compile in batches of 400 to keep command-line length safe.
+        for start in range(0, len(active), 400):
+            batch = active[start : start + 400]
+            r = subprocess.run(
+                [
+                    compiler,
+                    '-J-Duser.language=en',
+                    '-J-Xmx2g',
+                    '-proc:none',
+                    '-implicit:none',
+                    '-nowarn',
+                    '-encoding',
+                    'UTF-8',
+                    '-Xmaxerrs',
+                    '100000',
+                    '-cp',
+                    full_cp,
+                    '-d',
+                    str(out_dir),
+                ]
+                + batch,
+                capture_output=True,
+                text=True,
+            )
+            for m in err_re.finditer(r.stderr):
+                errs_by_dst[m.group(1)].append(int(m.group(2)))
+        next_active = []
+        for dst_s in active:
+            if dst_s not in errs_by_dst:
+                ok_orig_files.add(dst_to_orig[dst_s])
+            else:
+                iso2, ex2 = isolate_failing_methods_for_verify(cur_src[dst_s], errs_by_dst[dst_s])
+                if iso2 is not None and iso2 != cur_src[dst_s]:
+                    cur_src[dst_s] = iso2
+                    Path(dst_s).write_text(iso2, encoding='utf-8')
+                    acc_excl[dst_to_orig[dst_s]].extend(ex2)
+                    next_active.append(dst_s)
+        active = next_active
+
+    # Remove `.class` files emitted for any file that never reached 0 errors
+    # (shouldn't happen on javac failure, but enforce cleanly).
+    shutil.rmtree(iso_src_root, ignore_errors=True)
+    return ok_orig_files, {k: list(v) for k, v in acc_excl.items() if k in ok_orig_files}
+
+
 class _ClasspathLookup:
     """Lazy .class header reader over --classpath jars and JDK jmods."""
 

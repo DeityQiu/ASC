@@ -178,7 +178,7 @@ def _compute_fidelity(conf: dict) -> str:
     if conf.get("compile_status") in ("compile_error", "syntax_error") or conf.get("has_gate_shifts"):
         return "degraded"
     is_verified = (
-        conf.get("compile_status") == "compiled_ok"
+        conf.get("compile_status") in ("compiled_ok", "compiled_ok_isolated_sibling")
         and conf.get("gate_status") == "verified_zero_shifts"
         and not conf.get("has_gate_shifts")
     )
@@ -798,6 +798,62 @@ def _verify_java_compile(
                 full_source=full_source,
             )
             res.update(gate_info)
+        elif (
+            res["status"] == "compile_error"
+            and apk_path
+            and class_desc
+            and diags
+            and line_range is None
+        ):
+            # Sound sibling-method isolation: stub ONLY failing member bodies /
+            # failing declarations / failing nested types in a temp copy so
+            # untouched clean sibling methods compile verbatim and run all 16 gates.
+            from droidasc.gates.sibling_isolate import isolate_failing_methods_for_verify
+
+            cur_iso = src_to_compile
+            cur_err_lines = [d["line"] for d in diags]
+            acc_excl = []
+            iso_ok = False
+            iso_out_dir = Path(tmp) / "iso_out"
+            iso_src_path = Path(tmp) / "iso_src" / pkg_rel / f"{short_name}.java"
+            iso_src_path.parent.mkdir(parents=True, exist_ok=True)
+            for _ in range(3):
+                nxt_iso, ex_rngs = isolate_failing_methods_for_verify(cur_iso, cur_err_lines)
+                if nxt_iso is None or nxt_iso == cur_iso:
+                    break
+                cur_iso = nxt_iso
+                acc_excl.extend(ex_rngs)
+                shutil.rmtree(iso_out_dir, ignore_errors=True)
+                iso_out_dir.mkdir(parents=True, exist_ok=True)
+                iso_src_path.write_text(cur_iso, encoding="utf-8")
+                iso_cmd = list(base_cmd[:-2]) + ["-d", str(iso_out_dir)]
+                if effective_cp:
+                    iso_cmd += ["-cp", effective_cp]
+                iso_cmd.append(str(iso_src_path))
+                try:
+                    iso_proc = subprocess.run(iso_cmd, capture_output=True, text=True, timeout=60)
+                except Exception:
+                    break
+                if iso_proc.returncode == 0:
+                    iso_ok = True
+                    break
+                cur_err_lines = [int(m.group(2)) for m in _JAVAC_ERR_RE.finditer(iso_proc.stderr)]
+                if not cur_err_lines:
+                    break
+            if iso_ok:
+                gate_info = _run_class_gates(
+                    apk_path,
+                    dex_entry,
+                    class_desc,
+                    iso_out_dir,
+                    effective_cp,
+                    model=targeted_model,
+                    base_cache=base_cache,
+                    full_source=full_source,
+                )
+                res.update(gate_info)
+                res["isolated_sibling_verify"] = True
+                res["excluded_line_ranges"] = [list(r) for r in acc_excl]
         return res
 
 
@@ -1771,7 +1827,7 @@ class AgentSession:
         from droidasc.asc_client import disk_cache
 
         raw = disk_cache.read_json("verify", self._verify_cache_key(v_info))
-        if isinstance(raw, dict) and raw.get("status") == "compiled_ok":
+        if isinstance(raw, dict) and (raw.get("status") == "compiled_ok" or raw.get("isolated_sibling_verify")):
             v_info["_cached_verify"] = raw
             return raw
         return None
@@ -1791,7 +1847,9 @@ class AgentSession:
             stubs_cache=stubs_cache,
         )
         self._reload_names()
-        if cinfo.get("status") == "compiled_ok" and cinfo.get("gate_status") in (
+        if (
+            cinfo.get("status") == "compiled_ok" or cinfo.get("isolated_sibling_verify")
+        ) and cinfo.get("gate_status") in (
             "verified_zero_shifts",
             "shifts_detected",
         ):
@@ -1887,20 +1945,37 @@ class AgentSession:
                 or {}
             )
         has_m_shifts = bool(m_shifts)
+        is_iso_verify = bool(cls_compile.get("isolated_sibling_verify"))
+        excl_ranges = cls_compile.get("excluded_line_ranges") or ()
+        is_excluded_by_iso = bool(
+            is_iso_verify
+            and s_ln is not None
+            and e_ln is not None
+            and any(a <= s_ln <= b or a <= e_ln <= b or (s_ln <= a and b <= e_ln) for a, b in excl_ranges)
+        )
+        is_clean_iso_sibling = bool(
+            is_iso_verify
+            and not is_excluded_by_iso
+            and not m_diags
+            and cls_compile.get("gate_status") in ("verified_zero_shifts", "shifts_detected")
+        )
 
         if not explicit_verify and not verbose:
             if (
-                cls_compile.get("status") == "compiled_ok"
+                (cls_compile.get("status") == "compiled_ok" or is_clean_iso_sibling)
                 and cls_compile.get("gate_status") in ("verified_zero_shifts", "shifts_detected")
                 and not has_m_shifts
                 and not m_diags
             ):
-                tmp = dict(m_conf, compile_status="compiled_ok", gate_status="verified_zero_shifts", has_gate_shifts=False)
+                cs_tag = "compiled_ok" if cls_compile.get("status") == "compiled_ok" else "compiled_ok_isolated_sibling"
+                tmp = dict(m_conf, compile_status=cs_tag, gate_status="verified_zero_shifts", has_gate_shifts=False)
                 m_conf["fidelity"] = _compute_fidelity(tmp)
             return
 
-        if cls_compile["status"] in ("compiled_ok", "syntax_ok") or (
-            cls_compile["status"] == "compile_error" and not m_diags
+        if is_clean_iso_sibling:
+            m_conf["compile_status"] = "compiled_ok_isolated_sibling"
+        elif cls_compile["status"] in ("compiled_ok", "syntax_ok") or (
+            cls_compile["status"] == "compile_error" and not m_diags and not is_excluded_by_iso
         ):
             if cls_compile["status"] == "compile_error" and not m_diags:
                 m_conf["compile_status"] = "method_clean_class_has_other_errors"
@@ -1914,14 +1989,17 @@ class AgentSession:
             m_conf["syntax_status"] = cls_compile["syntax_status"]
         if cls_compile.get("compile_unavailable_reason"):
             m_conf["compile_unavailable_reason"] = cls_compile["compile_unavailable_reason"]
-        if cls_compile.get("gate_status") in ("verified_zero_shifts", "shifts_detected"):
+        if (cls_compile.get("status") == "compiled_ok" or is_clean_iso_sibling) and cls_compile.get("gate_status") in (
+            "verified_zero_shifts",
+            "shifts_detected",
+        ):
             m_conf["gate_status"] = "shifts_detected" if has_m_shifts else "verified_zero_shifts"
             m_conf["has_gate_shifts"] = has_m_shifts
             if m_shifts or verbose:
                 m_conf["gate_shifts"] = m_shifts
         else:
-            m_conf["gate_status"] = cls_compile.get("gate_status", "not_checked")
-            m_conf["has_gate_shifts"] = cls_compile.get("has_gate_shifts")
+            m_conf["gate_status"] = "compile_failed" if (is_excluded_by_iso or m_diags) else cls_compile.get("gate_status", "not_checked")
+            m_conf["has_gate_shifts"] = None if (is_excluded_by_iso or m_diags) else cls_compile.get("has_gate_shifts")
             if cls_compile.get("gate_unavailable_reason"):
                 m_conf["gate_unavailable_reason"] = cls_compile["gate_unavailable_reason"]
         m_conf["fidelity"] = _compute_fidelity(m_conf)
