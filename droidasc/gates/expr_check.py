@@ -1261,16 +1261,24 @@ def _scan_jvm_method(
                 if st_r3 is not None and st_r3 == ld_r3:
                     jvm_all_pure_ret_bis[bi_r] = (rop_r, None)
         elif len(body_r) == 3:
-            st_r4 = _jvm_store_slot_of(body_r[1])
-            ld_r4 = _jvm_load_slot_of(body_r[2])
-            if st_r4 is not None and st_r4 == ld_r4:
-                l_src4 = _jvm_load_slot_of(body_r[0])
-                if l_src4 is not None:
-                    jvm_all_pure_ret_bis[bi_r] = (rop_r, l_src4)
-                else:
-                    c_it4 = _jvm_const_it_of(body_r[0])
-                    if c_it4 is not None:
-                        jvm_all_pure_ret_bis[bi_r] = (rop_r, ('CONST_IT', c_it4))
+            if (
+                rop_r == 0xAC
+                and body_r[2][2] in (0x91, 0x92, 0x93)
+                and _jvm_store_slot_of(body_r[0]) is not None
+                and _jvm_store_slot_of(body_r[0]) == _jvm_load_slot_of(body_r[1])
+            ):
+                jvm_all_pure_ret_bis[bi_r] = (0xAC, ('NARROW_TOS', body_r[2][2]))
+            else:
+                st_r4 = _jvm_store_slot_of(body_r[1])
+                ld_r4 = _jvm_load_slot_of(body_r[2])
+                if st_r4 is not None and st_r4 == ld_r4:
+                    l_src4 = _jvm_load_slot_of(body_r[0])
+                    if l_src4 is not None:
+                        jvm_all_pure_ret_bis[bi_r] = (rop_r, l_src4)
+                    else:
+                        c_it4 = _jvm_const_it_of(body_r[0])
+                        if c_it4 is not None:
+                            jvm_all_pure_ret_bis[bi_r] = (rop_r, ('CONST_IT', c_it4))
     chg_jret = True
     while chg_jret:
         chg_jret = False
@@ -4302,7 +4310,9 @@ def scan_dex_method_expr_and_scopes(
                     last_res = (rp, ('CMP_PAIR', cdom_dc, arg_its_d[0], arg_its_d[1]))
                 else:
                     if is_boxing(eff_owner_int, dm_c.name, call_desc) or (
-                        eff_owner_int in _UNBOX_NUMBER_OWNERS and (dm_c.name, call_desc) in _UNBOX_NUMBER_METHODS
+                        eff_owner_int in _UNBOX_NUMBER_OWNERS
+                        and (dm_c.name, call_desc) in _UNBOX_NUMBER_METHODS
+                        and not (eff_owner_int == 'java/lang/Number' and recv_p == frozenset({'THIS'}))
                     ):
                         if ikind != 'static':
                             rp = recv_p
@@ -4410,23 +4420,22 @@ def scan_dex_method_expr_and_scopes(
                     ints.binary(op_nm, lb_it[1], rc_it[1])
                 if op_nm == 'I_XOR' and (_tag_is_pos_one(rc_it[1]) or _tag_is_pos_one(lb_it[1])):
                     other_it = lb_it if _tag_is_pos_one(rc_it[1]) else rc_it
-                    cur_regs[a] = (other_it[0], 'Z_VAL' if _is_z_compatible_tag(other_it[1]) else None)
+                    if _is_foldable_const(lb_it[0], lb_it[1]) and _is_foldable_const(rc_it[0], rc_it[1]):
+                        cur_regs[a] = _eval_const_fold(op_nm, lb_it[1], rc_it[1])
+                    else:
+                        cur_regs[a] = (other_it[0], 'Z_VAL' if _is_z_compatible_tag(other_it[1]) else None)
                     if record_out is not None:
                         record_out['xor1_ops'].append(('I_XOR', other_it[0], frozenset({'CONST'})))
                 else:
                     if record_out is not None:
                         ca = _canon_arith(op_nm, lb_it[0], rc_it[0], lb_it[1], rc_it[1])
                         if ca is not None:
-                            if (
-                                op_nm in ('I_DIV', 'I_REM', 'L_DIV', 'L_REM')
-                                and _is_single_const(rc_it[0])
-                                and _tag_is_nonzero_int(rc_it[1])
-                                and _dex_reg_dead_after(
-                                    bi,
-                                    idx_in_b,
-                                    (a, a + 1) if op_nm.startswith('L_') else (a,),
-                                )
-                            ):
+                            _dead_dst = (a, a + 1) if op_nm.startswith(('L_', 'D_')) else (a,)
+                            _is_safe_dead_op = (
+                                op_nm not in ('I_DIV', 'I_REM', 'L_DIV', 'L_REM')
+                                or (_is_single_const(rc_it[0]) and _tag_is_nonzero_int(rc_it[1]))
+                            )
+                            if _is_safe_dead_op and _dex_reg_dead_after(bi, idx_in_b, _dead_dst):
                                 record_out['dead_nonzero_divrem'].append(ca)
                             else:
                                 record_out['arith_ops'].append(ca)
@@ -4473,7 +4482,10 @@ def scan_dex_method_expr_and_scopes(
                         ints.binary(op_nm, lb_it[1], lit_tag)
                 if op_nm == 'I_XOR' and lit == 1:
                     # Dalvik boolean negation `!z` (`xor-int/lit8 vA, vB, 1`) compiles to branch diamond in javac
-                    cur_regs[a] = (lb_it[0], 'Z_VAL' if _is_z_compatible_tag(lb_it[1]) else None)
+                    if _is_foldable_const(lb_it[0], lb_it[1]):
+                        cur_regs[a] = _eval_const_fold(op_nm, lb_it[1], lit_tag)
+                    else:
+                        cur_regs[a] = (lb_it[0], 'Z_VAL' if _is_z_compatible_tag(lb_it[1]) else None)
                     if record_out is not None:
                         record_out['xor1_ops'].append(('I_XOR', lb_it[0], frozenset({'CONST'})))
                 else:
@@ -4483,11 +4495,8 @@ def scan_dex_method_expr_and_scopes(
                         else:
                             ca = _canon_arith(op_nm, lb_it[0], lit_p, lb_it[1], lit_tag)
                         if ca is not None:
-                            if (
-                                op_nm in ('I_DIV', 'I_REM')
-                                and lit != 0
-                                and _dex_reg_dead_after(bi, idx_in_b, (a,))
-                            ):
+                            _is_safe_dead_lit = op_nm not in ('I_DIV', 'I_REM') or lit != 0
+                            if _is_safe_dead_lit and _dex_reg_dead_after(bi, idx_in_b, (a,)):
                                 record_out['dead_nonzero_divrem'].append(ca)
                             else:
                                 record_out['arith_ops'].append(ca)
@@ -5339,27 +5348,49 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             ):
                                 c_bool_ret_cp = (
                                     norm_prov_set(eff_c.get('bool_ret_cond_prov'), True)
-                                    if cm_ret in ('I', 'B', 'S', 'C', 'J')
+                                    if cm_ret in ('Z', 'I', 'B', 'S', 'C', 'J')
                                     else None
                                 )
                                 d_zret_p_set = (
                                     {
                                         norm_prov_set(rt_v[1], False)
                                         for rt_v in dm_scan.get('blk_ret', {}).values()
-                                        if rt_v[2] == 'Z_VAL' and rt_v[1]
+                                        if (cm_ret == 'Z' or rt_v[2] == 'Z_VAL') and rt_v[1]
                                     }
                                     if c_bool_ret_cp
                                     else set()
                                 )
 
+                                c_z_cond_provs = (
+                                    [
+                                        norm_prov_set(br_l[0], True)
+                                        for _, _, _, br_l, _, _, _ in eff_c.get('cond_branches', ())
+                                        if br_l and br_l[0]
+                                    ]
+                                    if cm_ret == 'Z' and _CONST_ONLY_PROV <= c_runion
+                                    else ()
+                                )
+
                                 def _is_z_to_int01_ret(dp_s, cp_s) -> bool:
-                                    return bool(
+                                    if not (bool(cp_s) and cp_s <= _CONST_ONLY_PROV):
+                                        return False
+                                    if (
                                         c_bool_ret_cp
-                                        and dp_s in d_zret_p_set
-                                        and bool(cp_s)
-                                        and cp_s <= _CONST_ONLY_PROV
+                                        and (dp_s in d_zret_p_set or (cm_ret == 'Z' and bool(dp_s)))
                                         and prov_compatible(dp_s, c_bool_ret_cp, is_ref=False, slot_desc='Z')
-                                    )
+                                    ):
+                                        return True
+                                    if (
+                                        c_z_cond_provs
+                                        and bool(dp_s)
+                                        and not (dp_s <= _CONST_ONLY_PROV)
+                                        and any(
+                                            prov_compatible(dp_s, zcp, is_ref=False, slot_desc='Z')
+                                            for zcp in c_z_cond_provs
+                                        )
+                                    ):
+                                        return True
+                                    return False
 
                                 def _ret_fwd_ok(dp_s, cp_s) -> bool:
                                     if _is_z_to_int01_ret(dp_s, cp_s):
@@ -5570,14 +5601,14 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                     # constant divisor only when `.class` retained them; if the decompiler
                     # elided them, no ArithmeticException path was lost.
                     if dm_scan.get('dead_nonzero_divrem'):
-                        c_divrem_by_op = collections.defaultdict(list)
-                        for opn, clp, crp in c_arith:
-                            if opn in ('I_DIV', 'I_REM', 'L_DIV', 'L_REM'):
-                                c_divrem_by_op[opn].append((clp, crp))
-                        d_divrem_cnt = collections.Counter(x[0] for x in d_arith)
                         dead_by_op = collections.defaultdict(list)
                         for opn, lp, rp in dm_scan['dead_nonzero_divrem']:
                             dead_by_op[opn].append((opn, norm_prov_set(lp, False), norm_prov_set(rp, False)))
+                        c_divrem_by_op = collections.defaultdict(list)
+                        for opn, clp, crp in c_arith:
+                            if opn in dead_by_op:
+                                c_divrem_by_op[opn].append((clp, crp))
+                        d_divrem_cnt = collections.Counter(x[0] for x in d_arith)
                         for opn, c_list_op in c_divrem_by_op.items():
                             need_d = len(c_list_op) - d_divrem_cnt[opn]
                             if need_d <= 0 or not dead_by_op.get(opn):
@@ -6554,11 +6585,15 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
 
                         _RET_01_PAIR = frozenset({('RET_LIT', 0), ('RET_LIT', 1)})
                         method_has_d_zret = any(rt_v[2] == 'Z_VAL' for rt_v in dm_scan.get('blk_ret', {}).values())
+                        allow_xor1_zret = bool(cm_ret == 'Z' and dm_scan.get('xor1_ops'))
 
                         def _outs_compat(od, oc) -> bool:
                             if not od or not oc:
                                 return True
-                            has_c_01 = _RET_01_PAIR <= oc and cm_ret in ('I', 'B', 'S', 'C', 'J') and method_has_d_zret
+                            has_c_01 = _RET_01_PAIR <= oc and (
+                                (cm_ret in ('I', 'B', 'S', 'C', 'J') and method_has_d_zret)
+                                or allow_xor1_zret
+                            )
                             has_d_z_or_pass = any((a[0] == 'RET_P' and a[2]) or a[0] == 'PASS' for a in od)
 
                             def _d_in_c(a):
@@ -6593,16 +6628,16 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             )
 
                         def _coarse_out_set(oset):
-                            return frozenset(
-                                (
-                                    'RET_P',
-                                    frozenset(_atom_cat(x) for x in a[1] if x != 'CONST_EXPR'),
-                                    a[2],
-                                )
-                                if a[0] == 'RET_P'
-                                else a
-                                for a in oset
-                            )
+                            out_c = set()
+                            for a in oset:
+                                if a[0] == 'RET_P':
+                                    if allow_xor1_zret and a[2]:
+                                        out_c.update(_RET_01_PAIR)
+                                    else:
+                                        out_c.add(('RET_P', frozenset(_atom_cat(x) for x in a[1] if x != 'CONST_EXPR'), a[2]))
+                                else:
+                                    out_c.add(a)
+                            return frozenset(out_c)
 
                         def _out_set_asym(oa, ob) -> bool:
                             return _coarse_out_set(oa) != _coarse_out_set(ob) or not _outs_compat(oa, ob)
@@ -6810,17 +6845,43 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                             unmatched_d_br = next((bd for bd in d_brs if not any(_branch_compat(bd, bc) for bc in c_brs)), None)
                             allow_extra_bool_c = bool(dm_scan.get('xor1_ops'))
 
+                            d_direct_ret_ps = [
+                                norm_prov_set(rt_v[1], False)
+                                for rt_v in dm_scan.get('blk_ret', {}).values()
+                                if rt_v[1]
+                            ]
+
                             def _is_benign_c_bool_widen(bc):
                                 if bc[0] == 'LIT':
-                                    _, pk_c, _, bnd_c, _, outs_c, is_pb_c, is_z_c, _ = bc
+                                    _, pk_c, p_c, bnd_c, _, outs_c, is_pb_c, is_z_c, _ = bc
                                     if is_pb_c and (is_z_c or allow_extra_bool_c):
                                         return True
                                     if (
-                                        is_z_c
-                                        and (cm_ret in ('I', 'B', 'S', 'C', 'J') or (cm_ret == 'Z' and method_has_d_zret))
+                                        is_pb_c
+                                        and not is_z_c
                                         and pk_c == 'EQ_LIT'
                                         and bnd_c == 0
+                                        and bool(p_c)
+                                        and not (p_c <= _CONST_ONLY_PROV)
+                                        and unmatched_d_br is None
+                                        and len(d_brs) < len(c_brs)
+                                        and outs_c == (frozenset({('PASS',)}), frozenset({('PASS',)}))
+                                    ):
+                                        return True
+                                    if (
+                                        pk_c == 'EQ_LIT'
+                                        and bnd_c == 0
                                         and outs_c == (frozenset({('RET_LIT', 0)}), frozenset({('RET_LIT', 1)}))
+                                        and (
+                                            (is_z_c and (cm_ret in ('I', 'B', 'S', 'C', 'J') or (cm_ret == 'Z' and method_has_d_zret)))
+                                            or (
+                                                cm_ret == 'Z'
+                                                and bool(p_c)
+                                                and not (p_c <= _CONST_ONLY_PROV)
+                                                and len(d_brs) < len(c_brs)
+                                                and any(prov_compatible(dp_r, p_c, is_ref=False) for dp_r in d_direct_ret_ps)
+                                            )
+                                        )
                                     ):
                                         return True
                                     return False

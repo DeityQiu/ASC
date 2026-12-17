@@ -6898,6 +6898,144 @@ class ExprProbe {
             self.assertEqual(re['array_shifts'], [], re['array_shifts'])
             self.assertEqual(ri['provenance_shifts'], [], ri['provenance_shifts'])
 
+    def test_stage1_commit1_equiv_rules_and_counterexamples(self):
+        """Verify provably-equivalent Stage-1 gate rules (P1 xor1 toggle, P2 narrow ternary
+        return, P4 int!=0 / xor1 bool materialization, A1 dead non-throwing arith, R1 AIDL
+        try/finally Z-return) pass with 0 shifts while negative counterexamples are caught."""
+        import os
+        import shutil
+        import subprocess
+        from droidasc.gates.expr_check import compare_expr_and_scopes
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src_d = work / 'src' / 'p'
+            cls_d = work / 'cls'
+            dex_d = work / 'dex'
+            src_d.mkdir(parents=True)
+            cls_d.mkdir()
+            dex_d.mkdir()
+            orig_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    int flag;\n'
+                '    int otherFlag;\n'
+                '    public static void sink() {}\n'
+                '    public static int readCode() { return 1; }\n'
+                '    public static int readOther() { return 2; }\n'
+                '    public static void cleanup() {}\n'
+                '    public static void xorToggle(int n) {\n'
+                '        int t = 0;\n'
+                '        for (int i = 0; i < n; i++) {\n'
+                '            if (t == 0) sink();\n'
+                '            t ^= 1;\n'
+                '        }\n'
+                '    }\n'
+                '    public static byte narrowTernary(int x) {\n'
+                '        int v = (x != 0) ? 1 : -1;\n'
+                '        return (byte) v;\n'
+                '    }\n'
+                '    public boolean intFieldBool() {\n'
+                '        return this.flag != 0;\n'
+                '    }\n'
+                '    public static int deadArith(int x, int y) {\n'
+                '        int dead = x & 8;\n'
+                '        int live = y + 3;\n'
+                '        return live;\n'
+                '    }\n'
+                '    public static boolean aidlFinally(boolean fast) {\n'
+                '        try {\n'
+                '            if (fast) return readCode() > 5;\n'
+                '            int c = readCode();\n'
+                '            if (c == 0) return false;\n'
+                '            return true;\n'
+                '        } finally {\n'
+                '            cleanup();\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            (src_d / 'ExprProbe.java').write_text(orig_java, encoding='utf-8')
+            subprocess.run(['javac', '--release', '17', '-d', str(cls_d), str(src_d / 'ExprProbe.java')], check=True)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d),
+                 str(cls_d / 'p' / 'ExprProbe.class')],
+                check=True,
+            )
+            dp = dex_d / 'classes.dex'
+
+            # Positive: faithful recompilation (dead `x & 8` elided, all other semantics preserved)
+            ok_java = orig_java.replace('        int dead = x & 8;\n', '')
+            cls_ok = _compile_java(work / 'ok', ok_java)
+            m1 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_ok = compare_expr_and_scopes(m1, cls_ok)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(r_ok['polarity_shifts'], [], r_ok['polarity_shifts'])
+            self.assertEqual(r_ok['arith_shifts'], [], r_ok['arith_shifts'])
+            self.assertEqual(r_ok['return_shifts'], [], r_ok['return_shifts'])
+
+            # Negative counterexamples: every rule must still reject real semantic flips
+            bad_java = (
+                'package p;\n'
+                'public class ExprProbe {\n'
+                '    int flag;\n'
+                '    int otherFlag;\n'
+                '    public static void sink() {}\n'
+                '    public static int readCode() { return 1; }\n'
+                '    public static int readOther() { return 2; }\n'
+                '    public static void cleanup() {}\n'
+                '    public static void xorToggle(int n) {\n'
+                '        int t = 0;\n'
+                '        for (int i = 0; i < n; i++) {\n'
+                '            if (t != 0) sink();\n'
+                '            t ^= 1;\n'
+                '        }\n'
+                '    }\n'
+                '    public static byte narrowTernary(int x) {\n'
+                '        int v = (x != 0) ? -1 : 1;\n'
+                '        return (byte) v;\n'
+                '    }\n'
+                '    public boolean intFieldBool() {\n'
+                '        return this.otherFlag != 0;\n'
+                '    }\n'
+                '    public static int deadArith(int x, int y) {\n'
+                '        int live = y - 3;\n'
+                '        return live;\n'
+                '    }\n'
+                '    public static boolean aidlFinally(boolean fast) {\n'
+                '        try {\n'
+                '            if (fast) return readCode() > 5;\n'
+                '            int c = readCode();\n'
+                '            if (c == 0) return true;\n'
+                '            return true;\n'
+                '        } finally {\n'
+                '            cleanup();\n'
+                '        }\n'
+                '    }\n'
+                '}\n'
+            )
+            cls_bad = _compile_java(work / 'bad', bad_java)
+            m2 = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                r_bad = compare_expr_and_scopes(m2, cls_bad)
+            finally:
+                _reset_util_hooks()
+            pol_bad = {m for _, m, _, _ in r_bad['polarity_shifts']}
+            arith_bad = {m for _, m, _, _ in r_bad['arith_shifts']}
+            ret_bad = {m for _, m, _, _ in r_bad['return_shifts']}
+            self.assertIn('xorToggle', pol_bad, r_bad['polarity_shifts'])
+            self.assertIn('narrowTernary', pol_bad, r_bad['polarity_shifts'])
+            self.assertIn('intFieldBool', pol_bad, r_bad['polarity_shifts'])
+            self.assertIn('aidlFinally', ret_bad | pol_bad, (r_bad['return_shifts'], r_bad['polarity_shifts']))
+            self.assertIn('deadArith', arith_bad, r_bad['arith_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()
