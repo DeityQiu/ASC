@@ -305,26 +305,73 @@ class Writer:
                 return True
         return False
 
+    @staticmethod
+    def _has_type_var_in_sig(raw_sig: str) -> bool:
+        if not raw_sig or '<' not in raw_sig:
+            return False
+        i = raw_sig.find('<') + 1
+        n = len(raw_sig)
+        depth = 1
+        while i < n and depth > 0:
+            ch = raw_sig[i]
+            if ch == '<':
+                depth += 1
+                i += 1
+            elif ch == '>':
+                depth -= 1
+                i += 1
+            elif ch == 'T':
+                return True
+            elif ch == 'L':
+                i += 1
+                while i < n and raw_sig[i] not in ('<', ';'):
+                    i += 1
+                if i < n and raw_sig[i] == ';':
+                    i += 1
+            else:
+                i += 1
+        return False
+
     def _wildcard_param_raw_cast(self, expr, target_desc, target_raw_sig):
         """Return the erased raw Java type when `expr` is a wildcard-parameterized
-        `Param` (e.g. `List<? extends T>` or `Continuation<?>`) flowing into a
-        different parameterized target of the exact same erased descriptor
-        (`List<T>`, `Continuation<Object>`). Emits zero JVM `checkcast`."""
+        `Param` or field `InstanceExpression` (e.g. Kotlin `List<? extends T>` or
+        `Map<String, ? extends Object>` or concrete `Map<String, String>`) flowing
+        into a different parameterized target of the exact same erased descriptor
+        (`List<T>`, `Map<String, Object>`). Emits zero JVM `checkcast`."""
         if (
-            not isinstance(expr, Param)
-            or isinstance(expr, ThisParam)
-            or not target_desc
+            not target_desc
             or not target_raw_sig
             or '<' not in target_raw_sig
         ):
             return None
-        self._init_tvar_context()
-        psig = self._param_raw_sig_map.get(expr.v)
-        if not psig or psig == target_raw_sig or not self._has_wildcard_in_sig(psig):
-            return None
-        if expr.get_type() != target_desc:
-            return None
-        return get_type(target_desc)
+        if isinstance(expr, Param) and not isinstance(expr, ThisParam):
+            self._init_tvar_context()
+            psig = self._param_raw_sig_map.get(expr.v)
+            if not psig or psig == target_raw_sig or not self._has_wildcard_in_sig(psig):
+                return None
+            if expr.get_type() != target_desc:
+                return None
+            return get_type(target_desc)
+        if isinstance(expr, InstanceExpression) and not self._has_wildcard_in_sig(target_raw_sig):
+            if expr.get_type() != target_desc:
+                return None
+            f_desc = (expr.ftype or '').replace(' ', '')
+            fsig = None
+            if expr.clsdesc == getattr(self.method, 'cls_name', None):
+                fsig = (getattr(self.method, 'own_field_raw_sigs', None) or {}).get(
+                    (expr.name, f_desc)
+                )
+            known = util.constructions
+            if not fsig and known is not None and hasattr(known, 'field_signatures'):
+                fsig = known.field_signatures(expr.clsdesc).get((expr.name, f_desc))
+            if not fsig or '<' not in fsig or fsig == target_raw_sig:
+                return None
+            if self._has_wildcard_in_sig(fsig) or (
+                not self._has_type_var_in_sig(fsig)
+                and not self._has_type_var_in_sig(target_raw_sig)
+            ):
+                return get_type(target_desc)
+        return None
 
     def _expr_has_parameterized_sig(self, expr) -> bool:
         if expr is None:

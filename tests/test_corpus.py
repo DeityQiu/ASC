@@ -21350,6 +21350,56 @@ class CheckLocks {
         self.assertEqual(asc_dec._format_method_annotation(normal, '@Field'), '@Field')
         self.assertEqual(asc_dec._format_method_annotation(non_synth, '@Field'), '@Field')
 
+    def test_wildcard_or_invariant_field_raw_cast_on_return_zero_checkcast(self):
+        """A Kotlin `List<? extends T>` or `Map<String, String>` field flowing into
+        a `List<T>` or `Map<String, Object>` return/target must emit an erased raw cast
+        (zero JVM checkcast) while leaving matching `List<T>` -> `List<T>` cast-free."""
+        from types import SimpleNamespace
+        from dadguard.decompiler import writer as W
+
+        class _FakeFieldExpr(W.InstanceExpression):
+            def __init__(self, clsdesc, name, ftype):
+                self.clsdesc = clsdesc
+                self.name = name
+                self.ftype = ftype
+            def get_type(self):
+                return self.ftype
+
+        w = object.__new__(W.Writer)
+        w.method = SimpleNamespace(
+            cls_name='Lp/Box;',
+            own_field_raw_sigs={
+                ('wcList', 'Ljava/util/List;'): 'Ljava/util/List<+Ljava/lang/String;>;',
+                ('exactList', 'Ljava/util/List;'): 'Ljava/util/List<Ljava/lang/String;>;',
+                ('strMap', 'Ljava/util/Map;'): 'Ljava/util/Map<Ljava/lang/String;Ljava/lang/String;>;',
+                ('tvarList', 'Ljava/util/List;'): 'Ljava/util/List<TT;>;',
+            },
+        )
+        wc_f = _FakeFieldExpr('Lp/Box;', 'wcList', 'Ljava/util/List;')
+        ex_f = _FakeFieldExpr('Lp/Box;', 'exactList', 'Ljava/util/List;')
+        sm_f = _FakeFieldExpr('Lp/Box;', 'strMap', 'Ljava/util/Map;')
+        tv_f = _FakeFieldExpr('Lp/Box;', 'tvarList', 'Ljava/util/List;')
+
+        self.assertEqual(
+            w._wildcard_param_raw_cast(wc_f, 'Ljava/util/List;', 'Ljava/util/List<Ljava/lang/String;>;'),
+            'java.util.List',
+        )
+        self.assertIsNone(
+            w._wildcard_param_raw_cast(ex_f, 'Ljava/util/List;', 'Ljava/util/List<Ljava/lang/String;>;'),
+        )
+        self.assertEqual(
+            w._wildcard_param_raw_cast(sm_f, 'Ljava/util/Map;', 'Ljava/util/Map<Ljava/lang/String;Ljava/lang/Object;>;'),
+            'java.util.Map',
+        )
+        # Type-variable field signature must NOT trigger non-wildcard raw cast.
+        self.assertIsNone(
+            w._wildcard_param_raw_cast(tv_f, 'Ljava/util/List;', 'Ljava/util/List<Ljava/lang/String;>;'),
+        )
+        # Wildcard target (e.g. List<? extends String>) must NOT trigger cast.
+        self.assertIsNone(
+            w._wildcard_param_raw_cast(ex_f, 'Ljava/util/List;', 'Ljava/util/List<+Ljava/lang/String;>;'),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
