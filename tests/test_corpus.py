@@ -21400,6 +21400,109 @@ class CheckLocks {
             w._wildcard_param_raw_cast(ex_f, 'Ljava/util/List;', 'Ljava/util/List<+Ljava/lang/String;>;'),
         )
 
+    def test_boxed_numeric_ternary_refuses_jls_15_25_2_unboxing_promotion(self):
+        """JLS 15.25.2 applies binary numeric promotion when a conditional
+        expression's arms have distinct boxed numeric types (including nested
+        `(c ? null : Long)` paired with `Integer` or `Float`), unboxing null
+        into NPE and widening the narrower boxed type. Decompiler must keep
+        if/else so runtime types and null returns match DEX."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+        java_src = (
+            'package p;\n'
+            'public class BoxRet {\n'
+            '    public static Object pick(int k) {\n'
+            '        if (k == 1) return Integer.valueOf(7);\n'
+            '        if (k == 2) return Long.valueOf(9L);\n'
+            '        return null;\n'
+            '    }\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'p').mkdir()
+            (root / 'p' / 'BoxRet.java').write_text(java_src, encoding='utf-8')
+            cls1 = root / 'c1'; cls1.mkdir()
+            subprocess.check_call(['javac', '--release', '17', '-J-Duser.language=en', '-d', str(cls1), str(root / 'p' / 'BoxRet.java')])
+            d8_out = root / 'd8'; d8_out.mkdir()
+            subprocess.check_call([
+                'java', '-cp', r8_jar, 'com.android.tools.r8.D8',
+                '--output', str(d8_out), str(cls1 / 'p' / 'BoxRet.class'),
+            ])
+            dex = (d8_out / 'classes.dex').read_bytes()
+            h = AscHandler()
+            dec = h.getclass(dex, 'Lp/BoxRet;')
+            cls2 = root / 'c2'; cls2.mkdir()
+            (root / 'p' / 'BoxRet.java').write_text(dec, encoding='utf-8')
+            (root / 'p' / 'Driver.java').write_text(
+                'package p;\npublic class Driver {\n'
+                '  public static void main(String[] a) {\n'
+                '    Object r1 = BoxRet.pick(1), r2 = BoxRet.pick(2), r3 = BoxRet.pick(3);\n'
+                '    if (!(r1 instanceof Integer) || !r1.equals(7)) throw new AssertionError("r1=" + r1);\n'
+                '    if (!(r2 instanceof Long) || !r2.equals(9L)) throw new AssertionError("r2=" + r2);\n'
+                '    if (r3 != null) throw new AssertionError("r3=" + r3);\n'
+                '    System.out.print("PASS");\n'
+                '  }\n}\n',
+                encoding='utf-8',
+            )
+            subprocess.check_call([
+                'javac', '-J-Duser.language=en', '-d', str(cls2),
+                str(root / 'p' / 'BoxRet.java'), str(root / 'p' / 'Driver.java'),
+            ])
+            out = subprocess.check_output(['java', '-cp', str(cls2), 'p.Driver'], text=True)
+            self.assertEqual(out, 'PASS', dec)
+
+    def test_synchronized_wrapping_while_loop_with_tightened_try_does_not_sink_inside_loop(self):
+        """When d8/dx trims a synchronized try range to start at the first throwing
+        instruction inside a while loop and exclude the non-throwing loop header
+        and loop latch (`i++; goto hdr`), mark_synchronized must keep the whole
+        while loop inside `synchronized (...)` rather than sinking the lock inside."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+        java_src = (
+            'package p;\n'
+            'public class SyncLoop {\n'
+            '    private final Object lock = new Object();\n'
+            '    public void fill(byte[] out, int len) {\n'
+            '        synchronized (lock) {\n'
+            '            int i = 0;\n'
+            '            while (i < len) {\n'
+            '                out[i] = (byte) (i + 1);\n'
+            '                i++;\n'
+            '            }\n'
+            '        }\n'
+            '    }\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'p').mkdir()
+            (root / 'p' / 'SyncLoop.java').write_text(java_src, encoding='utf-8')
+            cls1 = root / 'c1'; cls1.mkdir()
+            subprocess.check_call(['javac', '--release', '17', '-J-Duser.language=en', '-d', str(cls1), str(root / 'p' / 'SyncLoop.java')])
+            d8_out = root / 'd8'; d8_out.mkdir()
+            subprocess.check_call([
+                'java', '-cp', r8_jar, 'com.android.tools.r8.D8',
+                '--output', str(d8_out), str(cls1 / 'p' / 'SyncLoop.class'),
+            ])
+            dex = (d8_out / 'classes.dex').read_bytes()
+            h = AscHandler()
+            dec = h.getclass(dex, 'Lp/SyncLoop;')
+            sync_pos = dec.find('synchronized (')
+            while_pos = dec.find('while (')
+            self.assertGreater(sync_pos, 0, dec)
+            self.assertGreater(while_pos, sync_pos, f'synchronized sunk inside while:\n{dec}')
+
 
 if __name__ == '__main__':
     unittest.main()

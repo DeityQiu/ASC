@@ -1888,6 +1888,35 @@ def _ok_ternary_expr(expr, depth=0):
     return True
 
 
+_BOXED_NUMERIC_TYPES = frozenset({
+    'Ljava/lang/Byte;',
+    'Ljava/lang/Short;',
+    'Ljava/lang/Character;',
+    'Ljava/lang/Integer;',
+    'Ljava/lang/Long;',
+    'Ljava/lang/Float;',
+    'Ljava/lang/Double;',
+})
+
+
+def _java_ternary_arm_type(expr):
+    """Return the static Java type `javac` assigns to `expr` as a ternary arm,
+    looking through nested `TernaryExpression`s whose `.type` holds the outer
+    expected type (e.g. `Object`) instead of JLS 15.25's arm type (e.g. `Long`
+    for `(c ? null : Long.valueOf(0L))`)."""
+    if isinstance(expr, TernaryExpression):
+        ta = _java_ternary_arm_type(expr.if_true)
+        tb = _java_ternary_arm_type(expr.if_false)
+        if ta == 'null':
+            return tb
+        if tb == 'null':
+            return ta
+        if ta == tb:
+            return ta
+        return _expr_type(expr)
+    return _expr_type(expr)
+
+
 def _ok_ternary_pair(expr_a, expr_b, expected, generic_target=False):
     if not isinstance(expected, str) or not expected or expected == 'V':
         return False
@@ -1905,6 +1934,12 @@ def _ok_ternary_pair(expr_a, expr_b, expected, generic_target=False):
     if expected[:1] not in ('L', '['):
         return False
     if not (ta == 'null' or ta[:1] in ('L', '[')) or not (tb == 'null' or tb[:1] in ('L', '[')):
+        return False
+    # JLS 15.25.2: distinct boxed numeric arms (including nested `(c ? null : Long)`
+    # paired with `Integer` or `Float`) undergo binary numeric promotion, unboxing
+    # both arms (throwing NPE on null and widening the narrower boxed type).
+    jta, jtb = _java_ternary_arm_type(expr_a), _java_ternary_arm_type(expr_b)
+    if jta in _BOXED_NUMERIC_TYPES and jtb in _BOXED_NUMERIC_TYPES and jta != jtb:
         return False
     known = util.constructions
     if known is not None and hasattr(known, 'is_poly_return'):

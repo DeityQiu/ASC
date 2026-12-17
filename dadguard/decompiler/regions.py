@@ -1999,6 +1999,7 @@ def mark_synchronized(graph):
             )
             region, seen = [], {site}
             locked_non_prot = []
+            post_prot_non_throwing = []
             site_exits = {}
             bad_site = False
             site_is_prot = site in protected_set
@@ -2059,6 +2060,17 @@ def mark_synchronized(graph):
                 ):
                     locked_non_prot.append(node)
                     next_pre_prot = True
+                elif (
+                    not now_exits
+                    and not node.in_catch
+                    and not [
+                        c
+                        for c in graph.catch_edges.get(node, ())
+                        if not hasattr(c, 'sync_enter')
+                    ]
+                    and all(never_throws(ins) for ins in node.get_ins())
+                ):
+                    post_prot_non_throwing.append(node)
                 if not unlocked and now_exits:
                     # One lock consumes one instruction, not every exit
                     # on this register in the rest of the basic block.
@@ -2107,6 +2119,25 @@ def mark_synchronized(graph):
                     split_site_tail = False
                     if site in region:
                         region.remove(site)
+            if locked_non_prot and post_prot_non_throwing:
+                # Retain non-throwing locked loop latches (e.g. `i++; goto hdr`)
+                # that feed back into a pre-protected locked loop header so a
+                # `synchronized { while (...) { ... } }` block does not sink
+                # inside the loop when d8/dx trims the try range to the body.
+                pp_set = set(post_prot_non_throwing)
+                reach_lnp = set(locked_non_prot)
+                chg_pp = True
+                while chg_pp:
+                    chg_pp = False
+                    for pp in post_prot_non_throwing:
+                        if pp in reach_lnp:
+                            continue
+                        if any(s in reach_lnp for s in graph.sucs(pp)):
+                            reach_lnp.add(pp)
+                            chg_pp = True
+                for pp in post_prot_non_throwing:
+                    if pp in reach_lnp and pp not in locked_non_prot:
+                        locked_non_prot.append(pp)
             if locked_non_prot:
                 cand_set = set(region) | set(locked_non_prot)
                 entry_allow = (
