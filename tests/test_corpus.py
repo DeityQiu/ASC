@@ -20994,6 +20994,62 @@ class CheckLocks {
             )
             self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_outer}\n{src_impl}')
 
+    def test_native_constructor_compiles_with_explicit_super_when_needed(self):
+        """DEX obfuscators emit ACC_NATIVE <init> with no code; Java forbids `native`
+        on constructors, so emit `/* native */` + UnsatisfiedLinkError body (and super(...)
+        when the superclass has no 0-arg constructor)."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        dex = _build_custom_dex([
+            {
+                'desc': b'Lpkg/Base;', 'access': 1, 'super': b'Ljava/lang/Object;',
+                'directs': [
+                    (b'<init>', b'V', (b'I',), 0x10001, (2, 2, 1, lambda c: (
+                        b'\x70\x10' + c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())].to_bytes(2, 'little') + b'\x00\x00\x0e\x00',
+                        [],
+                    ))),
+                ],
+            },
+            {
+                'desc': b'Lpkg/NativeSub;', 'access': 1, 'super': b'Lpkg/Base;',
+                'directs': [
+                    (b'<init>', b'V', (b'Ljava/lang/String;',), 0x10101, None),  # ACC_PUBLIC | ACC_NATIVE | ACC_CONSTRUCTOR
+                ],
+            },
+            {
+                'desc': b'Lpkg/NativeRoot;', 'access': 1, 'super': b'Ljava/lang/Object;',
+                'directs': [
+                    (b'<init>', b'V', (b'I',), 0x10101, None),
+                ],
+            },
+        ], extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())])
+        h = AscHandler()
+        src_base = h.getclass(dex, 'Lpkg/Base;')
+        src_sub = h.getclass(dex, 'Lpkg/NativeSub;')
+        src_root = h.getclass(dex, 'Lpkg/NativeRoot;')
+        self.assertIn('/* native */', src_sub, src_sub)
+        self.assertIn('// ASC: DEX ACC_NATIVE constructor', src_sub, src_sub)
+        self.assertIn('super(0);', src_sub, src_sub)
+        self.assertNotIn('public native NativeSub', src_sub, src_sub)
+        self.assertIn('/* native */', src_root, src_root)
+        self.assertNotIn('super(', src_root, src_root)
+        if shutil.which('javac'):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                pkg = root / 'pkg'
+                pkg.mkdir()
+                (pkg / 'Base.java').write_text(src_base, encoding='utf-8')
+                (pkg / 'NativeSub.java').write_text(src_sub, encoding='utf-8')
+                (pkg / 'NativeRoot.java').write_text(src_root, encoding='utf-8')
+                rc = subprocess.run(
+                    ['javac', '-J-Duser.language=en', '-d', str(root),
+                     str(pkg / 'Base.java'), str(pkg / 'NativeSub.java'), str(pkg / 'NativeRoot.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_sub}\n{src_root}')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1143,6 +1143,11 @@ class Writer:
             else:
                 acc.append(modifier)
         static_init = self.method.name == '<clinit>'
+        native_ctor = self.constructor and 'native' in acc
+        if native_ctor:
+            # Java forbids `native` on constructors; DEX obfuscators still emit ACC_NATIVE <init>.
+            acc = [name for name in acc if name != 'native']
+            notes.append('native')
         if self.constructor and getattr(self.method, 'enum_rebuilt', False):
             # an enum constructor is private whatever R8 made of it
             acc = [name for name in acc if name not in ('public', 'protected')]
@@ -1280,6 +1285,9 @@ class Writer:
         if thrown:
             self.write(' throws %s' % ', '.join(thrown), data="THROWS")
         if self.graph is None:
+            if native_ctor:
+                self._write_native_ctor_block()
+                return
             default = getattr(self.method, 'annotation_default', None)
             if default is not None:
                 # an annotation element with a default value
@@ -1288,6 +1296,79 @@ class Writer:
             self.write_ext(('METHOD_END_NO_CONTENT', ';\n'))
             return
         self._write_method_block()
+
+    @staticmethod
+    def _default_arg_for_desc(desc: str) -> str:
+        if desc == 'Z':
+            return 'false'
+        if desc == 'B':
+            return '((byte) 0)'
+        if desc == 'S':
+            return '((short) 0)'
+        if desc == 'C':
+            return "((char) 0)"
+        if desc == 'I':
+            return '0'
+        if desc == 'J':
+            return '0L'
+        if desc == 'F':
+            return '0.0f'
+        if desc == 'D':
+            return '0.0'
+        return '((%s) null)' % get_type(desc)
+
+    def _native_ctor_super_args(self):
+        """Return explicit super(...) argument list if the direct superclass has no
+        accessible 0-arg constructor, else None."""
+        own_cls = getattr(self.method, 'cls_name', None)
+        known = util.constructions
+        if not own_cls or known is None:
+            return None
+        own_out = enums.outline(own_cls)
+        sup = own_out[0] if own_out is not None else None
+        if not sup or sup in ('Ljava/lang/Object;', 'Ljava/lang/Enum;'):
+            return None
+        own_pkg = own_cls[1 : own_cls.rfind('/')] if '/' in own_cls else ''
+        sup_pkg = sup[1 : sup.rfind('/')] if '/' in sup else ''
+        same_pkg = own_pkg == sup_pkg
+        ctors = []
+        sup_out = enums.outline(sup)
+        if sup_out is not None:
+            for mname, mdesc, mflags in sup_out[2]:
+                if mname != '<init>' or (mflags & 0x2):  # private
+                    continue
+                if not (mflags & 0x5) and not same_pkg:  # package-private across pkg
+                    continue
+                ctors.append(tuple(enums._parameter_types(mdesc)))
+        else:
+            platform = getattr(known, 'platform', None)
+            if platform is not None:
+                for pm, pp, _pr, _pf in platform.methods(sup) or ():
+                    if pm == '<init>':
+                        ctors.append(tuple(pp))
+        if not ctors or () in ctors:
+            return None
+        chosen = min(ctors, key=len)
+        return [self._default_arg_for_desc(p) for p in chosen]
+
+    def _write_native_ctor_block(self):
+        self.write('\n%s{\n' % self.space())
+        self.write_ext(('METHOD_START', '\n%s{\n' % self.space()))
+        self.inc_ind()
+        sup_args = self._native_ctor_super_args()
+        if sup_args is not None:
+            sup_line = '%ssuper(%s);\n' % (self.space(), ', '.join(sup_args))
+            self.write(sup_line)
+            self.write_ext(('SUPER', sup_line))
+        note = '%s// ASC: DEX ACC_NATIVE constructor\n' % self.space()
+        self.write(note)
+        self.write_ext(('COMMENT', note))
+        stmt = '%sthrow new java.lang.UnsatisfiedLinkError("native <init>");\n' % self.space()
+        self.write(stmt)
+        self.write_ext(('THROW', stmt))
+        self.dec_ind()
+        self.write('%s}\n' % self.space())
+        self.write_ext(('METHOD_END', '%s}\n' % self.space()))
 
     def _write_method_block(self):
         self.write('\n%s{\n' % self.space())
