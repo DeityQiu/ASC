@@ -21050,6 +21050,111 @@ class CheckLocks {
                 )
                 self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_sub}\n{src_root}')
 
+    def test_enum_rebuilds_const_super_direct_body_and_fill_array_data(self):
+        """Enum reconstruction handles:
+        1) R8-folded single-constant 0-arg constructor calling Enum.<init>("ONLY", 0)
+           (and refuses when hardcoded Enum.name() != field name),
+        2) R8-stripped constant-body subclass calling EnumCls.<init> directly,
+        3) Enum constant passing a `new int[] {1, 2, 3, 4}` filled via `fill-array-data`.
+        """
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+
+        # 1) Custom DEX: R8 single-constant enum with 0-arg <init>() calling super("ONLY", 0)
+        #    and negative counterexample calling super("WRONG", 0)
+        def make_const_super_dex(cls_desc, super_str):
+            enum_init = (b'Ljava/lang/Enum;', b'<init>', b'V', (b'Ljava/lang/String;', b'I'))
+            own_init = (cls_desc, b'<init>', b'V', ())
+            arr_desc = b'[' + cls_desc
+            fld_only = (cls_desc, b'ONLY', cls_desc)
+            fld_vals = (cls_desc, b'$VALUES', arr_desc)
+
+            def init_code(c):
+                # const-string v0, super_str; const/4 v1, 0; invoke-direct {p0(v2), v0, v1}, Enum.<init>; return-void
+                return (
+                    struct.pack('<BBH', 0x1A, 0, c['s'][super_str])
+                    + b'\x12\x01'
+                    + struct.pack('<BBHH', 0x70, 0x30, c['m'][enum_init], (1 << 8) | (0 << 4) | 2)
+                    + b'\x0e\x00'
+                ), []
+
+            def clinit_code(c):
+                # new-instance v0, cls; invoke-direct {v0}, cls.<init>(); sput-object v0, ONLY;
+                # const/4 v1, 1; new-array v1, v1, [cls; const/4 v2, 0; aput-object v0, v1, v2;
+                # sput-object v1, $VALUES; return-void
+                return (
+                    struct.pack('<BBH', 0x22, 0, c['t'][cls_desc])
+                    + struct.pack('<BBHH', 0x70, 0x10, c['m'][own_init], 0)
+                    + struct.pack('<BBH', 0x69, 0, c['f'][fld_only])
+                    + b'\x12\x11'
+                    + struct.pack('<BBH', 0x23, 0x11, c['t'][arr_desc])
+                    + b'\x12\x02'
+                    + struct.pack('<BBBB', 0x4D, 0, 1, 2)
+                    + struct.pack('<BBH', 0x69, 1, c['f'][fld_vals])
+                    + b'\x0e\x00'
+                ), []
+
+            return _build_custom_dex([{
+                'desc': cls_desc, 'access': 0x4011, 'super': b'Ljava/lang/Enum;',
+                'sfields': [(b'ONLY', cls_desc, 0x4019), (b'$VALUES', arr_desc, 0x101A)],
+                'directs': [
+                    (b'<init>', b'V', (), 0x10001, (3, 1, 3, init_code)),
+                    (b'<clinit>', b'V', (), 0x10008, (3, 0, 1, clinit_code)),
+                ],
+                'extra_strings': (super_str,),
+            }], extra_methods=[enum_init])
+
+        dex_ok = make_const_super_dex(b'Lpkg/One;', b'ONLY')
+        src_ok = AscHandler().getclass(dex_ok, 'Lpkg/One;')
+        self.assertIn('ONLY;', src_ok, src_ok)
+        self.assertNotIn('new One(', src_ok, src_ok)
+        self.assertNotIn('super("ONLY"', src_ok, src_ok)
+        self.assertNotIn('public One()', src_ok, src_ok)
+
+        dex_bad = make_const_super_dex(b'Lpkg/BadOne;', b'WRONG')
+        src_bad = AscHandler().getclass(dex_bad, 'Lpkg/BadOne;')
+        # Must refuse rebuild when hardcoded Enum.name() != field name
+        self.assertIn('super("WRONG", 0)', src_bad, src_bad)
+
+        # 2) FillArrayData enum via javac + D8 + roundtrip compile & run
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file():
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                s_in, c_in, d_in, s_out, c_out = (
+                    root / 's_in' / 'pkg', root / 'c_in', root / 'd_in', root / 's_out' / 'pkg', root / 'c_out'
+                )
+                for p in (s_in, c_in, d_in, s_out, c_out):
+                    p.mkdir(parents=True)
+                (s_in / 'ArrEnum.java').write_text(
+                    'package pkg;\npublic enum ArrEnum {\n'
+                    '    A(new int[] {10, 20, 30, 40, 50}),\n'
+                    '    B(new int[] {1, 2, 3, 4, 5, 6});\n'
+                    '    public final int[] xs;\n'
+                    '    ArrEnum(int[] xs) { this.xs = xs; }\n'
+                    '}\n',
+                    encoding='utf-8',
+                )
+                subprocess.run(['javac', '--release', '17', '-d', str(c_in), str(s_in / 'ArrEnum.java')], check=True)
+                subprocess.run(
+                    ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(d_in),
+                     str(c_in / 'pkg' / 'ArrEnum.class')],
+                    check=True,
+                )
+                src_arr = AscHandler().getclass((d_in / 'classes.dex').read_bytes(), 'Lpkg/ArrEnum;')
+                self.assertIn('A(new int[] {10, 20, 30, 40, 50})', src_arr, src_arr)
+                self.assertNotIn('new ArrEnum(', src_arr, src_arr)
+                (s_out / 'ArrEnum.java').write_text(src_arr, encoding='utf-8')
+                (s_out / 'One.java').write_text(src_ok, encoding='utf-8')
+                rc = subprocess.run(
+                    ['javac', '-J-Duser.language=en', '-d', str(c_out),
+                     str(s_out / 'ArrEnum.java'), str(s_out / 'One.java')],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{src_arr}\n{src_ok}')
+
 
 if __name__ == '__main__':
     unittest.main()

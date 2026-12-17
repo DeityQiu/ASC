@@ -35,6 +35,7 @@ from dadguard.decompiler.instruction import (
     ArrayStoreInstruction,
     AssignExpression,
     Constant,
+    FillArrayExpression,
     FilledArrayExpression,
     InvokeInstruction,
     InvokeStaticInstruction,
@@ -163,6 +164,8 @@ def _extras_of(encoded, class_descriptor, known):
             callee = key(method.get_descriptor())
             if callee not in known:
                 return None
+            if known[callee] == ():
+                return () if not written else False
             slots = _slots(_parameter_types(callee))
             wanted = [slots[index] for index in known[callee]]
         else:
@@ -170,6 +173,20 @@ def _extras_of(encoded, class_descriptor, known):
         try:
             found = tuple(index_of[registers[slot]] for slot in wanted)
         except (KeyError, IndexError):
+            if target == ENUM and not written:
+                # R8 folds (name, ordinal) of a single-constant enum into literals
+                # passed straight to Enum.<init>("CONST", 0).
+                fwd = _forwarding(encoded)
+                if (
+                    fwd is not None
+                    and fwd[0] == ENUM
+                    and len(fwd[2]) == 2
+                    and fwd[2][0][0] == 'const'
+                    and isinstance(fwd[2][0][1], Text)
+                    and fwd[2][1][0] == 'const'
+                    and isinstance(fwd[2][1][1], int)
+                ):
+                    return ()
             return False
         return found if len(set(found)) == 2 and not written else False
     return False
@@ -289,6 +306,19 @@ def resolve(methods, enum_descriptor, cls, descriptor, count, extras=None):
                 if extras or types or len(sources) != 2:
                     return None
                 return []
+            if (
+                len(sources) == 2
+                and sources[0][0] == 'const'
+                and isinstance(sources[0][1], Text)
+                and sources[1][0] == 'const'
+                and isinstance(sources[1][1], int)
+            ):
+                if len(values) != len(types):
+                    return None
+                return [
+                    value + (types[index],) if value[0] == 'const' else value
+                    for index, value in enumerate(values)
+                ]
             extras = {source[1] for source in sources if source[0] == 'param'}
             if len(extras) != 2 or len(values) != len(types):
                 return None
@@ -358,8 +388,11 @@ def _creation(value, class_descriptor, methods, extras=None):
         if any(section[0] not in _BODY_SECTIONS for section in member[1]):
             return None
         body = base.type
+    callee_cls = 'L%s;' % value.triple[0]
+    if callee_cls not in (base.type, class_descriptor):
+        return None
     arguments = resolve(
-        methods, class_descriptor, base.type, value.triple[2], count, extras
+        methods, class_descriptor, callee_cls, value.triple[2], count, extras
     )
     if arguments is None:
         return None
@@ -587,6 +620,38 @@ def plan(
         # Where a constant stands in the array is what it is in the enum;
         # the order they are made in is the optimiser's.
         result.order = sorted(result.calls, key=places.get)
+    # Verify any R8-folded constant-super enum constructor (`extras == ()`) passes
+    # the exact `(name, ordinal)` that Java will synthesize for that constant.
+    for idx, cname in enumerate(result.order):
+        call = result.calls.get(cname)
+        if call is None or not getattr(call, 'triple', None):
+            continue
+        ckey = key(call.triple[2])
+        callee_cls = 'L%s;' % call.triple[0]
+        if callee_cls == class_descriptor and (constructors or {}).get(ckey) == ():
+            cur_cls, cur_key = callee_cls, ckey
+            matched_super = False
+            for _ in range(8):
+                enc = methods.get((cur_cls, cur_key))
+                if enc is None:
+                    break
+                fwd = _forwarding(enc)
+                if fwd is None:
+                    break
+                if fwd[0] == ENUM:
+                    if (
+                        len(fwd[2]) == 2
+                        and fwd[2][0][0] == 'const'
+                        and isinstance(fwd[2][0][1], Text)
+                        and fwd[2][1][0] == 'const'
+                        and fwd[2][1][1] == idx
+                        and str(fwd[2][0][1]) == util.field_name(cname)
+                    ):
+                        matched_super = True
+                    break
+                cur_cls, cur_key = fwd[0], fwd[1]
+            if not matched_super:
+                return None
     for copy, move in copies.items():
         if original(copy) in holders:
             holders.add(copy)
@@ -774,7 +839,7 @@ def _variables_in(node, found, depth=0):
             _variables_in(child, found, depth + 1)
 
 
-_SLOTS = ('base', 'arg', 'arg1', 'arg2', 'array', 'index', 'rhs', 'src', 'size', 'ref')
+_SLOTS = ('base', 'arg', 'arg1', 'arg2', 'array', 'index', 'rhs', 'src', 'size', 'ref', 'reg')
 
 
 def _count_reads(node, counts, written=None, depth=0):
@@ -839,6 +904,33 @@ class ArrayOf(IRForm):
         )
 
 
+class ArrayDataOf(IRForm):
+    """`new T[] {c0, c1, ...}` from `new-array` + `fill-array-data`."""
+
+    def __init__(self, atype, data):
+        super().__init__()
+        self.type = atype
+        self.data = data
+
+    def get_type(self):
+        return self.type
+
+    def get_used_vars(self):
+        return []
+
+    def has_side_effect(self):
+        return True
+
+    def replace(self, old, new):
+        pass
+
+    def visit(self, visitor):
+        visitor.write_fill_array_expr(self.type, self.data)
+
+    def __str__(self):
+        return 'new %s {...}' % self.type
+
+
 class _Source:
     """What is written where a variable was read."""
 
@@ -885,18 +977,32 @@ def settle(plan, graph):
             reads[variable] = reads.get(variable, 0) + times
             readers.setdefault(variable, []).append(ins)
     stores = {}  # variable of an array -> the instructions storing into it
+    fills = {}  # variable of an array -> fill-array-data instructions
     for ins in instructions:
         if isinstance(ins, ArrayStoreInstruction):
             stores.setdefault(ins.array, []).append(ins)
+        elif isinstance(ins, FillArrayExpression):
+            fills.setdefault(ins.reg, []).append(ins)
 
     sources = {}
 
     def filled(variable, definition, value):
-        # `v = new T[2]; v[0] = a; v[1] = b`, and v read in one place
+        # `v = new T[2]; v[0] = a; v[1] = b`, or `v = new T[2]; fill-array-data v, ...`
         size = value.var_map.get(value.size)
         size = size.get_int_value() if size is not None and size.is_const() else None
         into = stores.get(variable, [])
-        if not isinstance(size, int) or size != len(into) or size > 256:
+        fill_list = fills.get(variable, [])
+        if (
+            not into
+            and len(fill_list) == 1
+            and isinstance(size, int)
+            and size <= 256
+            and fill_list[0].value.size == size
+            and position[fill_list[0]] > position[definition]
+            and reads.get(variable, 0) == 2
+        ):
+            return _Source(ArrayDataOf(value.type, fill_list[0].value), [definition, fill_list[0]], True)
+        if not isinstance(size, int) or size != len(into) or size > 256 or fill_list:
             return None
         if reads.get(variable, 0) != size + 1:
             return None
@@ -1073,6 +1179,8 @@ def body_tokens(descriptor):
         if section[0] == 'FIELD':
             sections.append(section)
         elif section[0] == 'METHOD':
+            if any(t[0] == 'ASC_CONSTRUCTOR' for t in section[1]):
+                continue
             prototype = None
             stack = list(section[1])
             while stack and prototype is None:

@@ -2442,22 +2442,12 @@ class Writer:
                 self.write(', ', data="COMMA")
         self.write('}', data="NEW_ARRAY_FILLED_END")
 
-    def visit_fill_array(self, array, value):
-        self.write_ind()
-        array.visit(self)
-        # fill-array-data only says how wide an element is; whether 8 bytes
-        # are a long or a double (4: int or float, 2: short or char) comes
-        # from the array's own type.
-        array_type = array.get_type() if hasattr(array, 'get_type') else None
-        if not (isinstance(array_type, str) and array_type.startswith('[')):
-            array_type = None
-        elem_type = array_type[1:] if array_type else ''
+    def write_fill_array_expr(self, array_type, value):
+        elem_type = array_type[1:] if (isinstance(array_type, str) and array_type.startswith('[')) else ''
         if array_type:
-            # `v = {1, 2}` is only legal in a declaration; as a statement the
-            # initialiser needs its array type
-            self.write(' = new %s {' % get_type(array_type), data="ARRAY_FILLED")
+            self.write('new %s {' % get_type(array_type), data="ARRAY_FILLED")
         else:
-            self.write(' = {', data="ARRAY_FILLED")
+            self.write('{', data="ARRAY_FILLED")
         data = value.get_data()
         tab = []
         elem_size = value.element_width
@@ -2492,6 +2482,18 @@ class Writer:
                 tab.append('%s' % elem)
         self.write(', '.join(tab), data="COMMA")
         self.write('}', data="ARRAY_FILLED_END")
+
+    def visit_fill_array(self, array, value):
+        self.write_ind()
+        array.visit(self)
+        # fill-array-data only says how wide an element is; whether 8 bytes
+        # are a long or a double (4: int or float, 2: short or char) comes
+        # from the array's own type.
+        array_type = array.get_type() if hasattr(array, 'get_type') else None
+        if not (isinstance(array_type, str) and array_type.startswith('[')):
+            array_type = None
+        self.write(' = ', data="ARRAY_FILLED")
+        self.write_fill_array_expr(array_type, value)
         self.end_ins()
 
     def visit_move_exception(self, var, data=None):
