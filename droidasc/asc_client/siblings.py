@@ -756,13 +756,16 @@ class Siblings:
             return None
         asc_handler._lazy_import()
         place = self._where[descriptor]
-        dex = self._parsed.get(place)
+        dex = self._parsed.pop(place, None)
         if dex is None:
             buffer = self.buffer(place)
             dex = asc_handler._DEX.parse(memoryview(buffer), "dex")
             while len(self._parsed) >= self.kept:
-                del self._parsed[next(iter(self._parsed))]
-            self._parsed[place] = dex
+                old_key = next(iter(self._parsed))
+                old_dex = self._parsed.pop(old_key)
+                if hasattr(old_dex, "close"):
+                    old_dex.close()
+        self._parsed[place] = dex
         return dex
 
     def outline(self, descriptor):

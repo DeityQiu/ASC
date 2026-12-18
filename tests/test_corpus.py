@@ -21831,6 +21831,35 @@ class CheckLocks {
             enums._tables.clear()
             enums._tables.update(saved_tables)
 
+    def test_siblings_defining_dex_eviction_releases_dex_cycles_without_gc(self):
+        """Evicting a parsed DEX from Siblings._parsed must call DEX.close() so
+        self-referential proxy/cache cycles are broken and evicted buffers are
+        reclaimed immediately by refcounting (even with cyclic GC disabled)."""
+        import gc
+        import weakref
+        from droidasc.asc_client.siblings import Siblings
+
+        d1 = (CORPUS / 'corpus_enum.dex').read_bytes()
+        d2 = (CORPUS / 'corpus_enum_bodies.dex').read_bytes()
+        sib = Siblings([lambda: [d1], lambda: [d2]], kept=1)
+        sib.cls('')
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            dex1 = sib.defining_dex('Lcorpus/Flow$Op;')
+            self.assertIsNotNone(dex1)
+            # Touch caches that populate DexClass -> DEX back-references
+            self.assertIsNotNone(dex1.get_class('Lcorpus/Flow$Op;'))
+            ref1 = weakref.ref(dex1)
+            del dex1
+            # Loading a second DEX with kept=1 must evict and close dex1 immediately
+            dex2 = sib.defining_dex('Lcorpus/Flow$Op$1;')
+            self.assertIsNotNone(dex2)
+            self.assertIsNone(ref1(), 'Evicted DEX stayed pinned by reference cycle!')
+        finally:
+            if was_enabled:
+                gc.enable()
+
 
 if __name__ == '__main__':
     unittest.main()

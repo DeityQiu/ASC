@@ -400,6 +400,30 @@ class DEX:
         self._fields_proxy = self.FieldsProxy(self)
         self._classes_proxy = self.ClassesProxy(self)
 
+    def close(self):
+        """Break self-referential proxy/cache cycles and drop the buffer view
+        so evicted DEX buffers are reclaimed immediately by refcounting."""
+        self.buf = None
+        self._strings = None
+        self._types = None
+        self._prototypes = None
+        self._methods = None
+        self._fields = None
+        self._classes.clear()
+        self._classes_by_name.clear()
+        self._class_idx_by_type = None
+        for attr in (
+            '_strings_proxy',
+            '_types_proxy',
+            '_methods_proxy',
+            '_fields_proxy',
+            '_classes_proxy',
+        ):
+            proxy = getattr(self, attr, None)
+            if proxy is not None:
+                proxy.dex = None
+                setattr(self, attr, None)
+
     # lazy parse
     def get_string(self, str_idx):
         if self._strings is None:
