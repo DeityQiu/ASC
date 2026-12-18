@@ -535,6 +535,7 @@ def _run_class_gates(
     model: dict = None,
     base_cache: dict = None,
     full_source: str = None,
+    only_methods=None,
 ) -> dict:
     """Run all 16 bytecode, provenance, CFG, expression/scope, and branch-polarity equivalence gates against `out_dir` for `class_desc`."""
     try:
@@ -566,11 +567,11 @@ def _run_class_gates(
             if d == class_desc or d.startswith(prefix)
         }
         sub_model = dict(model, cls_records=sub_records)
-        inv = compare_invokes(model, out_dir, classpath=full_cp)
-        cst = compare_consts(sub_model, out_dir, classpath=full_cp)
+        inv = compare_invokes(model, out_dir, classpath=full_cp, only_methods=only_methods)
+        cst = compare_consts(sub_model, out_dir, classpath=full_cp, only_methods=only_methods)
         ftc = compare_fields_and_types(model, out_dir, classpath=full_cp)
         cfg = compare_cfg(sub_model, out_dir, classpath=full_cp)
-        exp = compare_expr_and_scopes(model, out_dir, classpath=full_cp)
+        exp = compare_expr_and_scopes(model, out_dir, classpath=full_cp, only_methods=only_methods)
     finally:
         _reset_util_hooks()
 
@@ -653,6 +654,7 @@ def _verify_java_compile(
     dex_entry: str = None,
     class_desc: str = None,
     stubs_cache: dict = None,
+    only_methods=None,
 ) -> dict:
     """Run `javac` on `full_source` (generating targeted `.class` stubs + running all 16 equivalence gates)."""
     compiler = _find_javac()
@@ -810,6 +812,7 @@ def _verify_java_compile(
                 model=targeted_model,
                 base_cache=base_cache,
                 full_source=full_source,
+                only_methods=only_methods,
             )
             res.update(gate_info)
         elif (
@@ -864,6 +867,7 @@ def _verify_java_compile(
                     model=targeted_model,
                     base_cache=base_cache,
                     full_source=full_source,
+                    only_methods=only_methods,
                 )
                 res.update(gate_info)
                 res["isolated_sibling_verify"] = True
@@ -1874,6 +1878,73 @@ class AgentSession:
             disk_cache.write_json("verify", self._verify_cache_key(v_info), cinfo)
         return cinfo
 
+    def _method_verify_cache_key(self, v_info: dict, target_methods: frozenset) -> str:
+        from droidasc.asc_client import disk_cache
+
+        src_sha = v_info.get("_source_sha256")
+        if not src_sha:
+            src_sha = hashlib.sha256(v_info["source"].encode("utf-8")).hexdigest()[:32]
+            v_info["_source_sha256"] = src_sha
+        m_sig = sorted(f"{c}->{n}" for c, n in target_methods)
+        return disk_cache.make_key(
+            "verify",
+            [self._VERIFY_CACHE_TAG, "m", self._apk_verify_digest(), v_info["class_id"], src_sha] + m_sig,
+        )
+
+    def _lookup_cached_method_verify(self, info: dict, matches: list):
+        cls_hit = self._lookup_cached_verify(info)
+        if cls_hit is not None:
+            return cls_hit
+        v_info = self._top_verifiable_info(info)
+        target_methods = frozenset(
+            {(m["class_id"], m["dex_name"]) for m in matches}
+            | {(m["class_id"], m["java_name"]) for m in matches}
+        )
+        mcache = v_info.get("_cached_method_verify")
+        if isinstance(mcache, dict) and target_methods in mcache:
+            return mcache[target_methods]
+        from droidasc.asc_client import disk_cache
+
+        raw = disk_cache.read_json("verify", self._method_verify_cache_key(v_info, target_methods))
+        if isinstance(raw, dict) and (raw.get("status") == "compiled_ok" or raw.get("isolated_sibling_verify")):
+            v_info.setdefault("_cached_method_verify", {})[target_methods] = raw
+            return raw
+        return None
+
+    def _verify_or_load_methods(self, info: dict, matches: list) -> dict:
+        v_info = self._top_verifiable_info(info)
+        if len(v_info.get("methods", ())) <= 12:
+            return self._verify_or_load_class(info)
+        if _find_javac():
+            cached = self._lookup_cached_method_verify(info, matches)
+            if cached is not None:
+                return cached
+        target_methods = frozenset(
+            {(m["class_id"], m["dex_name"]) for m in matches}
+            | {(m["class_id"], m["java_name"]) for m in matches}
+        )
+        stubs_cache = self.__dict__.setdefault("_stubs_cache", {})
+        cinfo = _verify_java_compile(
+            v_info["source"],
+            apk_path=self.apk_path,
+            dex_entry=v_info["dex_name"],
+            class_desc=v_info["class_id"],
+            stubs_cache=stubs_cache,
+            only_methods=target_methods,
+        )
+        self._reload_names()
+        if (
+            cinfo.get("status") == "compiled_ok" or cinfo.get("isolated_sibling_verify")
+        ) and cinfo.get("gate_status") in (
+            "verified_zero_shifts",
+            "shifts_detected",
+        ):
+            v_info.setdefault("_cached_method_verify", {})[target_methods] = cinfo
+            from droidasc.asc_client import disk_cache
+
+            disk_cache.write_json("verify", self._method_verify_cache_key(v_info, target_methods), cinfo)
+        return cinfo
+
     @staticmethod
     def _apply_class_verify(conf: dict, cinfo: dict, explicit_verify: bool, verbose: bool, class_id: str = None) -> None:
         eff_cinfo = cinfo
@@ -2151,7 +2222,9 @@ class AgentSession:
             )
 
         cls_compile = (
-            self._verify_or_load_class(info) if verify_compile else self._lookup_cached_verify(info)
+            self._verify_or_load_methods(info, matches)
+            if verify_compile
+            else self._lookup_cached_method_verify(info, matches)
         )
         rx_match = None
         if match is not None and str(match) != "":

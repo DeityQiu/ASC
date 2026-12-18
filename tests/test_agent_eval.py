@@ -186,6 +186,42 @@ class TestAgentEvalSuite(unittest.TestCase):
         self.assertEqual(manifest["seed"], 20261216)
         self.assertEqual(len(manifest["samples"]), 32)
 
+    def test_bench_perf_checks_verify_cold_ms_regression(self) -> None:
+        from tests.agent_eval import bench_perf
+
+        self.assertIn("verify_cold_ms", bench_perf.MCP_CHECKED_METRICS)
+        baseline = {
+            "current": {
+                "mcp": {
+                    "MT2.26.4": {
+                        "cold_cache": {"total_cold_first_ms": 6000.0, "verify_cold_ms": 20000.0},
+                        "warm_disk_cache": {"total_cold_first_ms": 3500.0, "verify_cold_ms": 0.4},
+                    }
+                }
+            }
+        }
+        regressed = {
+            "mcp": {
+                "MT2.26.4": {
+                    "cold_cache": {"total_cold_first_ms": 6000.0, "verify_cold_ms": 59300.0},
+                    "warm_disk_cache": {"total_cold_first_ms": 3500.0, "verify_cold_ms": 0.4},
+                }
+            }
+        }
+        regs = bench_perf.check_regressions(regressed, baseline, threshold=0.20)
+        self.assertEqual(len(regs), 1, regs)
+        self.assertEqual(regs[0]["metric"], "cold_cache.verify_cold_ms")
+
+        ok = {
+            "mcp": {
+                "MT2.26.4": {
+                    "cold_cache": {"total_cold_first_ms": 6000.0, "verify_cold_ms": 18374.0},
+                    "warm_disk_cache": {"total_cold_first_ms": 3500.0, "verify_cold_ms": 0.4},
+                }
+            }
+        }
+        self.assertEqual(bench_perf.check_regressions(ok, baseline, threshold=0.20), [])
+
 
 if __name__ == "__main__":
     unittest.main()

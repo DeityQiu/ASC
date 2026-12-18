@@ -17,6 +17,7 @@ Closes the six expression, scope, and branch-polarity gaps not covered by invoke
 """
 import argparse
 import collections
+import heapq
 import math
 import os
 from pathlib import Path
@@ -517,7 +518,7 @@ def _rethrow_wrappers(methods, owner, resolve_ref, class_desc, host, members, pr
     return wrappers, targets
 
 
-def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_rethrows=None):
+def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_rethrows=None, only_methods=None):
     """Parse a JVM .class file for gates 11-15 (arith, array, return, monitor, try)."""
     if data[:4] != b'\xca\xfe\xba\xbe':
         return None
@@ -659,6 +660,14 @@ def parse_class_expr_and_scopes(data: bytes, *, integer_methods=None, proven_ret
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
         key = (mname, mdesc)
         if code_bytes is None or (integer_methods is not None and key not in integer_methods):
+            continue
+        if (
+            only_methods is not None
+            and not (mflags & 0x1000)
+            and not mname.startswith(('lambda$', 'access$', '<clinit>'))
+            and '$' not in this_cls
+            and (this_cls, mname) not in only_methods
+        ):
             continue
         methods[key] = _scan_jvm_method(
             this_cls, mflags, mname, mdesc, code_bytes, exc_table, cp, bsms, resolve_ref, cls_desc_from_cp, bridges,
@@ -1453,14 +1462,17 @@ def _scan_jvm_method(
         else ()
     )
     in_states = {0: (loc0, (), init_locks)}
-    work = collections.deque([0])
+    work = [0]
     in_work = {0}
     in_ords = {0: {}}
     cond_prov_of_blk = {}
     latest_const_taken = {}
     pruned_const_taken = None
+    _missing = object()
 
     def _join_entry(a_it, b_it):
+        if a_it is b_it and a_it is not None:
+            return a_it
         joined = _join_prov_tag(a_it, b_it)
         if integer_uses is not None:
             return integer_uses.merge(a_it, b_it, joined)
@@ -1477,18 +1489,41 @@ def _scan_jvm_method(
             in_states[target_bi] = (dict(new_loc), tuple(new_stk), tuple(new_locks))
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
             return
         old_loc, old_stk, old_locks = prev
         changed = ord_chg
-        m_loc = dict(old_loc)
-        for k in set(old_loc) | set(new_loc):
-            mj = _join_entry(old_loc.get(k), new_loc.get(k))
-            if k not in old_loc or mj != old_loc[k]:
-                m_loc[k] = mj
-                changed = True
+        m_loc = None
+        if old_loc != new_loc:
+            for k, nv in new_loc.items():
+                ov = old_loc.get(k, _missing)
+                if ov == nv and ov is not None:
+                    continue
+                if ov is _missing:
+                    mj = _join_entry(None, nv)
+                    if m_loc is None:
+                        m_loc = dict(old_loc)
+                    m_loc[k] = mj
+                    changed = True
+                else:
+                    mj = _join_entry(ov, nv)
+                    if mj != ov:
+                        if m_loc is None:
+                            m_loc = dict(old_loc)
+                        m_loc[k] = mj
+                        changed = True
+            for k, ov in old_loc.items():
+                if k not in new_loc:
+                    mj = _join_entry(ov, None)
+                    if mj != ov:
+                        if m_loc is None:
+                            m_loc = dict(old_loc)
+                        m_loc[k] = mj
+                        changed = True
+        if m_loc is None:
+            m_loc = old_loc
         m_stk = old_stk
-        if len(old_stk) == len(new_stk):
+        if len(old_stk) == len(new_stk) and old_stk != new_stk:
             m_stk = tuple(_join_entry(a, b) for a, b in zip(old_stk, new_stk))
             if m_stk != old_stk:
                 changed = True
@@ -1496,7 +1531,7 @@ def _scan_jvm_method(
         if len(new_locks) < len(old_locks):
             m_locks = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks[:len(new_locks)], new_locks))
             changed = True
-        elif len(new_locks) == len(old_locks) and old_locks:
+        elif len(new_locks) == len(old_locks) and old_locks and old_locks != new_locks:
             cand_l = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks, new_locks))
             if cand_l != old_locks:
                 m_locks = cand_l
@@ -1505,7 +1540,7 @@ def _scan_jvm_method(
             in_states[target_bi] = (m_loc, m_stk, m_locks)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
 
     branch_exits = {}
     int_fields = collections.defaultdict(list)
@@ -1952,7 +1987,7 @@ def _scan_jvm_method(
                         for arm_bi in cond_feeds_arms.get(bi, ()):
                             if arm_bi in in_states and arm_bi not in in_work:
                                 in_work.add(arm_bi)
-                                work.append(arm_bi)
+                                heapq.heappush(work, arm_bi)
             elif 0x9F <= op <= 0xA6:
                 r_br, l_br = pop1(), pop1()
                 if record_out is not None and jtargets:
@@ -2010,7 +2045,7 @@ def _scan_jvm_method(
                         for arm_bi in cond_feeds_arms.get(bi, ()):
                             if arm_bi in in_states and arm_bi not in in_work:
                                 in_work.add(arm_bi)
-                                work.append(arm_bi)
+                                heapq.heappush(work, arm_bi)
             elif op in (0xAA, 0xAB):
                 pop1()
             elif op == 0xB1:
@@ -2363,7 +2398,7 @@ def _scan_jvm_method(
             branch_exits[bi] = (cur_loc, stk)
 
     while work:
-        bi = work.popleft()
+        bi = heapq.heappop(work)
         in_work.discard(bi)
         sim_block(bi, record_out=None)
 
@@ -2372,10 +2407,10 @@ def _scan_jvm_method(
         in_states = {0: (loc0, (), init_locks)}
         in_ords = {0: {}}
         cond_prov_of_blk.clear()
-        work = collections.deque([0])
+        work = [0]
         in_work = {0}
         while work:
-            bi = work.popleft()
+            bi = heapq.heappop(work)
             in_work.discard(bi)
             sim_block(bi, record_out=None)
 
@@ -3801,14 +3836,17 @@ def scan_dex_method_expr_and_scopes(
         else ()
     )
     in_states = {0: (reg0, (None, None), init_locks)}
-    work = collections.deque([0])
+    work = [0]
     in_work = {0}
     d_cond_prov_of_blk = {}
     d_latest_const_taken = {}
     d_pruned_const_taken = None
     in_ords = {0: {}}
+    _d_missing = object()
 
     def _join_reg(a_it, b_it):
+        if a_it is b_it and a_it is not None:
+            return a_it
         joined = _join_prov_tag(a_it, b_it)
         if integer_uses is not None:
             return integer_uses.merge(a_it, b_it, joined)
@@ -3825,24 +3863,50 @@ def scan_dex_method_expr_and_scopes(
             in_states[target_bi] = (dict(new_regs), new_res, tuple(new_locks))
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
             return
         old_regs, old_res, old_locks = prev
         changed = ord_chg
-        m_regs = dict(old_regs)
-        for k in set(old_regs) | set(new_regs):
-            mj = _join_reg(old_regs.get(k), new_regs.get(k))
-            if k not in old_regs or mj != old_regs[k]:
-                m_regs[k] = mj
+        m_regs = None
+        if old_regs != new_regs:
+            for k, nv in new_regs.items():
+                ov = old_regs.get(k, _d_missing)
+                if ov == nv and ov is not None:
+                    continue
+                if ov is _d_missing:
+                    mj = _join_reg(None, nv)
+                    if m_regs is None:
+                        m_regs = dict(old_regs)
+                    m_regs[k] = mj
+                    changed = True
+                else:
+                    mj = _join_reg(ov, nv)
+                    if mj != ov:
+                        if m_regs is None:
+                            m_regs = dict(old_regs)
+                        m_regs[k] = mj
+                        changed = True
+            for k, ov in old_regs.items():
+                if k not in new_regs:
+                    mj = _join_reg(ov, None)
+                    if mj != ov:
+                        if m_regs is None:
+                            m_regs = dict(old_regs)
+                        m_regs[k] = mj
+                        changed = True
+        if m_regs is None:
+            m_regs = old_regs
+        if old_res is new_res and old_res[0] is not None:
+            m_res = old_res
+        else:
+            m_res = _join_reg(old_res, new_res) if (old_res[0] is not None and new_res[0] is not None) else (None, None)
+            if m_res != old_res:
                 changed = True
-        m_res = _join_reg(old_res, new_res) if (old_res[0] is not None and new_res[0] is not None) else (None, None)
-        if m_res != old_res:
-            changed = True
         m_locks = old_locks
         if len(new_locks) < len(old_locks):
             m_locks = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks[:len(new_locks)], new_locks))
             changed = True
-        elif len(new_locks) == len(old_locks) and old_locks:
+        elif len(new_locks) == len(old_locks) and old_locks and old_locks != new_locks:
             cand_l = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks, new_locks))
             if cand_l != old_locks:
                 m_locks = cand_l
@@ -3851,7 +3915,7 @@ def scan_dex_method_expr_and_scopes(
             in_states[target_bi] = (m_regs, m_res, m_locks)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
 
     branch_exits = {}
     int_fields = collections.defaultdict(list)
@@ -4024,7 +4088,7 @@ def scan_dex_method_expr_and_scopes(
                         for arm_bi in d_cond_feeds_arms.get(bi, ()):
                             if arm_bi in in_states and arm_bi not in in_work:
                                 in_work.add(arm_bi)
-                                work.append(arm_bi)
+                                heapq.heappush(work, arm_bi)
             elif op == 0x0E:
                 if record_out is not None:
                     record_out['returns'].append(('V', None, len(locks) - len(init_locks)))
@@ -4633,7 +4697,7 @@ def scan_dex_method_expr_and_scopes(
             branch_exits[bi] = (cur_regs, ())
 
     while work:
-        bi = work.popleft()
+        bi = heapq.heappop(work)
         in_work.discard(bi)
         sim_dex_block(bi, record_out=None)
 
@@ -4642,10 +4706,10 @@ def scan_dex_method_expr_and_scopes(
         in_states = {0: (reg0, (None, None), init_locks)}
         in_ords = {0: {}}
         d_cond_prov_of_blk.clear()
-        work = collections.deque([0])
+        work = [0]
         in_work = {0}
         while work:
-            bi = work.popleft()
+            bi = heapq.heappop(work)
             in_work.discard(bi)
             sim_dex_block(bi, record_out=None)
 
@@ -4738,7 +4802,7 @@ def scan_dex_method_expr_and_scopes(
     return out
 
 
-def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
+def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, only_methods=None):
     """Run equivalence gates 11-15 across all compiled .class files in out_dir."""
     from dadguard.decompiler import enums, util
     from droidasc.asc_client import platform_api
@@ -4750,13 +4814,21 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
     dex_desc_of_bin = model['dex_desc_of_bin']
     supers_of = model['supers_of']
 
+    only_bin_methods = (
+        {(bin_name_of.get(d, d[1:-1] if d.startswith('L') and d.endswith(';') else d), mn) for d, mn in only_methods}
+        if only_methods is not None
+        else None
+    )
+
     compiled_classes = {}
     anon_compiled = {}
     # Verify each nest host's helper before its members. A '$' in a name
     # alone does not establish either nest membership or helper behavior.
     proven_rethrows = set()
     for cf in sorted(out_dir.rglob('*.class'), key=lambda path: path.with_suffix('')):
-        info = parse_class_expr_and_scopes(cf.read_bytes(), proven_rethrows=proven_rethrows)
+        info = parse_class_expr_and_scopes(
+            cf.read_bytes(), proven_rethrows=proven_rethrows, only_methods=only_bin_methods
+        )
         if info is None:
             continue
         bname = info['this']
@@ -5173,6 +5245,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None):
                 unmapped_cmdesc = unmap_desc(cmdesc)
                 dm = dex_methods_by_key.get((cmname, unmapped_cmdesc))
                 if dm is None:
+                    continue
+                if (
+                    only_methods is not None
+                    and (desc, cmname) not in only_methods
+                    and (desc, dm.name) not in only_methods
+                ):
                     continue
                 eff_c = cm_scan
                 if cmname == '<clinit>' and asc_static_bin in anon_compiled:

@@ -722,50 +722,104 @@ def parse_class_consts(data: bytes, *, fields_only: bool = False):
 _JAR_CVALS_CACHE = {}
 
 
-def _load_jar_cvals(jar_path: str) -> dict:
-    try:
-        st = os.stat(jar_path)
-        ckey = (jar_path, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return {}
-    cached = _JAR_CVALS_CACHE.get(ckey)
-    if cached is not None:
-        return cached
-    jar_out = collections.defaultdict(set)
-    with zipfile.ZipFile(jar_path) as zf:
-        for name in zf.namelist():
-            if not name.endswith('.class'):
-                continue
-            data = zf.read(name)
-            if data[:4] != b'\xca\xfe\xba\xbe' or b'ConstantValue' not in data:
-                continue
-            try:
-                info = parse_class_consts(data, fields_only=True)
-            except Exception:
-                continue
-            if info and info['field_cvals']:
-                owner = info['this']
-                for (fn, _), kv in info['field_cvals'].items():
-                    jar_out[(owner, fn)].add(kv)
-    frozen = {k: frozenset(v) for k, v in jar_out.items()}
-    if len(_JAR_CVALS_CACHE) > 32:
-        _JAR_CVALS_CACHE.clear()
-    _JAR_CVALS_CACHE[ckey] = frozen
-    return frozen
+class _ClasspathCvals:
+    """Lazy per-owner ConstantValue lookup over classpath JARs.
+
+    Avoids eagerly decompressing and parsing every `.class` entry in large
+    framework JARs (e.g. `android-all.jar`) when verifying a single class.
+    """
+
+    def __init__(self, classpath: str = None):
+        self._std = collections.defaultdict(set)
+        for o, fn, kv in _STD_CONSTANT_FIELDS:
+            self._std[(o, fn)].add(kv)
+        self._jars = []
+        if classpath:
+            for p in classpath.split(os.pathsep):
+                if not p or not os.path.isfile(p):
+                    continue
+                try:
+                    st = os.stat(p)
+                    ckey = (p, st.st_mtime_ns, st.st_size)
+                except OSError:
+                    continue
+                entry = _JAR_CVALS_CACHE.get(ckey)
+                if entry is None:
+                    if len(_JAR_CVALS_CACHE) > 32:
+                        _JAR_CVALS_CACHE.clear()
+                    entry = {'names': None, 'owners': {}}
+                    _JAR_CVALS_CACHE[ckey] = entry
+                self._jars.append((p, entry, None))
+
+    def _owner_cvals(self, owner: str) -> dict:
+        merged = None
+        for idx, (p, entry, zf) in enumerate(self._jars):
+            owners = entry['owners']
+            cached = owners.get(owner)
+            if cached is None:
+                names = entry['names']
+                if names is None or zf is None:
+                    try:
+                        zf = zipfile.ZipFile(p)
+                    except Exception:
+                        owners[owner] = {}
+                        continue
+                    self._jars[idx] = (p, entry, zf)
+                    if names is None:
+                        names = frozenset(n for n in zf.namelist() if n.endswith('.class'))
+                        entry['names'] = names
+                cname = f'{owner}.class'
+                if cname not in names:
+                    cached = {}
+                else:
+                    try:
+                        data = zf.read(cname)
+                        if data[:4] == b'\xca\xfe\xba\xbe' and b'ConstantValue' in data:
+                            info = parse_class_consts(data, fields_only=True)
+                            if info and info['field_cvals']:
+                                tmp = collections.defaultdict(set)
+                                for (fn, _), kv in info['field_cvals'].items():
+                                    tmp[fn].add(kv)
+                                cached = {fn: frozenset(vs) for fn, vs in tmp.items()}
+                            else:
+                                cached = {}
+                        else:
+                            cached = {}
+                    except Exception:
+                        cached = {}
+                owners[owner] = cached
+            if cached:
+                if merged is None:
+                    merged = dict(cached)
+                else:
+                    for fn, vs in cached.items():
+                        merged[fn] = merged[fn] | vs if fn in merged else vs
+        return merged or {}
+
+    def get(self, key, default=None):
+        owner, fn = key
+        std_vals = self._std.get(key)
+        jar_vals = self._owner_cvals(owner).get(fn)
+        if std_vals and jar_vals:
+            return std_vals | jar_vals
+        if std_vals:
+            return std_vals
+        if jar_vals:
+            return jar_vals
+        return default
+
+    def close(self):
+        for idx, (p, entry, zf) in enumerate(self._jars):
+            if zf is not None:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+                self._jars[idx] = (p, entry, None)
 
 
-def _load_classpath_cvals(classpath: str) -> dict:
-    out = collections.defaultdict(set)
-    for o, fn, kv in _STD_CONSTANT_FIELDS:
-        out[(o, fn)].add(kv)
-    if not classpath:
-        return out
-    for p in classpath.split(os.pathsep):
-        if not p or not os.path.isfile(p):
-            continue
-        for k, vals in _load_jar_cvals(p).items():
-            out[k].update(vals)
-    return out
+def _load_classpath_cvals(classpath: str):
+    return _ClasspathCvals(classpath)
 
 
 def _derive_folded_consts(w32_seeds: set, w64_seeds: set):
@@ -1650,7 +1704,7 @@ def _compare_integer_uses(path, dex, selected):
             yield key, [x for d, _ in diffs for x in d], [x for _, c in diffs for x in c]
 
 
-def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
+def compare_consts(model: dict, classes_dir: Path, classpath: str = None, only_methods=None):
     """Compare DEX static_values_off and method constants against compiled .class files."""
     from dadguard.decompiler import enums, util
 
@@ -1823,6 +1877,12 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                 continue
             dm = dex_methods_by_cls_key.get((cmname, unmap_desc(cmdesc)))
             if dm is None or (is_enum and cmname == '<clinit>'):
+                continue
+            if (
+                only_methods is not None
+                and (desc, cmname) not in only_methods
+                and (desc, dm.name) not in only_methods
+            ):
                 continue
             d_scan = scan_dex_method_consts(dex, dm, str_cache)
             if d_scan is None:
@@ -2166,6 +2226,7 @@ def compare_consts(model: dict, classes_dir: Path, classpath: str = None):
                     entry for entry in dead_dex_consts[initial_dead:] if entry[1:3] not in reopened
                 ]
 
+    cp_cvals.close()
     return {
         'stats': stats,
         'sugar_rules': sugar_rules,

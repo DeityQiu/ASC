@@ -28,6 +28,7 @@ import argparse
 import collections
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
+import heapq
 import os
 from pathlib import Path
 import re
@@ -746,7 +747,7 @@ def parse_class_header(data: bytes, *, declared_members=None):
     return this_cls, sup_cls, tuple(itfs), tuple(methods), tuple(fields), cflags, empty_zero_init, field_cstrs
 
 
-def parse_class_file(data: bytes):
+def parse_class_file(data: bytes, only_methods=None):
     """Parse a JVM .class file into class metadata and per-method invoke* sequences."""
     if data[:4] != b'\xca\xfe\xba\xbe':
         return None
@@ -939,6 +940,14 @@ def parse_class_file(data: bytes):
     prov_methods = {}
     str_info_methods = {}
     for mflags, mname, mdesc, code_bytes, exc_table in raw_methods:
+        if (
+            only_methods is not None
+            and not (mflags & 0x1000)
+            and not mname.startswith(('lambda$', 'access$', '<clinit>'))
+            and '$' not in this_cls
+            and (this_cls, mname) not in only_methods
+        ):
+            continue
         invokes = []
         ldc_u16_set = set()
         has_str_getstatic = False
@@ -1547,19 +1556,37 @@ def _next_call_ord(cur_ords: dict, key):
     return min(prev, 4)
 
 
+_MISSING = object()
+
+
 def _merge_call_ords(old_ords, new_ords: dict):
     if old_ords is None:
         return dict(new_ords), True
+    if old_ords == new_ords:
+        return old_ords, False
     changed = False
-    merged = dict(old_ords)
-    for k in set(old_ords) | set(new_ords):
-        ov = old_ords.get(k, 0)
-        nv = new_ords.get(k, 0)
-        mv = ov if ov == nv else None
-        if k not in old_ords or mv != old_ords[k]:
+    merged = None
+    for k, nv in new_ords.items():
+        ov = old_ords.get(k, _MISSING)
+        if ov is _MISSING:
+            mv = 0 if nv == 0 else None
+            if merged is None:
+                merged = dict(old_ords)
             merged[k] = mv
             changed = True
-    return merged, changed
+        elif ov != nv:
+            if ov is not None:
+                if merged is None:
+                    merged = dict(old_ords)
+                merged[k] = None
+                changed = True
+    for k, ov in old_ords.items():
+        if k not in new_ords and ov != 0 and ov is not None:
+            if merged is None:
+                merged = dict(old_ords)
+            merged[k] = None
+            changed = True
+    return (merged if merged is not None else old_ords), changed
 
 
 def _fmt_prov_atom(a) -> str:
@@ -1742,7 +1769,7 @@ def _compute_jvm_call_provenance(
 
     in_states = {0: (loc0, ())}
     in_ords = {0: {}}
-    work = collections.deque([0])
+    work = [0]
     in_work = {0}
     call_sites_at_pc = {}
 
@@ -1757,22 +1784,46 @@ def _compute_jvm_call_provenance(
             in_states[target_bi] = (dict(new_loc), tuple(new_stk))
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
             return
         old_loc, old_stk = prev
         changed = ord_chg
-        merged_loc = dict(old_loc)
-        for k in set(old_loc) | set(new_loc):
-            oa = old_loc.get(k, frozenset())
-            na = new_loc.get(k, frozenset())
-            mj = _prov_join(oa, na)
-            if k not in old_loc or mj != old_loc[k]:
-                merged_loc[k] = mj
-                changed = True
+        merged_loc = None
+        if old_loc != new_loc:
+            for k, na in new_loc.items():
+                oa = old_loc.get(k, _MISSING)
+                if oa == na:
+                    continue
+                if oa is _MISSING:
+                    mj = _prov_join(frozenset(), na)
+                    if merged_loc is None:
+                        merged_loc = dict(old_loc)
+                    merged_loc[k] = mj
+                    changed = True
+                else:
+                    mj = _prov_join(oa, na)
+                    if mj != oa:
+                        if merged_loc is None:
+                            merged_loc = dict(old_loc)
+                        merged_loc[k] = mj
+                        changed = True
+            for k, oa in old_loc.items():
+                if k not in new_loc:
+                    mj = _prov_join(oa, frozenset())
+                    if mj != oa:
+                        if merged_loc is None:
+                            merged_loc = dict(old_loc)
+                        merged_loc[k] = mj
+                        changed = True
+        if merged_loc is None:
+            merged_loc = old_loc
         if len(old_stk) == len(new_stk):
-            merged_stk = tuple(_prov_join(a, b) for a, b in zip(old_stk, new_stk))
-            if merged_stk != old_stk:
-                changed = True
+            if old_stk == new_stk:
+                merged_stk = old_stk
+            else:
+                merged_stk = tuple(a if a is b else _prov_join(a, b) for a, b in zip(old_stk, new_stk))
+                if merged_stk != old_stk:
+                    changed = True
         else:
             max_l = max(len(old_stk), len(new_stk))
             merged_stk = tuple([None] * max_l)
@@ -1782,7 +1833,7 @@ def _compute_jvm_call_provenance(
             in_states[target_bi] = (merged_loc, merged_stk)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
 
     # Detect javac boolean value materialization diamonds (stack ternary/!z & local flag stores):
     n_jblks = len(block_insns)
@@ -1872,7 +1923,7 @@ def _compute_jvm_call_provenance(
     cond_prov_of_blk = {}
 
     while work:
-        bi = work.popleft()
+        bi = heapq.heappop(work)
         in_work.discard(bi)
         in_loc, in_stk = in_states[bi]
         cur_loc = dict(in_loc)
@@ -2167,7 +2218,7 @@ def _compute_jvm_call_provenance(
                     for arm_bi in cond_feeds_arms.get(bi, ()):
                         if arm_bi in in_states and arm_bi not in in_work:
                             in_work.add(arm_bi)
-                            work.append(arm_bi)
+                            heapq.heappush(work, arm_bi)
             elif op in (0xAA, 0xAB, 0xAC, 0xAE, 0xB0, 0xC2, 0xC3):
                 pop1()
             elif 0x9F <= op <= 0xA6:
@@ -2181,7 +2232,7 @@ def _compute_jvm_call_provenance(
                     for arm_bi in cond_feeds_arms.get(bi, ()):
                         if arm_bi in in_states and arm_bi not in in_work:
                             in_work.add(arm_bi)
-                            work.append(arm_bi)
+                            heapq.heappush(work, arm_bi)
             elif op in (0xAD, 0xAF):
                 pop2_wide()
             elif op in (0xBF, 0xA9):
@@ -3107,7 +3158,7 @@ def scan_dex_method_provenance(
 
     in_states = {0: (reg0, None)}
     in_ords = {0: {}}
-    work = collections.deque([0])
+    work = [0]
     in_work = {0}
     call_sites_at_u = {}
 
@@ -3122,28 +3173,52 @@ def scan_dex_method_provenance(
             in_states[target_bi] = (dict(new_regs), new_res)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
             return
         old_regs, old_res = prev
         changed = ord_chg
-        merged_regs = dict(old_regs)
-        for k in set(old_regs) | set(new_regs):
-            oa = old_regs.get(k, frozenset())
-            na = new_regs.get(k, frozenset())
-            mj = _prov_join(oa, na)
-            if k not in old_regs or mj != old_regs[k]:
-                merged_regs[k] = mj
+        merged_regs = None
+        if old_regs != new_regs:
+            for k, na in new_regs.items():
+                oa = old_regs.get(k, _MISSING)
+                if oa == na:
+                    continue
+                if oa is _MISSING:
+                    mj = _prov_join(frozenset(), na)
+                    if merged_regs is None:
+                        merged_regs = dict(old_regs)
+                    merged_regs[k] = mj
+                    changed = True
+                else:
+                    mj = _prov_join(oa, na)
+                    if mj != oa:
+                        if merged_regs is None:
+                            merged_regs = dict(old_regs)
+                        merged_regs[k] = mj
+                        changed = True
+            for k, oa in old_regs.items():
+                if k not in new_regs:
+                    mj = _prov_join(oa, frozenset())
+                    if mj != oa:
+                        if merged_regs is None:
+                            merged_regs = dict(old_regs)
+                        merged_regs[k] = mj
+                        changed = True
+        if merged_regs is None:
+            merged_regs = old_regs
+        if old_res is new_res:
+            merged_res = old_res
+        else:
+            merged_res = _prov_join(old_res, new_res) if (old_res is not None and new_res is not None) else (
+                old_res if new_res is None else None
+            )
+            if old_res != merged_res:
                 changed = True
-        merged_res = _prov_join(old_res, new_res) if (old_res is not None and new_res is not None) else (
-            old_res if new_res is None else None
-        )
-        if old_res != merged_res:
-            changed = True
         if changed:
             in_states[target_bi] = (merged_regs, merged_res)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
 
     # Symmetric DEX 2-arm / 1-arm boolean materialization diamond propagation:
     # conditional branches (0x32..0x3D) -> {const/4 vA, 0 -> join, const/4 vA, 1 -> join}
@@ -3273,7 +3348,7 @@ def scan_dex_method_provenance(
             store_dict[target_bi] = mo
             if target_bi in in_states and target_bi not in in_work:
                 in_work.add(target_bi)
-                work.append(target_bi)
+                heapq.heappush(work, target_bi)
 
     def _merge_const_flags(target_bi, c_ones, c_neg1, c_negs):
         _merge_reg_set(in_ones, target_bi, c_ones)
@@ -3281,7 +3356,7 @@ def scan_dex_method_provenance(
         _merge_reg_set(in_negs, target_bi, c_negs)
 
     while work:
-        bi = work.popleft()
+        bi = heapq.heappop(work)
         in_work.discard(bi)
         in_regs, in_res = in_states[bi]
         cur_regs = dict(in_regs)
@@ -3366,7 +3441,7 @@ def scan_dex_method_provenance(
                     for arm_bi in d_cond_feeds_arms.get(bi, ()):
                         if arm_bi in in_states and arm_bi not in in_work:
                             in_work.add(arm_bi)
-                            work.append(arm_bi)
+                            heapq.heappush(work, arm_bi)
             elif idx_in_b == 0 and bi in d_bool_arm_conds:
                 value, _, a = d_bool_sole_succ[bi]
                 sources = frozenset().union(*(d_cond_prov_of_blk.get(cb, ()) for cb in d_bool_arm_conds[bi]))
@@ -7040,7 +7115,7 @@ class _ClasspathLookup:
             zf.close()
 
 
-def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
+def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_methods=None):
     """Compare all compiled .class files in out_dir against DEX methods in model."""
     from dadguard.decompiler import enums, util
     from droidasc.asc_client import platform_api
@@ -7052,11 +7127,17 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     bin_name_of = model['bin_name_of']
     dex_desc_of_bin = model['dex_desc_of_bin']
 
+    only_bin_methods = (
+        {(bin_name_of.get(d, d[1:-1] if d.startswith('L') and d.endswith(';') else d), mn) for d, mn in only_methods}
+        if only_methods is not None
+        else None
+    )
+
     compiled_classes = {}
     for root, _, fs in os.walk(out_dir):
         for f in fs:
             if f.endswith('.class'):
-                parsed = parse_class_file((Path(root) / f).read_bytes())
+                parsed = parse_class_file((Path(root) / f).read_bytes(), only_methods=only_bin_methods)
                 if parsed is not None:
                     compiled_classes[parsed['this']] = parsed
 
@@ -7097,23 +7178,64 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
     enum_descs = {
         d for d, (_, _, _, flags) in cls_records.items() if (flags & 0x4000)
     }
-    dex_init_descs = {}
-    dex_fields_map = {}
-    dex_synth_methods = set()
-    for d, (dx, _, cd, _) in cls_records.items():
-        d_int = d[1:-1] if d.startswith('L') and d.endswith(';') else d
+    _init_descs_cache = {}
+    _fields_map_cache = {}
+    _synth_by_owner_cache = {}
+
+    def _get_dex_init_descs(d: str):
+        cached = _init_descs_cache.get(d)
+        if cached is not None:
+            return cached
+        rec = cls_records.get(d)
+        if rec is None:
+            return None
+        dx, _, cd, _ = rec
         inits = set()
         for m in cd.methods:
-            pr = dx.get_prototype(m.proto_idx)
-            p_s = ''.join(p.descriptor for p in pr.parameters_type)
-            r_s = dx.get_type(pr.return_type_idx).descriptor
             if m.name == '<init>':
+                pr = dx.get_prototype(m.proto_idx)
+                p_s = ''.join(p.descriptor for p in pr.parameters_type)
                 inits.add(f'({p_s})V')
-            if m.access_flags & 0x1040:
-                dex_synth_methods.add((d_int, m.name, f'({p_s}){r_s}'))
-        dex_init_descs[d] = inits
-        dex_fields_map[d] = tuple((f.name, f.type.descriptor, f.access_flags) for f in cd.fields)
-    dex_synth_methods = frozenset(dex_synth_methods)
+        _init_descs_cache[d] = inits
+        return inits
+
+    def _get_dex_fields(d: str):
+        cached = _fields_map_cache.get(d)
+        if cached is not None:
+            return cached
+        rec = cls_records.get(d)
+        if rec is None:
+            return None
+        _, _, cd, _ = rec
+        flds = tuple((f.name, f.type.descriptor, f.access_flags) for f in cd.fields)
+        _fields_map_cache[d] = flds
+        return flds
+
+    class _LazyDexSynthSet:
+        def __contains__(self, key) -> bool:
+            if not isinstance(key, tuple) or len(key) != 3:
+                return False
+            d_int = key[0]
+            cached = _synth_by_owner_cache.get(d_int)
+            if cached is None:
+                d_desc = d_int if (d_int.startswith('L') and d_int.endswith(';')) else f'L{d_int};'
+                rec = cls_records.get(d_desc)
+                if rec is None:
+                    cached = frozenset()
+                else:
+                    dx, _, cd, _ = rec
+                    s = set()
+                    for m in cd.methods:
+                        if m.access_flags & 0x1040:
+                            pr = dx.get_prototype(m.proto_idx)
+                            p_s = ''.join(p.descriptor for p in pr.parameters_type)
+                            r_s = dx.get_type(pr.return_type_idx).descriptor
+                            s.add((d_int, m.name, f'({p_s}){r_s}'))
+                    cached = frozenset(s)
+                _synth_by_owner_cache[d_int] = cached
+            return key in cached
+
+    dex_synth_methods = _LazyDexSynthSet()
 
     ancestors_cache = {}
     decl_cache = {}
@@ -7630,8 +7752,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
             if cur in seen or not cur:
                 continue
             seen.add(cur)
-            if cur in dex_fields_map:
-                for dfn, dfd, dfl in dex_fields_map[cur]:
+            cur_flds = _get_dex_fields(cur)
+            if cur_flds is not None:
+                for dfn, dfd, dfl in cur_flds:
                     al_n = util.field_alias(cur, dfn, dfd)
                     shown = util.field_name(al_n, cur, dfd)
                     match_n = (
@@ -7768,6 +7891,12 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                     continue
                 if is_enum and cmname == '<clinit>':
                     stats['rebuilt_enum_clinit_skipped'] += 1
+                    continue
+                if (
+                    only_methods is not None
+                    and (desc, cmname) not in only_methods
+                    and (desc, dm.name) not in only_methods
+                ):
                     continue
 
                 dinvs = scan_dex_method_invokes(dex, dm)
@@ -9199,8 +9328,9 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None):
                         if oa_desc == ob_desc:
                             return 'receiver_hierarchy'
                         if is_sub_desc(ob_desc, oa_desc):
+                            ob_inits = _get_dex_init_descs(ob_desc)
                             if (
-                                (ob_desc in dex_init_descs and da not in dex_init_descs[ob_desc])
+                                (ob_inits is not None and da not in ob_inits)
                                 or ob.startswith('@anon:')
                                 or ob in anon_compiled
                             ):

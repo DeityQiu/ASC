@@ -1793,6 +1793,65 @@ class McpAndJsonTests(unittest.TestCase):
             self.assertEqual(c_brk["compile_status"], "compile_error")
             self.assertEqual(c_brk["gate_status"], "compile_failed")
 
+    def test_method_scoped_verify_on_large_class_preserves_soundness_and_cache_isolation(self):
+        """Large classes (>12 methods) use method-scoped gate verification without polluting full-class cache."""
+        import struct
+        from droidasc.mcp_server import AgentSession, _find_javac, _verify_java_compile
+        from test_corpus import _build_custom_dex
+
+        if not _find_javac():
+            self.skipTest("javac unavailable")
+        add_body = (3, 2, 0, lambda c: struct.pack("<BBBB", 0x90, 0, 1, 2) + b"\x0f\x00")
+        directs = [(f"m{i}".encode(), b"I", (b"I", b"I"), 0x0009, add_body) for i in range(15)]
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    "desc": b"Lp/LargeCls;",
+                    "access": 0x0001,
+                    "super": b"Ljava/lang/Object;",
+                    "directs": directs,
+                }
+            ]
+        )
+        methods_java = "\n".join(
+            f"    public static int m{i}(int a, int b) {{ return a {'-' if i == 14 else '+'} b; }}"
+            for i in range(15)
+        )
+        src_mut = f"package p;\npublic class LargeCls {{\n{methods_java}\n}}\n"
+        with tempfile.TemporaryDirectory() as td:
+            dex_p = Path(td) / "classes.dex"
+            dex_p.write_bytes(dex_bytes)
+
+            cinfo_m0 = _verify_java_compile(
+                src_mut,
+                apk_path=str(dex_p),
+                dex_entry="classes.dex",
+                class_desc="Lp/LargeCls;",
+                only_methods=frozenset({("Lp/LargeCls;", "m0")}),
+            )
+            self.assertEqual(cinfo_m0["status"], "compiled_ok", cinfo_m0)
+            self.assertEqual(cinfo_m0["gate_status"], "verified_zero_shifts", cinfo_m0)
+            self.assertEqual(cinfo_m0["gate_compared_methods"], 1, cinfo_m0)
+
+            cinfo_m14 = _verify_java_compile(
+                src_mut,
+                apk_path=str(dex_p),
+                dex_entry="classes.dex",
+                class_desc="Lp/LargeCls;",
+                only_methods=frozenset({("Lp/LargeCls;", "m14")}),
+            )
+            self.assertEqual(cinfo_m14["status"], "compiled_ok", cinfo_m14)
+            self.assertEqual(cinfo_m14["gate_status"], "shifts_detected", cinfo_m14)
+            self.assertGreater(cinfo_m14["gate_shifts"]["arith"], 0, cinfo_m14)
+
+            # Verify AgentSession keeps method-scoped verify separate from full-class cache
+            sess = AgentSession(str(dex_p))
+            r_m0 = sess.get_method_source(class_name="p.LargeCls", method="m0", verify_compile=True)
+            self.assertEqual(r_m0["matches"][0]["confidence"]["fidelity"], "verified", r_m0)
+            cls_info = sess._resolve_and_load_class("p.LargeCls")
+            self.assertIsNone(cls_info.get("_cached_verify"))
+            self.assertTrue(cls_info.get("_cached_method_verify"))
+
 
 if __name__ == "__main__":
     unittest.main()
