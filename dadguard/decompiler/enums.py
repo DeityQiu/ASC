@@ -1421,12 +1421,20 @@ def _order_twins(twins, owner=None, visiting=frozenset()):
     return ordered
 
 
-def _final_twin_names_above(owner, name, parameters, visiting=frozenset()):
-    """Names of `final` renamed instance twins in ancestors above `owner`."""
+def _ancestor_twin_names(owner, name, parameters, visiting=frozenset()):
+    """Return ``(final_blocked, all_blocked)`` names of renamed instance twins
+    in ancestors above ``owner`` for ``(name, parameters)``.
+
+    ``final_blocked`` contains names of ``final`` ancestor twins (which even an
+    exact-descriptor override cannot reuse); ``all_blocked`` contains names of
+    all non-private, non-static ancestor twins (which non-overriding twins on
+    ``owner`` must not steal, or they collide with / shadow the inherited twin).
+    """
     known = util.constructions
     if known is None or not owner or len(visiting) > 32:
-        return set()
-    blocked = set()
+        return set(), set()
+    final_blocked = set()
+    all_blocked = set()
     seen, queue = {owner}, list(known.above(owner) or ())
     while queue and len(seen) < 256:
         anc = queue.pop(0)
@@ -1439,15 +1447,21 @@ def _final_twin_names_above(owner, name, parameters, visiting=frozenset()):
             for m_name, m_desc, m_flags in anc_out[2]:
                 if (
                     m_name == name
-                    and (m_flags & 0x10)
                     and not (m_flags & 0xA)
                     and tuple(_parameter_types(m_desc)) == parameters
                 ):
                     shown = inst_map.get((m_name, key(m_desc)))
                     if shown:
-                        blocked.add(shown)
+                        all_blocked.add(shown)
+                        if m_flags & 0x10:
+                            final_blocked.add(shown)
         queue.extend(known.above(anc) or ())
-    return blocked
+    return final_blocked, all_blocked
+
+
+def _final_twin_names_above(owner, name, parameters, visiting=frozenset()):
+    """Names of `final` renamed instance twins in ancestors above `owner`."""
+    return _ancestor_twin_names(owner, name, parameters, visiting)[0]
 
 
 def _group_renames(name, twins, owner=None, visiting=frozenset()):
@@ -1456,8 +1470,10 @@ def _group_renames(name, twins, owner=None, visiting=frozenset()):
     params = tuple(_parameter_types(ordered[0].get_descriptor()))
     base = util.java_name(name)
     used = {base}
+    all_above = set()
     if owner:
-        used |= _final_twin_names_above(owner, name, params, visiting)
+        final_above, all_above = _ancestor_twin_names(owner, name, params, visiting)
+        used |= final_above
     assigned = {}
     if owner:
         for encoded in ordered[1:]:
@@ -1469,6 +1485,7 @@ def _group_renames(name, twins, owner=None, visiting=frozenset()):
             if inherited and inherited not in used:
                 assigned[id(encoded)] = inherited
                 used.add(inherited)
+    used |= all_above
     result = []
     for position, encoded in enumerate(ordered[1:], 2):
         shown = assigned.get(id(encoded))
@@ -1500,12 +1517,14 @@ def _single_incompatible_rename(name, encoded, existing_names, owner=None, visit
     if not all(_incompatible_return(known, sub_ret, req) for req in all_reqs):
         return None
     used = set(existing_names) | {util.java_name(name)}
-    used |= _final_twin_names_above(owner, name, params, visiting)
+    final_above, all_above = _ancestor_twin_names(owner, name, params, visiting)
+    used |= final_above
     inherited = inherited_instance_twin_name(
         owner, name, encoded.get_descriptor(), visiting | {owner}
     )
     if inherited and inherited not in used:
         return inherited
+    used |= all_above
     base = util.java_name(name)
     if (encoded.get_access_flags() & 0x1040) and ('%s_bridge' % base) not in used:
         return '%s_bridge' % base
@@ -1603,8 +1622,25 @@ def _twins_of(owner, visiting=frozenset()):
                 static_map[desc_key] = shown
             else:
                 ret = desc_key[1].rsplit(')', 1)[1]
-                if _incompatible_return(known, kept_ret, ret) or (
-                    (kept.get_access_flags() & 0x40) and not (flags & 0x40)
+                # A renamed twin with a supertype return (e.g. Object beside
+                # SQLiteDatabase) is only a covariant-return bridge if it is
+                # marked ACC_BRIDGE (0x40) OR an ancestor actually declares
+                # (m_name, params) with return `ret` (e.g. Object.clone(),
+                # Editable.delete() where R8 stripped ACC_BRIDGE). Otherwise
+                # it is an independent R8-merged method emitted as `shown`
+                # and call sites must resolve to `shown`.
+                params = tuple(_parameter_types(desc_key[1]))
+                is_inherited_covariant = (
+                    (m_name == 'clone' and not params and ret == 'Ljava/lang/Object;')
+                    or (
+                        known is not None
+                        and ret in _inherited_returns(owner, m_name, params, visiting)
+                    )
+                )
+                if (
+                    _incompatible_return(known, kept_ret, ret)
+                    or ((kept.get_access_flags() & 0x40) and not (flags & 0x40))
+                    or (known is not None and not (flags & 0x40) and not is_inherited_covariant)
                 ):
                     instance_map[desc_key] = shown
     table = (static_map, instance_map)

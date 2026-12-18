@@ -21703,6 +21703,134 @@ class CheckLocks {
             out = subprocess.check_output(['java', '-cp', str(cls2), 'p.Driver'], text=True)
             self.assertEqual(out, 'PASS', dec)
 
+    def test_instance_twin_nonbridge_supertype_and_nonfinal_ancestor_collision(self):
+        """Regression tests for meituan ci$a__ and dw$c/fj overload bugs:
+        1) A non-bridge instance twin returning a supertype of `kept` (e.g.
+           `Object a()` alongside `SQLiteDatabase a()`, neither ACC_BRIDGE) is
+           emitted under its renamed name `a_2` and must be mapped in `_twins_of`
+           so call sites invoke `a_2()` instead of `a()`. Genuine `ACC_BRIDGE`
+           (0x40) covariant bridges remain unmapped so `_bridge_forwarder` still
+           suppresses them.
+        2) Non-overriding twins in a subclass must not steal a non-final
+           ancestor's renamed twin name (e.g. `Super.a()[B -> a_2` must block
+           `Sub.a()String` from taking `a_2`, forcing `a_3`), while an exact
+           override `SubOverride.a()[B` still inherits `a_2`."""
+        from dadguard.decompiler import enums, util
+
+        outlines = {
+            'Lp/CiA;': (
+                'Ljava/lang/Object;',
+                (),
+                (
+                    ('a', '()Landroid/database/sqlite/SQLiteDatabase;', 0x1),
+                    ('a', '()Ljava/lang/Object;', 0x1),
+                    ('a', '()Ljava/lang/String;', 0x1),
+                    ('a', '()Z', 0x1),
+                ),
+            ),
+            'Lp/BridgeHolder;': (
+                'Ljava/lang/Object;',
+                (),
+                (
+                    ('a', '()Ljava/lang/String;', 0x1),
+                    ('a', '()Ljava/lang/Object;', 0x1041),  # ACC_PUBLIC | ACC_BRIDGE | ACC_SYNTHETIC
+                ),
+            ),
+            'Lp/SuperE;': (
+                'Ljava/lang/Object;',
+                (),
+                (
+                    ('a', '()I', 0x401),
+                    ('a', '()[B', 0x1),  # non-final -> renamed a_2
+                ),
+            ),
+            'Lp/SubDwC;': (
+                'Lp/SuperE;',
+                (),
+                (
+                    ('a', '()I', 0x1),
+                    ('a', '()Ljava/lang/String;', 0x1),
+                    ('a', '()Z', 0x1),
+                ),
+            ),
+            'Lp/SubOverride;': (
+                'Lp/SuperE;',
+                (),
+                (
+                    ('a', '()I', 0x1),
+                    ('a', '()[B', 0x1),  # overrides SuperE.a()[B -> must still inherit a_2
+                    ('a', '()Z', 0x1),
+                ),
+            ),
+        }
+
+        class _FakeKnown:
+            platform = None
+
+            def outline(self, desc):
+                return outlines.get(desc)
+
+            def above(self, desc):
+                out = outlines.get(desc)
+                return [out[0]] if out and out[0] != 'Ljava/lang/Object;' else []
+
+            def is_a(self, sub, sup):
+                if sub == sup or sup == 'Ljava/lang/Object;':
+                    return True
+                cur = sub
+                while cur in outlines:
+                    nxt = outlines[cur][0]
+                    if nxt == sup:
+                        return True
+                    cur = nxt
+                return False
+
+        saved_cons = util.constructions
+        saved_tables = dict(enums._tables)
+        try:
+            util.set_constructions(_FakeKnown())
+            enums._tables.clear()
+
+            # 1a) Non-bridge supertype-return twin mapped to a_2
+            self.assertEqual(
+                enums.instance_twin_name('Lp/CiA;', 'a', '()Ljava/lang/Object;', 'Lp/CiA;'),
+                'a_2',
+            )
+            self.assertEqual(
+                enums.instance_twin_name('Lp/CiA;', 'a', '()Ljava/lang/String;', 'Lp/CiA;'),
+                'a_3',
+            )
+            # 1b) Genuine ACC_BRIDGE covariant bridge remains unmapped (None)
+            self.assertIsNone(
+                enums.instance_twin_name('Lp/BridgeHolder;', 'a', '()Ljava/lang/Object;', 'Lp/BridgeHolder;'),
+            )
+            # 2a) SuperE.a()[B -> a_2; SubDwC.a()String must NOT steal a_2 -> gets a_3, a()Z -> a_4
+            self.assertEqual(
+                enums.instance_twin_name('Lp/SuperE;', 'a', '()[B', 'Lp/SubDwC;'),
+                'a_2',
+            )
+            self.assertEqual(
+                enums.instance_twin_name('Lp/SubDwC;', 'a', '()Ljava/lang/String;', 'Lp/SubDwC;'),
+                'a_3',
+            )
+            self.assertEqual(
+                enums.instance_twin_name('Lp/SubDwC;', 'a', '()Z', 'Lp/SubDwC;'),
+                'a_4',
+            )
+            # 2b) Exact override in SubOverride still inherits a_2 while unrelated a()Z gets a_3
+            self.assertEqual(
+                enums.instance_twin_name('Lp/SubOverride;', 'a', '()[B', 'Lp/SubOverride;'),
+                'a_2',
+            )
+            self.assertEqual(
+                enums.instance_twin_name('Lp/SubOverride;', 'a', '()Z', 'Lp/SubOverride;'),
+                'a_3',
+            )
+        finally:
+            util.set_constructions(saved_cons)
+            enums._tables.clear()
+            enums._tables.update(saved_tables)
+
 
 if __name__ == '__main__':
     unittest.main()
