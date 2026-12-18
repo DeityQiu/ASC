@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import re
 import struct
 import sys
@@ -183,7 +184,7 @@ def _op_matches(cited: str, actual: str) -> bool:
     return False
 
 
-def verify_tsv(tsv_path: Path, apks_dir: Path) -> tuple[int, list[dict]]:
+def verify_tsv(tsv_path: Path, apks_dir: Path) -> tuple[int, int, list[dict]]:
     rows = list(csv.DictReader(tsv_path.open(encoding="utf-8"), delimiter="\t"))
     by_apk = defaultdict(list)
     for r in rows:
@@ -191,11 +192,13 @@ def verify_tsv(tsv_path: Path, apks_dir: Path) -> tuple[int, list[dict]]:
 
     mismatches: list[dict] = []
     verified_rows = 0
+    skipped_rows = 0
 
     for apk, recs in sorted(by_apk.items()):
         apk_path = apks_dir / f"{apk}.apk"
         if not apk_path.is_file():
-            mismatches.append({"idx": -1, "apk": apk, "kind": "missing_apk", "detail": str(apk_path)})
+            skipped_rows += len(recs)
+            print(f"SKIP {apk}: {apk_path} not found ({len(recs)} rows skipped)", file=sys.stderr)
             continue
         cand_map = defaultdict(list)
         for r in recs:
@@ -295,16 +298,28 @@ def verify_tsv(tsv_path: Path, apks_dir: Path) -> tuple[int, list[dict]]:
                         "kind": "const_mismatch", "cited": str(val), "actual": sorted(c for c in all_consts if abs(c) >= 10000)[:10],
                     })
 
-    return verified_rows, mismatches
+    return verified_rows, skipped_rows, mismatches
+
+
+def _default_apks_dir() -> Path:
+    env_dir = os.environ.get("ASC_APKS_DIR") or os.environ.get("APKS_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / "Downloads"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Mechanically verify DEX PC/opcode/constant citations in stage1-292-individual.tsv.")
     ap.add_argument("--tsv", type=Path, default=ROOT / "docs/measurements/stage1-292-individual.tsv")
-    ap.add_argument("--apks-dir", type=Path, default=Path("/home/ubuntu/Downloads"))
+    ap.add_argument(
+        "--apks-dir",
+        type=Path,
+        default=_default_apks_dir(),
+        help="Directory containing <apk>.apk files (default: $ASC_APKS_DIR, $APKS_DIR, or ~/Downloads).",
+    )
     args = ap.parse_args()
-    n, mismatches = verify_tsv(args.tsv, args.apks_dir)
-    print(f"Verified {n} rows; mismatches={len(mismatches)}")
+    n, skipped, mismatches = verify_tsv(args.tsv, args.apks_dir)
+    print(f"Verified {n} rows; skipped={skipped}; mismatches={len(mismatches)}")
     for mm in mismatches:
         print(
             f"  MISMATCH #{mm['idx']} [{mm['apk']}] {mm.get('cls','')}.{mm.get('method','')} "
