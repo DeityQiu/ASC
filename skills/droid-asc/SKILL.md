@@ -41,7 +41,7 @@ MCP 服务名是 `droid-asc`（工具形如 `mcp__droid-asc__open_apk`）。它�
 - 没看到这些工具：说明用户还没配置，请用户按仓库 `docs/REMOTE_MCP.md` 接入；不要自己改 MCP 配置。
 - **第一步永远是 `open_apk`**：`path` 可以是本机文件（首次按内容哈希上传一次，之后复用），
   也可以是 `bst:/绝对路径`（文件已在远端，不上传）。返回里的 `summary` 就是 `get_apk_summary` 的结果，
-  `remote_version` 是远端安装的版本（git 短哈希），`server.version` 是服务端自报的版本（形如 `0.1.1.post5+g2d4a7fe`），两者的哈希应一致。
+  `remote_version` 是远端安装的版本（git 短哈希），`server.version` 是服务端自报的版本（形如 `0.1.1.post5+g0536c39`），两者的哈希应一致。
 - 再次调用 `open_apk` 即切换 APK，其余工具都作用于“当前 APK”。代理默认同时保留 2 个实例，
   空闲 15 分钟的实例会被关掉，下次调用自动重启（APK 不会重传）。
 - 两个 agent 要同时分析不同 APK 时不要共用一个代理（会互相切换当前 APK），
@@ -126,16 +126,18 @@ MCP 服务名是 `droid-asc`（工具形如 `mcp__droid-asc__open_apk`）。它�
 - **找东西先用 `find_xrefs`**（只查 DEX 索引，不反编译）。`search_source` 的 `scope="class"|"method"|"field"` 也只查名字，同样轻。
 - **`search_source` 的 `scope="code"` 是重操作**：它边反编译边 grep。服务端会先做预筛（只反编译 DEX 里可能含有该文本的类），
   返回里的 `prefilter` 说明结果：一个列表表示预筛生效；`"off: <原因>"` 表示范围内的类全部要扫。
-  - **总是带 `prefix`（限定包）**，保持默认的 `limit` 和 `max_seconds`（默认 15 秒）。不要为了“搜全”去调大它们。
+  - 保持默认的 `limit` 和 `max_seconds`（默认 15 秒），不要为了“搜全”去调大它们；一次没扫完就续扫（见下一条）。
+  - 预筛为 off 的词（Java 关键字、反编译器自己生成的文本等）在大应用上要带 `prefix`（限定包），或者接受分多次续扫。
   - 没扫完时返回里有 `resume_token`、`total_is_exact=false`，以及进度 `scanned_classes` / `candidate_classes`：
     用同样的参数加上这个 token 再调一次就接着扫，直到 `total_is_exact=true`。token 在 `rename_symbol` / `set_comment` 或实例重启后失效，失效就不带 token 重来。
   - 预筛想生效，模式里要有一段 DEX 里真实存在的文本（至少 3 个字符的字符串、类名、方法名）；正则要含一段必然出现的字面量。
-  - **实测注意（2026-12-19，bst，`--threads 2`，Clash 2613 个类）**：预筛为 off 且不带 `prefix` 时，服务端改用并行全量扫描，
-    这条路径没有遵守 `max_seconds`，也不响应取消：`max_seconds=3` 的请求跑了 44 秒才返回，期间别的调用全部排队。
-    带 `prefix="okhttp3"`（125 个类）的同一搜索 5.4 秒返回并遵守 `limit`。所以在这里**不带 `prefix` 的代码搜索一律不要发**。
+  - **实测（2026-12-19，bst，`--threads 2`，Clash 2613 个类，服务端 0536c39，均不带 `prefix`）**：
+    预筛为 off 的 `synchronized`，`max_seconds=3`、`limit` 放大：每次 3.5–3.8 秒返回并带 `resume_token`，续扫 16 次、共 57 秒扫完全部 2613 个类；
+    `Content-Length` 走预筛（`prefilter: ["content-length"]`，候选 47 个类），取前 3 条 2.4 秒；
+    一个 40 秒的搜索在 2.5 秒时取消，紧跟的 `ping` 立即得到回应。
 - **服务端是单线程的**：一个调用没答完，后面的调用（哪怕是很快的 `find_xrefs`）都要等。不要在一个慢调用后面堆请求，也不要并行发。
   长调用可以取消（客户端发 `notifications/cancelled`，代理会转给服务端）：排队中还没开始的请求直接丢弃；
-  正在跑的 `scope="code"` 搜索按文档会在下一个类停下并保留进度（并行全量扫描的情形除外，见上）；其它工具一旦开始就跑完。
+  正在跑的 `scope="code"` 搜索会停下并保留进度；其它工具一旦开始就跑完。
 - **不要做全库导出**：MCP 里没有导出工具，也不要 ssh 到远端手动跑 `droidasc export` 或全量 grep。
 - `verify_compile=true` 只在结论要紧时用，一次一个类或方法。
 - 不要 ssh 到远端去启动、停止或修改任何进程和文件；一切经由 MCP 工具。
@@ -148,7 +150,7 @@ MCP 服务名是 `droid-asc`（工具形如 `mcp__droid-asc__open_apk`）。它�
 - `get_resources`、`find_xrefs`、`get_package_tree`、`get_dalvik_bytecode`、`get_method_source`：0.2–0.8 秒。
 - `get_class_source`（首次反编译该类）：约 2 秒。
 - `verify_compile=true`：首次 7.9 秒（javac + 16 道门禁）；同一个类再次请求走磁盘缓存，0.2 秒。带验证的请求慢是正常的，不要重复发。
-- `search_source` `scope="code"`：带 `prefix`（125 个类）5.4 秒；不带 `prefix` 的见第 5 节。
+- `search_source` `scope="code"`：带 `prefix`（125 个类）5.4 秒；不带 `prefix` 时以 `max_seconds` 为界，全库扫完的实测见第 5 节。
 
 大应用上每个工具的最坏情况见 `docs/AGENT_GUIDE.md` 的 “Cancelling, Progress, and How Long a Call Can Take” 一节
 （MT Manager 2.26.4，28,523 个类，空缓存，`--threads 2`）：只读 DEX 表的工具不超过 0.15 秒；`find_xrefs` 0.2–0.9 秒，

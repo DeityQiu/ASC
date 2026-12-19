@@ -46,7 +46,7 @@ cache/                 验证结果的磁盘缓存（DROIDASC_CACHE_DIR）
   `--no-jdk` 可跳过私有 JDK，改用远端 `PATH` 里的 javac。
 - 远端没有 d8，所以普通 `.jar` / `.aar` / `.class` 输入不支持。
 - 服务端在 `serverInfo.version` 里自报版本，但只有在 git checkout 里才带哈希。安装脚本在构建 wheel 前把提交哈希盖进包版本
-  （`0.1.1.post5+g2d4a7fe`），所以装好的服务端也能报出它运行的提交；代理把它放在 `open_apk` 返回的 `server.version` 里，
+  （`0.1.1.post5+g0536c39`），所以装好的服务端也能报出它运行的提交；代理把它放在 `open_apk` 返回的 `server.version` 里，
   旁边的 `remote_version` 是安装目录名，两者应一致。
 - wheel 里没有 `docs/`。安装脚本把该提交的 `docs/AGENT_GUIDE.md` 放到 `<版本>/docs/`，并链接到服务端查找它的位置，
   所以 `resources/read`（`droidasc://guide/asc-comments`）返回的是与所装版本一致的完整指南；
@@ -95,7 +95,7 @@ APK 写本机路径（首次上传，之后按内容哈希复用）或 `bst:/远
 
 - A 要求每分析一个新 APK 就改一次 MCP 配置并重启客户端，agent 自己做不了；B 只要一次配置。
 - B 的代价是一个本机常驻的小进程和 `tools/list` 里多一个工具（`open_apk` 的定义不到 400 字节；
-  在 2d4a7fe 上实测 `tools/list` 结果共 6,664 字节）；代理只做转发，实测一次完整会话本机 CPU 用时约 0.1 秒。
+  在 0536c39 上实测 `tools/list` 结果共 6,664 字节）；代理只做转发，实测一次完整会话本机 CPU 用时约 0.1 秒。
 - B 的局限：代理只有一个“当前 APK”，两个 agent 共用它时会互相切换。这种情况用 A。
 - 代理对远端是纯透传：工具列表和每次调用的结果原样转发，服务端新增的工具和字段不需要改代理。
   如果服务端自己的工具列表里出现同名的 `open_apk`，代理不再加自己的定义（列表里只有服务端那一个），
