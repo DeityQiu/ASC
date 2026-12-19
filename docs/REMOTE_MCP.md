@@ -45,6 +45,9 @@ cache/                 验证结果的磁盘缓存（DROIDASC_CACHE_DIR）
   里实测相同的组合：JDK 26 编译，`android-all.jar` + `org.apache.http.legacy.jar`。
   `--no-jdk` 可跳过私有 JDK，改用远端 `PATH` 里的 javac。
 - 远端没有 d8，所以普通 `.jar` / `.aar` / `.class` 输入不支持。
+- wheel 里没有 `docs/`。安装脚本把该提交的 `docs/AGENT_GUIDE.md` 放到 `<版本>/docs/`，并链接到服务端查找它的位置，
+  所以 `resources/read`（`droidasc://guide/asc-comments`）返回的是与所装版本一致的完整指南；
+  代理直接从安装目录读它，不需要先打开 APK。
 
 ## 2. 接入 MCP（两种方式，选一种）
 
@@ -91,6 +94,9 @@ APK 写本机路径（首次上传，之后按内容哈希复用）或 `bst:/远
 - B 的代价是一个本机常驻的小进程和 `tools/list` 里多一个工具。实测 `tools/list` 整包从远端原有的约 5.95 KB
   变为 6.3 KB（`open_apk` 的定义不到 400 字节）；代理只做转发，实测一次完整会话本机 CPU 用时 0.09 秒。
 - B 的局限：代理只有一个“当前 APK”，两个 agent 共用它时会互相切换。这种情况用 A。
+- 代理对远端是纯透传：工具列表和每次调用的结果原样转发，服务端新增的工具和字段不需要改代理。
+  如果服务端自己的工具列表里出现同名的 `open_apk`，代理不再加自己的定义（列表里只有服务端那一个），
+  但调用仍由代理接住：只有本机这一侧能上传文件、并按 APK 启动远端实例。
 
 ## 3. 安装 skill
 

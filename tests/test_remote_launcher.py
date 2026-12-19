@@ -43,9 +43,14 @@ FAKE_SSH = textwrap.dedent('''
     with open(os.path.join(home, "calls.log"), "a") as log:
         log.write(command + "\\n")
     if command == "tools":
-        print(json.dumps({"version": "abc1234", "tools": [
+        tools = [
             {"name": "get_apk_summary", "description": "d", "inputSchema": {"type": "object"}},
-            {"name": "echo", "description": "d", "inputSchema": {"type": "object"}}]}))
+            {"name": "echo", "description": "d", "inputSchema": {"type": "object"},
+             "annotations": {"readOnlyHint": True}, "futureField": [1, 2]}]
+        if os.environ.get("FAKE_REMOTE_OPEN_APK"):
+            tools.append({"name": "open_apk", "description": "the server's own",
+                          "inputSchema": {"type": "object", "properties": {"apk_path": {"type": "string"}}}})
+        print(json.dumps({"version": "abc1234", "tools": tools}))
     elif command == "serve":
         apk = words[4]
         for line in sys.stdin:
@@ -60,7 +65,8 @@ FAKE_SSH = textwrap.dedent('''
                     sys.exit(3)
                 payload = {"apk": apk, "tool": name, "args": message["params"].get("arguments"),
                            "pid": os.getpid(), "serve_args": words[5:]}
-                result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
+                result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False,
+                          "structuredContent": {"new": True}, "_meta": {"server": "1.0.0+abc1234"}}
             print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
     else:
         sys.exit(subprocess.call([sys.executable, script] + words[2:]))
@@ -256,6 +262,49 @@ class ProxyTests(RemoteCase):
         self.assertEqual(self.rpc("ping")["result"], {})
         self.assertEqual(self.rpc("no/such")["error"]["code"], -32601)
 
+    def test_unknown_fields_of_a_newer_server_pass_through(self):
+        tools = self.rpc("tools/list")["result"]["tools"]
+        echo = next(t for t in tools if t["name"] == "echo")
+        self.assertEqual(echo["annotations"], {"readOnlyHint": True})
+        self.assertEqual(echo["futureField"], [1, 2])
+        self.tool("open_apk", path=str(self.apk))
+        result = self.rpc("tools/call", {"name": "echo", "arguments": {"x": {"nested": [1]}}})["result"]
+        self.assertEqual(result["structuredContent"], {"new": True})
+        self.assertEqual(result["_meta"], {"server": "1.0.0+abc1234"})
+        self.assertEqual(json.loads(result["content"][0]["text"])["args"], {"x": {"nested": [1]}})
+        is_error, payload = self.tool("tool_added_later", a=1)   # not in our list: still forwarded
+        self.assertFalse(is_error)
+        self.assertEqual(payload["tool"], "tool_added_later")
+
+    def test_the_proxy_gives_way_to_an_open_apk_of_the_server(self):
+        os.environ["FAKE_REMOTE_OPEN_APK"] = "1"
+        self.addCleanup(os.environ.pop, "FAKE_REMOTE_OPEN_APK", None)
+        tools = self.rpc("tools/list")["result"]["tools"]
+        listed = [t for t in tools if t["name"] == "open_apk"]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["description"], "the server's own")
+        # The call still uploads and starts the instance here, with the server's argument name.
+        is_error, reply = self.tool("open_apk", apk_path=str(self.apk))
+        self.assertFalse(is_error)
+        self.assertTrue(reply["uploaded"])
+        self.assertEqual(self.tool("echo")[1]["apk"], "app_one.apk")
+
+    def test_the_guide_is_a_resource_read_from_the_installed_version(self):
+        docs = self.version / "docs"
+        docs.mkdir()
+        (docs / "AGENT_GUIDE.md").write_text("# guide of this version\n")
+        self.assertIn("resources", self.rpc("initialize")["result"]["capabilities"])
+        listed = self.rpc("resources/list")["result"]["resources"]
+        self.assertEqual([r["uri"] for r in listed], ["droidasc://guide/asc-comments"])
+        content = self.rpc("resources/read", {"uri": listed[0]["uri"]})["result"]["contents"][0]
+        self.assertEqual(content["text"], "# guide of this version\n")
+        self.assertEqual(content["uri"], listed[0]["uri"])
+        self.rpc("resources/read", {"uri": listed[0]["uri"]})
+        self.assertEqual(self.calls().count("guide"), 1)   # fetched once, no APK needed
+
+    def test_a_missing_guide_is_an_error_not_a_placeholder(self):
+        self.assertIn("cannot read the guide", self.rpc("resources/read", {"uri": "x"})["error"]["message"])
+
     def test_open_apk_adds_little_to_the_tool_list(self):
         added = len(json.dumps(asc_remote.OPEN_APK_TOOL, separators=(",", ":")))
         self.assertLess(added, 400)
@@ -367,6 +416,23 @@ class ProxyTests(RemoteCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_helper_commands_do_not_read_the_mcp_messages_on_stdin(self):
+        read_end, write_end = os.pipe()
+        os.write(write_end, b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n')
+        os.close(write_end)
+        saved = os.dup(0)
+        os.dup2(read_end, 0)
+        try:
+            reply = asc_remote.run_json([
+                sys.executable, "-c", "import sys, json; print(json.dumps({'read': len(sys.stdin.read())}))"])
+            left = os.read(0, 100)
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+            os.close(read_end)
+        self.assertEqual(reply, {"read": 0})
+        self.assertIn(b"initialize", left)
+
     def test_defaults_and_overrides(self):
         cfg = asc_remote.Config({"DROIDASC_REMOTE_SSH_MUX": "0"})
         self.assertEqual((cfg.host, cfg.version, cfg.threads, cfg.mem), ("bst", "current", 2, "6G"))

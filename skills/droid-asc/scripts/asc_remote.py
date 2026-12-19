@@ -51,6 +51,12 @@ OPEN_APK_TOOL = {
     },
 }
 
+GUIDE_RESOURCE = {
+    "uri": "droidasc://guide/asc-comments",
+    "name": "Droid ASC Synthetic Constructs & Agent Guide",
+    "mimeType": "text/markdown",
+}
+
 INSTRUCTIONS = (
     "Droid ASC Android decompiler, running on a remote host. Call open_apk(path) first; "
     "every other tool then works on that APK."
@@ -99,7 +105,9 @@ class Config:
 
 
 def run_json(command: list, stdin=None) -> dict:
-    proc = subprocess.run(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Never our own stdin: it carries the MCP messages, and ssh would read them away.
+    proc = subprocess.run(command, stdin=subprocess.DEVNULL if stdin is None else stdin,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
         raise RuntimeError(f"remote command failed ({proc.returncode}): {detail[-1] if detail else ''}")
@@ -206,6 +214,7 @@ class Proxy:
         self.active = None   # sha256
         self.active_info = None
         self.tools = None
+        self.guide = None
         self.remote_version = None
 
     # --- remote instances -------------------------------------------------
@@ -213,8 +222,17 @@ class Proxy:
         if self.tools is None:
             reply = run_json(self.cfg.remote("tools"))
             self.remote_version = reply["version"]
-            self.tools = [OPEN_APK_TOOL] + reply["tools"]
+            # Passed on as they are, whatever fields or tools a newer server has. If
+            # the server lists an `open_apk` of its own, its definition is the one
+            # shown; the call still comes through us, since only this side can upload.
+            own = [] if any(t.get("name") == "open_apk" for t in reply["tools"]) else [OPEN_APK_TOOL]
+            self.tools = own + reply["tools"]
         return self.tools
+
+    def read_guide(self) -> str:
+        if self.guide is None:
+            self.guide = run_json(self.cfg.remote("guide"))["text"]
+        return self.guide
 
     def start(self, info: dict) -> Backend:
         while len(self.backends) >= self.cfg.max_open:
@@ -284,7 +302,9 @@ class Proxy:
         name = params.get("name")
         try:
             if name == "open_apk":
-                path = (params.get("arguments") or {}).get("path")
+                arguments = params.get("arguments") or {}
+                strings = [v for v in arguments.values() if isinstance(v, str)]
+                path = arguments.get("path") or (strings[0] if len(strings) == 1 else None)
                 if not path:
                     raise ValueError("open_apk needs `path`")
                 return {"result": self.tool_result(self.open_apk(path))}
@@ -305,7 +325,7 @@ class Proxy:
             self.protocol = params.get("protocolVersion") or self.protocol
             out["result"] = {
                 "protocolVersion": self.protocol,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "resources": {}},
                 "serverInfo": {"name": "droidasc-remote", "version": PROXY_VERSION},
                 "instructions": INSTRUCTIONS,
             }
@@ -318,6 +338,16 @@ class Proxy:
                 out["error"] = {"code": -32000, "message": f"cannot reach {self.cfg.host}: {exc}"}
         elif method == "tools/call":
             out.update(self.call_tool(params))
+        elif method == "resources/list":
+            out["result"] = {"resources": [GUIDE_RESOURCE]}
+        elif method == "resources/read":
+            # Read from the installed version, so it works before any APK is open.
+            try:
+                out["result"] = {"contents": [{
+                    "uri": params.get("uri", GUIDE_RESOURCE["uri"]),
+                    "mimeType": "text/markdown", "text": self.read_guide()}]}
+            except Exception as exc:
+                out["error"] = {"code": -32000, "message": f"cannot read the guide on {self.cfg.host}: {exc}"}
         else:
             out["error"] = {"code": -32601, "message": f"Method not found: {method}"}
         return out

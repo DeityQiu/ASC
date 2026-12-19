@@ -70,6 +70,10 @@ MCP 服务名是 `droid-asc`（工具形如 `mcp__droid-asc__open_apk`）。它�
 
 ## 3. 怎么读可信度（`confidence.fidelity`）
 
+<!-- TODO(asc-mcp-fixes): 本节按 92867df 的行为写。MCP 修复分支合入后需对齐新规则：
+     紧凑输出下 fidelity 永远出现、共六个等级；`find_xrefs` 零命中时看 `target_found`。
+     届时同步改下表和第 2 节的 `find_xrefs` 一行。 -->
+
 | 你看到的 | 含义 | 怎么办 |
 |---|---|---|
 | `verified` | 结构干净，javac 编译通过，16 道门禁零偏移 | 可以直接用。但不是证明，见下 |

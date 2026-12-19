@@ -12,6 +12,7 @@ Commands (each prints one JSON line on stdout, except `serve`):
   put <sha256> <name>      store stdin as this APK; the hash is checked
   adopt <abs-path>         register a file that is already on this host
   tools                    the MCP tool list of the installed droidasc
+  guide                    docs/AGENT_GUIDE.md of the installed version
   status                   limits and processes of the running instances
   serve <sha256> <name>    run the MCP server on stdio, with limits
 """
@@ -134,6 +135,12 @@ def cmd_tools(args) -> int:
     )
     tools = json.loads(subprocess.check_output([str(python), "-c", code]))
     emit({"version": version_dir().name, "manifest": manifest(), "tools": tools})
+    return 0
+
+
+def cmd_guide(args) -> int:
+    path = version_dir() / "docs" / "AGENT_GUIDE.md"
+    emit({"version": version_dir().name, "text": path.read_text(encoding="utf-8")})
     return 0
 
 
@@ -348,6 +355,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("adopt")
     p.add_argument("path")
     sub.add_parser("tools")
+    sub.add_parser("guide")
     sub.add_parser("status")
     p = sub.add_parser("serve")
     p.add_argument("sha")
@@ -365,6 +373,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     handler = {
         "locate": cmd_locate, "put": cmd_put, "adopt": cmd_adopt, "tools": cmd_tools,
+        "guide": cmd_guide,
         "status": cmd_status, "serve": cmd_serve, "_inside": cmd_inside,
     }[args.command]
     return handler(args)

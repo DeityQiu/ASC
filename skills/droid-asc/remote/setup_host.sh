@@ -70,6 +70,14 @@ fi
 # 2. The host helper is ours, not part of the pinned commit: always refresh it.
 install -m 755 "$STAGE/asc_remote_host.py" "$V/bin/asc_remote_host.py"
 
+# 2b. The agent guide of this commit. The wheel does not carry docs/, and the server
+# reads <parent of the droidasc package>/docs/AGENT_GUIDE.md for resources/read:
+# keep the file in the version directory and link it at that place in the venv.
+mkdir -p "$V/docs"
+tar -xzf "$STAGE/src.tar.gz" -O src/docs/AGENT_GUIDE.md > "$V/docs/AGENT_GUIDE.md"
+SITE=$("$V/venv/bin/python" -c 'import droidasc, os; print(os.path.dirname(os.path.dirname(os.path.abspath(droidasc.__file__))))')
+if [ ! -e "$SITE/docs" ]; then ln -s "$V/docs" "$SITE/docs"; fi
+
 # 3. JDK for verify_compile. The measurements in docs/ROADMAP.md compiled with JDK 26.
 if [ "$WITH_JDK" = yes ] && [ ! -x "$ROOT/jdk/$JDK_RELEASE/bin/javac" ]; then
   case "$(uname -m)" in aarch64|arm64) ARCH=aarch64;; x86_64) ARCH=x64;; *) echo "unsupported arch" >&2; exit 2;; esac
