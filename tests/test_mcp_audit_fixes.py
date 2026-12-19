@@ -415,5 +415,79 @@ class ResourceNameCandidateTests(AuditFixTestCase):
         self.assertNotIn("candidates", by_id)
 
 
+class XrefOwnerAggregationTests(AuditFixTestCase):
+    """B7: one row per occurrence repeated the same owner and target many times."""
+
+    def field_ids(self, server):
+        for class_name in ("corpus.Basics", "corpus.Flow", "corpus.Control"):
+            listed, _ = self.call(server, "list_fields", {"class_name": class_name})
+            for field in listed["fields"]:
+                yield field["field_id"]
+
+    def test_compact_rows_are_owners_with_counts(self):
+        server = self.server()
+        repeated = 0
+        for field_id in self.field_ids(server):
+            query = {"find_type": "field", "value": field_id, "limit": 1000}
+            compact, _ = self.call(server, "find_xrefs", query)
+            verbose, _ = self.call(server, "find_xrefs", dict(query, verbose=True))
+            per_owner = {}
+            for row in verbose["results"]:
+                self.assertEqual(row["matched"], field_id)
+                self.assertIn("occurrence", row)
+                per_owner[row["owner"]] = per_owner.get(row["owner"], 0) + 1
+            self.assertEqual(compact["total"], len(per_owner), field_id)
+            got = {}
+            for row in compact["results"]:
+                self.assertNotIn(row["owner"], got)
+                got[row["owner"]] = row["count"]
+                self.assertEqual(row.get("matched", compact.get("matched")), field_id)
+                self.assertEqual(row.get("dex_entry", compact.get("dex_entry")), "classes.dex")
+            self.assertEqual(got, per_owner, field_id)
+            if len(per_owner) > 1:
+                # what every row shares is said once
+                self.assertEqual(compact["matched"], field_id)
+                self.assertEqual(compact["dex_entry"], "classes.dex")
+                self.assertEqual(set(compact["results"][0]), {"owner", "count"})
+            if verbose["total"] > compact["total"]:
+                repeated += 1
+                self.assertLess(
+                    len(json.dumps(compact["results"])), len(json.dumps(verbose["results"]))
+                )
+        self.assertGreater(repeated, 0)
+
+    def test_source_lines_keep_a_row_per_occurrence(self):
+        server = self.server()
+        for field_id in self.field_ids(server):
+            query = {"find_type": "field", "value": field_id, "limit": 1000}
+            compact, _ = self.call(server, "find_xrefs", query)
+            if any(row["count"] > 1 for row in compact["results"]):
+                break
+        else:
+            self.fail("no field with two uses in one method")
+        lines, _ = self.call(server, "find_xrefs", dict(query, include_source_lines=True))
+        self.assertEqual(lines["total"], sum(row["count"] for row in compact["results"]))
+        self.assertNotIn("matched", lines)
+        for row in lines["results"]:
+            self.assertEqual(row["matched"], field_id)
+            self.assertIn("occurrence", row)
+
+    def test_pagination_counts_owners(self):
+        server = self.server()
+        query = {"find_type": "method", "class_name": "java.lang.StringBuilder", "value": "append"}
+        everything, _ = self.call(server, "find_xrefs", dict(query, limit=1000))
+        self.assertGreater(everything["total"], 3)
+        owners = []
+        offset = 0
+        while True:
+            page, _ = self.call(server, "find_xrefs", dict(query, limit=2, offset=offset))
+            owners += [row["owner"] for row in page["results"]]
+            if not page["has_more"]:
+                break
+            offset = page["next_offset"]
+        self.assertEqual(owners, [row["owner"] for row in everything["results"]])
+        self.assertEqual(len(owners), len(set(owners)))
+
+
 if __name__ == "__main__":
     unittest.main()

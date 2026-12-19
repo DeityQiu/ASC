@@ -2470,7 +2470,11 @@ class AgentSession:
         limit: int = 50,
         include_source_lines: bool = False,
         verbose: bool = False,
+        compact: bool = False,
     ) -> dict:
+        """compact (what the MCP tool asks for unless `verbose`): one row per
+        referring owner with a `count` instead of one per occurrence, and a
+        `matched` / `dex_entry` every row shares given once, beside `results`."""
         from droidasc.cli import _build_member_find, _format_class_name
 
         t0 = time.perf_counter()
@@ -2571,8 +2575,39 @@ class AgentSession:
                             continue
                     raw_hits.append(parsed)
 
+        shared = {}
+        if (
+            compact
+            and not verbose
+            and not include_source_lines
+            and find_type not in ("extends", "impl")
+        ):
+            # one row per owner: where in the owner each occurrence is only
+            # matters with source lines, which keep a row per occurrence
+            counted = "occurrence" in raw_hits[0] if raw_hits else False
+            by_owner = OrderedDict()
+            for hit in raw_hits:
+                key = (hit["dex_entry"], hit["owner"], hit["matched"])
+                row = by_owner.get(key)
+                if row is None:
+                    row = by_owner[key] = {
+                        "dex_entry": hit["dex_entry"], "owner": hit["owner"], "matched": hit["matched"],
+                    }
+                    if counted:
+                        row["count"] = 0
+                if counted:
+                    row["count"] += 1
+            raw_hits = list(by_owner.values())
+            for key in ("dex_entry", "matched"):
+                values = {hit[key] for hit in raw_hits}
+                if len(values) == 1 and len(raw_hits) > 1:
+                    shared[key] = values.pop()
+
         total = len(raw_hits)
-        page = [dict(it) for it in raw_hits[offset : offset + limit]]
+        page = [
+            {k: v for k, v in it.items() if k not in shared}
+            for it in raw_hits[offset : offset + limit]
+        ]
         if include_source_lines and find_type not in ("extends", "impl"):
             for item in page:
                 self._attach_source_location(item, find_type)
@@ -2588,6 +2623,7 @@ class AgentSession:
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
+            **shared,
             "results": page,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -3845,7 +3881,7 @@ MCP_TOOLS = [
     },
     {
         "name": "find_xrefs",
-        "description": "FAST DEX/XML xrefs (<200ms); prefer over `search_source`! `find_type`: `method`|`field`|`string`|`type`|`extends`|`impl`|`resource`|`native`. Target in `value`; `include_source_lines` adds line+snippet.",
+        "description": "FAST DEX/XML xrefs (<200ms); prefer over `search_source`! Target in `value`. Rows: owner+`count`; `include_source_lines` (line+snippet) or `verbose`: one per use. 0 hits: see `target_found`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -4118,6 +4154,7 @@ class StdioMcpServer:
                 limit=args.get("limit", 50),
                 include_source_lines=args.get("include_source_lines", False),
                 verbose=args.get("verbose", False),
+                compact=True,
             )
         if name == "get_manifest":
             return self.session.get_manifest(
