@@ -285,13 +285,14 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
 def _compact_confidence(
     conf: dict,
     include_markers: bool = True,
-    include_positive: bool = False,
+    include_fidelity: bool = False,
 ) -> dict:
-    """Strip default/unremarkable fields from `conf`, emitting tiered `fidelity` ('verified', 'verified_synthetic', or 'clean_unverified') if `include_positive`."""
+    """Strip default/unremarkable fields from `conf`. With `include_fidelity`
+    the result always starts with `fidelity`, one of the six tiers: a missing
+    key would not say whether the source is unverified, degraded or synthetic."""
     out = {}
-    fid = _compute_fidelity(conf)
-    if include_positive and fid in ("verified", "verified_synthetic", "clean_unverified"):
-        out["fidelity"] = fid
+    if include_fidelity:
+        out["fidelity"] = conf.get("fidelity") or _compute_fidelity(conf)
     if not conf.get("decompiled_cleanly", True):
         out["decompiled_cleanly"] = False
     has_specific = False
@@ -2142,10 +2143,8 @@ class AgentSession:
         comp_conf = (
             conf
             if verbose
-            else _compact_confidence(conf, include_markers=True, include_positive=True)
+            else _compact_confidence(conf, include_markers=True, include_fidelity=True)
         )
-        if not verbose and conf.get("fidelity") == "verified":
-            comp_conf = {"fidelity": "verified", **{k: v for k, v in comp_conf.items() if k != "fidelity"}}
         res = {
             "class_id": info["class_id"],
             "dex_entry": info["dex_name"],
@@ -2243,10 +2242,8 @@ class AgentSession:
             comp_m_conf = (
                 m_conf
                 if verbose
-                else _compact_confidence(m_conf, include_markers=True, include_positive=True)
+                else _compact_confidence(m_conf, include_markers=True, include_fidelity=True)
             )
-            if not verbose and m_conf.get("fidelity") == "verified":
-                comp_m_conf = {"fidelity": "verified", **{k: v for k, v in comp_m_conf.items() if k != "fidelity"}}
 
             raw_src = m["source"]
             m_lines = raw_src.splitlines()
@@ -3624,12 +3621,12 @@ class AgentSession:
 MCP_TOOLS = [
     {
         "name": "get_apk_summary",
-        "description": "Call first. Package, SDKs, main_activity, exported_components, permissions, dex_count, total_classes, native_libraries.",
+        "description": "Call first: package, SDKs, main_activity, exported components, permissions, DEX/class counts, native_libraries.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "get_package_tree",
-        "description": "Rank packages by class count (`prefix`='com.a'). Returns `packages` [{package, class_count, is_likely_library?}].",
+        "description": "Packages ranked by class count (`prefix`='com.a'): [{package, class_count, is_likely_library?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3683,7 +3680,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": f"Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'`|`'verified_synthetic'` (`verify_compile`/cached 16 gates: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof) or `'clean_unverified'`.",
+        "description": f"Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity` (always set): `verified`|`verified_synthetic` (`verify_compile`/cached 16 gates: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof)|`clean_unverified`|`synthetic`|`degraded`|`failed`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3704,7 +3701,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": f"Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`'verified'`: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof).",
+        "description": f"Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`verified`: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof).",
         "inputSchema": {
             "type": "object",
             "properties": {

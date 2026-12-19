@@ -193,5 +193,83 @@ class MissingXrefTargetTests(AuditFixTestCase):
         self.assertIn("Ljava/lang/StringBuilder;->toString()Ljava/lang/String;", missing["candidates"])
 
 
+FIDELITY_TIERS = {"verified", "verified_synthetic", "clean_unverified", "synthetic", "degraded", "failed"}
+
+
+class FidelityAlwaysPresentTests(AuditFixTestCase):
+    """A3: compact `confidence` left `fidelity` out for synthetic, degraded and failed output."""
+
+    CLEAN = {"status": "compiled_ok", "gate_status": "verified_zero_shifts", "has_gate_shifts": False}
+
+    def test_compact_confidence_names_each_of_the_six_tiers(self):
+        from droidasc import mcp_server as ms
+
+        samples = {
+            "verified": ("int f() { return 1; }", self.CLEAN),
+            "verified_synthetic": ("// ASC: bytecode runs statement(s) before super(...)\n", self.CLEAN),
+            "clean_unverified": ("int f() { return 1; }", None),
+            "synthetic": ("// ASC: bytecode runs statement(s) before super(...)\n", None),
+            "degraded": ("void f() { // monitor-enter(v0)\n}", self.CLEAN),
+            "failed": ("// ASC: decompile failed\n", None),
+        }
+        self.assertEqual(set(samples), FIDELITY_TIERS)
+        for tier, (text, compiled) in samples.items():
+            with self.subTest(tier=tier):
+                full = ms._confidence_of(text, compiled)
+                self.assertEqual(full["fidelity"], tier)
+                compact = ms._compact_confidence(full, include_fidelity=True)
+                self.assertEqual(next(iter(compact)), "fidelity")
+                self.assertEqual(compact["fidelity"], tier)
+
+    def test_every_corpus_class_and_method_reports_a_tier(self):
+        server = self.server()
+        classes, _ = self.call(server, "list_classes", {"prefix": "corpus", "limit": 500})
+        seen = set()
+        for class_id in classes["classes"]:
+            if "$" in class_id:
+                continue
+            compact, is_error = self.call(server, "get_class_source", {"class_name": class_id, "max_lines": 1})
+            self.assertFalse(is_error, compact)
+            verbose, _ = self.call(server, "get_class_source", {"class_name": class_id, "max_lines": 1, "verbose": True})
+            self.assertIn(compact["confidence"].get("fidelity"), FIDELITY_TIERS, class_id)
+            self.assertEqual(compact["confidence"]["fidelity"], verbose["confidence"]["fidelity"], class_id)
+            listed, _ = self.call(server, "list_methods", {"class_name": class_id, "limit": 1000})
+            for group in listed["groups"]:
+                for line in group["methods"]:
+                    method_id = group["class_id"] + "->" + line.split(" ", 1)[0]
+                    got, is_error = self.call(server, "get_method_source", {"target": method_id, "start_line": 1, "end_line": 1})
+                    self.assertFalse(is_error, got)
+                    for match in got["matches"]:
+                        tier = match["confidence"].get("fidelity")
+                        self.assertIn(tier, FIDELITY_TIERS, method_id)
+                        seen.add(tier)
+        # the corpus has plain and synthetic methods: both used to differ only by a missing key
+        self.assertLessEqual({"clean_unverified", "synthetic"}, seen)
+
+    def test_cached_verification_promotes_synthetic_members_too(self):
+        from droidasc.mcp_server import AgentSession
+
+        server = self.server()
+        listed, _ = self.call(server, "list_methods", {"class_name": "corpus.Flow", "limit": 1000})
+        tiers = {}
+        for group in listed["groups"]:
+            for line in group["methods"]:
+                method_id = group["class_id"] + "->" + line.split(" ", 1)[0]
+                got, _ = self.call(server, "get_method_source", {"target": method_id, "start_line": 1, "end_line": 1})
+                tiers[method_id] = got["matches"][0]["confidence"]["fidelity"]
+        synthetic = [m for m, tier in tiers.items() if tier == "synthetic"]
+        plain = [m for m, tier in tiers.items() if tier == "clean_unverified"]
+        self.assertTrue(synthetic and plain, tiers)
+
+        cached = dict(self.CLEAN, gate_shifts={"order": 0}, per_method_shifts={}, per_class_shifts={})
+        with mock.patch.object(AgentSession, "_lookup_cached_method_verify", return_value=cached), \
+                mock.patch.object(AgentSession, "_lookup_cached_verify", return_value=cached):
+            for method_id, expected in ((synthetic[0], "verified_synthetic"), (plain[0], "verified")):
+                got, _ = self.call(server, "get_method_source", {"target": method_id, "start_line": 1, "end_line": 1})
+                self.assertEqual(got["matches"][0]["confidence"]["fidelity"], expected, method_id)
+            whole, _ = self.call(server, "get_class_source", {"class_name": "corpus.Flow", "max_lines": 1})
+            self.assertEqual(whole["confidence"]["fidelity"], "verified_synthetic")
+
+
 if __name__ == "__main__":
     unittest.main()
