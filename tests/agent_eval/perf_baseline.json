@@ -3,6 +3,11 @@
   "description": "Reusable MCP latency and full-APK export performance baseline for Droid ASC.",
   "commit": "de1cc7e",
   "reference_commit": "c62d350",
+  "verify_cold_ms_methodology": {
+    "current_de1cc7e_mac": "Measured on Apple Silicon macOS with JDK 25/26 (JEP 513 pre-super support, single javac pass + full 16 gates on all methods of bin.mt.plus.Main -> 20,223.4 ms, fidelity='verified'). On bst JDK 21 at de1cc7e (before b2fdc7f sibling isolation), bin.mt.plus.Main failed javac early on a pre-super constructor without running 16 gates (~7.3 s, compile_failed).",
+    "post_b2fdc7f_pre_7cc31cd_bst": "After b2fdc7f enabled sibling isolation + full 16-gate verification on clean methods, bst MT2.26.4 verify_cold_ms reached ~62.3 s (JDK 21, sibling-isolated, fidelity='verified') / ~59 s (JDK 26, single javac, fidelity='verified').",
+    "post_6f83157_bst": "After 7cc31cd + 6f83157 (lazy classpath/DEX lookups, lazy merge_into copies, FIFO deque preserved for bit-for-bit gate identity, and method-scoped >12-method MCP verification), bst MT2.26.4 verify_cold_ms dropped to 18,424.3 ms (JDK 21, 3.4x faster, fidelity='verified', warm disk cache 1.3 ms) and 14,200.5 ms (JDK 26, 4.2x faster, fidelity='verified', warm disk cache 1.3 ms)."
+  },
   "export_threads": 8,
   "default_regression_threshold": 0.2,
   "min_regression_abs_ms": 50.0,
@@ -154,6 +159,94 @@
         "wall_sec": 134.07,
         "peak_rss_mb": 2424.0,
         "java_files": 24626
+      }
+    }
+  },
+  "bst_reference_6f83157": {
+    "commit": "6f83157",
+    "host": "bst (Linux arm64, 4 vCPU)",
+    "mcp_jdk21": {
+      "Clash": {
+        "cold_cache": {
+          "startup_ms": 81.4,
+          "first_method_ms": 1884.8,
+          "total_cold_first_ms": 1966.2,
+          "in_mem_method_ms": 0.5,
+          "verify_cold_ms": 3885.6,
+          "verify_warm_ms": 3527.2,
+          "peak_rss_mb": 303.7
+        },
+        "warm_disk_cache": {
+          "startup_ms": 85.7,
+          "first_method_ms": 549.1,
+          "total_cold_first_ms": 634.9,
+          "in_mem_method_ms": 0.49,
+          "verify_cold_ms": 3695.2,
+          "verify_warm_ms": 3205.4,
+          "peak_rss_mb": 286.8
+        }
+      },
+      "MT2.26.4": {
+        "cold_cache": {
+          "startup_ms": 81.7,
+          "first_method_ms": 18191.3,
+          "total_cold_first_ms": 18273.0,
+          "in_mem_method_ms": 1.56,
+          "verify_cold_ms": 18424.3,
+          "verify_warm_ms": 1.4,
+          "peak_rss_mb": 761.4
+        },
+        "warm_disk_cache": {
+          "startup_ms": 79.4,
+          "first_method_ms": 10403.9,
+          "total_cold_first_ms": 10483.3,
+          "in_mem_method_ms": 1.38,
+          "verify_cold_ms": 1.3,
+          "verify_warm_ms": 1.3,
+          "peak_rss_mb": 273.9
+        }
+      }
+    },
+    "mcp_jdk26": {
+      "Clash": {
+        "cold_cache": {
+          "startup_ms": 81.8,
+          "first_method_ms": 1919.2,
+          "total_cold_first_ms": 2001.0,
+          "in_mem_method_ms": 0.46,
+          "verify_cold_ms": 4416.9,
+          "verify_warm_ms": 0.4,
+          "peak_rss_mb": 322.5
+        },
+        "warm_disk_cache": {
+          "startup_ms": 79.7,
+          "first_method_ms": 552.8,
+          "total_cold_first_ms": 632.5,
+          "in_mem_method_ms": 0.39,
+          "verify_cold_ms": 0.4,
+          "verify_warm_ms": 0.5,
+          "peak_rss_mb": 67.2
+        }
+      },
+      "MT2.26.4": {
+        "cold_cache": {
+          "startup_ms": 86.6,
+          "first_method_ms": 18595.0,
+          "total_cold_first_ms": 18681.6,
+          "in_mem_method_ms": 1.43,
+          "verify_cold_ms": 14200.5,
+          "verify_warm_ms": 1.5,
+          "peak_rss_mb": 838.2
+        },
+        "warm_disk_cache": {
+          "startup_ms": 79.4,
+          "first_method_ms": 10486.5,
+          "total_cold_first_ms": 10565.9,
+          "in_mem_method_ms": 1.38,
+          "verify_cold_ms": 1.3,
+          "verify_warm_ms": 1.2,
+          "peak_rss_mb": 270.6
+        }
       }
     }
   }
