@@ -318,8 +318,11 @@ def _compact_confidence(
         out["has_gate_shifts"] = conf["has_gate_shifts"]
     if conf.get("gate_unavailable_reason"):
         out["gate_unavailable_reason"] = conf["gate_unavailable_reason"]
-    if conf.get("gate_shifts"):
-        out["gate_shifts"] = conf["gate_shifts"]
+    # only the gates that found something: a gate at 0 says what
+    # `gate_status`/`has_gate_shifts` already say (`verbose` lists all of them)
+    shifted = {gate: n for gate, n in (conf.get("gate_shifts") or {}).items() if n}
+    if shifted:
+        out["gate_shifts"] = shifted
     if conf.get("monitor_breakdown") and any(conf["monitor_breakdown"].values()):
         out["monitor_breakdown"] = conf["monitor_breakdown"]
     if "gate_compared_methods" in conf:

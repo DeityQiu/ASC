@@ -544,5 +544,53 @@ class NativeXrefCompactTests(AuditFixTestCase):
         self.assertLess(len(json.dumps(compact)), len(json.dumps(verbose)))
 
 
+class CompactGateShiftTests(AuditFixTestCase):
+    """B7: a clean verification listed all 17 gates at 0 in compact confidence."""
+
+    GATES = ("overload", "order", "provenance", "const", "field_const", "field", "type", "cond",
+             "switch", "loop", "path", "arith", "array", "return", "monitor", "try", "polarity")
+
+    def test_only_gates_with_shifts_are_listed(self):
+        from droidasc import mcp_server as ms
+
+        zero = dict.fromkeys(self.GATES, 0)
+        clean = ms._confidence_of("int f() { return 1; }", {
+            "status": "compiled_ok", "gate_status": "verified_zero_shifts",
+            "has_gate_shifts": False, "gate_shifts": zero,
+        })
+        compact = ms._compact_confidence(clean, include_fidelity=True)
+        self.assertEqual(compact, {
+            "fidelity": "verified", "compile_status": "compiled_ok",
+            "gate_status": "verified_zero_shifts", "has_gate_shifts": False,
+        })
+        # the full dictionary still has every gate
+        self.assertEqual(clean["gate_shifts"], zero)
+
+        shifted = ms._confidence_of("int f() { return 1; }", {
+            "status": "compiled_ok", "gate_status": "shifts_detected",
+            "has_gate_shifts": True, "gate_shifts": {**zero, "order": 2, "try": 1},
+        })
+        compact = ms._compact_confidence(shifted, include_fidelity=True)
+        self.assertEqual(compact["fidelity"], "degraded")
+        self.assertIs(compact["has_gate_shifts"], True)
+        self.assertEqual(compact["gate_shifts"], {"order": 2, "try": 1})
+
+    def test_verify_compile_round_trip(self):
+        server = self.server()
+        compact, is_error = self.call(server, "get_class_source", {
+            "class_name": "corpus.Named", "verify_compile": True, "max_lines": 1,
+        })
+        self.assertFalse(is_error, compact)
+        conf = compact["confidence"]
+        self.assertIn(conf.get("gate_status"), ("verified_zero_shifts", "shifts_detected"), conf)
+        self.assertTrue(all(conf.get("gate_shifts", {}).values()))
+        self.assertEqual(bool(conf.get("gate_shifts")), conf["has_gate_shifts"])
+        self.assertIn("gate_compared_methods", conf)
+        verbose, _ = self.call(server, "get_class_source", {
+            "class_name": "corpus.Named", "verify_compile": True, "max_lines": 1, "verbose": True,
+        })
+        self.assertEqual(set(verbose["confidence"]["gate_shifts"]), set(self.GATES))
+
+
 if __name__ == "__main__":
     unittest.main()
