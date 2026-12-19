@@ -81,7 +81,26 @@
   1. `1e8b36d`：包含 `android-all.jar` `@hide` 窄重载消歧（修 `meituan ShortcutUtils.disablePinnedShortcut` `overload 1 → 0`，4 应用清洁文件新增强转 `0`）。
   2. `d4d5e23`：阻断 JLS §15.25.2 异类装箱数值三元拆箱提升（含嵌套 `null`；修 `meituan e_.invoke`、`rednote f4_.a` 两处 3 条告警，4 应用全量仅命中 `reqable 1` + `MT2.26.4 3` 共 4 顶层文件）；保留 `synchronized` 锁内非抛异常循环回边（修 `{bouncy,spongy}castle` `ReversedWindowGenerator` / `VMPCRandomGenerator` 4 条告警）。
   3. `b0a6771`：当 `further` 覆盖 `monitor-enter` 处理器异常类型时保留 `marker.sync_acquire`（修 `#191 meituan b_.i` 状态机中 `monitorenter` 逃出 `try` 漏抛 NPE 缺陷）。
-- **门禁精确规则（`9a7778e`, `607311b`, `0a5a224`, `811b69d`）**：在保持 4,822 固定变异基线 **`4,333/4,721（91.78%）`** 0 回退前提下，将 14 应用总告警由 `643` 降至 **`536`**（`missing_or_extra 152 → 40`、`try 84 → 55`、`return 38 → 12`、`polarity 226 → 182`）。
+- **门禁精确规则（`9a7778e`, `607311b`, `0a5a224`, `811b69d` 及单常量 `enum <init>` 规则）**：在保持 4,822 固定变异基线 **`4,333/4,721（91.78%）`** 逐 mutant `0/0/0` 回退前提下，将 14 应用总告警由 `643` 降至 `536`（`missing_or_extra 152 → 40`、`try 84 → 55`、`return 38 → 12`、`polarity 226 → 182`），再经单常量 `enum <init>` 规则精准消除 `tiktok-44-3-1`（48）与 `musically_44.4.3`（50）共 **98 条** R8 常量内联 `Enum.<init>` 告警，降至 **`438` 条**（`provenance 153 → 55`）。
+- **HEAD 536 条告警增量定性与最终 438 条明细（[stage4-536-added-individual.tsv](measurements/stage4-536-added-individual.tsv)，`verify_stage1_292.py` 机械核验 `116/116, mismatches=0`）**：相对 `de1cc7e` 643 条基线，消失 `223` 条、保留 `420` 条（已在 Stage 1 全部定性）、新增 `116` 条（`98` 条单常量 `enum <init>` + `18` 条非枚举表示差异，`0` 真实缺陷）；应用单常量枚举规则后，14 应用剩余 `438` 条告警中 **`433` 条已证明等价未加规则 / `5` 条已知语言限制（非结构化 DEX 监视器） / `0` 条真实缺陷**：
+
+| APK | Stage-1 基线 (`643`) | 消失 | 保留 | 新增 (`116`) | 单常量枚举消除 (`-98`) | HEAD 剩余 (`438`) | 已证等价未加规则 | 语言限制 | 真实缺陷 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Clash.apk` | 6 | 3 | 3 | 0 | 0 | **3** | 3 | 0 | **0** |
+| `Postern_3.1.3` | 2 | 2 | 0 | 0 | 0 | **0** | 0 | 0 | **0** |
+| `luckin.apk` | 0 | 0 | 0 | 0 | 0 | **0** | 0 | 0 | **0** |
+| `KernelSU_v0.9.5` | 8 | 4 | 4 | 0 | 0 | **4** | 4 | 0 | **0** |
+| `reqable` | 25 | 21 | 4 | 0 | 0 | **4** | 4 | 0 | **0** |
+| `MT2.26.4.apk` | 106 | 40 | 66 | 1 | 0 | **67** | 67 | 0 | **0** |
+| `app-release.apk` | 33 | 10 | 23 | 4 | 0 | **27** | 25 | 2 | **0** |
+| `meituan.apk` | 95 | 42 | 53 | 3 | 0 | **56** | 56 | 0 | **0** |
+| `BNApp64.apk` | 115 | 27 | 88 | 0 | 0 | **88** | 88 | 0 | **0** |
+| `rednote-9-41-0` | 73 | 10 | 63 | 2 | 0 | **65** | 65 | 0 | **0** |
+| `tiktok-30-9-4` | 51 | 34 | 17 | 4 | 0 | **21** | 21 | 0 | **0** |
+| `tiktok-44-3-1` | 18 | 1 | 17 | 49 (48 enum + 1) | -48 | **18** | 15 | 3 | **0** |
+| `musically_44.4.3` | 18 | 2 | 16 | 50 (50 enum) | -50 | **16** | 16 | 0 | **0** |
+| `weixin8080` | 93 | 27 | 66 | 3 | 0 | **69** | 69 | 0 | **0** |
+| **14 应用合计** | **643** | **223** | **420** | **116** | **-98** | **438** | **433** | **5** | **0** |
 
 #### 3.2 Stage 2 & Stage 3 反编译器 / Stub / MCP / 内存核心修复（`b2fdc7f` → `dd00056`）
 - **兄弟方法隔离验证（`b2fdc7f`）**：`verify_compile` 支持在含兄弟编译错的文件中可靠隔离验证单个干净方法。
@@ -91,7 +110,7 @@
 #### 3.3 Stage 5 文档、打包、测试与性能回归验证（`1fb0287` → `dd00056`）
 - **文档与覆盖率门禁**：[AGENT_GUIDE.md](AGENT_GUIDE.md) 第 4 节完整记录全部 51 种发射的 `// ASC:` / `/* ASC:` 标记并更新 14 字段置信度模式（含 `has_native_constructor`）；[README.md](../README.md) 更新 CLI `--help` 与 `mcp`/`cache`/`--no-cache` 示例；单测 `test_all_emitted_asc_markers_documented_in_agent_guide` 与 `test_mutation_disclosure_synced` 均通过。
 - **纯净 venv Wheel + MCP 冒烟测试（`bst` 实测）**：构建 `droidasc-0.1.1.post5-py3-none-any.whl`（含 `platform_api.bin` 与 `mutation_baseline_summary.json`）并在纯净 venv 安装，`droidasc listclass --json`、`droidasc cache --json`、`droidasc mcp Clash.apk`（`14 tools`, `tools/list = 5,989 B <= 6,000 B`）全通过。
-- **全量单测与性能对照（`bst` 实测）**：纯净克隆 `4b17bcc` 运行 `eol.py check -> 0`、`docs/measurements/verify.py -> OK`、`docs/measurements/verify_stage1_292.py -> 292/292 (0 mismatches)`、`xvfb-run tests/run_tests.py --require-decompiler` **`840/840 OK`**（`dd00056` 新增断环单测后 `841` 项）。`bst` 空闲机 A/B 实测 `bench_perf.py --threads 4`（`de1cc7e` vs `1fb0287`）：4 应用全量导出 **0 回退**（`Clash 29.80s → 26.19s (-12.1%)`、`KernelSU 33.66s → 36.24s (+7.7%)`、`reqable 54.81s → 56.45s (+3.0%)`、`MT2.26.4 402.36s → 409.85s (+1.9%)`，RSS `1872.5 → 1842.4 MB`）；MCP 冷/热启动 **0 回退**（`Clash +2.6%/+3.0%`、`MT2.26.4 +8.5%/+0.5%`）；`verify_cold_ms` 口径说明：`perf_baseline.json` 中 `de1cc7e` 的 `MT2.26.4 verify_cold_ms = 20,223.4 ms` 采自 MacBook Pro + JDK 25/26（支持 JEP 513 pre-`super`，单次 `javac` + 整类 16 门禁，`fidelity="verified"`），而 `bst` JDK 21 在 `de1cc7e` 时因 pre-`super` 提早编译失败未跑门禁（`7.3 s`），在 `b2fdc7f` 启用兄弟隔离后才首次真正跑完 16 门禁（`59.3–62.3 s`）。经 **`7cc31cd + 6f83157`**（懒加载 classpath/DEX 常量与符号表、懒拷贝 `merge_into`、保留 FIFO `deque` 确保门禁逐位等价、以及 `>12` 方法大类的 MCP 方法级门禁验证）优化后，`bst` 上 `MT2.26.4 verify_cold_ms` 在真正输出 `fidelity="verified"` 前提下由 `62.3 s` 降至 **`18,424.3 ms`（JDK 21，提速 3.4×）** 与 **`14,200.5 ms`（JDK 26，提速 4.2×）**，热磁盘缓存仍为 `1.3 ms`，14 应用批处理门禁总耗时同步由 `13,403 s` 降至 `11,303 s` 且全集告警与 4,822 变异基线逐位一致。
+- **全量单测与性能对照（`bst` 实测）**：纯净克隆 `4b17bcc` 运行 `eol.py check -> 0`、`docs/measurements/verify.py -> OK`、`docs/measurements/verify_stage1_292.py -> 292/292 (0 mismatches)`、`xvfb-run tests/run_tests.py --require-decompiler` **`840/840 OK`**（`dd00056` 新增断环单测后 `841` 项）。`bst` 空闲机 A/B 实测 `bench_perf.py --threads 4`（`de1cc7e` vs `1fb0287`）：4 应用全量导出 **0 回退**（`Clash 29.80s → 26.19s (-12.1%)`、`KernelSU 33.66s → 36.24s (+7.7%)`、`reqable 54.81s → 56.45s (+3.0%)`、`MT2.26.4 402.36s → 409.85s (+1.9%)`，RSS `1872.5 → 1842.4 MB`）；MCP 冷/热启动 **0 回退**（`Clash +2.6%/+3.0%`、`MT2.26.4 +8.5%/+0.5%`）；`verify_cold_ms` 口径说明：`perf_baseline.json` 中 `de1cc7e` 的 `MT2.26.4 verify_cold_ms = 20,223.4 ms` 采自 MacBook Pro + JDK 25/26（支持 JEP 513 pre-`super`，单次 `javac` + 整类 16 门禁，`fidelity="verified"`），而 `bst` JDK 21 在 `de1cc7e` 时因 pre-`super` 提早编译失败未跑门禁（`7.3 s`），在 `b2fdc7f` 启用兄弟隔离后才首次真正跑完 16 门禁（`59.3–62.3 s`）。经 **`7cc31cd + 6f83157`**（懒加载 classpath/DEX 常量与符号表、懒拷贝 `merge_into`、保留 FIFO `deque` 确保门禁逐位等价、以及 `>12` 方法大类的 MCP 方法级门禁验证）优化后，`bst` 上 `MT2.26.4 verify_cold_ms` 在真正输出 `fidelity="verified"` 前提下由 `62.3 s` 降至 **`18,424.3 ms`（JDK 21，提速 3.4×）** 与 **`14,200.5 ms`（JDK 26，提速 4.2×）**，热磁盘缓存仍为 `1.3 ms`，14 应用批处理门禁总耗时同步由 `13,403 s` 降至 `11,303 s` 且全集告警与 4,822 变异基线逐位一致；方法级验证（`only_methods`）在 4 常驻 APK 全部 `3,854` 个 `>12` 方法类上实测 `55,948` 个方法（`Clash`/`KernelSU`/`reqable` 为 100% 穷举，`MT2.26.4` 为全部 `2,697` 个 `>12` 类全覆盖 + 全部移位方法 + 嵌套类 + 每类至多 10 方法抽样），`0` 条不一致。
 - **非驻留 APK 依赖说明**：`tests/` 全部单测零依赖本地真实 APK；仅 `tests/agent_eval/questions_tier2.json` 中 `T03–T06` 依赖远端 `bst:~/Downloads` 的 `weixin8080` 与 `rednote-9-41-0`（本地仅常驻 5 个公开 APK 时缺失项显式报 `skipped`，不失败也不静默计为通过；`docs/measurements/verify_stage1_292.py` 已在 `ac928a4` 改为跨机可移植并显式报告 `skipped`）。
 
 #### 3.4 端到端 Agent 评测与已知局限（Known Limitations）
@@ -105,7 +124,7 @@
 已知局限：
 1. **编译率收口距离**：总编译率 `96.83%`（距 97% 差 `0.17%`）及 `tiktok 44.3` `94.83%`（距 95% 差 `0.17%`），主要受缺失外部包、R8 合并构造器（含 Wire `Message.<init>` 受 Java 17/21 显式 `super(...)` 语法约束）及 Kotlin 深层泛型/协程边界制约。
 2. **已知语言限制告警**：`app-release`（2 条）与 `tiktok 44.3`（3 条）共 5 条非结构化 DEX 监视器无法在 Java 源码中表达为词法 `synchronized` 块，已按规则降级输出 `// monitor-enter` 注释并标记 `fidelity="degraded"`。
-3. **本轮新编译通过类新增的表示差异告警**：`tiktok 44.3`/`44.4` 新编译通过 98 个单常量 Java `enum`（R8 常量内联 `Enum.<init>` 触发 `provenance` 表示差异），`app-release` 新编译通过 `enum lx5`（触发 2 条 `field` 表示差异），均已逐类核实 100% 行为等价，不放松门禁。
+3. **本轮新编译通过类新增的表示差异告警**：`tiktok 44.3`/`44.4` 新编译通过的 98 个单常量 Java `enum`（R8 常量内联 `Enum.<init>`）已由精确单常量枚举门禁规则消除（4,822 变异基线 `0/0/0` 回退）；其余 18 条非枚举新增告警（含 `app-release` `enum lx5` 2 条 `field` 窄化子类型）已全部写入 [stage4-536-added-individual.tsv](measurements/stage4-536-added-individual.tsv) 并通过 `verify_stage1_292.py` 机械核验（`116/116, mismatches=0`），`0` 条真实缺陷。
 
 > 注：下文保留早期 `8ee038c` 与 `c84e783` / `c62d350` 演进阶段对照记录，便于追溯各类修复与门禁增量的历史归因。
 

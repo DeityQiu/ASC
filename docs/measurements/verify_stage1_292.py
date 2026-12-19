@@ -237,8 +237,14 @@ def verify_tsv(tsv_path: Path, apks_dir: Path) -> tuple[int, int, list[dict]]:
                         for m in cdef.methods:
                             mn = str(m.name)
                             md = _method_desc(dex, m)
+                            is_r8_enum_init = (
+                                mn == "<init>"
+                                and r["method"] == "<init>"
+                                and r["desc"].startswith("(Ljava/lang/String;I")
+                                and md == "(" + r["desc"][len("(Ljava/lang/String;I"):]
+                            )
                             if (mn in m_cands or mn.replace("-", "_") == mname_raw) and (
-                                md == r["desc"] or md == unmapped_d
+                                md == r["desc"] or md == unmapped_d or is_r8_enum_init
                             ):
                                 d = _disasm_method(dex, m)
                                 d["dex_cls"] = cdef.fullname
