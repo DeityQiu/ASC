@@ -3495,6 +3495,11 @@ class AgentSession:
             )
         return "\n".join(sorted(words))
 
+    def _scans_in_parallel(self, classes: int, prefix) -> bool:
+        """Whether a code search of every class goes to the worker
+        processes of export.grep."""
+        return not prefix and self.threads > 1 and 64 < classes <= 10000
+
     def _prefilter_code_search(self, pattern: str, regex: bool, flags: int, candidates: list):
         """(the candidates whose source can hold a match, the pieces of the
         pattern that said so) or (candidates, why not): see code_prefilter."""
@@ -3764,7 +3769,21 @@ class AgentSession:
             cand_set = {c[3] for c in candidates}
             in_scope = len(candidates)
             if prefilter:
-                candidates, prefilter = self._prefilter_code_search(pattern, regex, flags, candidates)
+                kept, prefilter = self._prefilter_code_search(pattern, regex, flags, candidates)
+                if (
+                    not isinstance(prefilter, str)
+                    and self._scans_in_parallel(len(candidates), norm_prefix)
+                    and len(kept) * 3 * self.threads > 4 * len(candidates)
+                ):
+                    # the classes left are decompiled one after another,
+                    # all of them by the worker processes at once (about
+                    # 0.85 of a class per thread: Clash, 4 threads)
+                    prefilter = (
+                        f"off: {len(kept)} of {len(candidates)} classes can match; "
+                        f"scanning all of them on {self.threads} threads is faster"
+                    )
+                else:
+                    candidates = kept
             else:
                 prefilter = "off: not asked for"
             state = {
@@ -3787,9 +3806,7 @@ class AgentSession:
         if (
             not state["exhausted"]
             and state["next_idx"] == 0
-            and not norm_prefix
-            and self.threads > 1
-            and 64 < len(cands) <= 10000
+            and self._scans_in_parallel(len(cands), norm_prefix)
             # (the workers of export.grep decompile every class of the APK)
             and isinstance(state["prefilter"], str)
         ):

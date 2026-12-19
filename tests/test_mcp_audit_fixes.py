@@ -775,6 +775,34 @@ class CodePrefilterTests(AuditFixTestCase):
         )
         self.assertEqual(got["prefilter"], ["labelledcontinue", "getsimplename"])
 
+    def test_a_prefilter_that_leaves_most_classes_gives_way_to_the_parallel_scan(self):
+        """Clash, 4 threads: `getB\\w*` can match in 1,917 of 2,613 classes.
+        Decompiling those in turn took 27 s; all 2,613 on the workers, 9 s."""
+        session = self.server(threads=4).session
+        catalog = session._ensure_dex_catalog()
+        scope = [(e, l, d, c) for e, l, d, classes in catalog for c in classes]
+        many = scope * 3  # (the corpus alone is too small for the workers)
+        self.assertTrue(session._scans_in_parallel(len(many), None))
+        self.assertFalse(session._scans_in_parallel(len(many), "corpus"))
+        self.assertFalse(session._scans_in_parallel(len(scope), None))
+        scanned = []
+        fake = lambda *a, **k: scanned.append(k) or iter(())
+        for kept, parallel in ((len(many) // 2, True), (len(many) // 4, False)):
+            session.invalidate_cache()
+            del scanned[:]
+            with mock.patch.object(session, "_ensure_dex_catalog", lambda: [(e, l, d, cl * 3) for e, l, d, cl in catalog]), \
+                    mock.patch.object(session, "_prefilter_code_search", lambda *a: (many[:kept], ["word"])), \
+                    mock.patch("droidasc.asc_client.export.grep", fake):
+                got = session.search_source("word", scope="code", names_only=True, max_seconds=None)
+            if parallel:
+                self.assertEqual(len(scanned), 1)
+                self.assertTrue(got["prefilter"].startswith(f"off: {kept} of {len(many)} classes can match"))
+                self.assertEqual(got["candidate_classes"], len(many))
+            else:
+                self.assertEqual(scanned, [])
+                self.assertEqual(got["prefilter"], ["word"])
+                self.assertEqual(got["candidate_classes"], kept)
+
     def test_a_class_that_cannot_be_read_stays_a_candidate(self):
         from unittest import mock
 
