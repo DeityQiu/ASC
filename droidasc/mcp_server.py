@@ -3045,12 +3045,7 @@ class AgentSession:
                 if found is None:
                     matched.append({"id": f"0x{num:08x}", "found": False})
                 else:
-                    desc_line = resources.describe(table, num, *found)
-                    val = (
-                        desc_line.split("\t", 2)[2]
-                        if desc_line.count("\t") >= 2
-                        else None
-                    )
+                    val = resources.simple_value(table, num, found[0])
                     matched.append(
                         {
                             "id": f"0x{num:08x}",
@@ -3067,10 +3062,7 @@ class AgentSession:
                     continue
                 if wanted is not None and wanted not in rname.lower():
                     continue
-                desc_line = resources.describe(table, num, kind, rname)
-                val = (
-                    desc_line.split("\t", 2)[2] if desc_line.count("\t") >= 2 else None
-                )
+                val = resources.simple_value(table, num, kind)
                 matched.append(
                     {
                         "id": f"0x{num:08x}",
