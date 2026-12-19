@@ -354,5 +354,37 @@ class ShortClassNameTests(AuditFixTestCase):
         self.assertNotIn("resolved_class_id", got)
 
 
+class ServerVersionTests(AuditFixTestCase):
+    """B9: `serverInfo.version` was a fixed "1.0.0"."""
+
+    def test_initialize_reports_package_version_and_commit(self):
+        import re
+        from droidasc import mcp_server as ms
+
+        package = re.search(
+            r'(?m)^version\s*=\s*"([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        ).group(1)
+        answer = self.server().handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        )
+        version = answer["result"]["serverInfo"]["version"]
+        self.assertEqual(version, ms.server_version())
+        self.assertNotEqual(version, "1.0.0")
+        self.assertTrue(version == package or version.startswith(package + "+g"), version)
+        if (ROOT / ".git").exists():
+            head = subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertRegex(version, r"^%s\+g%s(\.dirty)?$" % (re.escape(package), head))
+
+    def test_a_tree_without_git_reports_the_package_version_alone(self):
+        from droidasc import mcp_server as ms
+
+        with mock.patch.object(ms, "_SERVER_VERSION", None), \
+                mock.patch.object(ms.Path, "exists", return_value=False):
+            self.assertRegex(ms.server_version(), r"^\d+(\.\w+)+$")
+
+
 if __name__ == "__main__":
     unittest.main()

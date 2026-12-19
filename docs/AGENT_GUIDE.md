@@ -16,6 +16,8 @@ droidasc mcp app.apk --mapping mapping.txt --project app.apk.asc.json
 
 `droidasc mcp <apk>` speaks standard JSON-RPC 2.0 over `stdin`/`stdout` (auto-detecting both `Content-Length` framing and newline-delimited JSON-RPC) and keeps DEX tables, class hierarchy, resource names, decompiled ASTs, and search cursors warm in memory.
 
+`initialize` answers `serverInfo.version` as `<package version>+g<git short hash>` (`0.1.1.post5+g0563f06`; `.dirty` follows when tracked files differ from that commit, and an installed package without a git checkout reports the package version alone), so a remote deployment can be checked against the commit it is meant to run.
+
 **Context-budget & MCP client compatibility design:**
 - Every `tools/call` response emits **one** compact JSON payload in `result.content[0].text` (`separators=(",", ":")`) and intentionally omits `structuredContent`. Every MCP host from `2024-11-05` through `2025-06-18` reads `content[0].text` natively, whereas emitting both `content[0].text` and `structuredContent` doubles token cost on hosts that serialize `result` and putting data only in `structuredContent` hides payloads from `2024-11-05` clients.
 - `tools/list` is kept under **6 KB** (`~5.95 KB` full JSON-RPC packet) so session initialization never bloats agent context.

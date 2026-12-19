@@ -3918,6 +3918,56 @@ _MCP_ALLOWED_ARGS = {
 }
 
 
+_SERVER_VERSION = None
+
+
+def _package_version(root: Path) -> str:
+    """The version of the code that is running: a source checkout says it in
+    pyproject.toml (an older install of the package may be around as well),
+    an installed package in its metadata."""
+    try:
+        found = re.search(
+            r'(?m)^version\s*=\s*"([^"]+)"', (root / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        if found:
+            return found.group(1)
+    except OSError:
+        pass
+    try:
+        from importlib import metadata
+
+        return metadata.version("droidasc")
+    except Exception:
+        return "0+unknown"
+
+
+def server_version() -> str:
+    """`<package version>+g<git short hash>[.dirty]` for a git checkout, the
+    package version alone otherwise: what `serverInfo.version` reports, so a
+    remote deployment can be checked against the commit it should run."""
+    global _SERVER_VERSION
+    if _SERVER_VERSION is None:
+        root = Path(__file__).resolve().parent.parent
+        version = _package_version(root)
+        if (root / ".git").exists():
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(root), *args],
+                    capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL,
+                )
+            try:
+                head = git("rev-parse", "--short", "HEAD")
+                if head.returncode == 0 and head.stdout.strip():
+                    version += "+g" + head.stdout.strip()
+                    dirty = git("status", "--porcelain", "--untracked-files=no")
+                    if dirty.returncode == 0 and dirty.stdout.strip():
+                        version += ".dirty"
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _SERVER_VERSION = version
+    return _SERVER_VERSION
+
+
 class StdioMcpServer:
     """JSON-RPC 2.0 MCP server supporting both newline-delimited and Content-Length stdio framing."""
 
@@ -4102,7 +4152,7 @@ class StdioMcpServer:
                     },
                     "serverInfo": {
                         "name": "droidasc-mcp",
-                        "version": "1.0.0",
+                        "version": server_version(),
                     },
                 },
             }
