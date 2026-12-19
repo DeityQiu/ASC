@@ -2,7 +2,7 @@
 # Install or upgrade the pinned Droid ASC on the remote host. Run on this machine,
 # from a checkout of the repository. Safe to run again.
 #
-#   install_remote.sh                      install commit 2d4a7fe and make it current
+#   install_remote.sh                      install commit 0536c39 and make it current
 #   install_remote.sh --commit <rev>       install another commit and make it current
 #   install_remote.sh --commit <rev> --no-activate   install it, keep `current` as it is
 #   install_remote.sh --activate <version> switch `current` to an installed version
@@ -17,7 +17,7 @@
 set -euo pipefail
 
 HOST=${DROIDASC_REMOTE_HOST:-bst}
-COMMIT=2d4a7fe
+COMMIT=0536c39
 ACTIVATE=yes
 WITH_JDK=yes
 MODE=install
