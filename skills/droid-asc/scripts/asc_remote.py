@@ -158,6 +158,8 @@ class Backend:
         self.next_id = 0
         self.last_used = time.monotonic()
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.fd = self.proc.stdout.fileno()
+        self.buffer = b""
         reply = self.request("initialize", {
             "protocolVersion": protocol, "capabilities": {},
             "clientInfo": {"name": "droidasc-remote-proxy", "version": PROXY_VERSION},
@@ -172,22 +174,46 @@ class Backend:
         except (OSError, ValueError) as exc:
             raise BackendDied(str(exc))
 
-    def request(self, method: str, params: dict) -> dict:
-        """Send one request and return the whole JSON-RPC reply to it."""
+    def request(self, method: str, params: dict, client=None, client_id=None):
+        """Send one request and return the whole JSON-RPC reply to it.
+
+        With `client` (the proxy) the wait also watches the client: a
+        notification of the server (progress) is passed on to it, and when
+        the client cancels request `client_id`, the cancellation is passed to
+        the server and None is returned: a cancelled request gets no reply.
+        (A client that closes its output is still owed the replies to what
+        it sent: the call runs on.)
+        """
         self.next_id += 1
         self.last_used = time.monotonic()
         self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise BackendDied(f"remote server ended (exit {self.proc.poll()})")
+            while b"\n" not in self.buffer:
+                watched = [self.fd]
+                if client is not None and not client.eof:
+                    watched.append(client.in_fd)
+                ready, _, _ = select.select(watched, [], [])
+                if self.fd in ready:
+                    data = os.read(self.fd, 1 << 16)
+                    if not data:
+                        raise BackendDied(f"remote server ended (exit {self.proc.poll()})")
+                    self.buffer += data
+                elif client.read_client() and client.take_cancel(client_id):
+                    self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                               "params": {"requestId": self.next_id}})
+                    return None
+            line, self.buffer = self.buffer.split(b"\n", 1)
             try:
                 reply = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(reply, dict) and reply.get("id") == self.next_id:
+            if not isinstance(reply, dict):
+                continue
+            if reply.get("id") == self.next_id and "method" not in reply:
                 self.last_used = time.monotonic()
                 return reply
+            if client is not None and "method" in reply and "id" not in reply:
+                client.write(reply)
 
     def close(self) -> None:
         """Closing stdin is what stops the remote server; then make sure ssh is gone."""
@@ -216,6 +242,10 @@ class Proxy:
         self.tools = None
         self.guide = None
         self.remote_version = None
+        self.in_fd = self.out_fd = None   # set by serve()
+        self.eof = False
+        self.inbuf = b""
+        self.pending = []                 # messages of the client not handled yet
 
     # --- remote instances -------------------------------------------------
     def load_tools(self) -> list:
@@ -267,19 +297,21 @@ class Proxy:
             "summary": summary,
         }
 
-    def forward(self, method: str, params: dict) -> dict:
-        """Forward to the active instance; start it again once if it has gone."""
+    def forward(self, method: str, params: dict, client_id=None):
+        """Forward to the active instance; start it again once if it has gone.
+        None when the client cancelled the request."""
+        client = self if self.in_fd is not None and client_id is not None else None
         if self.active_info is None:
             raise LookupError("No APK is open. Call open_apk with `path` first.")
         backend = self.backends.get(self.active)
         if backend is None:  # closed for being idle; the APK is still on the host
             backend = self.start(self.active_info)
         try:
-            return backend.request(method, params)
+            return backend.request(method, params, client, client_id)
         except BackendDied:
             backend.close()
             del self.backends[self.active]
-            return self.start(self.active_info).request(method, params)
+            return self.start(self.active_info).request(method, params, client, client_id)
 
     def close_idle(self) -> None:
         now = time.monotonic()
@@ -298,7 +330,7 @@ class Proxy:
         text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
-    def call_tool(self, params: dict) -> dict:
+    def call_tool(self, params: dict, client_id=None):
         name = params.get("name")
         try:
             if name == "open_apk":
@@ -310,7 +342,9 @@ class Proxy:
                 return {"result": self.tool_result(self.open_apk(path))}
             if self.active is None and self.default_apk:
                 self.open_apk(self.default_apk)
-            reply = self.forward("tools/call", params)
+            reply = self.forward("tools/call", params, client_id)
+            if reply is None:
+                return None
             return {key: reply[key] for key in ("result", "error") if key in reply}
         except Exception as exc:  # reported to the agent, the proxy keeps running
             return {"result": self.tool_result({"error": f"{type(exc).__name__}: {exc}"}, True)}
@@ -337,7 +371,10 @@ class Proxy:
             except Exception as exc:
                 out["error"] = {"code": -32000, "message": f"cannot reach {self.cfg.host}: {exc}"}
         elif method == "tools/call":
-            out.update(self.call_tool(params))
+            result = self.call_tool(params, message["id"])
+            if result is None:
+                return None   # cancelled by the client: no reply
+            out.update(result)
         elif method == "resources/list":
             out["result"] = {"resources": [GUIDE_RESOURCE]}
         elif method == "resources/read":
@@ -352,30 +389,57 @@ class Proxy:
             out["error"] = {"code": -32601, "message": f"Method not found: {method}"}
         return out
 
+    def write(self, message: dict) -> None:
+        data = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        while data:
+            data = data[os.write(self.out_fd, data):]
+
+    def read_client(self) -> bool:
+        """Take in what the client has sent. Always True: there was something to read."""
+        data = os.read(self.in_fd, 1 << 16)
+        if not data:
+            self.eof = True
+            return True
+        self.inbuf += data
+        while b"\n" in self.inbuf:
+            line, self.inbuf = self.inbuf.split(b"\n", 1)
+            if line.strip():
+                try:
+                    self.pending.append(json.loads(line))
+                except ValueError:
+                    self.pending.append(None)
+        return True
+
+    def take_cancel(self, request_id) -> bool:
+        """Whether the client has cancelled this request; the notification is used up."""
+        for index, message in enumerate(self.pending):
+            if (isinstance(message, dict) and message.get("method") == "notifications/cancelled"
+                    and (message.get("params") or {}).get("requestId") == request_id
+                    and type(message["params"]["requestId"]) is type(request_id)):
+                del self.pending[index]
+                return True
+        return False
+
     def serve(self, in_fd: int = 0, out_fd: int = 1) -> None:
-        buffer = b""
+        self.in_fd, self.out_fd = in_fd, out_fd
         try:
             while True:
-                ready, _, _ = select.select([in_fd], [], [], 30.0)
-                if not ready:
-                    self.close_idle()
-                    continue
-                data = os.read(in_fd, 1 << 16)
-                if not data:
-                    break
-                buffer += data
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    if not line.strip():
-                        continue
-                    try:
-                        reply = self.handle(json.loads(line))
-                    except ValueError:
+                while self.pending:
+                    message = self.pending.pop(0)
+                    if message is None:
                         reply = {"jsonrpc": "2.0", "id": None,
                                  "error": {"code": -32700, "message": "Parse error"}}
+                    elif "id" in message and self.take_cancel(message["id"]):
+                        reply = None   # cancelled while it waited: never started
+                    else:
+                        reply = self.handle(message)
                     if reply is not None:
-                        os.write(out_fd, json.dumps(reply, ensure_ascii=False,
-                                                    separators=(",", ":")).encode("utf-8") + b"\n")
+                        self.write(reply)
+                if self.eof:
+                    break
+                ready, _, _ = select.select([in_fd], [], [], 30.0)
+                if ready:
+                    self.read_client()
                 self.close_idle()
         finally:
             self.close_all()

@@ -18,7 +18,7 @@
 ## 1. 在远端安装
 
 ```bash
-skills/droid-asc/scripts/install_remote.sh                 # 安装提交 92867df 并设为 current
+skills/droid-asc/scripts/install_remote.sh                 # 安装默认提交并设为 current
 skills/droid-asc/scripts/install_remote.sh --commit <rev>  # 升级到另一个提交（旧版本保留）
 skills/droid-asc/scripts/install_remote.sh --rollback      # current 切回上一个版本
 skills/droid-asc/scripts/install_remote.sh --activate <7位短哈希>   # 切到某个已装版本
@@ -45,6 +45,9 @@ cache/                 验证结果的磁盘缓存（DROIDASC_CACHE_DIR）
   里实测相同的组合：JDK 26 编译，`android-all.jar` + `org.apache.http.legacy.jar`。
   `--no-jdk` 可跳过私有 JDK，改用远端 `PATH` 里的 javac。
 - 远端没有 d8，所以普通 `.jar` / `.aar` / `.class` 输入不支持。
+- 服务端在 `serverInfo.version` 里自报版本，但只有在 git checkout 里才带哈希。安装脚本在构建 wheel 前把提交哈希盖进包版本
+  （`0.1.1.post5+g2d4a7fe`），所以装好的服务端也能报出它运行的提交；代理把它放在 `open_apk` 返回的 `server.version` 里，
+  旁边的 `remote_version` 是安装目录名，两者应一致。
 - wheel 里没有 `docs/`。安装脚本把该提交的 `docs/AGENT_GUIDE.md` 放到 `<版本>/docs/`，并链接到服务端查找它的位置，
   所以 `resources/read`（`droidasc://guide/asc-comments`）返回的是与所装版本一致的完整指南；
   代理直接从安装目录读它，不需要先打开 APK。
@@ -91,12 +94,16 @@ APK 写本机路径（首次上传，之后按内容哈希复用）或 `bst:/远
 ### 为什么默认选 B
 
 - A 要求每分析一个新 APK 就改一次 MCP 配置并重启客户端，agent 自己做不了；B 只要一次配置。
-- B 的代价是一个本机常驻的小进程和 `tools/list` 里多一个工具。实测 `tools/list` 整包从远端原有的约 5.95 KB
-  变为 6.3 KB（`open_apk` 的定义不到 400 字节）；代理只做转发，实测一次完整会话本机 CPU 用时 0.09 秒。
+- B 的代价是一个本机常驻的小进程和 `tools/list` 里多一个工具（`open_apk` 的定义不到 400 字节；
+  在 2d4a7fe 上实测 `tools/list` 结果共 6,664 字节）；代理只做转发，实测一次完整会话本机 CPU 用时约 0.1 秒。
 - B 的局限：代理只有一个“当前 APK”，两个 agent 共用它时会互相切换。这种情况用 A。
 - 代理对远端是纯透传：工具列表和每次调用的结果原样转发，服务端新增的工具和字段不需要改代理。
   如果服务端自己的工具列表里出现同名的 `open_apk`，代理不再加自己的定义（列表里只有服务端那一个），
   但调用仍由代理接住：只有本机这一侧能上传文件、并按 APK 启动远端实例。
+- 取消和进度也是透传的：客户端对一个进行中的调用发 `notifications/cancelled`，代理换成远端的请求 ID 转给服务端，
+  并且不再给这个请求回复；排队中还没开始的请求被取消时直接丢弃；服务端发来的 `notifications/progress` 原样转给客户端。
+- 服务端是单线程的，一个实例同一时刻只跑一个调用，后面的排队。各工具的最坏耗时见 `docs/AGENT_GUIDE.md`
+  的 “Cancelling, Progress, and How Long a Call Can Take”。
 
 ## 3. 安装 skill
 

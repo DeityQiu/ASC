@@ -40,6 +40,11 @@ else
   trap 'rm -rf "$TMP"' EXIT
   mkdir -p "$TMP/wheels" "$TMP/bin"
   tar -xzf "$STAGE/src.tar.gz" -C "$TMP"          # -> $TMP/src
+  # The server reports its package version in serverInfo.version, and adds the git
+  # hash only in a git checkout. Stamp the commit into the version of the wheel
+  # (a PEP 440 local version), so that an installed server says what it runs.
+  sed -i -E "s/^version = \"([^\"+]+)\"/version = \"\1+g$VERSION\"/" "$TMP/src/pyproject.toml"
+  grep -q "^version = \".*+g$VERSION\"" "$TMP/src/pyproject.toml"
   say "creating venv"
   python3 -m venv "$TMP/venv"
   say "building the wheel"

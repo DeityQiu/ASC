@@ -63,6 +63,14 @@ FAKE_SSH = textwrap.dedent('''
                 name = message["params"]["name"]
                 if name == "crash":
                     sys.exit(3)
+                if name == "slow":   # reports progress, then runs until it is cancelled
+                    token = message["params"]["_meta"]["progressToken"]
+                    print(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress",
+                                      "params": {"progressToken": token, "progress": 1, "total": 9}}), flush=True)
+                    cancel = json.loads(sys.stdin.readline())
+                    with open(os.path.join(home, "cancelled.json"), "w") as fp:
+                        json.dump({"cancel": cancel, "own_id": message["id"]}, fp)
+                    continue   # a cancelled request gets no reply
                 payload = {"apk": apk, "tool": name, "args": message["params"].get("arguments"),
                            "pid": os.getpid(), "serve_args": words[5:]}
                 result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False,
@@ -406,6 +414,45 @@ class ProxyTests(RemoteCase):
         pid = json.loads(replies[2]["result"]["content"][0]["text"])["pid"]
         self.assertEqual(self.proxy.backends, {})
         self.assertFalse(alive(pid))
+
+    def test_progress_comes_through_and_a_cancellation_reaches_the_server(self):
+        import threading
+        to_proxy_r, to_proxy_w = os.pipe()
+        from_proxy_r, from_proxy_w = os.pipe()
+        thread = threading.Thread(target=self.proxy.serve, args=(to_proxy_r, from_proxy_w))
+        thread.start()
+        reader = os.fdopen(from_proxy_r, "rb")
+
+        def send(message):
+            os.write(to_proxy_w, json.dumps(message).encode() + b"\n")
+
+        try:
+            send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "open_apk", "arguments": {"path": str(self.apk)}}})
+            self.assertEqual(json.loads(reader.readline())["id"], 1)
+            send({"jsonrpc": "2.0", "id": "slow-1", "method": "tools/call",
+                  "params": {"name": "slow", "arguments": {}, "_meta": {"progressToken": "tok"}}})
+            progress = json.loads(reader.readline())
+            self.assertEqual(progress["method"], "notifications/progress")
+            self.assertEqual(progress["params"], {"progressToken": "tok", "progress": 1, "total": 9})
+            # Behind the running call: one request that is cancelled before it starts, one that is not.
+            send({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "echo", "arguments": {}}})
+            send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}})
+            send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "slow-1"}})
+            send({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "echo", "arguments": {}}})
+            self.assertEqual(json.loads(reader.readline())["id"], 6)   # no reply to "slow-1" or to 5
+        finally:
+            os.close(to_proxy_w)
+            thread.join(timeout=20)
+            os.close(from_proxy_w)
+            rest = reader.read()
+            reader.close()
+            os.close(to_proxy_r)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(rest, b"")
+        seen = json.loads((self.home / "cancelled.json").read_text())
+        self.assertEqual(seen["cancel"]["method"], "notifications/cancelled")
+        self.assertEqual(seen["cancel"]["params"]["requestId"], seen["own_id"])   # the server's id, not ours
 
     def test_a_file_on_the_host_is_not_uploaded(self):
         on_host = self.make_apk("on-host.apk", b"PK on host")
