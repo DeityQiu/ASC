@@ -4753,6 +4753,96 @@ class Child implements Contract {
             )
             self.assertEqual(rc.returncode, 0, rc.stderr)
 
+    def test_singleton_enum_r8_specialized_init_equiv_and_counterexamples(self):
+        """R8-specialized single-constant enum `<init>()V` passing exact sole constant name & ordinal 0
+        to `Enum.<init>(String, int)` is proven equivalent to javac's `super($enum$name, $enum$ordinal)`,
+        while multi-constant enums, mismatched string literals, non-zero ordinals, or renamed constants still alert.
+        """
+        import struct
+        from test_corpus import _build_custom_dex
+
+        def make_enum_dex(cls_desc: bytes, field_names: list, init_str: bytes, init_ord: int):
+            enum_init_ref = (b'Ljava/lang/Enum;', b'<init>', b'V', (b'Ljava/lang/String;', b'I'))
+
+            def init_code(c):
+                s_idx = c['s'][init_str]
+                m_idx = c['m'][enum_init_ref]
+                # regs=3, ins=1 (p0=v2=this); v0=const-string, v1=const/4 init_ord, invoke-direct {v2, v0, v1}
+                return (
+                    struct.pack('<BBH', 0x1A, 0, s_idx)
+                    + struct.pack('<BB', 0x12, ((init_ord & 0xF) << 4) | 1)
+                    + struct.pack('<BBHH', 0x70, 0x30, m_idx, (1 << 8) | (0 << 4) | 2)
+                    + b'\x0e\x00'
+                )
+
+            return _build_custom_dex(
+                [
+                    {
+                        'desc': cls_desc,
+                        'access': 0x4011,  # ACC_PUBLIC | ACC_FINAL | ACC_ENUM
+                        'super': b'Ljava/lang/Enum;',
+                        'extra_strings': [init_str],
+                        'sfields': [(fn, cls_desc, 0x4019) for fn in field_names],
+                        'directs': [
+                            (b'<init>', b'V', (), 0x10002, (3, 1, 3, init_code)),
+                        ],
+                    }
+                ],
+                extra_methods=[enum_init_ref],
+            )
+
+        def run_case(cls_name: str, field_names: list, init_str: bytes, init_ord: int, java_src: str):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                dex_p = root / 'classes.dex'
+                dex_p.write_bytes(make_enum_dex(f'Lp/{cls_name};'.encode(), field_names, init_str, init_ord))
+                src_p = root / 'p' / f'{cls_name}.java'
+                src_p.parent.mkdir(parents=True)
+                src_p.write_text(java_src, encoding='utf-8')
+                out_dir = root / 'out'
+                out_dir.mkdir()
+                subprocess.run(['javac', '-d', str(out_dir), str(src_p)], check=True, capture_output=True)
+                model = _load_dex_model(str(dex_p), 'classes.dex')
+                try:
+                    return compare_invokes(model, out_dir)['provenance_shifts']
+                finally:
+                    _reset_util_hooks()
+
+        # Positive: exact 1-constant enum with matching string "ONLY" and ordinal 0 -> 0 shifts
+        pos = run_case(
+            'Solo', [b'ONLY'], b'ONLY', 0,
+            'package p;\npublic enum Solo { ONLY; }\n',
+        )
+        self.assertEqual(pos, [], pos)
+
+        # Counterexample 1: 2-constant enum -> MUST still alert
+        neg_multi = run_case(
+            'Two', [b'ONLY', b'SECOND'], b'ONLY', 0,
+            'package p;\npublic enum Two { ONLY, SECOND; }\n',
+        )
+        self.assertTrue(neg_multi, 'Multi-constant enum <init> must still alert')
+
+        # Counterexample 2: DEX <init> passes wrong string literal -> MUST still alert
+        neg_str = run_case(
+            'BadStr', [b'ONLY'], b'WRONG', 0,
+            'package p;\npublic enum BadStr { ONLY; }\n',
+        )
+        self.assertTrue(neg_str, 'Wrong const-string literal in singleton enum <init> must still alert')
+
+        # Counterexample 3: DEX <init> passes non-zero ordinal -> MUST still alert
+        neg_ord = run_case(
+            'BadOrd', [b'ONLY'], b'ONLY', 1,
+            'package p;\npublic enum BadOrd { ONLY; }\n',
+        )
+        self.assertTrue(neg_ord, 'Non-zero ordinal in singleton enum <init> must still alert')
+
+        # Counterexample 4: Java renamed the enum constant -> MUST still alert
+        neg_rename = run_case(
+            'Renamed', [b'ONLY'], b'ONLY', 0,
+            'package p;\npublic enum Renamed { OTHER; }\n',
+        )
+        self.assertTrue(neg_rename, 'Renamed Java enum constant must still alert')
+
 
 if __name__ == '__main__':
     unittest.main()

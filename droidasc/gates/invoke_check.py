@@ -7114,6 +7114,137 @@ class _ClasspathLookup:
             zf.close()
 
 
+def _dex_singleton_enum_super_args(dex, dm):
+    """If straight-line entry code of DEX enum `<init>` invokes `Enum.<init>(String, int)`
+    with an exact `const-string` and `const` int literal, return `(str_val, int_val)`.
+    Returns `None` on any control-flow branch/merge, non-constant arg, or multiple calls.
+    """
+    from droidasc.asc_core.models.dvm_opcode import opcodes as dvm_opcodes
+
+    code_off = getattr(dm, '_code_off', 0)
+    if not code_off:
+        return None
+    buf = dex.buf
+    insns_size = struct.unpack_from('<I', buf, code_off + 12)[0]
+    if insns_size <= 0:
+        return None
+    start = code_off + 16
+    end = start + insns_size * 2
+    pos = start
+    str_regs = {}
+    int_regs = {}
+    found = None
+    while pos < end:
+        op = buf[pos]
+        known = dvm_opcodes.get(op)
+        if known is None or known.oplen <= 0:
+            return None
+        # Bail out on any branch/switch before the super call so straight-line
+        # constant tracking is 100% sound.
+        if (0x28 <= op <= 0x3D) or op in (0x2B, 0x2C):
+            return None
+        if op == 0x1A:  # const-string vAA, string@BBBB
+            va = buf[pos + 1]
+            sidx = struct.unpack_from('<H', buf, pos + 2)[0]
+            str_regs[va] = dex.get_string(sidx)
+            int_regs.pop(va, None)
+        elif op == 0x1B:  # const-string/jumbo vAA, string@BBBBBBBB
+            va = buf[pos + 1]
+            sidx = struct.unpack_from('<I', buf, pos + 2)[0]
+            str_regs[va] = dex.get_string(sidx)
+            int_regs.pop(va, None)
+        elif op == 0x12:  # const/4 vA, #+B
+            b1 = buf[pos + 1]
+            va = b1 & 0xF
+            val = (b1 >> 4) & 0xF
+            if val >= 8:
+                val -= 16
+            int_regs[va] = val
+            str_regs.pop(va, None)
+        elif op == 0x13:  # const/16 vAA, #+BBBB
+            va = buf[pos + 1]
+            int_regs[va] = struct.unpack_from('<h', buf, pos + 2)[0]
+            str_regs.pop(va, None)
+        elif op == 0x14:  # const vAA, #+BBBBBBBB
+            va = buf[pos + 1]
+            int_regs[va] = struct.unpack_from('<i', buf, pos + 2)[0]
+            str_regs.pop(va, None)
+        elif op == 0x15:  # const/high16 vAA, #+BBBB0000
+            va = buf[pos + 1]
+            int_regs[va] = struct.unpack_from('<h', buf, pos + 2)[0] << 16
+            str_regs.pop(va, None)
+        elif op in (0x01, 0x07):  # move / move-object vA, vB
+            b1 = buf[pos + 1]
+            va, vb = b1 & 0xF, (b1 >> 4) & 0xF
+            if vb in str_regs:
+                str_regs[va] = str_regs[vb]
+            else:
+                str_regs.pop(va, None)
+            if vb in int_regs:
+                int_regs[va] = int_regs[vb]
+            else:
+                int_regs.pop(va, None)
+        elif op in (0x02, 0x08):  # move/from16 / move-object/from16
+            va = buf[pos + 1]
+            vb = struct.unpack_from('<H', buf, pos + 2)[0]
+            if vb in str_regs:
+                str_regs[va] = str_regs[vb]
+            else:
+                str_regs.pop(va, None)
+            if vb in int_regs:
+                int_regs[va] = int_regs[vb]
+            else:
+                int_regs.pop(va, None)
+        elif op in (0x03, 0x09):  # move/16 / move-object/16
+            va = struct.unpack_from('<H', buf, pos + 2)[0]
+            vb = struct.unpack_from('<H', buf, pos + 4)[0]
+            if vb in str_regs:
+                str_regs[va] = str_regs[vb]
+            else:
+                str_regs.pop(va, None)
+            if vb in int_regs:
+                int_regs[va] = int_regs[vb]
+            else:
+                int_regs.pop(va, None)
+        elif op in (0x70, 0x76):  # invoke-direct / invoke-direct/range
+            midx = struct.unpack_from('<H', buf, pos + 2)[0]
+            mref = dex.get_method(midx)
+            if mref.cls.fullname == 'Ljava/lang/Enum;' and mref.name == '<init>':
+                pr = dex.get_prototype(mref.proto_idx)
+                mdesc = f"({''.join(p.descriptor for p in pr.parameters_type)}){dex.get_type(pr.return_type_idx).descriptor}"
+                if mdesc == '(Ljava/lang/String;I)V':
+                    if found is not None:
+                        return None
+                    if op == 0x70:
+                        cnt = (buf[pos + 1] >> 4) & 0xF
+                        if cnt != 3:
+                            return None
+                        w2 = struct.unpack_from('<H', buf, pos + 4)[0]
+                        r_name = (w2 >> 4) & 0xF
+                        r_ord = (w2 >> 8) & 0xF
+                    else:
+                        cnt = buf[pos + 1]
+                        if cnt != 3:
+                            return None
+                        r0 = struct.unpack_from('<H', buf, pos + 4)[0]
+                        r_name = r0 + 1
+                        r_ord = r0 + 2
+                    s_val = str_regs.get(r_name)
+                    i_val = int_regs.get(r_ord)
+                    if s_val is None or i_val is None:
+                        return None
+                    found = (s_val, i_val)
+                    return found
+        else:
+            # Conservative invalidation on any other register-writing opcode
+            if op not in (0x00, 0x0E, 0x0F, 0x10, 0x11, 0x1D, 0x1E, 0x27) and not (0x59 <= op <= 0x6D) and not (0x6E <= op <= 0x78):
+                va = buf[pos + 1] & 0xF if known.oplen == 1 else buf[pos + 1]
+                str_regs.pop(va, None)
+                int_regs.pop(va, None)
+        pos += known.oplen * 2
+    return found
+
+
 def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_methods=None):
     """Compare all compiled .class files in out_dir against DEX methods in model."""
     from dadguard.decompiler import enums, util
@@ -9105,6 +9236,31 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                                     return ('loop_index_seed_shift', slot_lbl, _fmt_prov(pd_set), _fmt_prov(pc_set))
                         return None
 
+                    singleton_enum_super_ok = False
+                    if is_enum and cmname == '<init>':
+                        dm_pr = dex.get_prototype(dm.proto_idx)
+                        dm_raw_p = ''.join(p.descriptor for p in dm_pr.parameters_type)
+                        if not dm_raw_p.startswith('Ljava/lang/String;I'):
+                            dex_enum_flds = [
+                                f for f in cdef.fields if (f.access_flags & 0x4008) == 0x4008
+                            ] or [
+                                f for f in cdef.fields
+                                if (f.access_flags & 0x0018) == 0x0018 and f.type.descriptor == desc
+                            ]
+                            cls_enum_flds = [
+                                fn_c for fn_c, fd_c, ff_c in cinfo.get('fields', ())
+                                if (ff_c & 0x4018) == 0x4018 and fd_c == f"L{cinfo['this']};"
+                            ]
+                            if len(dex_enum_flds) == 1 and len(cls_enum_flds) == 1:
+                                dex_super_args = _dex_singleton_enum_super_args(dex, dm)
+                                if (
+                                    dex_super_args is not None
+                                    and dex_super_args[1] == 0
+                                    and dex_super_args[0] == dex_enum_flds[0].name
+                                    and dex_super_args[0] == cls_enum_flds[0]
+                                ):
+                                    singleton_enum_super_ok = True
+
                     def _call_site_shift(d_site, c_site):
                         de_s, d_rp_s, d_aps_s = d_site
                         ce_s, c_rp_s, c_aps_s = c_site
@@ -9117,7 +9273,18 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                             r_sh = _slot_prov_shift('receiver', True, f'L{de_s[3]};', d_rp_s, c_rp_s)
                             if r_sh is not None:
                                 return r_sh
+                        is_singleton_enum_super = (
+                            singleton_enum_super_ok
+                            and de_s[3] == 'java/lang/Enum'
+                            and de_s[4] == '<init>'
+                            and de_s[5] == '(Ljava/lang/String;I)V'
+                        )
                         for aj_s, ap_d_s in enumerate(cp_ds):
+                            if is_singleton_enum_super and (
+                                (aj_s == 0 and d_aps_s[0] == frozenset({'CONST'}) and c_aps_s[0] == frozenset({('PARAM', 0)}))
+                                or (aj_s == 1 and d_aps_s[1] == frozenset({'NULL_ZERO'}) and c_aps_s[1] == frozenset({('PARAM', 1)}))
+                            ):
+                                continue
                             a_sh = _slot_prov_shift(
                                 f'arg#{aj_s}',
                                 ap_d_s.startswith(('L', '[')),
