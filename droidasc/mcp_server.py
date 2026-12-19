@@ -2514,7 +2514,57 @@ class AgentSession:
         }
         if next_off < total:
             res["next_offset"] = next_off
+        if total == 0 and find_type in ("method", "field") and class_name and not fuzzy_class and not regex:
+            res.update(
+                self._xref_target_status(find_type, class_name, value, exact, expected_desc)
+            )
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return res
+
+    def _xref_target_status(
+        self, find_type: str, class_name: str, name: str, exact: bool, expected_desc: str
+    ) -> dict:
+        """Why a member query has no hits: `target_found` says whether any
+        DEX defines or refers to the member at all; when none does, the
+        closest member ids of the class follow."""
+        from droidasc.asc_client import xref_extras
+
+        desc = _format_class_descriptor(class_name)
+        try:
+            desc = self._locate_class_dex(class_name)[0]
+        except ValueError:
+            pass
+        members = OrderedDict()
+        for _dex_name, dex_buf in self._iter_all_logical_dex():
+            for item in xref_extras.class_member_ids(dex_buf, desc, find_type):
+                members.setdefault(item, None)
+        sep = "" if find_type == "method" else ":"
+        name = (name or "").strip()
+
+        def hit(m_name, m_desc):
+            if name and (m_name != name if exact else name not in m_name):
+                return False
+            return not expected_desc or m_desc == expected_desc
+
+        if any(hit(*item) for item in members):
+            return {"target_found": True}
+        out = {"target_found": False}
+        if not members:
+            out["hint"] = (
+                f"No DEX defines or refers to any {find_type} of {desc}; "
+                "check the class with list_classes(query=...)."
+            )
+            return out
+        selector = name + (sep + expected_desc if expected_desc else "")
+        near = _suggest_methods(
+            selector, [(f"{desc}->{n}{sep}{d}", n, None, d, True) for n, d in members]
+        )
+        out["candidates"] = near
+        out["hint"] = (
+            f"{desc} has no {find_type} '{selector}' (neither defined nor referenced); "
+            "`candidates` are its closest member ids."
+        )
+        return out
 
     def _iter_findrefs_mode(self, find_type: str, query: dict, regex: bool, aggregate: bool):
         if aggregate:

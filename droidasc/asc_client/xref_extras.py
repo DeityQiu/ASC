@@ -678,3 +678,42 @@ def attach_xml_source_line(apk_path: str, item: dict, table, xml_cache: Dict[str
             chosen = cand_lines[min(occ, len(cand_lines) - 1)]
         item["line"] = chosen
         item["line_text"] = lines[chosen - 1].strip()
+
+
+_ID_ITEM = struct.Struct("<HHI")
+
+
+def class_member_ids(dex_buf, class_desc: str, kind: str = "method") -> List[Tuple[str, str]]:
+    """Every `(name, descriptor)` one DEX names on `class_desc` in its
+    method_ids (or field_ids) table: members the class defines and members
+    other code refers to (inherited or platform ones included)."""
+    mv = memoryview(dex_buf)
+    tdex = TinyDEX.parse(mv)
+    try:
+        wanted = [
+            idx for idx in range(tdex.header.types[1])
+            if tdex.get_type(idx).descriptor == class_desc
+        ]
+        if not wanted:
+            return []
+        wanted = set(wanted)
+        off, size = tdex.header.methods if kind == "method" else tdex.header.fields
+        found = []
+        for idx, (class_idx, second, name_idx) in enumerate(
+            _ID_ITEM.iter_unpack(mv[off : off + size * 8])
+        ):
+            if class_idx not in wanted:
+                continue
+            name = str(tdex.strings[name_idx])
+            if kind == "method":
+                proto = tdex.get_prototype(second)
+                desc = "(%s)%s" % (
+                    "".join(item.descriptor for item in proto.parameters_type),
+                    tdex.get_type(proto.return_type_idx).descriptor,
+                )
+            else:
+                desc = tdex.get_type(second).descriptor
+            found.append((name, desc))
+        return found
+    finally:
+        tdex.close()

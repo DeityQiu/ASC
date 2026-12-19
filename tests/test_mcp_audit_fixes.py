@@ -108,5 +108,90 @@ class ResourceValueTests(AuditFixTestCase):
         self.assertEqual(as_json["resources"][0]["value"], "My App")
 
 
+class MissingXrefTargetTests(AuditFixTestCase):
+    """A2: a member that does not exist looked the same as one nobody calls."""
+
+    def method_ids(self, server, class_name):
+        listed, _ = self.call(server, "list_methods", {"class_name": class_name, "include_nested": False})
+        return [
+            listed["class_id"] + "->" + line.split(" ", 1)[0]
+            for line in listed["groups"][0]["methods"]
+        ]
+
+    def test_missing_method_is_told_apart_from_an_uncalled_one(self):
+        server = self.server()
+        ids = self.method_ids(server, "corpus.Basics")
+        states = {}
+        for method_id in ids:
+            found, is_error = self.call(server, "find_xrefs", {"find_type": "method", "value": method_id})
+            self.assertFalse(is_error, found)
+            if found["total"]:
+                self.assertNotIn("target_found", found)
+                states.setdefault("called", method_id)
+            else:
+                # defined in the DEX, only never invoked
+                self.assertIs(found["target_found"], True, method_id)
+                self.assertNotIn("candidates", found)
+                states.setdefault("uncalled", method_id)
+        self.assertEqual(set(states), {"called", "uncalled"})
+
+        name = states["called"].split("->")[1].split("(")[0]
+        missing, _ = self.call(server, "find_xrefs", {
+            "find_type": "method", "value": "Lcorpus/Basics;->%sX()Ljava/lang/String;" % name,
+        })
+        self.assertEqual(missing["total"], 0)
+        self.assertIs(missing["target_found"], False)
+        self.assertLessEqual(len(missing["candidates"]), 5)
+        self.assertTrue(set(missing["candidates"]) <= set(ids))
+        self.assertTrue(any("->%s(" % name in c for c in missing["candidates"]))
+
+        # the same name with a descriptor the class does not have
+        wrong, _ = self.call(server, "find_xrefs", {
+            "find_type": "method", "value": states["called"].split("(")[0] + "(JJJJ)V",
+        })
+        self.assertIs(wrong["target_found"], False)
+        self.assertIn(states["called"], wrong["candidates"])
+
+        by_name, _ = self.call(server, "find_xrefs", {
+            "find_type": "method", "class_name": "corpus.Basics", "value": "noSuchMethodAtAll",
+        })
+        self.assertIs(by_name["target_found"], False)
+        self.assertTrue(by_name["candidates"])
+
+    def test_missing_field_and_missing_class(self):
+        server = self.server()
+        listed, _ = self.call(server, "list_fields", {"class_name": "corpus.Basics"})
+        field_ids = [f["field_id"] for f in listed["fields"]]
+        self.assertTrue(field_ids)
+        missing, _ = self.call(server, "find_xrefs", {
+            "find_type": "field", "value": "Lcorpus/Basics;->noSuchField:I",
+        })
+        self.assertIs(missing["target_found"], False)
+        self.assertTrue(set(missing["candidates"]) <= set(field_ids))
+        for field_id in field_ids:
+            found, _ = self.call(server, "find_xrefs", {"find_type": "field", "value": field_id})
+            if not found["total"]:
+                self.assertIs(found["target_found"], True, field_id)
+
+        nowhere, _ = self.call(server, "find_xrefs", {
+            "find_type": "method", "value": "Lno/such/Cls;->run()V",
+        })
+        self.assertIs(nowhere["target_found"], False)
+        self.assertNotIn("candidates", nowhere)
+        self.assertIn("Lno/such/Cls;", nowhere["hint"])
+
+    def test_platform_method_that_is_only_referenced_counts_as_found(self):
+        server = self.server()
+        called, _ = self.call(server, "find_xrefs", {
+            "find_type": "method", "value": "Ljava/lang/StringBuilder;->toString()Ljava/lang/String;",
+        })
+        self.assertGreater(called["total"], 0)
+        missing, _ = self.call(server, "find_xrefs", {
+            "find_type": "method", "value": "Ljava/lang/StringBuilder;->toStrin()Ljava/lang/String;",
+        })
+        self.assertIs(missing["target_found"], False)
+        self.assertIn("Ljava/lang/StringBuilder;->toString()Ljava/lang/String;", missing["candidates"])
+
+
 if __name__ == "__main__":
     unittest.main()
