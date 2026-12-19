@@ -2505,6 +2505,7 @@ class AgentSession:
                 limit=limit,
                 include_source_lines=include_source_lines,
                 t0=t0,
+                compact=compact and not verbose,
             )
         if find_type == "resource":
             return self._find_resource_xrefs(
@@ -2874,7 +2875,13 @@ class AgentSession:
         limit: int,
         include_source_lines: bool,
         t0: float,
+        compact: bool = False,
     ) -> dict:
+        """compact: `method_id`, `access` and `jni_short_symbol` per method;
+        `class_id`, `owner` and `matched` only repeat parts of `method_id`.
+        `jni_long_symbol` stays where the short one is not enough: a class
+        with two native methods of one name exports the long form (JNI
+        spec, "Resolving Native Method Names")."""
         from droidasc.asc_client import xref_extras
 
         v_str = value
@@ -2906,6 +2913,8 @@ class AgentSession:
 
         total = len(raw_hits)
         page = [dict(it) for it in raw_hits[offset : offset + limit]]
+        overloaded = Counter((it["class_id"], it["matched"]) for it in raw_hits)
+        shared = {}
         if include_source_lines:
             for item in page:
                 try:
@@ -2918,6 +2927,16 @@ class AgentSession:
                         if 1 <= m["start_line"] <= len(info["lines"]):
                             item["line_text"] = info["lines"][m["start_line"] - 1].strip()
                         break
+        if compact:
+            for item in page:
+                if overloaded[(item["class_id"], item["matched"])] < 2:
+                    del item["jni_long_symbol"]
+                for key in ("class_id", "owner", "matched"):
+                    del item[key]
+            if len(page) > 1 and len({item["dex_entry"] for item in raw_hits}) == 1:
+                shared["dex_entry"] = page[0]["dex_entry"]
+                for item in page:
+                    del item["dex_entry"]
 
         next_off = offset + len(page)
         res = {
@@ -2926,6 +2945,7 @@ class AgentSession:
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
+            **shared,
             "results": page,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -3881,7 +3901,7 @@ MCP_TOOLS = [
     },
     {
         "name": "find_xrefs",
-        "description": "FAST DEX/XML xrefs (<200ms); prefer over `search_source`! Target in `value`. Rows: owner+`count`; `include_source_lines` (line+snippet) or `verbose`: one per use. 0 hits: see `target_found`.",
+        "description": "FAST DEX/XML xrefs (<200ms); prefer over `search_source`! Target in `value`. Rows: owner+`count`; `include_source_lines` (line+snippet) or `verbose`: one per use. 0 hits: see `target_found`. `native`: JNI symbols.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -797,8 +797,13 @@ class McpAndJsonTests(unittest.TestCase):
         nhit = nx["results"][0]
         self.assertEqual(nhit["method_id"], "Lp3c/a;->check_sig(Ljava/lang/String;[B)Z")
         self.assertEqual(nhit["jni_short_symbol"], "Java_p3c_a_check_1sig")
+        # one native method of that name: the short symbol is the exported one,
+        # the long form is a `verbose` detail
+        self.assertEqual(set(nhit), {"dex_entry", "method_id", "access", "jni_short_symbol"})
+        nhit_v = srv.dispatch_tool("find_xrefs", {"find_type": "native", "verbose": True})["results"][0]
+        self.assertEqual(nhit_v["owner"], nhit["method_id"])
         self.assertEqual(
-            nhit["jni_long_symbol"],
+            nhit_v["jni_long_symbol"],
             "Java_p3c_a_check_1sig__Ljava_lang_String_2_3B",
         )
 

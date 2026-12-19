@@ -489,5 +489,60 @@ class XrefOwnerAggregationTests(AuditFixTestCase):
         self.assertEqual(len(owners), len(set(owners)))
 
 
+class NativeXrefCompactTests(AuditFixTestCase):
+    """B7: native rows said the method id three times and always carried the long JNI symbol."""
+
+    def hits(self, dex_name, *_args, **_options):
+        from droidasc.asc_client import xref_extras
+
+        rows = []
+        for name, desc in (("open", "(I)V"), ("open", "(Ljava/lang/String;)V"), ("close", "()V")):
+            short, long_ = xref_extras.jni_mangle_method("Lpkg/Lib;", name, desc)
+            rows.append({
+                "dex_entry": dex_name, "class_id": "Lpkg/Lib;",
+                "owner": "Lpkg/Lib;->%s%s" % (name, desc), "method_id": "Lpkg/Lib;->%s%s" % (name, desc),
+                "matched": name, "access": "public native",
+                "jni_short_symbol": short, "jni_long_symbol": long_,
+            })
+        return rows
+
+    def test_long_symbol_only_for_overloaded_natives(self):
+        from droidasc.asc_client import xref_extras
+
+        server = self.server()
+        with mock.patch.object(xref_extras, "scan_dex_native_methods", side_effect=self.hits):
+            compact, is_error = self.call(server, "find_xrefs", {"find_type": "native"})
+            verbose, _ = self.call(server, "find_xrefs", {"find_type": "native", "verbose": True})
+            one, _ = self.call(server, "find_xrefs", {"find_type": "native", "limit": 1, "offset": 2})
+        self.assertFalse(is_error, compact)
+        self.assertEqual(compact["total"], 3)
+        self.assertEqual(compact["dex_entry"], "classes.dex")
+        by_id = {row["method_id"]: row for row in compact["results"]}
+        self.assertEqual(
+            by_id["Lpkg/Lib;->open(I)V"],
+            {"method_id": "Lpkg/Lib;->open(I)V", "access": "public native",
+             "jni_short_symbol": "Java_pkg_Lib_open", "jni_long_symbol": "Java_pkg_Lib_open__I"},
+        )
+        self.assertEqual(
+            by_id["Lpkg/Lib;->open(Ljava/lang/String;)V"]["jni_long_symbol"],
+            "Java_pkg_Lib_open__Ljava_lang_String_2",
+        )
+        self.assertEqual(
+            by_id["Lpkg/Lib;->close()V"],
+            {"method_id": "Lpkg/Lib;->close()V", "access": "public native",
+             "jni_short_symbol": "Java_pkg_Lib_close"},
+        )
+        for row in verbose["results"]:
+            self.assertEqual(
+                set(row),
+                {"dex_entry", "class_id", "owner", "method_id", "matched", "access",
+                 "jni_short_symbol", "jni_long_symbol"},
+            )
+        # a page of one row keeps its own dex_entry
+        self.assertEqual(one["results"][0]["dex_entry"], "classes.dex")
+        self.assertNotIn("dex_entry", one)
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(verbose)))
+
+
 if __name__ == "__main__":
     unittest.main()
