@@ -31,6 +31,11 @@ produce, the classes that can hold it are
     the classes that name a DEX string with the piece in it        (1)
     and the classes that use one of those, or a descendant of one  (2)
 
+Two pieces of the literal with only `-`, `/`, `:` or `#` between them
+are looked up together, as one text of a DEX string, whatever (3) and (4)
+say of each: the decompiler puts none of these between two things it
+writes, except in the literals of its own that have them.
+
 `Index.candidates` returns that set, or None when a piece may come from
 (3) or (4) or the set would not be worth having; the caller then scans
 everything, as before. A class left out is one the scan would not have
@@ -485,16 +490,26 @@ def _element(descriptor: str) -> str:
 
 
 _vocabulary = None
+_written = ''
+# Between two things the decompiler writes, of its own or out of the DEX,
+# there is a space or the punctuation of Java, unless one of its literals
+# has them together (`invoke-super`, `cmpl/cmpg`). Words joined by these
+# alone, as in `Content-Length`, `text/plain`, `https://host`, stand
+# together in one string of the program wherever no literal has the pair.
+_NEVER_BETWEEN_WRITTEN = frozenset('-/:#')
 _NOT_THE_DECOMPILER = ('mcp_server.py', 'cli.py', 'code_prefilter.py', '__main__.py')
+# gates check a source that is already written: nothing the decompiler
+# runs (dadguard, asc_client, asc_core) imports them
+_NOT_THE_DECOMPILER_DIRS = frozenset(('gui', 'gates'))
 
 
 def decompiler_vocabulary() -> str:
     """Every piece of every string literal in the source of the decompiler
     (dadguard, droidasc), joined by newlines: what it can write that no
     DEX says. None if the source cannot be read."""
-    global _vocabulary
+    global _vocabulary, _written
     if _vocabulary is None:
-        words = set()
+        words, texts = set(), []
         root = Path(__file__).resolve().parent
         roots = [root.parent, root.parent.parent / 'dadguard']
         try:
@@ -502,16 +517,30 @@ def decompiler_vocabulary() -> str:
             # words are the ones most searched for, `token`, `sha256`)
             files = [
                 path for base in roots for path in sorted(base.rglob('*.py'))
-                if path.name not in _NOT_THE_DECOMPILER and 'gui' not in path.parts
+                if path.name not in _NOT_THE_DECOMPILER
+                and not _NOT_THE_DECOMPILER_DIRS.intersection(path.parts)
             ]
             if not files:
                 raise OSError('no source')
             for path in files:
-                for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
-                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                        words.update(pieces(node.value))
-                    elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
-                        words.update(pieces(node.value.decode('latin-1')))
+                tree = ast.parse(path.read_text(encoding='utf-8'))
+                # a docstring is prose for the reader of the code, and
+                # most of the plain words (`content`, `length`) were its
+                unwritten = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                        first = node.body[0] if node.body else None
+                        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                            unwritten.add(id(first.value))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Constant) or id(node) in unwritten:
+                        continue
+                    value = node.value
+                    if isinstance(value, bytes):
+                        value = value.decode('latin-1')
+                    if isinstance(value, str):
+                        words.update(pieces(value))
+                        texts.append(value.lower())
         except (OSError, SyntaxError, ValueError):
             _vocabulary = False
         else:
@@ -519,7 +548,13 @@ def decompiler_vocabulary() -> str:
 
             words.update(word.lower() for word in util.JAVA_KEYWORDS)
             _vocabulary = '\n'.join(sorted(words))
+            _written = '\n'.join(texts)
     return _vocabulary or None
+
+
+def decompiler_text() -> str:
+    """The string literals themselves, lower case, joined by newlines."""
+    return _written if decompiler_vocabulary() else ''
 
 
 class Index:
@@ -686,10 +721,13 @@ class Index:
                     classes.update(found)
         return classes
 
-    def candidates_of_piece(self, piece, platform=None, extra_vocabulary=''):
+    def candidates_of_piece(self, piece, platform=None, extra_vocabulary='', from_the_dex=False):
         """(the numbers of the classes whose source can hold `piece`, a run
         of lower-case letters and digits; those of them that name it
-        themselves), or (None, why) if that cannot be said from the DEX."""
+        themselves), or (None, why) if that cannot be said from the DEX.
+        from_the_dex: the classes where the text (any, not only a run) comes
+        from a string the class names or uses, whether or not the
+        decompiler, a rename or an inferred `throws` can write it too."""
         if len(piece) < MIN_PIECE:
             return None, 'short'
         if piece[0].isdigit() or _NUMBER_LIKE.fullmatch(piece):
@@ -698,10 +736,11 @@ class Index:
         if vocabulary is None:
             return None, 'vocabulary'
         bare = piece.rstrip('0123456789')
-        if bare in vocabulary or piece in vocabulary:
-            return None, 'decompiler'
-        if piece in extra_vocabulary or bare in extra_vocabulary:
-            return None, 'names'
+        if not from_the_dex:
+            if bare in vocabulary or piece in vocabulary:
+                return None, 'decompiler'
+            if piece in extra_vocabulary or bare in extra_vocabulary:
+                return None, 'names'
         named, types = self._named(piece)
         hit = {self.classes[number] for number in named}
         # a class of the platform says more than its name: the signatures
@@ -709,7 +748,9 @@ class Index:
         # written with where the DEX has none of its own
         platform_hit, platform_named = self._platform_hits(piece, platform)
         checked = set()
-        for descriptor in (*types, *platform_named):
+        for descriptor in (() if from_the_dex else (*types, *platform_named)):
+            # (`throws X` and `import a.b.X;` of a method that only calls
+            # what throws it: written with spaces, commas and dots)
             if self._may_be_throwable(_element(descriptor), platform, checked):
                 return None, 'exception'
         below = self._descendants(hit | platform_hit | {_element(one) for one in types}, platform)
@@ -724,7 +765,7 @@ class Index:
             self._odd = any(_ODD_CASE.search(dex[0]) is not None for dex in self._dexes)
         return self._odd
 
-    def candidates(self, literals, platform=None, extra_vocabulary=''):
+    def candidates(self, literals, platform=None, extra_vocabulary='', extra_text=''):
         """(the class numbers whose source can hold every one of
         `literals`, the pieces that said so, the classes that name all of
         those pieces themselves: where a match is most likely);
@@ -741,6 +782,31 @@ class Index:
                     reasons[piece] = named
                     continue
                 used.append(piece)
+                found = classes if found is None else found & classes
+                direct = named if direct is None else direct & named
+        # Two pieces with nothing between them that the decompiler puts
+        # between two things it writes (see _NEVER_BETWEEN_WRITTEN): the
+        # two and what joins them are of one string of the DEX, whatever
+        # each piece is alone. (extra_text: the renames and comments of
+        # the project, which may have the pair as it is.)
+        written = decompiler_text()
+        for literal in literals:
+            low = literal.lower()
+            runs = list(_PIECE.finditer(low))
+            for left, right in zip(runs, runs[1:]):
+                pair = low[left.start() : right.end()]
+                if (
+                    left.end() == right.start()
+                    or not _NEVER_BETWEEN_WRITTEN.issuperset(low[left.end() : right.start()])
+                    or pair in used
+                    or pair in written
+                    or pair in extra_text
+                ):
+                    continue
+                classes, named = self.candidates_of_piece(pair, platform, from_the_dex=True)
+                if classes is None:
+                    continue
+                used.append(pair)
                 found = classes if found is None else found & classes
                 direct = named if direct is None else direct & named
         if found is None:

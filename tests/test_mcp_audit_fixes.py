@@ -703,40 +703,44 @@ class CodePrefilterTests(AuditFixTestCase):
         self.assertLess(tally["decompiled"], tally["in_scope"])
 
     def test_every_word_of_every_source_is_accounted_for(self):
-        """Stronger than a sample of patterns: each run of letters and digits
-        of each decompiled class is either one the prefilter gives up on, or
-        one for which that class is a candidate."""
-        from droidasc.asc_client import code_prefilter, platform_api
-
+        """Stronger than a sample of patterns: see compare_code_prefilter.unaccounted."""
         session = self.server().session
         sources, _ = self.compare.decompile_all(session)
-        index = session._code_search_index()
-        self.assertEqual(index.unread, set())
-        extra = session._other_names_text()
-        holders = {}
-        for cdesc, text in sources.items():
-            for piece in set(code_prefilter.pieces(text)):
-                holders.setdefault(piece, set()).add(cdesc)
-        cand_set = set(sources)
-        where = {c: (e, l) for e, l, _d, classes in session._ensure_dex_catalog() for c in classes}
-        answered, lost = 0, {}
-        for piece, classes in holders.items():
-            found, _named = index.candidates_of_piece(piece, platform_api.get(), extra)
-            if found is None:
-                continue
-            answered += 1
-            tops = set()
-            for number in found:
-                desc = index.classes[number]
-                while desc is not None and desc not in tops:
-                    tops.add(desc)
-                    if desc in cand_set:
-                        break
-                    desc = session.asc_handler.member_owner(session._load_dex_bytes(*where[desc]), desc)
-            if classes - tops:
-                lost[piece] = sorted(classes - tops)[:3]
+        self.assertEqual(session._code_search_index().unread, set())
+        runs, pairs, lost = self.compare.unaccounted(session, sources)
         self.assertEqual(lost, {})
-        self.assertGreater(answered, 100)
+        self.assertGreater(runs, 100)
+
+    def test_words_joined_by_a_hyphen_or_a_slash_are_looked_up_in_the_dex(self):
+        """`Content-Length`: `content` and `length` are both words the
+        decompiler has, but it writes neither `-` nor `/` between two words
+        of its own, except in the literals that have them (`invoke-super`)."""
+        from droidasc.asc_client import code_prefilter, platform_api
+
+        self.assertIn("content", code_prefilter.decompiler_vocabulary().split("\n"))
+        self.assertIn("length", code_prefilter.decompiler_vocabulary().split("\n"))
+        self.assertIn("invoke-super", code_prefilter.decompiler_text())
+        self.assertNotIn("content-length", code_prefilter.decompiler_text())
+        index = self.server().session._code_search_index()
+        platform = platform_api.get()
+        for literal, used in (
+            ("Content-Length", ["content-length"]),
+            ("return x", None),                  # (a space: `return this`)
+            ("invoke-super", None),              # (a literal of the decompiler)
+            ("content.length", None),            # (`.` is Java's)
+            ("Content-Length: 0", ["content-length"]),
+            ("charset=utf-8", None),             # (`utf-8` is a literal of the decompiler)
+            ("q=0.8, max-age=0", ["max-age"]),   # (whatever each of the two is alone)
+        ):
+            found, said, _direct = index.candidates([literal], platform)
+            if used is None:
+                self.assertIsNone(found, literal)
+            else:
+                self.assertEqual(said, used)
+                self.assertEqual(found, set())   # (no string of the corpus has the two together)
+        # a comment or a rename of the project may have the pair as it is
+        found, _said, _direct = index.candidates(["Content-Length"], platform, "", "// sends content-length")
+        self.assertIsNone(found)
 
     def test_the_result_says_whether_and_by_what_it_was_prefiltered(self):
         server = self.server()
@@ -774,34 +778,6 @@ class CodePrefilterTests(AuditFixTestCase):
             {"pattern": r"\w+ labelledContinue\(.*getSimpleName", "regex": True, "names_only": True},
         )
         self.assertEqual(got["prefilter"], ["labelledcontinue", "getsimplename"])
-
-    def test_a_prefilter_that_leaves_most_classes_gives_way_to_the_parallel_scan(self):
-        """Clash, 4 threads: `getB\\w*` can match in 1,917 of 2,613 classes.
-        Decompiling those in turn took 27 s; all 2,613 on the workers, 9 s."""
-        session = self.server(threads=4).session
-        catalog = session._ensure_dex_catalog()
-        scope = [(e, l, d, c) for e, l, d, classes in catalog for c in classes]
-        many = scope * 3  # (the corpus alone is too small for the workers)
-        self.assertTrue(session._scans_in_parallel(len(many), None))
-        self.assertFalse(session._scans_in_parallel(len(many), "corpus"))
-        self.assertFalse(session._scans_in_parallel(len(scope), None))
-        scanned = []
-        fake = lambda *a, **k: scanned.append(k) or iter(())
-        for kept, parallel in ((len(many) // 2, True), (len(many) // 4, False)):
-            session.invalidate_cache()
-            del scanned[:]
-            with mock.patch.object(session, "_ensure_dex_catalog", lambda: [(e, l, d, cl * 3) for e, l, d, cl in catalog]), \
-                    mock.patch.object(session, "_prefilter_code_search", lambda *a: (many[:kept], ["word"])), \
-                    mock.patch("droidasc.asc_client.export.grep", fake):
-                got = session.search_source("word", scope="code", names_only=True, max_seconds=None)
-            if parallel:
-                self.assertEqual(len(scanned), 1)
-                self.assertTrue(got["prefilter"].startswith(f"off: {kept} of {len(many)} classes can match"))
-                self.assertEqual(got["candidate_classes"], len(many))
-            else:
-                self.assertEqual(scanned, [])
-                self.assertEqual(got["prefilter"], ["word"])
-                self.assertEqual(got["candidate_classes"], kept)
 
     def test_a_class_that_cannot_be_read_stays_a_candidate(self):
         from unittest import mock
@@ -1003,6 +979,191 @@ class CancellationTests(AuditFixTestCase):
                 os.close(write_end)
                 self.assertIsNone(inbox.next())
             self.assertEqual(got, [(ping, True), (ping, False), (ping, True), (ping, True)], size)
+
+
+_SLOW_SERVER = """
+import sys, time, os
+from droidasc import mcp_server as ms
+one = ms.AgentSession._scan_class
+def slow(self, scan, idx):
+    time.sleep(0.2)
+    with open(os.environ["SCAN_PIDS"], "a") as log:
+        log.write("%d\\n" % os.getpid())
+    return one(self, scan, idx)
+ms.AgentSession._scan_class = slow
+ms.StdioMcpServer(ms.AgentSession(sys.argv[1], threads=int(sys.argv[2]))).serve_stdio()
+"""
+
+
+@unittest.skipIf(os.name == "nt", "worker processes are forks, and the server polls its input with select()")
+class ParallelScanTests(AuditFixTestCase):
+    """A code search the prefilter leaves alone went whole to export.grep:
+    Clash, `Content-Length`, max_seconds=3 answered after 7.5 s (44 s on a
+    slower host with --threads 2), could not be cancelled, reported no
+    progress, and a search stopped by `limit` said scanned_classes: 0.
+
+    The server is a process of its own here, as in use: its workers are
+    forks, which a test runner with threads or Tk loaded may not make.
+    Every class takes 0.2 s more than it needs (54 classes: 11 s for one
+    process, 5.5 s for two)."""
+
+    PATTERN = {"scope": "code", "names_only": True, "limit": 500}
+
+    def start(self, threads=2):
+        import selectors
+
+        self.pids = self.tmp / "pids"
+        self.pids.write_text("")
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", _SLOW_SERVER, str(self.apk), str(threads)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(ROOT),
+            env=dict(os.environ, SCAN_PIDS=str(self.pids), PYTHONPATH=str(ROOT)),
+        )
+        self.addCleanup(self.stop)
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.proc.stdout, selectors.EVENT_READ)
+        self.pending = b""
+
+    def stop(self):
+        self.selector.close()
+        self.proc.stdin.close()
+        self.proc.wait(timeout=30)
+        self.proc.stdout.close()
+
+    def send(self, message):
+        self.proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def search(self, number, token=None, progress=None, **arguments):
+        params = {"name": "search_source", "arguments": dict(self.PATTERN, **arguments)}
+        if token:
+            params["arguments"]["resume_token"] = token
+        if progress:
+            params["_meta"] = {"progressToken": progress}
+        self.send({"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": params})
+
+    def read(self, timeout):
+        """The next message of the server, or None if none comes in time."""
+        import time
+
+        end = time.monotonic() + timeout
+        while b"\n" not in self.pending:
+            left = end - time.monotonic()
+            if left <= 0 or not self.selector.select(left):
+                return None
+            data = os.read(self.proc.stdout.fileno(), 1 << 16)
+            if not data:
+                return None
+            self.pending += data
+        line, _, self.pending = self.pending.partition(b"\n")
+        return json.loads(line)
+
+    def result(self, message):
+        return json.loads(message["result"]["content"][0]["text"])
+
+    def worker_pids(self):
+        return {int(pid) for pid in self.pids.read_text().split()} - {self.proc.pid}
+
+    def expected(self, pattern):
+        got = self.server().session.search_source(pattern, scope="code", names_only=True, limit=500, max_seconds=None)
+        self.assertTrue(got["total_is_exact"])
+        self.assertTrue(got["prefilter"].startswith("off: "), got["prefilter"])
+        self.assertGreater(got["candidate_classes"], 50)
+        return [m["class_id"] for m in got["matches"]]
+
+    def test_the_time_limit_holds_and_the_tokens_reach_every_class_once(self):
+        import time
+
+        expected = self.expected("return")
+        self.assertGreater(len(expected), 3)
+        self.start()
+        found, token, calls, scanned = [], None, 0, 0
+        while True:
+            started = time.monotonic()
+            self.search(calls + 1, token, pattern="return", max_seconds=0.5)
+            got = self.result(self.read(10))
+            took = time.monotonic() - started
+            calls += 1
+            # 0.5 s, and the batches the workers had begun: two of 2
+            # classes of 0.2 s, one of which may take a second to decompile
+            self.assertLess(took, 0.5 + 2.0, got)
+            found += [m["class_id"] for m in got["matches"]]
+            if got["total_is_exact"]:
+                break
+            self.assertEqual(got["stop_reason"], "time_budget_reached")
+            self.assertGreater(got["scanned_classes"], scanned)  # (it says how far it is, and it advances)
+            self.assertLess(got["scanned_classes"], got["candidate_classes"])
+            scanned = got["scanned_classes"]
+            token = got["resume_token"]
+            self.assertLess(calls, 30)
+        self.assertGreater(calls, 2)
+        self.assertEqual(found, expected)
+        self.assertEqual(got["scanned_classes"], got["candidate_classes"])
+        # workers did it, two for each call (the server itself only the first class)
+        self.assertGreaterEqual(len(self.worker_pids()), 2)
+
+    def test_a_search_stopped_by_its_limit_says_how_far_it_came(self):
+        expected = self.expected("return")
+        self.start()
+        self.search(1, pattern="return", limit=2, max_seconds=30)
+        first = self.result(self.read(10))
+        self.assertEqual(first["stop_reason"], "limit_reached")
+        self.assertEqual([m["class_id"] for m in first["matches"]], expected[:2])
+        self.assertGreater(first["scanned_classes"], 0)
+        self.assertLess(first["scanned_classes"], first["candidate_classes"])
+        self.search(2, first["resume_token"], pattern="return", max_seconds=30)
+        rest = self.result(self.read(10))
+        self.assertTrue(rest["total_is_exact"])
+        self.assertEqual([m["class_id"] for m in first["matches"] + rest["matches"]], expected)
+
+    def test_it_reports_progress_and_can_be_cancelled(self):
+        import time
+
+        expected = self.expected("void")
+        self.start()
+        self.search(1, progress="p", pattern="void", max_seconds=30)
+        progress = []
+        end = time.monotonic() + 2.5
+        while time.monotonic() < end:
+            message = self.read(end - time.monotonic())
+            if message is not None:
+                self.assertEqual(message.get("method"), "notifications/progress", message)
+                progress.append(message["params"])
+        self.assertGreaterEqual(len(progress), 2)
+        self.assertEqual({p["progressToken"] for p in progress}, {"p"})
+        self.assertGreater(progress[-1]["progress"], progress[0]["progress"])
+        self.assertLess(progress[-1]["progress"], progress[-1]["total"])
+        started = time.monotonic()
+        self.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+        self.send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        answer = self.read(10)
+        while answer is not None and "method" in answer:
+            answer = self.read(10)
+        self.assertEqual(answer, {"jsonrpc": "2.0", "id": 2, "result": {}})  # (and nothing for id 1)
+        self.assertLess(time.monotonic() - started, 2.0)
+        # what was scanned is kept, and the same search ends where a whole one does
+        self.search(3, pattern="void", max_seconds=30)
+        rest = self.result(self.read(10))
+        self.assertTrue(rest["total_is_exact"])
+        self.assertEqual([m["class_id"] for m in rest["matches"]], expected)
+        self.assertGreaterEqual(len(self.worker_pids()), 2)
+
+    def test_one_thread_keeps_to_the_limit_too(self):
+        import time
+
+        self.start(threads=1)
+        started = time.monotonic()
+        self.search(1, pattern="return", max_seconds=0.5)
+        got = self.result(self.read(10))
+        self.assertLess(time.monotonic() - started, 0.5 + 2.0)
+        self.assertEqual(got["stop_reason"], "time_budget_reached")
+        self.assertGreater(got["scanned_classes"], 0)
+        started = time.monotonic()
+        self.search(2, got["resume_token"], pattern="return", max_seconds=0.5)
+        more = self.result(self.read(10))
+        self.assertLess(time.monotonic() - started, 0.5 + 2.0)
+        self.assertGreater(more["scanned_classes"], got["scanned_classes"])
+        self.assertEqual(self.worker_pids(), set())
 
 
 if __name__ == "__main__":

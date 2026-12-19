@@ -2,7 +2,7 @@
 """
 Does the code search with the DEX prefilter find what a full scan finds?
 
-    python tests/compare_code_prefilter.py <apk or dex> [--sample N] [--seed N] [--full N] [--all]
+    python tests/compare_code_prefilter.py <apk or dex> [--sample N] [--seed N] [--full N] [--all] [--words]
 
 Decompiles every class of the input once, the way `search_source(scope="code")`
 does without a prefilter, and keeps the text. Then, for a few hundred
@@ -13,7 +13,8 @@ drawn from the text itself), compares
     the classes `search_source` returns for it        (prefiltered)
 
 and says for how many patterns the prefilter was used and how many classes
-it left to decompile. `--full N` also runs the first N patterns through
+it left to decompile. Before that it checks every word of every class
+(`unaccounted`; `--words` stops there). `--full N` also runs the first N patterns through
 `search_source(prefilter=False)`, to show the kept text is that scan.
 Exit status 1 if any pattern differs.
 
@@ -35,6 +36,8 @@ FIXED = [
     ("SharedPreferences", False), ("android.util.Log", False), ("startActivity(", False),
     ("Base64.decode", False), ("https://", False), ("getSystemService", False),
     ("MessageDigest", False), ("System.loadLibrary", False), ("onCreate", False),
+    ("Content-Length", False), ("Accept-Encoding", False), ("text/plain", False), ("User-Agent", False),
+    ("invoke-super", False), ("application/json", False), ("http://", False), ("utf-8", False),
     ("return this", False), ("new StringBuilder", False), ("implements Runnable", False),
     ("throws IOException", False), ("// ASC", False), ("R.string", False),
     (r"getPackageInfo\(.*, 64\)", True), (r"Log\.[dew]\(", True), (r"\w+\(\)", True),
@@ -62,6 +65,84 @@ def decompile_all(session, prefix=None):
         except Exception:
             failed.append(cdesc)
     return sources, failed
+
+
+def unaccounted(session, sources, owners=None):
+    """What the prefilter rests on, checked on everything a decompiled
+    input says rather than on a sample of patterns:
+
+    - every run of letters and digits of a class is one the prefilter
+      gives up on, or one for which the class is a candidate;
+    - every two runs with only `-`, `/`, `:`, `#` between them, that no
+      literal of the decompiler has together, are together in a string of
+      the DEX for which the class is a candidate.
+
+    Returns (runs answered, pairs answered, {run or pair: classes lost})."""
+    from droidasc.asc_client import code_prefilter, platform_api
+
+    index = session._code_search_index()
+    words, text = session._other_names_text()
+    platform = platform_api.get()
+    written = code_prefilter.decompiler_text()
+    where = {c: (e, l) for e, l, _d, classes in session._ensure_dex_catalog() for c in classes}
+    tight = code_prefilter._NEVER_BETWEEN_WRITTEN
+    runs, pairs = {}, {}
+    for cdesc, source in sources.items():
+        low = source.lower()
+        found = list(code_prefilter._PIECE.finditer(low))
+        for match in found:
+            runs.setdefault(match.group(), set()).add(cdesc)
+        for left, right in zip(found, found[1:]):
+            if left.end() < right.start() and tight.issuperset(low[left.end() : right.start()]):
+                pairs.setdefault((left.group(), right.group(), low[left.start() : right.end()]), set()).add(cdesc)
+
+    tops = {}
+
+    def holders(numbers):
+        """The classes searched whose text has that of these classes."""
+        out = set()
+        for number in numbers:
+            desc = index.classes[number]
+            if desc not in tops:
+                chain, at = [], desc
+                while at is not None and at not in sources and at in where and at not in chain:
+                    chain.append(at)
+                    if owners is not None:
+                        at = owners.get(at)
+                    else:
+                        at = session.asc_handler.member_owner(session._load_dex_bytes(*where[at]), at)
+                tops[desc] = at if at in sources else None
+            if tops[desc] is not None:
+                out.add(tops[desc])
+        return out
+
+    memo = {}
+
+    def of(piece, from_the_dex):
+        key = (piece, from_the_dex)
+        if key not in memo:
+            got = index.candidates_of_piece(piece, platform, words, from_the_dex=from_the_dex)[0]
+            memo[key] = None if got is None else holders(got)
+        return memo[key]
+
+    lost, answered_runs, answered_pairs = {}, 0, 0
+    for run, classes in runs.items():
+        cands = of(run, False)
+        if cands is None:
+            continue
+        answered_runs += 1
+        if classes - cands:
+            lost[run] = sorted(classes - cands)[:3]
+    for (left, right, pair), classes in pairs.items():
+        if pair in written or pair in text:
+            continue
+        cands = of(pair, True)
+        if cands is None:
+            continue
+        answered_pairs += 1
+        if classes - cands:
+            lost[pair] = sorted(classes - cands)[:3]
+    return answered_runs, answered_pairs, lost
 
 
 def drawn_patterns(sources, count, seed):
@@ -144,6 +225,7 @@ def main(argv=None):
     parser.add_argument("--full", type=int, default=3)
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--all", action="store_true", help="also run the searches that are not prefiltered")
+    parser.add_argument("--words", action="store_true", help="only the check of every word, no searches")
     args = parser.parse_args(argv)
     from droidasc.mcp_server import AgentSession
 
@@ -152,6 +234,14 @@ def main(argv=None):
     sources, failed = decompile_all(session)
     print("full scan: %d classes decompiled (%d failed) in %.0f s" % (
         len(sources), len(failed), time.perf_counter() - started))
+    started = time.perf_counter()
+    runs, pairs, lost = unaccounted(session, sources)
+    print("every word of every class: %d words and %d pairs answered by the prefilter in %.0f s, %d lost" % (
+        runs, pairs, time.perf_counter() - started, len(lost)))
+    for what, classes in sorted(lost.items())[:20]:
+        print("  LOST %r in %s" % (what, classes))
+    if args.words:
+        return 1 if lost else 0
     patterns = FIXED + drawn_patterns(sources, args.sample, args.seed)
 
     def log(pattern, regex, got, expected, same):
@@ -172,7 +262,7 @@ def main(argv=None):
     print("patterns whose result differs from the full scan: %d" % len(differ))
     for pattern, regex, lost, extra in differ:
         print("  %r regex=%s: missing %s, extra %s" % (pattern, regex, lost[:5], extra[:5]))
-    return 1 if differ else 0
+    return 1 if differ or lost else 0
 
 
 if __name__ == "__main__":
