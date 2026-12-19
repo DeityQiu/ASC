@@ -1099,6 +1099,10 @@ def _selector_matches_method(selector_clean: str, d_name: str, j_name: str, d_de
     return False
 
 
+class AmbiguousClassName(ValueError):
+    """A short class name that several classes of the APK have."""
+
+
 class AgentSession:
     """Warm in-memory APK/DEX analysis session backing both `droidasc mcp` and CLI `--json`."""
 
@@ -1134,6 +1138,8 @@ class AgentSession:
         self._search_cache = OrderedDict()
         self._dex_catalog = None
         self._dex_buf_cache = OrderedDict()
+        self._short_names = None
+        self._short_name_hits = {}
 
     def _names_spec(self):
         if self.mapping_path or os.path.exists(self.project_file):
@@ -1152,6 +1158,8 @@ class AgentSession:
     def invalidate_cache(self):
         self._class_cache.clear()
         self._search_cache.clear()
+        self._short_names = None
+        self._short_name_hits.clear()
         self._reload_names()
 
     def _ensure_classes(self) -> list:
@@ -1188,8 +1196,82 @@ class AgentSession:
                     desc = cand
                     break
         if hit is None:
-            raise ValueError(f"Class {desc} not found in APK.")
+            found = self._classes_by_short_name(class_name)
+            if len(found) == 1:
+                desc = found[0]
+                hit = self.apk_handler.get_class_dex(desc)
+                if hit is not None:
+                    self._short_name_hits[class_name.strip()] = desc
+            elif found:
+                raise AmbiguousClassName(
+                    f"Class name '{class_name.strip()}' is ambiguous: {len(found)} classes match. "
+                    f"Candidates: {found[:5]}. Pass one of these class ids."
+                )
+        if hit is None:
+            near = self._closest_class_ids(class_name)
+            hint = f" Closest candidates: {near}." if near else ""
+            raise ValueError(f"Class {desc} not found in APK.{hint}")
         return desc, hit[0], hit[1]
+
+    def _short_name_index(self) -> dict:
+        """`$`-suffixes of the last path segment of every class id (and of its
+        renamed alias) -> class ids: `Inner`, `Outer$Inner` for `La/Outer$Inner;`."""
+        if self._short_names is None:
+            index = {}
+            for desc in self._ensure_classes():
+                shown = [desc]
+                alias = self.names.cls(desc) if self.names else None
+                if alias and alias != desc:
+                    shown.append(alias)
+                for text in shown:
+                    parts = text[1:-1].rsplit("/", 1)[-1].split("$")
+                    for start in range(len(parts)):
+                        key = "$".join(parts[start:])
+                        if key and not key.isdigit():
+                            index.setdefault(key, []).append((text, desc))
+            self._short_names = index
+        return self._short_names
+
+    def _classes_by_short_name(self, class_name: str) -> list:
+        """Class ids `class_name` names without (all of) its package:
+        `HeadersReader`, `http1.HeadersReader`, `Outer.Inner`, `Outer$Inner`."""
+        body = _format_class_descriptor(class_name)[1:-1]
+        if not body or body.startswith("["):
+            return []
+        segments = body.split("/")
+        index = self._short_name_index()
+        found = {}
+        # the last k segments may be nesting written with dots (`Outer.Inner`)
+        for nested in range(1, len(segments) + 1):
+            tail = "$".join(segments[-nested:])
+            lead = "/".join(segments[:-nested])
+            wanted = (lead + "/" if lead else "") + tail
+            for shown, desc in index.get(tail, ()):
+                inner = shown[1:-1]
+                if inner == wanted or inner.endswith(("/" + wanted, "$" + wanted)):
+                    found.setdefault(desc, None)
+        return sorted(found, key=lambda d: (d.count("$"), len(d), d))
+
+    def _closest_class_ids(self, class_name: str, max_items: int = 5) -> list:
+        wanted = _format_class_descriptor(class_name)[1:-1].replace("$", "/").rsplit("/", 1)[-1]
+        index = self._short_name_index()
+        keys = difflib.get_close_matches(wanted, list(index), n=max_items, cutoff=0.6)
+        if len(keys) < max_items:
+            low = wanted.lower()
+            keys += [k for k in index if k not in keys and low == k.lower()]
+        out = []
+        for key in keys:
+            for _shown, desc in index[key]:
+                if desc not in out:
+                    out.append(desc)
+        return out[:max_items]
+
+    def short_name_resolution(self, class_name) -> str:
+        """The class id `class_name` was resolved to by its short name in this
+        session, None if it was (or would have been) taken as written."""
+        if not isinstance(class_name, str):
+            return None
+        return self._short_name_hits.get(class_name.strip())
 
     def get_apk_summary(self) -> dict:
         t0 = time.perf_counter()
@@ -3638,7 +3720,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_classes",
-        "description": "List DEX class IDs ('Lcom/a/B;'). Filter by `prefix`/`query` (+`regex`). Returns `classes` (+`renamed`; `verbose` adds java_name).",
+        "description": "DEX class IDs ('Lcom/a/B;') by `prefix`/`query` (+`regex`): `classes` (+`renamed`; `verbose`: java_name).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3653,7 +3735,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_methods",
-        "description": "List methods of `class_name` grouped by `class_id` (outer then inner/lambda): `'m(desc)ret Lstart-end [flags]'` (native/abstract/bridges).",
+        "description": "Methods of `class_name` by `class_id` (outer, then inner/lambda): 'm(desc)ret Lstart-end [flags]'. Any `class_name`: ID, dotted or unique short name (`resolved_class_id`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3668,7 +3750,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_fields",
-        "description": "List DEX fields of `class_name`: [{field_id ('Lcls;->f:Type'), access?, java_name?, initial_value?}].",
+        "description": "DEX fields of `class_name`: [{field_id ('Lcls;->f:Type'), access?, java_name?, initial_value?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3718,7 +3800,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_dalvik_bytecode",
-        "description": "Paginated Dalvik (`offset`/`limit`, default 200) + DEX patch offsets (`code_item_offset`, `insns_offset`) & `tries` (`include_hex` adds hex).",
+        "description": "Dalvik by `offset`/`limit` (200) + DEX patch offsets (`code_item_offset`, `insns_offset`), `tries`; `include_hex` adds hex.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3756,7 +3838,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_manifest",
-        "description": "Decode AndroidManifest.xml: `component_type`+`only_exported` for components, or omit for raw `xml` (`max_lines`).",
+        "description": "AndroidManifest.xml: `component_type`+`only_exported` lists components, else raw `xml` (`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3768,7 +3850,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_resources",
-        "description": "Query resources.arsc (`ids`, `res_type`/`name`), `list_files=true` (res/, assets/), or decode XML/text at `file_path` (`start_line`/`max_lines`).",
+        "description": "resources.arsc by `ids` or `res_type`/`name`; `list_files` (res/, assets/); `file_path` decodes XML/text (`start_line`/`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3786,7 +3868,7 @@ MCP_TOOLS = [
     },
     {
         "name": "rename_symbol",
-        "description": "Persist rename (`target` + `new_name`, empty resets) or import ProGuard/R8 `import_mapping` path into `<apk>.asc.json`. DEX IDs stay immutable.",
+        "description": "Persist rename (`target`+`new_name`, empty resets) or `import_mapping` (ProGuard/R8 path) in `<apk>.asc.json`; DEX IDs never change.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3798,7 +3880,7 @@ MCP_TOOLS = [
     },
     {
         "name": "set_comment",
-        "description": "Save `//` note on `target` ('Lcom/a/B;'/'Lcls;->f:T'/'Lcls;->m(a)r') in `<apk>.asc.json` across sessions & `export` (empty deletes).",
+        "description": "Save `//` note on `target` (class/field/method ID) in `<apk>.asc.json`: kept across sessions and in `export` (empty deletes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3843,7 +3925,35 @@ class StdioMcpServer:
         self.session = session
 
     def dispatch_tool(self, name: str, arguments: dict) -> dict:
-        args = arguments or {}
+        args = dict(arguments or {})
+        written = args.get("class_name")
+        if not written and isinstance(args.get("target"), str) and "->" in args["target"]:
+            written = args["target"].split("->", 1)[0]
+        if (
+            name == "find_xrefs"
+            and written
+            and not args.get("fuzzy_class")
+            and not args.get("regex")
+        ):
+            # a member query matches raw DEX names: give it the class id a
+            # short name stands for (a platform class stays as written)
+            try:
+                args["class_name"] = self.session._locate_class_dex(written)[0]
+            except AmbiguousClassName:
+                raise
+            except ValueError:
+                pass
+        payload = self._dispatch(name, args)
+        resolved = self.session.short_name_resolution(written)
+        if (
+            resolved
+            and name not in ("rename_symbol", "set_comment")
+            and isinstance(payload, dict)
+        ):
+            payload = {"resolved_class_id": resolved, **payload}
+        return payload
+
+    def _dispatch(self, name: str, args: dict) -> dict:
         allowed = _MCP_ALLOWED_ARGS.get(name)
         if allowed is not None:
             unknown = set(args.keys()) - allowed

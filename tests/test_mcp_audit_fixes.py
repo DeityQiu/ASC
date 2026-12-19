@@ -271,5 +271,88 @@ class FidelityAlwaysPresentTests(AuditFixTestCase):
             self.assertEqual(whole["confidence"]["fidelity"], "verified_synthetic")
 
 
+class ShortClassNameTests(AuditFixTestCase):
+    """B4: `class_name: "Basics"` was `Class LBasics; not found`, without candidates."""
+
+    def test_a_unique_short_name_resolves_in_every_class_tool(self):
+        server = self.server()
+        calls = (
+            ("list_methods", {"class_name": "Basics"}),
+            ("list_fields", {"class_name": "Basics"}),
+            ("get_class_source", {"class_name": "Basics", "max_lines": 1}),
+            ("get_method_source", {"class_name": "Basics", "method": "<init>"}),
+            ("get_method_source", {"target": "Basics-><init>"}),
+            ("get_dalvik_bytecode", {"class_name": "Basics", "limit": 1}),
+        )
+        for name, arguments in calls:
+            with self.subTest(tool=name, arguments=arguments):
+                got, is_error = self.call(server, name, arguments)
+                self.assertFalse(is_error, got)
+                self.assertEqual(got["resolved_class_id"], "Lcorpus/Basics;")
+                self.assertEqual(got["class_id"], "Lcorpus/Basics;")
+        # a name taken as written is not reported as resolved
+        full, _ = self.call(server, "list_fields", {"class_name": "corpus.Basics"})
+        self.assertNotIn("resolved_class_id", full)
+
+    def test_nested_and_partly_qualified_names(self):
+        server = self.server()
+        for written in ("Basics.Nested", "Basics$Nested", "Nested"):
+            with self.subTest(written=written):
+                got, is_error = self.call(server, "list_fields", {"class_name": written})
+                self.assertFalse(is_error, got)
+                self.assertEqual(got["resolved_class_id"], "Lcorpus/Basics$Nested;")
+        got, _ = self.call(server, "list_fields", {"class_name": "corpus.Basics.Nested"})
+        self.assertEqual(got["class_id"], "Lcorpus/Basics$Nested;")
+
+    def test_find_xrefs_takes_the_short_name_too(self):
+        server = self.server()
+        ids = MissingXrefTargetTests.method_ids(self, server, "corpus.Basics")
+        for method_id in ids:
+            full, _ = self.call(server, "find_xrefs", {"find_type": "method", "value": method_id})
+            if full["total"]:
+                break
+        name = method_id.split("->")[1].split("(")[0]
+        short, is_error = self.call(server, "find_xrefs", {
+            "find_type": "method", "class_name": "Basics", "value": name, "exact": True,
+        })
+        self.assertFalse(is_error, short)
+        self.assertEqual(short["resolved_class_id"], "Lcorpus/Basics;")
+        self.assertGreaterEqual(short["total"], full["total"])
+        # a class the APK only refers to stays as written
+        platform, is_error = self.call(server, "find_xrefs", {
+            "find_type": "method", "class_name": "java.lang.StringBuilder", "value": "toString",
+        })
+        self.assertFalse(is_error, platform)
+        self.assertGreater(platform["total"], 0)
+        self.assertNotIn("resolved_class_id", platform)
+
+    def test_ambiguous_and_unknown_names_list_candidates(self):
+        server = self.server()
+        classes, _ = self.call(server, "list_classes", {"limit": 500})
+        lambdas = [c for c in classes["classes"] if c.endswith("$$ExternalSyntheticLambda0;")]
+        self.assertGreater(len(lambdas), 1)
+        for name, arguments in (
+            ("list_methods", {"class_name": "ExternalSyntheticLambda0"}),
+            ("find_xrefs", {"find_type": "method", "class_name": "ExternalSyntheticLambda0", "value": "run"}),
+        ):
+            got, is_error = self.call(server, name, arguments)
+            self.assertTrue(is_error, got)
+            self.assertIn("ambiguous: %d classes match" % len(lambdas), got["error"])
+            listed = [c for c in lambdas if c in got["error"]]
+            self.assertEqual(len(listed), min(5, len(lambdas)))
+
+        got, is_error = self.call(server, "list_methods", {"class_name": "Basic"})
+        self.assertTrue(is_error)
+        self.assertIn("Class LBasic; not found in APK.", got["error"])
+        self.assertIn("Lcorpus/Basics;", got["error"])
+        self.assertLessEqual(got["error"].count("';") + got["error"].count(";'"), 10)
+
+    def test_writes_do_not_take_short_names(self):
+        server = self.server()
+        self.call(server, "list_fields", {"class_name": "Basics"})
+        got, _ = self.call(server, "set_comment", {"target": "Basics->x:I", "text": ""})
+        self.assertNotIn("resolved_class_id", got)
+
+
 if __name__ == "__main__":
     unittest.main()
