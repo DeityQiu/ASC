@@ -722,6 +722,66 @@ class Probe {
             )
             subprocess.run([JAVAC, '-d', str(root), '-cp', str(root / 'sample'), str(source)], check=True)
 
+    def test_inactive_non_enum_stubs_expose_return_type_twins(self):
+        from droidasc.gates.invoke_check import build_stubs
+        from test_corpus import _build_custom_dex
+
+        ret_null = (1, 1, 0, lambda _: b'\x12\x00\x11\x00')
+        specs = [
+            {'desc': b'Lp/StateA;', 'access': 0x601, 'super': b'Ljava/lang/Object;'},
+            {'desc': b'Lp/StateB;', 'access': 0x601, 'super': b'Ljava/lang/Object;'},
+            {'desc': b'Lp/StateC;', 'access': 0x601, 'super': b'Ljava/lang/Object;'},
+            {
+                'desc': b'Lp/IHost;', 'access': 0x601, 'super': b'Ljava/lang/Object;',
+                'virtuals': [(b'getState', b'Lp/StateB;', (), 0x401, None)],
+            },
+            {
+                'desc': b'Lp/BaseVM;', 'access': 0x401, 'super': b'Ljava/lang/Object;',
+                'interfaces': [b'Lp/IHost;'],
+                'virtuals': [
+                    # Two unrelated return types where StateB satisfies IHost (matching AssemViewModel).
+                    (b'getState', b'Lp/StateA;', (), 0x0011, ret_null),
+                    (b'getState', b'Lp/StateB;', (), 0x1041, ret_null),
+                ],
+            },
+            {
+                'desc': b'Lp/SubVM;', 'access': 0x401, 'super': b'Lp/BaseVM;',
+                'virtuals': [
+                    # Single method whose return clashes with ancestor twins (matching AssemListViewModel).
+                    (b'getState', b'Lp/StateC;', (), 0x0011, ret_null),
+                ],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dex = root / 'classes.dex'
+            dex.write_bytes(_build_custom_dex(specs))
+            by_mode = {}
+            sub_by_mode = {}
+            for mode, active in (('sample', set()), ('full', None)):
+                stubs = root / mode
+                model = _load_dex_model(str(dex), 'all', active_entries=active)
+                try:
+                    build_stubs(model, stubs)
+                finally:
+                    _reset_util_hooks()
+                by_mode[mode] = parse_class_file((stubs / 'p/BaseVM.class').read_bytes())['methods']
+                sub_by_mode[mode] = parse_class_file((stubs / 'p/SubVM.class').read_bytes())['methods']
+            self.assertEqual(set(by_mode['sample'].keys()), set(by_mode['full'].keys()))
+            self.assertEqual(set(sub_by_mode['sample'].keys()), set(sub_by_mode['full'].keys()))
+            self.assertIn(('getState_2', '()Lp/StateA;'), by_mode['sample'])
+            self.assertIn(('getState', '()Lp/StateB;'), by_mode['sample'])
+            self.assertIn(('getState_3', '()Lp/StateC;'), sub_by_mode['sample'])
+            source = root / 'User.java'
+            source.write_text(
+                'package p; class User {'
+                ' StateA read(BaseVM vm) { return vm.getState_2(); }'
+                ' StateC readSub(SubVM vm) { return vm.getState_3(); }'
+                ' }',
+                encoding='utf-8',
+            )
+            subprocess.run([JAVAC, '-d', str(root), '-cp', str(root / 'sample'), str(source)], check=True)
+
     def test_stub_varargs_requires_a_trailing_array(self):
         import zipfile
         from droidasc.gates.invoke_check import build_stubs

@@ -6289,7 +6289,41 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
         return ''.join(out)
 
     prev_dex = None
-    enum_headers = None
+    dex_headers = None
+    app_siblings = getattr(model.get('handler'), 'siblings', None)
+    _anc_sig_rets_cache = {}
+
+    def _own_sig_rets(anc_desc: str):
+        res = _anc_sig_rets_cache.get(anc_desc)
+        if res is not None:
+            return res
+        rec = cls_records.get(anc_desc)
+        if rec is None:
+            _anc_sig_rets_cache[anc_desc] = {}
+            return {}
+        adex, _, acdef, _ = rec
+        m_map = {}
+        for am in acdef.methods:
+            if (am.access_flags & 0x000A) or am.name in ('<init>', '<clinit>'):
+                continue
+            ap = adex.get_prototype(am.proto_idx)
+            apk = (am.name, ''.join(p.descriptor for p in ap.parameters_type))
+            ar = adex.get_type(ap.return_type_idx).descriptor
+            if apk not in m_map:
+                m_map[apk] = ar
+            elif m_map[apk] != ar:
+                m_map[apk] = None
+        _anc_sig_rets_cache[anc_desc] = m_map
+        return m_map
+
+    def _get_dex_headers(cur_dex):
+        nonlocal dex_headers
+        if dex_headers is None:
+            from droidasc.asc_client.constructions import Constructions
+            dex_headers = Constructions(cur_dex, None)
+            dex_headers.app = app_siblings
+        return dex_headers
+
     written_bins = set()
     iter_items = (
         ((d, cls_records[d]) for d in only_descs if d in cls_records)
@@ -6303,16 +6337,13 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
         written_bins.add(this_bin)
         if dex is not prev_dex:
             prev_dex = dex
-            enum_headers = None
+            dex_headers = None
             enums._tables.clear()
         if cons is None and cdef_flags & 0x4000:
             # An active DEX can call a custom values/valueOf implementation
             # in an unsampled one. Resolve the same alias as its Java source
             # without constructing a reference graph for the inactive DEX.
-            if enum_headers is None:
-                from droidasc.asc_client.constructions import Constructions
-                enum_headers = Constructions(dex, None)
-            cons = enum_headers
+            cons = _get_dex_headers(dex)
             enums._tables.pop(('outline', desc), None)
         util.set_constructions(cons)
 
@@ -6554,6 +6585,9 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
 
         raw_methods = []
         own_inits = set()
+        seen_sig_keys = set()
+        has_dup_sig = False
+        inst_sigs = []
         for m in cdef.methods:
             proto = dex.get_prototype(m.proto_idx)
             p_str = ''.join(p.descriptor for p in proto.parameters_type)
@@ -6568,8 +6602,44 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             raw_methods.append((m.name, raw_desc, flags))
             if m.name == '<init>':
                 own_inits.add(raw_desc)
+            elif m.name != '<clinit>':
+                sk = (m.name, p_str)
+                if sk in seen_sig_keys:
+                    has_dup_sig = True
+                else:
+                    seen_sig_keys.add(sk)
+                if not (flags & 0x000A):
+                    inst_sigs.append((sk, r_str))
 
-        static_twins, inst_twins = enums._twins_of(desc)
+        if cons is None and (has_dup_sig or inst_sigs):
+            needs_twins = has_dup_sig
+            if not needs_twins and inst_sigs:
+                seen_anc = {desc}
+                todo_anc = list(supers_of.get(desc) or ())
+                while todo_anc and len(seen_anc) < 64 and not needs_twins:
+                    anc = todo_anc.pop(0)
+                    if not anc or anc == 'Ljava/lang/Object;' or anc in seen_anc:
+                        continue
+                    seen_anc.add(anc)
+                    amap = _own_sig_rets(anc)
+                    if amap:
+                        for sk, r_str in inst_sigs:
+                            if sk in amap and amap[sk] != r_str:
+                                needs_twins = True
+                                break
+                    todo_anc.extend(supers_of.get(anc) or ())
+            if needs_twins:
+                # Resolve return-type twin aliases (e.g. AssemViewModel.getState_2,
+                # AssemListViewModel.getState_3) on unsampled DEX classes without
+                # paying the FindRefManager or full-APK ancestor-walk cost for plain classes.
+                cons = _get_dex_headers(dex)
+                enums._tables.pop(('outline', desc), None)
+                util.set_constructions(cons)
+
+        if cons is not None:
+            static_twins, inst_twins = enums._twins_of(desc)
+        else:
+            static_twins, inst_twins = {}, {}
         resolved_methods = []
         param_groups = {}
         for mname, raw_desc, mflags in raw_methods:
@@ -6577,17 +6647,20 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                 resolved_methods.append(('<init>', raw_desc, mflags, '<init>'))
                 continue
             shown = util.java_name(mname)
-            if mflags & 0x8:
-                final_name = (
-                    static_twins.get((mname, raw_desc))
-                    or enums.static_name(desc, mname, raw_desc)
-                    or shown
-                )
+            if cons is not None:
+                if mflags & 0x8:
+                    final_name = (
+                        static_twins.get((mname, raw_desc))
+                        or enums.static_name(desc, mname, raw_desc)
+                        or shown
+                    )
+                else:
+                    tw = inst_twins.get((mname, raw_desc)) or enums.inherited_instance_twin_name(
+                        desc, mname, raw_desc
+                    )
+                    final_name = tw or shown
             else:
-                tw = inst_twins.get((mname, raw_desc)) or enums.inherited_instance_twin_name(
-                    desc, mname, raw_desc
-                )
-                final_name = tw or shown
+                final_name = shown
             resolved_methods.append((final_name, raw_desc, mflags, mname))
             pkey = (final_name, raw_desc[: raw_desc.index(')') + 1], bool(mflags & 0x8))
             param_groups.setdefault(pkey, []).append(
