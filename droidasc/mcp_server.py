@@ -1145,6 +1145,9 @@ class AgentSession:
         self._short_name_hits = {}
         self._code_index = None
 
+    # whether this process has decompiled a class (see search_source)
+    _scan_warm = False
+
     # Set by the server: called as checkpoint(done, total) where a long
     # tool can be stopped with nothing left half-done. It raises
     # RequestCancelled if the client has cancelled the request.
@@ -3496,10 +3499,128 @@ class AgentSession:
             words.update(code_prefilter.pieces(text))
         return "\n".join(sorted(words)), text
 
-    def _scans_in_parallel(self, classes: int, prefix) -> bool:
-        """Whether a code search of every class goes to the worker
-        processes of export.grep."""
-        return not prefix and self.threads > 1 and 64 < classes <= 10000
+    # classes a worker takes at a time: what a search that has to stop
+    # (time, limit, cancellation) waits for is the batches in hand
+    SCAN_BATCH = 2
+
+    def _scans_in_parallel(self, classes: int) -> bool:
+        """Whether the classes left of a code search are worth worker
+        processes, and these can be had: they are forks of this process
+        (the session, the candidates and the pattern are theirs without
+        being sent), which asc_client/apk/worker.py allows only on POSIX
+        and from a process with one thread."""
+        if self.threads <= 1 or classes < 8 * self.SCAN_BATCH:
+            return False
+        from droidasc.asc_client.apk import worker
+
+        return worker._process_pool_context() is not None
+
+    def _scan_class(self, scan, idx: int):
+        """(None, a match or an error of candidate idx; whether it was
+        decompiled here). A class written inside another candidate is that
+        one's to search."""
+        cands, cand_set, matcher, names_only, ctx = scan
+        entry, l_idx, _dname, cdesc = cands[idx]
+        cached_cls = self._class_cache.get(cdesc)
+        decompiled = False
+        if cached_cls is not None:
+            source = cached_cls["source"]
+        else:
+            try:
+                dex_bytes = self._load_dex_bytes(entry, l_idx)
+                owner = self.asc_handler.member_owner(dex_bytes, cdesc)
+                if owner is not None and owner in cand_set:
+                    return None, False
+                source = self.asc_handler.getclass(dex_bytes, cdesc)
+                decompiled = True
+            except Exception as exc:
+                return {"class_id": cdesc, "error": f"{type(exc).__name__}: {exc}"}, True
+        if not matcher.search(source):
+            return None, decompiled
+        if names_only:
+            return {"class_id": cdesc}, decompiled
+        src_lines = source.split("\n")
+        hit_nums = [num for num, ln in enumerate(src_lines) if matcher.search(ln)]
+        shown = set()
+        for num in hit_nums:
+            shown.update(range(max(0, num - ctx), min(len(src_lines), num + ctx + 1)))
+        hit_set = set(hit_nums)
+        line_items = []
+        for num in sorted(shown):
+            ent = {"line": num + 1, "text": src_lines[num]}
+            if ctx > 0:
+                ent["is_match"] = num in hit_set
+            line_items.append(ent)
+        return {"class_id": cdesc, "lines": line_items}, decompiled
+
+    def _scan_on_workers(self, state, scan, take, stop):
+        """Go on with a code search from state["next_idx"] on self.threads
+        forks of this process, SCAN_BATCH classes at a time, taking the
+        batches in the order of the candidates: next_idx is at all times
+        the number of candidates searched, as in the loop of one process.
+
+        Returns why it stopped (None: no candidate is left). It looks at
+        the clock, the limit and the client every 50 ms; when it has to
+        stop it hands out no more batches and waits for those the workers
+        have begun: one each, and one more the pool has already passed on.
+        What it overruns `max_seconds` by is the time of two batches, well
+        under a second unless a class among them is very large."""
+        from collections import deque
+        from concurrent.futures import ProcessPoolExecutor, TimeoutError as NotYet
+        from concurrent.futures.process import BrokenProcessPool
+        from droidasc.asc_client.apk import worker
+
+        global _SCAN
+        cands = scan[0]
+        total = len(cands)
+        handed = state["next_idx"]
+        batches = deque()  # (future, first candidate, one past the last)
+        stop_reason = None
+        _SCAN = (self, scan)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pool = ProcessPoolExecutor(
+            max_workers=self.threads, mp_context=worker._process_pool_context()
+        )
+        try:
+            while True:
+                while not stop_reason and handed < total and len(batches) < self.threads * 3:
+                    end = min(total, handed + self.SCAN_BATCH)
+                    batches.append((pool.submit(_scan_batch, handed, end), handed, end))
+                    handed = end
+                if not batches:
+                    break
+                future, start, end = batches[0]
+                try:
+                    results = future.result(timeout=0.05)
+                except NotYet:
+                    results = None
+                except BrokenProcessPool:
+                    # (a worker was killed: the loop of one process goes
+                    # on from next_idx at the next call)
+                    stop_reason = stop_reason or "workers_lost"
+                    break
+                if results is not None:
+                    batches.popleft()
+                    for found in results:
+                        take(found)
+                    state["next_idx"] = end
+                    if end >= total:
+                        state["exhausted"] = True
+                if self.checkpoint is not None:
+                    self.checkpoint(state["next_idx"], total)
+                if not stop_reason and not state["exhausted"]:
+                    stop_reason = stop()
+                    if stop_reason:
+                        # the batches no worker has begun are given up
+                        while batches and batches[-1][0].cancel():
+                            batches.pop()
+                            handed = batches[-1][2] if batches else state["next_idx"]
+        finally:
+            _SCAN = None
+            pool.shutdown(wait=True, cancel_futures=True)
+        return None if state["exhausted"] else stop_reason
+
 
     def _prefilter_code_search(self, pattern: str, regex: bool, flags: int, candidates: list):
         """(the candidates whose source can hold a match, the pieces of the
@@ -3770,21 +3891,7 @@ class AgentSession:
             cand_set = {c[3] for c in candidates}
             in_scope = len(candidates)
             if prefilter:
-                kept, prefilter = self._prefilter_code_search(pattern, regex, flags, candidates)
-                if (
-                    not isinstance(prefilter, str)
-                    and self._scans_in_parallel(len(candidates), norm_prefix)
-                    and len(kept) * 3 * self.threads > 4 * len(candidates)
-                ):
-                    # the classes left are decompiled one after another,
-                    # all of them by the worker processes at once (about
-                    # 0.85 of a class per thread: Clash, 4 threads)
-                    prefilter = (
-                        f"off: {len(kept)} of {len(candidates)} classes can match; "
-                        f"scanning all of them on {self.threads} threads is faster"
-                    )
-                else:
-                    candidates = kept
+                candidates, prefilter = self._prefilter_code_search(pattern, regex, flags, candidates)
             else:
                 prefilter = "off: not asked for"
             state = {
@@ -3803,128 +3910,45 @@ class AgentSession:
 
         stop_reason = None
         cands = state["candidates"]
-        cand_set = state["cand_set"]
-        if (
-            not state["exhausted"]
-            and state["next_idx"] == 0
-            and self._scans_in_parallel(len(cands), norm_prefix)
-            # (the workers of export.grep decompile every class of the APK)
-            and isinstance(state["prefilter"], str)
-        ):
-            from droidasc.asc_client import export
+        deadline = t0 + max_seconds if max_seconds and max_seconds > 0 else None
+        scan = (cands, state["cand_set"], matcher, names_only, ctx)
 
-            found = export.grep(
-                self.apk_path,
-                pattern,
-                regex=regex,
-                ignore_case=ignore_case,
-                prefix=None,
-                threads=max(1, self.threads),
-                context=ctx,
-                names=self._names_spec(),
-                limit=need,
-            )
-            for cls_desc, lines in found:
-                if self.checkpoint is not None:
-                    try:
-                        self.checkpoint(len(state["matches"]), None)
-                    except BaseException:
-                        # the workers hand back classes in no order: there
-                        # is no place to go on from, the search starts over
-                        self._search_cache.pop(cache_key, None)
-                        found.close()
-                        raise
-                if cls_desc is None:
-                    for failed_cls, err_msg in lines:
-                        state["errors"].append({"class_id": failed_cls, "error": err_msg})
-                    continue
-                if names_only:
-                    state["matches"].append({"class_id": cls_desc})
-                else:
-                    line_items = []
-                    for num, txt, hit in lines:
-                        ent = {"line": num, "text": txt}
-                        if ctx > 0:
-                            ent["is_match"] = bool(hit)
-                        line_items.append(ent)
-                    state["matches"].append({"class_id": cls_desc, "lines": line_items})
-            if len(state["matches"]) < need:
-                state["next_idx"] = len(cands)
-                state["exhausted"] = True
-            else:
-                stop_reason = "limit_reached"
-                seen_matched = {m["class_id"] for m in state["matches"]}
-                state["candidates"] = [c for c in cands if c[3] not in seen_matched]
-                state["cand_set"] = {c[3] for c in state["candidates"]}
-                cands = state["candidates"]
-                cand_set = state["cand_set"]
+        def take(found):
+            """What one class gave: None, a match, or an error."""
+            if found is None:
+                return
+            state["errors" if "error" in found else "matches"].append(found)
 
-        while not state["exhausted"] and len(state["matches"]) < need:
+        def stop():
+            if len(state["matches"]) >= need:
+                return "limit_reached"
+            if deadline is not None and time.perf_counter() >= deadline:
+                return "time_budget_reached"
+            return None
+
+        if state["next_idx"] >= len(cands):
+            state["exhausted"] = True
+        # (enough is found already: a page of a search that was scanned further)
+        scanning = not state["exhausted"] and len(state["matches"]) < need
+        parallel = scanning and self._scans_in_parallel(len(cands) - state["next_idx"])
+        # The first class goes through this process, so that the tables of
+        # the APK are read once and the workers are born with them.
+        while scanning and not state["exhausted"] and not stop_reason and (not parallel or not self._scan_warm):
             idx = state["next_idx"]
-            if idx >= len(cands):
-                state["exhausted"] = True
-                break
             if self.checkpoint is not None:
                 # (between two classes: what is found so far stays with
                 # the search, which a later call can go on with)
                 self.checkpoint(idx, len(cands))
-            entry, l_idx, _dname, cdesc = cands[idx]
+            found, decompiled = self._scan_class(scan, idx)
+            self._scan_warm = self._scan_warm or decompiled
+            take(found)
             state["next_idx"] = idx + 1
-
-            cached_cls = self._class_cache.get(cdesc)
-            if cached_cls is not None:
-                source = cached_cls["source"]
-            else:
-                try:
-                    dex_bytes = self._load_dex_bytes(entry, l_idx)
-                    owner = self.asc_handler.member_owner(dex_bytes, cdesc)
-                    if owner is not None and owner in cand_set:
-                        if state["next_idx"] >= len(cands):
-                            state["exhausted"] = True
-                        continue
-                    source = self.asc_handler.getclass(dex_bytes, cdesc)
-                except Exception as exc:
-                    state["errors"].append(
-                        {"class_id": cdesc, "error": f"{type(exc).__name__}: {exc}"}
-                    )
-                    if state["next_idx"] >= len(cands):
-                        state["exhausted"] = True
-                    continue
-
-            if matcher.search(source):
-                if names_only:
-                    state["matches"].append({"class_id": cdesc})
-                else:
-                    src_lines = source.split("\n")
-                    hit_nums = [
-                        num for num, ln in enumerate(src_lines) if matcher.search(ln)
-                    ]
-                    shown = set()
-                    for num in hit_nums:
-                        shown.update(
-                            range(
-                                max(0, num - ctx),
-                                min(len(src_lines), num + ctx + 1),
-                            )
-                        )
-                    hit_set = set(hit_nums)
-                    line_items = []
-                    for num in sorted(shown):
-                        ent = {"line": num + 1, "text": src_lines[num]}
-                        if ctx > 0:
-                            ent["is_match"] = num in hit_set
-                        line_items.append(ent)
-                    state["matches"].append({"class_id": cdesc, "lines": line_items})
-
             if state["next_idx"] >= len(cands):
                 state["exhausted"] = True
                 break
-            if len(state["matches"]) >= need:
-                stop_reason = "limit_reached"
-                break
-            if max_seconds and max_seconds > 0 and (time.perf_counter() - t0) >= max_seconds:
-                stop_reason = "time_budget_reached"
-                break
+            stop_reason = stop()
+        if scanning and parallel and not state["exhausted"] and not stop_reason:
+            stop_reason = self._scan_on_workers(state, scan, take, stop)
 
         page = state["matches"][offset : offset + limit]
         next_off = offset + len(page)
@@ -4231,6 +4255,17 @@ def server_version() -> str:
                 pass
         _SERVER_VERSION = version
     return _SERVER_VERSION
+
+
+# (session, (candidates, their set, pattern, names_only, context)) of the
+# code search that has forked the workers: theirs by the fork
+_SCAN = None
+
+
+def _scan_batch(start: int, end: int):
+    """In a worker: what the candidates start..end-1 of the search gave."""
+    session, scan = _SCAN
+    return [session._scan_class(scan, idx)[0] for idx in range(start, end)]
 
 
 class RequestCancelled(BaseException):
