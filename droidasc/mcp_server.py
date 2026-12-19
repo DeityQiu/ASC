@@ -1143,6 +1143,7 @@ class AgentSession:
         self._dex_buf_cache = OrderedDict()
         self._short_names = None
         self._short_name_hits = {}
+        self._code_index = None
 
     def _names_spec(self):
         if self.mapping_path or os.path.exists(self.project_file):
@@ -3452,6 +3453,90 @@ class AgentSession:
             self._dex_buf_cache.popitem(last=False)
         return chosen
 
+    def _code_search_index(self):
+        """What every class names in its DEX (code_prefilter.Index), read
+        once per session: about a second for 28,000 classes."""
+        if self._code_index is None:
+            from dadguard.decompiler.writer import string as written
+            from droidasc.asc_client import code_prefilter
+            from droidasc.asc_core.utils.tinydex import DEX
+
+            index = code_prefilter.Index()
+            for dex_name, dex_buf in self._iter_all_logical_dex():
+                dex = DEX.parse(memoryview(dex_buf), dex_name)
+                try:
+                    strings = [str(dex.strings[i]) for i in range(dex.header.strings[1])]
+                finally:
+                    dex.close()
+                index.add_dex(dex_buf, strings, written)
+            self._code_index = index
+        return self._code_index
+
+    def _other_names_text(self) -> str:
+        """Lower-case text of every name a source can show that no DEX has:
+        resource names (`/* R.string.app_name */`), and the renames and
+        comments of the mapping and the project file."""
+        from droidasc.asc_client import code_prefilter, resources
+
+        words = set()
+        table = resources.load(self.apk_path) if zipfile.is_zipfile(self.apk_path) else None
+        if table is not None:
+            for _number, kind, name in table.entries():
+                words.update(code_prefilter.pieces(kind))
+                words.update(code_prefilter.pieces(name))
+        if self.names:
+            words.update(
+                code_prefilter.pieces(json.dumps(self.names.to_json(), ensure_ascii=False))
+            )
+        return "\n".join(sorted(words))
+
+    def _prefilter_code_search(self, pattern: str, regex: bool, flags: int, candidates: list):
+        """(the candidates whose source can hold a match, the pieces of the
+        pattern that said so) or (candidates, why not): see code_prefilter."""
+        from droidasc.asc_client import code_prefilter, platform_api
+
+        if regex:
+            literals = code_prefilter.required_literals(pattern, flags)
+            if not literals:
+                return candidates, "off: the regex has no literal text every match must contain"
+        else:
+            literals = [pattern]
+        try:
+            index = self._code_search_index()
+            if flags & re.IGNORECASE and index.folds_oddly():
+                return candidates, "off: ignore_case, and the app has letters with more than one lower case"
+            found, used, direct = index.candidates(
+                literals, platform_api.get(), self._other_names_text()
+            )
+        except Exception as exc:
+            return candidates, f"off: {type(exc).__name__}: {exc}"
+        if found is None:
+            why = sorted(set(used.values())) or ["no run of 3+ letters or digits"]
+            return candidates, (
+                "off: the pattern has no part only a DEX reference can produce (" + ", ".join(why) + ")"
+            )
+        # a class is written inside the class that holds it: keep what
+        # holds a candidate, as far up as the search goes
+        where = {c[3]: c for c in candidates}
+        keep, likely = set(), set()
+        # (the classes that name the text themselves first, then those
+        # that only use one of them: a match is found sooner, the set of
+        # matches is the same)
+        for numbers, group in ((direct, likely), (found, keep)):
+            for number in sorted(numbers):
+                desc = index.classes[number]
+                while desc in where and desc not in group:
+                    group.add(desc)
+                    entry, l_idx = where[desc][0], where[desc][1]
+                    try:
+                        desc = self.asc_handler.member_owner(self._load_dex_bytes(entry, l_idx), desc)
+                    except Exception:
+                        return candidates, "off: the class that holds a candidate could not be told"
+        keep |= likely
+        ordered = [c for c in candidates if c[3] in likely]
+        ordered += [c for c in candidates if c[3] in keep and c[3] not in likely]
+        return ordered, used
+
     def search_source(
         self,
         pattern: str,
@@ -3467,8 +3552,12 @@ class AgentSession:
         verbose: bool = False,
         resume_token: str = None,
         cursor: bool = False,
+        prefilter: bool = True,
     ) -> dict:
-        """scope="code" keeps two positions apart. `offset` pages through
+        """prefilter=False: decompile every class in scope, as before
+        code_prefilter (what tests/compare_code_prefilter.py compares with).
+
+        scope="code" keeps two positions apart. `offset` pages through
         the matches a scan has found. How far the scan has come is the
         server's to remember: a scan that stopped early (limit or time)
         hands out a `resume_token`, and the same search called again with
@@ -3627,6 +3716,7 @@ class AgentSession:
             bool(ignore_case),
             ctx,
             bool(names_only),
+            bool(prefilter),
         )
         state = self._search_cache.get(cache_key)
         search_id = hashlib.sha1(repr(cache_key).encode("utf-8")).hexdigest()[:8]
@@ -3664,13 +3754,23 @@ class AgentSession:
                     ):
                         continue
                     candidates.append((entry, l_idx, dname, cdesc))
+            # (cand_set stays all of them: a member class is left to the
+            # class that holds it wherever that one is searched)
+            cand_set = {c[3] for c in candidates}
+            in_scope = len(candidates)
+            if prefilter:
+                candidates, prefilter = self._prefilter_code_search(pattern, regex, flags, candidates)
+            else:
+                prefilter = "off: not asked for"
             state = {
                 "candidates": candidates,
-                "cand_set": {c[3] for c in candidates},
+                "cand_set": cand_set,
                 "next_idx": 0,
                 "matches": [],
                 "errors": [],
                 "exhausted": len(candidates) == 0,
+                "prefilter": prefilter,
+                "in_scope": in_scope,
             }
             self._search_cache[cache_key] = state
             while len(self._search_cache) > 32:
@@ -3685,6 +3785,8 @@ class AgentSession:
             and not norm_prefix
             and self.threads > 1
             and 64 < len(cands) <= 10000
+            # (the workers of export.grep decompile every class of the APK)
+            and isinstance(state["prefilter"], str)
         ):
             from droidasc.asc_client import export
 
@@ -3798,6 +3900,8 @@ class AgentSession:
             "total_is_exact": state["exhausted"],
             "scanned_classes": state["next_idx"],
             "candidate_classes": len(cands),
+            "classes_in_scope": state["in_scope"],
+            "prefilter": state["prefilter"],
             "stopped_early": not state["exhausted"],
             "cached": was_cached_hit,
             "offset": offset,

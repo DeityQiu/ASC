@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -670,6 +671,136 @@ class SearchResumeTests(AuditFixTestCase):
         self.assertTrue(got["stopped_early"])
         self.assertEqual(got["next_offset"], 1)
         self.assertNotIn("resume_token", got)
+
+
+class CodePrefilterTests(AuditFixTestCase):
+    """B5: a code search decompiled every class in scope, whatever it looked for."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "compare_code_prefilter", Path(__file__).with_name("compare_code_prefilter.py")
+        )
+        cls.compare = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.compare)
+
+    def test_a_prefiltered_search_returns_what_the_full_scan_returns(self):
+        session = self.server().session
+        sources, failed = self.compare.decompile_all(session)
+        self.assertEqual(failed, [])
+        self.assertGreater(len(sources), 5)
+        patterns = self.compare.FIXED + self.compare.drawn_patterns(sources, 70, 7)
+        differ, tally = self.compare.compare(session, sources, patterns, full=2)
+        self.assertEqual(differ, [])
+        # (the corpus is seven classes of plain words, most of them the
+        # decompiler's own: the share prefiltered says little here, see
+        # compare_code_prefilter.py for an app)
+        self.assertGreater(tally["patterns"], 80)
+        self.assertGreater(tally["prefiltered"], 10)
+        self.assertLess(tally["decompiled"], tally["in_scope"])
+
+    def test_every_word_of_every_source_is_accounted_for(self):
+        """Stronger than a sample of patterns: each run of letters and digits
+        of each decompiled class is either one the prefilter gives up on, or
+        one for which that class is a candidate."""
+        from droidasc.asc_client import code_prefilter, platform_api
+
+        session = self.server().session
+        sources, _ = self.compare.decompile_all(session)
+        index = session._code_search_index()
+        self.assertEqual(index.unread, set())
+        extra = session._other_names_text()
+        holders = {}
+        for cdesc, text in sources.items():
+            for piece in set(code_prefilter.pieces(text)):
+                holders.setdefault(piece, set()).add(cdesc)
+        cand_set = set(sources)
+        where = {c: (e, l) for e, l, _d, classes in session._ensure_dex_catalog() for c in classes}
+        answered, lost = 0, {}
+        for piece, classes in holders.items():
+            found, _named = index.candidates_of_piece(piece, platform_api.get(), extra)
+            if found is None:
+                continue
+            answered += 1
+            tops = set()
+            for number in found:
+                desc = index.classes[number]
+                while desc is not None and desc not in tops:
+                    tops.add(desc)
+                    if desc in cand_set:
+                        break
+                    desc = session.asc_handler.member_owner(session._load_dex_bytes(*where[desc]), desc)
+            if classes - tops:
+                lost[piece] = sorted(classes - tops)[:3]
+        self.assertEqual(lost, {})
+        self.assertGreater(answered, 100)
+
+    def test_the_result_says_whether_and_by_what_it_was_prefiltered(self):
+        server = self.server()
+        used, _ = self.call(server, "search_source", {"pattern": "int labelledContinue(", "names_only": True})
+        self.assertEqual(used["prefilter"], ["labelledcontinue"])  # (`int` is the decompiler's)
+        self.assertLess(used["candidate_classes"], used["classes_in_scope"])
+        self.assertTrue(used["total_is_exact"])
+        self.assertGreater(used["total"], 0)
+        for arguments, why in (
+            ({"pattern": "return this"}, "decompiler"),
+            ({"pattern": r"\w+\(\)", "regex": True}, "no run of 3+ letters"),
+            ({"pattern": "foo|StringBuilder", "regex": True}, "no literal text"),
+            ({"pattern": "0x7f"}, "number"),
+            ({"pattern": "it"}, "short"),
+        ):
+            got, is_error = self.call(server, "search_source", dict(arguments, names_only=True, limit=1))
+            self.assertFalse(is_error, got)
+            self.assertIsInstance(got["prefilter"], str, arguments)
+            self.assertTrue(got["prefilter"].startswith("off: "), got["prefilter"])
+            self.assertIn(why, got["prefilter"])
+            self.assertEqual(got["candidate_classes"], got["classes_in_scope"])
+
+    def test_a_regex_is_prefiltered_by_the_text_every_match_holds(self):
+        from droidasc.asc_client.code_prefilter import required_literals
+
+        self.assertEqual(required_literals(r"getPackageInfo\(.*, 64\)"), ["getPackageInfo(", ", 64)"])
+        self.assertEqual(required_literals(r"(?:Secret|Private)Key"), ["Key"])
+        self.assertEqual(required_literals(r"(foo)?bar+"), ["ba"])
+        self.assertEqual(required_literals(r"foo|bar"), [])
+        self.assertEqual(required_literals(r"fo*"), ["f"])
+        self.assertEqual(required_literals(r"[Ff]oo(bar)"), ["oo"])
+        self.assertEqual(required_literals(r"(unclosed"), [])
+        got, _ = self.call(
+            self.server(), "search_source",
+            {"pattern": r"\w+ labelledContinue\(.*getSimpleName", "regex": True, "names_only": True},
+        )
+        self.assertEqual(got["prefilter"], ["labelledcontinue", "getsimplename"])
+
+    def test_a_class_that_cannot_be_read_stays_a_candidate(self):
+        from unittest import mock
+
+        from droidasc.asc_client import code_prefilter
+
+        def unreadable(self, offset, refs):
+            raise ValueError("opcode 0x3e")
+
+        session = self.server().session
+        with mock.patch.object(code_prefilter.DexScan, "_code", unreadable):
+            index = session._code_search_index()
+        self.assertGreater(len(index.unread), 40)
+        got = session.search_source("getPackageInfoNowhere", scope="code", names_only=True, max_seconds=None)
+        self.assertEqual(got["prefilter"], ["getpackageinfonowhere"])
+        self.assertGreaterEqual(got["candidate_classes"], len(index.unread))
+        self.assertEqual(got["total"], 0)
+
+    def test_a_search_that_ignores_case_gives_up_on_letters_with_two_lower_cases(self):
+        from droidasc.asc_client import code_prefilter
+
+        index = code_prefilter.Index()
+        self.assertFalse(index.folds_oddly())
+        index._dexes.append(("la\u017fer\n", None, {}, {}, frozenset(), []))
+        index._odd = None
+        self.assertTrue(index.folds_oddly())
+        self.assertIsNotNone(re.search("laser", "la\u017fer", re.IGNORECASE))
 
 
 if __name__ == "__main__":
