@@ -592,5 +592,85 @@ class CompactGateShiftTests(AuditFixTestCase):
         self.assertEqual(set(verbose["confidence"]["gate_shifts"]), set(self.GATES))
 
 
+class SearchResumeTests(AuditFixTestCase):
+    """B6: `next_offset` of an unfinished scan mixed result paging with scan progress."""
+
+    QUERY = {"pattern": "return", "scope": "code", "prefix": "corpus", "names_only": True}
+
+    def everything(self):
+        got, is_error = self.call(self.server(), "search_source", dict(self.QUERY, limit=500))
+        self.assertFalse(is_error, got)
+        self.assertTrue(got["total_is_exact"])
+        self.assertNotIn("resume_token", got)
+        self.assertNotIn("next_offset", got)
+        return [m["class_id"] for m in got["matches"]]
+
+    def follow(self, server, **options):
+        found, calls, token = [], 0, None
+        while True:
+            arguments = dict(self.QUERY, **options)
+            if token:
+                arguments["resume_token"] = token
+            got, is_error = self.call(server, "search_source", arguments)
+            self.assertFalse(is_error, got)
+            calls += 1
+            found += [m["class_id"] for m in got["matches"]]
+            if got["total_is_exact"]:
+                self.assertNotIn("resume_token", got)
+                self.assertFalse(got["has_more"])
+                return found, calls
+            # an unfinished scan has one way on, and it is not an offset
+            self.assertTrue(got["has_more"])
+            self.assertNotIn("next_offset", got)
+            self.assertLess(got["scanned_classes"], got["candidate_classes"])
+            token = got["resume_token"]
+            self.assertLess(calls, 500)
+
+    def test_tokens_walk_a_scan_stopped_by_the_limit(self):
+        everything = self.everything()
+        self.assertGreater(len(everything), 3)
+        found, calls = self.follow(self.server(), limit=1)
+        self.assertEqual(found, everything)
+        self.assertGreaterEqual(calls, len(everything))
+
+    def test_tokens_walk_a_scan_stopped_by_the_time_budget(self):
+        everything = self.everything()
+        found, calls = self.follow(self.server(), limit=500, max_seconds=1e-9)
+        self.assertEqual(found, everything)
+        self.assertGreater(calls, 2)
+
+    def test_offset_pages_a_finished_scan(self):
+        everything = self.everything()
+        server = self.server()
+        self.call(server, "search_source", dict(self.QUERY, limit=500))
+        first, _ = self.call(server, "search_source", dict(self.QUERY, limit=2))
+        self.assertTrue(first["cached"])
+        self.assertEqual(first["next_offset"], 2)
+        self.assertNotIn("resume_token", first)
+        rest, _ = self.call(server, "search_source", dict(self.QUERY, limit=500, offset=first["next_offset"]))
+        self.assertEqual([m["class_id"] for m in first["matches"] + rest["matches"]], everything)
+
+    def test_a_token_of_another_or_forgotten_search_is_refused(self):
+        server = self.server()
+        first, _ = self.call(server, "search_source", dict(self.QUERY, limit=1))
+        token = first["resume_token"]
+        other, is_error = self.call(server, "search_source", dict(self.QUERY, pattern="void", resume_token=token))
+        self.assertTrue(is_error)
+        self.assertIn("not of this search", other["error"])
+        garbage, is_error = self.call(server, "search_source", dict(self.QUERY, resume_token="50"))
+        self.assertTrue(is_error)
+        server.session.invalidate_cache()
+        gone, is_error = self.call(server, "search_source", dict(self.QUERY, limit=1, resume_token=token))
+        self.assertTrue(is_error)
+        self.assertIn("expired", gone["error"])
+
+    def test_the_cli_session_keeps_next_offset(self):
+        session = self.server().session
+        got = session.search_source("return", scope="code", prefix="corpus", limit=1)
+        self.assertTrue(got["stopped_early"])
+        self.assertEqual(got["next_offset"], 1)
+        self.assertNotIn("resume_token", got)
+
+
 if __name__ == "__main__":
     unittest.main()

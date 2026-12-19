@@ -3465,7 +3465,17 @@ class AgentSession:
         limit: int = 50,
         max_seconds: float = None,
         verbose: bool = False,
+        resume_token: str = None,
+        cursor: bool = False,
     ) -> dict:
+        """scope="code" keeps two positions apart. `offset` pages through
+        the matches a scan has found. How far the scan has come is the
+        server's to remember: a scan that stopped early (limit or time)
+        hands out a `resume_token`, and the same search called again with
+        it goes on from there and returns the matches that follow the ones
+        already returned. cursor: answer with `resume_token` (what the MCP
+        tool does); without it an unfinished scan gives `next_offset`, for
+        a caller that starts over each time (`droidasc grep --json`)."""
         t0 = time.perf_counter()
         norm_prefix = None
         if prefix:
@@ -3619,6 +3629,22 @@ class AgentSession:
             bool(names_only),
         )
         state = self._search_cache.get(cache_key)
+        search_id = hashlib.sha1(repr(cache_key).encode("utf-8")).hexdigest()[:8]
+        if resume_token:
+            # "<search id>-<matches already returned>"
+            token_id, _, returned = str(resume_token).rpartition("-")
+            if token_id != search_id or not returned.isdigit():
+                raise ValueError(
+                    "resume_token is not of this search: pass it with the same pattern, "
+                    "prefix, regex, ignore_case, context and names_only as the call that returned it."
+                )
+            if state is None:
+                raise ValueError(
+                    "resume_token has expired (the server keeps the last 32 searches of a "
+                    "session, and none across a restart or a rename): start the search again without it."
+                )
+            offset = int(returned)
+            need = offset + limit
         was_cached_hit = False
         if state is not None:
             self._search_cache.move_to_end(cache_key)
@@ -3782,7 +3808,15 @@ class AgentSession:
         }
         if stop_reason:
             out["stop_reason"] = stop_reason
-        if has_more:
+        if cursor:
+            # one way on, never two: the token while the scan is unfinished
+            # (it also pages through matches found beyond this page), the
+            # offset once all matches are known
+            if not state["exhausted"]:
+                out["resume_token"] = f"{search_id}-{next_off}"
+            elif has_more:
+                out["next_offset"] = next_off
+        elif has_more:
             out["next_offset"] = next_off
         if state["errors"]:
             out["errors"] = state["errors"][:20]
@@ -3792,12 +3826,12 @@ class AgentSession:
 MCP_TOOLS = [
     {
         "name": "get_apk_summary",
-        "description": "Call first: package, SDKs, main_activity, exported components, permissions, DEX/class counts, native_libraries.",
+        "description": "Call first: package, SDKs, main_activity, exported components, permissions, class count, native_libraries.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "get_package_tree",
-        "description": "Packages ranked by class count (`prefix`='com.a'): [{package, class_count, is_likely_library?}].",
+        "description": "Packages by class count (`prefix`='com.a'): [{package, class_count, is_likely_library?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3824,7 +3858,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_methods",
-        "description": "Methods of `class_name` by `class_id` (outer, then inner/lambda): 'm(desc)ret Lstart-end [flags]'. Any `class_name`: ID, dotted or unique short name (`resolved_class_id`).",
+        "description": "Methods of `class_name` by `class_id` (outer, inner/lambda): 'm(desc)ret Lstart-end [flags]'. Any `class_name`: ID, dotted or unique short name (`resolved_class_id`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3872,7 +3906,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": f"Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`verified`: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof).",
+        "description": f"Class Java by `max_bytes` (default 24000) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`verified`: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3889,7 +3923,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_dalvik_bytecode",
-        "description": "Dalvik by `offset`/`limit` (200) + DEX patch offsets (`code_item_offset`, `insns_offset`), `tries`; `include_hex` adds hex.",
+        "description": "Dalvik by `offset`/`limit` (200) + patch offsets (`code_item_offset`, `insns_offset`), `tries`; `include_hex`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3904,7 +3938,7 @@ MCP_TOOLS = [
     },
     {
         "name": "find_xrefs",
-        "description": "FAST DEX/XML xrefs (<200ms); prefer over `search_source`! Target in `value`. Rows: owner+`count`; `include_source_lines` (line+snippet) or `verbose`: one per use. 0 hits: see `target_found`. `native`: JNI symbols.",
+        "description": "FAST DEX/XML xrefs (<200ms). Target in `value`. Rows: owner+`count`; `include_source_lines` (line+snippet) or `verbose`: one per use. 0 hits: see `target_found`. `native`: JNI symbols.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3939,7 +3973,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_resources",
-        "description": "resources.arsc by `ids` or `res_type`/`name`; `list_files` (res/, assets/); `file_path` decodes XML/text (`start_line`/`max_lines`).",
+        "description": "resources.arsc by `ids` or `res_type`/`name`; `list_files` (res/, assets/); `file_path`: XML/text (`start_line`/`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3969,7 +4003,7 @@ MCP_TOOLS = [
     },
     {
         "name": "set_comment",
-        "description": "Save `//` note on `target` (class/field/method ID) in `<apk>.asc.json`: kept across sessions and in `export` (empty deletes).",
+        "description": "Save `//` note on `target` (class/field/method ID) in `<apk>.asc.json`, kept across sessions and `export` (empty deletes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3981,7 +4015,7 @@ MCP_TOOLS = [
     },
     {
         "name": "search_source",
-        "description": "PREFER `find_xrefs`! `pattern` search: `scope='class'|'method'|'field'` (fast DEX names) or `'code'` (Java grep; set `prefix` on big APKs).",
+        "description": "PREFER `find_xrefs`! `pattern` by `scope`: class/method/field (DEX names, fast) or code (Java grep). A code scan stopped early returns `resume_token`: pass it back for the next matches; `offset` pages a finished scan.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3995,6 +4029,7 @@ MCP_TOOLS = [
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer"},
                 "max_seconds": {"type": "number"},
+                "resume_token": {"type": "string"},
             },
             "required": ["pattern"],
         },
@@ -4218,6 +4253,8 @@ class StdioMcpServer:
                 limit=args.get("limit", 50),
                 max_seconds=args.get("max_seconds", 15.0),
                 verbose=args.get("verbose", False),
+                resume_token=args.get("resume_token"),
+                cursor=True,
             )
         raise KeyError(f"Unknown tool: {name}")
 
