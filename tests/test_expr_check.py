@@ -7193,6 +7193,82 @@ class ExprProbe {
             self.assertIn('ownSputInTry', flagged, r_bad['try_shifts'])
             self.assertIn('innerConsumeLoop', flagged, r_bad['try_shifts'])
 
+    def test_only_methods_preserves_anonymous_inner_class_matching(self):
+        """Targeting a nested/anonymous class method with only_methods must still match via _anonymous_callbacks."""
+        from droidasc.gates import compare_invokes
+
+        add_body = (3, 2, 0, lambda c: struct.pack('<BBBB', 0x90, 0, 1, 2) + b'\x0f\x00')
+        init_obj = (
+            1,
+            1,
+            1,
+            lambda c: struct.pack('<BBHH', 0x70, 0x10, c['m'][(b'Ljava/lang/Object;', b'<init>', b'V', ())], 0)
+            + b'\x0e\x00',
+        )
+
+        def make_runner_body(c):
+            t_idx = c['t'][b'Lp/ExprProbe$2;']
+            m_idx = c['m'][(b'Lp/ExprProbe$2;', b'<init>', b'V', ())]
+            return (
+                struct.pack('<BBH', 0x22, 0, t_idx)
+                + struct.pack('<BBHH', 0x70, 0x10, m_idx, 0)
+                + b'\x11\x00'
+            )
+
+        inner_calc = (3, 3, 0, lambda c: struct.pack('<BBBB', 0x90, 0, 1, 2) + b'\x0f\x00')
+        directs = [(f'm{i}'.encode(), b'I', (b'I', b'I'), 0x0009, add_body) for i in range(14)]
+        directs.append((b'makeRunner', b'Ljava/lang/Object;', (), 0x0009, (1, 0, 1, make_runner_body)))
+        dex_bytes = _build_custom_dex(
+            [
+                {
+                    'desc': b'Lp/ExprProbe;',
+                    'access': 0x0001,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': directs,
+                },
+                {
+                    'desc': b'Lp/ExprProbe$2;',
+                    'access': 0x0000,
+                    'super': b'Ljava/lang/Object;',
+                    'directs': [(b'<init>', b'V', (), 0x10000, init_obj)],
+                    'virtuals': [(b'calc', b'I', (b'I', b'I'), 0x0001, inner_calc)],
+                },
+            ],
+            extra_methods=[(b'Ljava/lang/Object;', b'<init>', b'V', ())],
+        )
+        methods_java = '\n'.join(
+            f'    public static int m{i}(int a, int b) {{ return a + b; }}'
+            for i in range(14)
+        )
+        src_mut = (
+            'package p;\n'
+            'public class ExprProbe {\n'
+            f'{methods_java}\n'
+            '    public static Object makeRunner() {\n'
+            '        return new Object() {\n'
+            '            public int calc(int a, int b) { return a - b; }\n'
+            '        };\n'
+            '    }\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            dp = work / 'classes.dex'
+            dp.write_bytes(dex_bytes)
+            cls_dir = _compile_java(work / 'mut', src_mut)
+            model = _load_dex_model(str(dp), 'classes.dex')
+            om = frozenset({('Lp/ExprProbe$2;', 'calc')})
+            try:
+                r_exp = compare_expr_and_scopes(model, cls_dir, only_methods=om)
+                r_inv = compare_invokes(model, cls_dir, only_methods=om)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(r_inv['stats']['compared_methods'], 1, r_inv['stats'])
+            self.assertTrue(
+                any(m == 'calc' for _, m, _, _ in r_exp['arith_shifts']),
+                r_exp['arith_shifts'],
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

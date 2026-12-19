@@ -17,7 +17,6 @@ Closes the six expression, scope, and branch-polarity gaps not covered by invoke
 """
 import argparse
 import collections
-import heapq
 import math
 import os
 from pathlib import Path
@@ -1462,7 +1461,7 @@ def _scan_jvm_method(
         else ()
     )
     in_states = {0: (loc0, (), init_locks)}
-    work = [0]
+    work = collections.deque([0])
     in_work = {0}
     in_ords = {0: {}}
     cond_prov_of_blk = {}
@@ -1489,12 +1488,12 @@ def _scan_jvm_method(
             in_states[target_bi] = (dict(new_loc), tuple(new_stk), tuple(new_locks))
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
             return
         old_loc, old_stk, old_locks = prev
         changed = ord_chg
         m_loc = None
-        if old_loc != new_loc:
+        if old_loc != new_loc or None in old_loc.values():
             for k, nv in new_loc.items():
                 ov = old_loc.get(k, _missing)
                 if ov == nv and ov is not None:
@@ -1523,7 +1522,7 @@ def _scan_jvm_method(
         if m_loc is None:
             m_loc = old_loc
         m_stk = old_stk
-        if len(old_stk) == len(new_stk) and old_stk != new_stk:
+        if len(old_stk) == len(new_stk) and (old_stk != new_stk or None in old_stk):
             m_stk = tuple(_join_entry(a, b) for a, b in zip(old_stk, new_stk))
             if m_stk != old_stk:
                 changed = True
@@ -1531,7 +1530,7 @@ def _scan_jvm_method(
         if len(new_locks) < len(old_locks):
             m_locks = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks[:len(new_locks)], new_locks))
             changed = True
-        elif len(new_locks) == len(old_locks) and old_locks and old_locks != new_locks:
+        elif len(new_locks) == len(old_locks) and old_locks and (old_locks != new_locks or not all(old_locks)):
             cand_l = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks, new_locks))
             if cand_l != old_locks:
                 m_locks = cand_l
@@ -1540,7 +1539,7 @@ def _scan_jvm_method(
             in_states[target_bi] = (m_loc, m_stk, m_locks)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
 
     branch_exits = {}
     int_fields = collections.defaultdict(list)
@@ -1987,7 +1986,7 @@ def _scan_jvm_method(
                         for arm_bi in cond_feeds_arms.get(bi, ()):
                             if arm_bi in in_states and arm_bi not in in_work:
                                 in_work.add(arm_bi)
-                                heapq.heappush(work, arm_bi)
+                                work.append(arm_bi)
             elif 0x9F <= op <= 0xA6:
                 r_br, l_br = pop1(), pop1()
                 if record_out is not None and jtargets:
@@ -2045,7 +2044,7 @@ def _scan_jvm_method(
                         for arm_bi in cond_feeds_arms.get(bi, ()):
                             if arm_bi in in_states and arm_bi not in in_work:
                                 in_work.add(arm_bi)
-                                heapq.heappush(work, arm_bi)
+                                work.append(arm_bi)
             elif op in (0xAA, 0xAB):
                 pop1()
             elif op == 0xB1:
@@ -2398,7 +2397,7 @@ def _scan_jvm_method(
             branch_exits[bi] = (cur_loc, stk)
 
     while work:
-        bi = heapq.heappop(work)
+        bi = work.popleft()
         in_work.discard(bi)
         sim_block(bi, record_out=None)
 
@@ -2407,10 +2406,10 @@ def _scan_jvm_method(
         in_states = {0: (loc0, (), init_locks)}
         in_ords = {0: {}}
         cond_prov_of_blk.clear()
-        work = [0]
+        work = collections.deque([0])
         in_work = {0}
         while work:
-            bi = heapq.heappop(work)
+            bi = work.popleft()
             in_work.discard(bi)
             sim_block(bi, record_out=None)
 
@@ -3836,7 +3835,7 @@ def scan_dex_method_expr_and_scopes(
         else ()
     )
     in_states = {0: (reg0, (None, None), init_locks)}
-    work = [0]
+    work = collections.deque([0])
     in_work = {0}
     d_cond_prov_of_blk = {}
     d_latest_const_taken = {}
@@ -3863,12 +3862,12 @@ def scan_dex_method_expr_and_scopes(
             in_states[target_bi] = (dict(new_regs), new_res, tuple(new_locks))
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
             return
         old_regs, old_res, old_locks = prev
         changed = ord_chg
         m_regs = None
-        if old_regs != new_regs:
+        if old_regs != new_regs or None in old_regs.values():
             for k, nv in new_regs.items():
                 ov = old_regs.get(k, _d_missing)
                 if ov == nv and ov is not None:
@@ -3906,7 +3905,7 @@ def scan_dex_method_expr_and_scopes(
         if len(new_locks) < len(old_locks):
             m_locks = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks[:len(new_locks)], new_locks))
             changed = True
-        elif len(new_locks) == len(old_locks) and old_locks and old_locks != new_locks:
+        elif len(new_locks) == len(old_locks) and old_locks and (old_locks != new_locks or not all(old_locks)):
             cand_l = tuple(_prov_join(a, b) or frozenset({'COMPUTED'}) for a, b in zip(old_locks, new_locks))
             if cand_l != old_locks:
                 m_locks = cand_l
@@ -3915,7 +3914,7 @@ def scan_dex_method_expr_and_scopes(
             in_states[target_bi] = (m_regs, m_res, m_locks)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
 
     branch_exits = {}
     int_fields = collections.defaultdict(list)
@@ -4088,7 +4087,7 @@ def scan_dex_method_expr_and_scopes(
                         for arm_bi in d_cond_feeds_arms.get(bi, ()):
                             if arm_bi in in_states and arm_bi not in in_work:
                                 in_work.add(arm_bi)
-                                heapq.heappush(work, arm_bi)
+                                work.append(arm_bi)
             elif op == 0x0E:
                 if record_out is not None:
                     record_out['returns'].append(('V', None, len(locks) - len(init_locks)))
@@ -4697,7 +4696,7 @@ def scan_dex_method_expr_and_scopes(
             branch_exits[bi] = (cur_regs, ())
 
     while work:
-        bi = heapq.heappop(work)
+        bi = work.popleft()
         in_work.discard(bi)
         sim_dex_block(bi, record_out=None)
 
@@ -4706,10 +4705,10 @@ def scan_dex_method_expr_and_scopes(
         in_states = {0: (reg0, (None, None), init_locks)}
         in_ords = {0: {}}
         d_cond_prov_of_blk.clear()
-        work = [0]
+        work = collections.deque([0])
         in_work = {0}
         while work:
-            bi = heapq.heappop(work)
+            bi = work.popleft()
             in_work.discard(bi)
             sim_dex_block(bi, record_out=None)
 
@@ -4819,6 +4818,11 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
         if only_methods is not None
         else None
     )
+    only_parse_methods = (
+        only_bin_methods
+        if only_bin_methods is not None and not any('$' in b for b, _ in only_bin_methods)
+        else None
+    )
 
     compiled_classes = {}
     anon_compiled = {}
@@ -4827,7 +4831,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
     proven_rethrows = set()
     for cf in sorted(out_dir.rglob('*.class'), key=lambda path: path.with_suffix('')):
         info = parse_class_expr_and_scopes(
-            cf.read_bytes(), proven_rethrows=proven_rethrows, only_methods=only_bin_methods
+            cf.read_bytes(), proven_rethrows=proven_rethrows, only_methods=only_parse_methods
         )
         if info is None:
             continue

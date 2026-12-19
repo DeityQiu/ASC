@@ -28,7 +28,6 @@ import argparse
 import collections
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
-import heapq
 import os
 from pathlib import Path
 import re
@@ -943,7 +942,7 @@ def parse_class_file(data: bytes, only_methods=None):
         if (
             only_methods is not None
             and not (mflags & 0x1000)
-            and not mname.startswith(('lambda$', 'access$', '<clinit>'))
+            and not mname.startswith(('lambda$', 'access$', '<clinit>', 'asc_values', 'asc_valueOf'))
             and '$' not in this_cls
             and (this_cls, mname) not in only_methods
         ):
@@ -1769,7 +1768,7 @@ def _compute_jvm_call_provenance(
 
     in_states = {0: (loc0, ())}
     in_ords = {0: {}}
-    work = [0]
+    work = collections.deque([0])
     in_work = {0}
     call_sites_at_pc = {}
 
@@ -1784,7 +1783,7 @@ def _compute_jvm_call_provenance(
             in_states[target_bi] = (dict(new_loc), tuple(new_stk))
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
             return
         old_loc, old_stk = prev
         changed = ord_chg
@@ -1833,7 +1832,7 @@ def _compute_jvm_call_provenance(
             in_states[target_bi] = (merged_loc, merged_stk)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
 
     # Detect javac boolean value materialization diamonds (stack ternary/!z & local flag stores):
     n_jblks = len(block_insns)
@@ -1923,7 +1922,7 @@ def _compute_jvm_call_provenance(
     cond_prov_of_blk = {}
 
     while work:
-        bi = heapq.heappop(work)
+        bi = work.popleft()
         in_work.discard(bi)
         in_loc, in_stk = in_states[bi]
         cur_loc = dict(in_loc)
@@ -2218,7 +2217,7 @@ def _compute_jvm_call_provenance(
                     for arm_bi in cond_feeds_arms.get(bi, ()):
                         if arm_bi in in_states and arm_bi not in in_work:
                             in_work.add(arm_bi)
-                            heapq.heappush(work, arm_bi)
+                            work.append(arm_bi)
             elif op in (0xAA, 0xAB, 0xAC, 0xAE, 0xB0, 0xC2, 0xC3):
                 pop1()
             elif 0x9F <= op <= 0xA6:
@@ -2232,7 +2231,7 @@ def _compute_jvm_call_provenance(
                     for arm_bi in cond_feeds_arms.get(bi, ()):
                         if arm_bi in in_states and arm_bi not in in_work:
                             in_work.add(arm_bi)
-                            heapq.heappush(work, arm_bi)
+                            work.append(arm_bi)
             elif op in (0xAD, 0xAF):
                 pop2_wide()
             elif op in (0xBF, 0xA9):
@@ -3158,7 +3157,7 @@ def scan_dex_method_provenance(
 
     in_states = {0: (reg0, None)}
     in_ords = {0: {}}
-    work = [0]
+    work = collections.deque([0])
     in_work = {0}
     call_sites_at_u = {}
 
@@ -3173,7 +3172,7 @@ def scan_dex_method_provenance(
             in_states[target_bi] = (dict(new_regs), new_res)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
             return
         old_regs, old_res = prev
         changed = ord_chg
@@ -3218,7 +3217,7 @@ def scan_dex_method_provenance(
             in_states[target_bi] = (merged_regs, merged_res)
             if target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
 
     # Symmetric DEX 2-arm / 1-arm boolean materialization diamond propagation:
     # conditional branches (0x32..0x3D) -> {const/4 vA, 0 -> join, const/4 vA, 1 -> join}
@@ -3348,7 +3347,7 @@ def scan_dex_method_provenance(
             store_dict[target_bi] = mo
             if target_bi in in_states and target_bi not in in_work:
                 in_work.add(target_bi)
-                heapq.heappush(work, target_bi)
+                work.append(target_bi)
 
     def _merge_const_flags(target_bi, c_ones, c_neg1, c_negs):
         _merge_reg_set(in_ones, target_bi, c_ones)
@@ -3356,7 +3355,7 @@ def scan_dex_method_provenance(
         _merge_reg_set(in_negs, target_bi, c_negs)
 
     while work:
-        bi = heapq.heappop(work)
+        bi = work.popleft()
         in_work.discard(bi)
         in_regs, in_res = in_states[bi]
         cur_regs = dict(in_regs)
@@ -3441,7 +3440,7 @@ def scan_dex_method_provenance(
                     for arm_bi in d_cond_feeds_arms.get(bi, ()):
                         if arm_bi in in_states and arm_bi not in in_work:
                             in_work.add(arm_bi)
-                            heapq.heappush(work, arm_bi)
+                            work.append(arm_bi)
             elif idx_in_b == 0 and bi in d_bool_arm_conds:
                 value, _, a = d_bool_sole_succ[bi]
                 sources = frozenset().union(*(d_cond_prov_of_blk.get(cb, ()) for cb in d_bool_arm_conds[bi]))
@@ -7132,12 +7131,17 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
         if only_methods is not None
         else None
     )
+    only_parse_methods = (
+        only_bin_methods
+        if only_bin_methods is not None and not any('$' in b for b, _ in only_bin_methods)
+        else None
+    )
 
     compiled_classes = {}
     for root, _, fs in os.walk(out_dir):
         for f in fs:
             if f.endswith('.class'):
-                parsed = parse_class_file((Path(root) / f).read_bytes(), only_methods=only_bin_methods)
+                parsed = parse_class_file((Path(root) / f).read_bytes(), only_methods=only_parse_methods)
                 if parsed is not None:
                     compiled_classes[parsed['this']] = parsed
 
