@@ -1145,6 +1145,11 @@ class AgentSession:
         self._short_name_hits = {}
         self._code_index = None
 
+    # Set by the server: called as checkpoint(done, total) where a long
+    # tool can be stopped with nothing left half-done. It raises
+    # RequestCancelled if the client has cancelled the request.
+    checkpoint = None
+
     def _names_spec(self):
         if self.mapping_path or os.path.exists(self.project_file):
             return (self.input_path, self.mapping_path, self.project_file)
@@ -3790,7 +3795,7 @@ class AgentSession:
         ):
             from droidasc.asc_client import export
 
-            for cls_desc, lines in export.grep(
+            found = export.grep(
                 self.apk_path,
                 pattern,
                 regex=regex,
@@ -3800,7 +3805,17 @@ class AgentSession:
                 context=ctx,
                 names=self._names_spec(),
                 limit=need,
-            ):
+            )
+            for cls_desc, lines in found:
+                if self.checkpoint is not None:
+                    try:
+                        self.checkpoint(len(state["matches"]), None)
+                    except BaseException:
+                        # the workers hand back classes in no order: there
+                        # is no place to go on from, the search starts over
+                        self._search_cache.pop(cache_key, None)
+                        found.close()
+                        raise
                 if cls_desc is None:
                     for failed_cls, err_msg in lines:
                         state["errors"].append({"class_id": failed_cls, "error": err_msg})
@@ -3831,6 +3846,10 @@ class AgentSession:
             if idx >= len(cands):
                 state["exhausted"] = True
                 break
+            if self.checkpoint is not None:
+                # (between two classes: what is found so far stays with
+                # the search, which a later call can go on with)
+                self.checkpoint(idx, len(cands))
             entry, l_idx, _dname, cdesc = cands[idx]
             state["next_idx"] = idx + 1
 
@@ -4196,11 +4215,125 @@ def server_version() -> str:
     return _SERVER_VERSION
 
 
+class RequestCancelled(BaseException):
+    """The client took back the request being run (`notifications/cancelled`).
+    Not an Exception: the `except Exception` of a tool must not turn it
+    into the result of the tool."""
+
+
+def _request_key(request_id):
+    # (1 and "1" are two ids, 1 and 1.0 one)
+    return (isinstance(request_id, str), request_id)
+
+
+class _Inbox:
+    """The messages of the client, one JSON object a line or behind
+    `Content-Length` headers. `next` waits for one; `poll` takes in what has
+    arrived without waiting, where the stream is a pipe or a socket of a
+    POSIX system (elsewhere it does nothing, and a cancellation is seen
+    when the request it is for has been answered)."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.waiting = []      # (message or text of the error, framed)
+        self._buffer = b""
+        self._missing = 0      # bytes of a body still to come
+        self._ended = False
+        self._fd = None
+        if os.name != "nt":
+            try:
+                self._fd = stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                self._fd = None
+
+    def _parse(self):
+        while True:
+            buffer = self._buffer.lstrip(b"\r\n")
+            self._buffer = buffer
+            self._missing = 0
+            if not buffer:
+                return
+            if buffer[:15].lower() == b"content-length:":
+                end, skip = buffer.find(b"\r\n\r\n"), 4
+                other = buffer.find(b"\n\n")
+                if other >= 0 and (end < 0 or other < end):
+                    end, skip = other, 2
+                if end < 0:
+                    if self._ended:
+                        self._buffer = b""
+                    return
+                try:
+                    length = int(buffer[15 : buffer.index(b"\n")].strip())
+                except ValueError:
+                    self._buffer = buffer[end + skip :]
+                    self.waiting.append(("Content-Length is not a number", True))
+                    continue
+                body = buffer[end + skip : end + skip + length]
+                if len(body) < length and not self._ended:
+                    self._missing = length - len(body)
+                    return
+                self._buffer = buffer[end + skip + length :]
+                framed = True
+            else:
+                end = buffer.find(b"\n")
+                if end < 0:
+                    if not self._ended:
+                        return
+                    end = len(buffer)
+                body = buffer[:end].strip()
+                self._buffer = buffer[end + 1 :]
+                framed = False
+            if not body:
+                continue
+            try:
+                self.waiting.append((json.loads(body.decode("utf-8")), framed))
+            except ValueError as exc:
+                self.waiting.append((f"Parse error: {exc}", framed))
+
+    def _read(self):
+        """Wait for some bytes; False at the end of the stream."""
+        if self._fd is not None:
+            data = os.read(self._fd, 1 << 16)
+        elif self._missing:
+            data = self.stream.read(self._missing)
+        else:
+            data = self.stream.readline()
+        if not data:
+            self._ended = True
+        self._buffer += data
+        self._parse()
+        return bool(data)
+
+    def next(self):
+        """The next message, or None when the client has gone."""
+        while not self.waiting:
+            if self._ended or not self._read():
+                break
+        return self.waiting.pop(0) if self.waiting else None
+
+    def poll(self):
+        if self._fd is None or self._ended:
+            return
+        import select
+
+        try:
+            while select.select([self._fd], [], [], 0)[0]:
+                if not self._read():
+                    break
+        except (OSError, ValueError):
+            # (a file, or a descriptor select cannot watch: do without)
+            self._fd = None
+
+
 class StdioMcpServer:
     """JSON-RPC 2.0 MCP server supporting both newline-delimited and Content-Length stdio framing."""
 
     def __init__(self, session: AgentSession):
         self.session = session
+        self._inbox = None
+        self._out = None
+        self._running = None  # (id, framed, progress token) of the request being run
+        self._last_poll = self._last_progress = 0.0
 
     def dispatch_tool(self, name: str, arguments: dict) -> dict:
         args = dict(arguments or {})
@@ -4469,43 +4602,113 @@ class StdioMcpServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def serve_stdio(self, instream=None, outstream=None):
-        inp = instream or sys.stdin.buffer
-        out = outstream or sys.stdout.buffer
-        while True:
-            first = inp.readline()
-            if not first:
-                break
-            stripped = first.strip()
-            if not stripped:
-                continue
-            if stripped.lower().startswith(b"content-length:"):
-                length = int(stripped.split(b":", 1)[1].strip())
-                while True:
-                    hdr = inp.readline()
-                    if not hdr or hdr in (b"\r\n", b"\n"):
-                        break
-                body = inp.read(length)
-                if not body:
-                    break
-                msg = json.loads(body.decode("utf-8"))
-                resp = self.handle_message(msg)
-                if resp is not None:
-                    encoded = json.dumps(
-                        resp, ensure_ascii=False, separators=(",", ":")
-                    ).encode("utf-8")
-                    out.write(
-                        f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
-                        + encoded
-                    )
-                    out.flush()
+    # --- the conversation ---------------------------------------------------
+    #
+    # One thread reads, runs and answers: a tool call is not put on a
+    # worker thread (the decompiler keeps state in its modules, and the
+    # process pools of asc_client/apk/worker.py fork only from a process
+    # with one thread). What a long call can do is look at what the client
+    # has sent meanwhile, at the points where it can stop cleanly: see
+    # `_checkpoint`, and "Cancelling and waiting" in docs/AGENT_GUIDE.md.
+
+    def _write(self, message: dict, framed: bool):
+        encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if framed:
+            encoded = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded
+        else:
+            encoded += b"\n"
+        self._out.write(encoded)
+        self._out.flush()
+
+    def _take_cancellations(self) -> bool:
+        """Act on the `notifications/cancelled` that have arrived: a request
+        still waiting is dropped unanswered; True if the one being run is
+        among them."""
+        inbox = self._inbox
+        inbox.poll()
+        current = self._running[0] if self._running else None
+        cancelled, waiting = set(), []
+        for item in inbox.waiting:
+            message = item[0]
+            if (
+                isinstance(message, dict)
+                and message.get("method") == "notifications/cancelled"
+                and "id" not in message
+            ):
+                cancelled.add(_request_key((message.get("params") or {}).get("requestId")))
             else:
-                msg = json.loads(stripped.decode("utf-8"))
-                resp = self.handle_message(msg)
-                if resp is not None:
-                    encoded = (
-                        json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
-                        + "\n"
-                    ).encode("utf-8")
-                    out.write(encoded)
-                    out.flush()
+                waiting.append(item)
+        if cancelled:
+            inbox.waiting.clear()
+            inbox.waiting.extend(
+                item for item in waiting
+                if not (
+                    isinstance(item[0], dict)
+                    and "method" in item[0]
+                    and item[0].get("id") is not None
+                    and _request_key(item[0]["id"]) in cancelled
+                )
+            )
+        return current is not None and _request_key(current) in cancelled
+
+    def _checkpoint(self, done=None, total=None):
+        """Called by a long tool where it can stop: raises RequestCancelled
+        if the client has cancelled the request, and tells it how far the
+        work is if it asked (`_meta.progressToken`)."""
+        if self._running is None:
+            return
+        now = time.monotonic()
+        if now - self._last_poll < 0.05:
+            return
+        self._last_poll = now
+        if self._take_cancellations():
+            raise RequestCancelled(self._running[0])
+        token = self._running[2]
+        if token is not None and total and now - self._last_progress >= 1.0:
+            self._last_progress = now
+            self._write(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": done or 0, "total": total},
+                },
+                self._running[1],
+            )
+
+    def serve_stdio(self, instream=None, outstream=None):
+        self._inbox = inbox = _Inbox(instream or sys.stdin.buffer)
+        self._out = outstream or sys.stdout.buffer
+        self.session.checkpoint = self._checkpoint
+        try:
+            while True:
+                item = inbox.next()
+                if item is None:
+                    break
+                message, framed = item
+                if not isinstance(message, dict):
+                    # (not JSON, or not an object: there is no id to answer to)
+                    self._write(
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(message)}},
+                        framed,
+                    )
+                    continue
+                params = message.get("params")
+                meta = params.get("_meta") if isinstance(params, dict) else None
+                token = meta.get("progressToken") if isinstance(meta, dict) else None
+                self._last_poll = self._last_progress = 0.0
+                if message.get("id") is not None and "method" in message:
+                    self._running = (message["id"], framed, token)
+                try:
+                    # (cancelled while it waited behind another request?)
+                    self._checkpoint()
+                    response = self.handle_message(message)
+                except RequestCancelled:
+                    # the protocol asks for no response to a cancelled request
+                    response = None
+                finally:
+                    self._running = None
+                if response is not None:
+                    self._write(response, framed)
+        finally:
+            self.session.checkpoint = None
+            self._inbox = None

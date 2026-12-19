@@ -803,5 +803,179 @@ class CodePrefilterTests(AuditFixTestCase):
         self.assertIsNotNone(re.search("laser", "la\u017fer", re.IGNORECASE))
 
 
+@unittest.skipIf(os.name == "nt", "the server polls its input with select(), which Windows has for sockets only")
+class CancellationTests(AuditFixTestCase):
+    """B8: a request could not be cancelled; the server read nothing while it ran a tool."""
+
+    SEARCH = {"pattern": "return", "scope": "code", "names_only": True, "limit": 500, "max_seconds": 60}
+
+    @staticmethod
+    def line(message):
+        return (json.dumps(message) + "\n").encode("utf-8")
+
+    @staticmethod
+    def frame(message):
+        body = json.dumps(message).encode("utf-8")
+        return b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+    def request(self, number, arguments=None, meta=None):
+        params = {"name": "search_source", "arguments": arguments or self.SEARCH}
+        if meta:
+            params["_meta"] = meta
+        return {"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": params}
+
+    def cancel(self, number):
+        return {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": number}}
+
+    def serve(self, server, data=b"", during=None):
+        """Serve what a client writes to a pipe: `data` before the server
+        starts, and what `during(write)` writes while a tool runs."""
+        import io
+
+        read_end, write_end = os.pipe()
+        os.write(write_end, data)
+        state = {"open": True}
+
+        def close():
+            if state["open"]:
+                state["open"] = False
+                os.close(write_end)
+
+        if during is None:
+            close()
+        else:
+            during(lambda more: os.write(write_end, more), close)
+        out = io.BytesIO()
+        try:
+            with os.fdopen(read_end, "rb", buffering=0) as stream:
+                server.serve_stdio(stream, out)
+        finally:
+            close()
+        answers, written = [], out.getvalue()
+        while written:
+            if written.startswith(b"Content-Length:"):
+                head, _, written = written.partition(b"\r\n\r\n")
+                length = int(head.split(b":")[1])
+                body, written = written[:length], written[length:]
+            else:
+                body, _, written = written.partition(b"\n")
+            answers.append(json.loads(body))
+        return answers
+
+    def test_a_request_cancelled_while_it_runs_is_stopped_and_not_answered(self):
+        import time
+
+        server = self.server()
+        session = server.session
+        decompile, calls = session.asc_handler.getclass, []
+
+        def during(write, close):
+            def getclass(dex, cdesc):
+                calls.append(cdesc)
+                if len(calls) == 2:
+                    # the client changes its mind, and asks something else
+                    write(self.line(self.cancel(1)) + self.line({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+                    close()
+                    time.sleep(0.06)
+                return decompile(dex, cdesc)
+
+            session.asc_handler.getclass = getclass
+
+        answers = self.serve(server, self.line(self.request(1)), during)
+        self.assertEqual([a["id"] for a in answers], [2])
+        self.assertEqual(len(calls), 2)  # (stopped at the next class, not at the end)
+        # what was scanned is kept: the same search goes on from there
+        session.asc_handler.getclass = decompile
+        (state,) = session._search_cache.values()
+        self.assertFalse(state["exhausted"])
+        self.assertGreaterEqual(state["next_idx"], 2)
+        again = session.search_source("return", scope="code", names_only=True, limit=500)
+        self.assertTrue(again["total_is_exact"])
+        whole = self.server().session.search_source("return", scope="code", names_only=True, limit=500)
+        self.assertEqual(again["matches"], whole["matches"])
+
+    def test_a_request_cancelled_before_it_starts_is_dropped(self):
+        for encode in (self.line, self.frame):
+            server = self.server()
+            ran = []
+            server.dispatch_tool = lambda name, arguments: ran.append(arguments) or {"ok": True}
+            data = b"".join(encode(m) for m in (
+                self.request(1), self.request("1"), self.cancel("1"), self.cancel(7),
+                {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+            ))
+            answers = self.serve(server, data)
+            # request 1 is being run when the cancellation of "1" is read:
+            # another id, so 1 is answered and "1" never runs
+            self.assertEqual([a["id"] for a in answers], [1, 3])
+            self.assertEqual(len(ran), 1)
+
+    def test_a_cancellation_of_a_finished_or_unknown_request_changes_nothing(self):
+        server = self.server()
+
+        def during(write, close):
+            def tool(name, arguments):
+                # request 1 has been answered when its cancellation comes
+                write(self.line(self.cancel(1)) + self.line({"jsonrpc": "2.0", "id": 3, "method": "ping"}))
+                close()
+                return {"ok": True}
+
+            server.dispatch_tool = tool
+
+        data = b"".join(self.line(m) for m in (
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"}, self.cancel(99), self.request(2),
+        ))
+        self.assertEqual([a["id"] for a in self.serve(server, data, during)], [1, 2, 3])
+
+    def test_progress_is_reported_to_a_client_that_asked(self):
+        import io
+
+        from droidasc import mcp_server as ms
+
+        clock = iter(range(0, 10 ** 6, 2))
+        for meta, expected in (({"progressToken": "tok-1"}, True), (None, False)):
+            server = self.server()
+            out = io.BytesIO()
+            with mock.patch.object(ms.time, "monotonic", lambda: next(clock)):
+                server.serve_stdio(io.BytesIO(self.line(self.request(5, meta=meta))), out)
+            messages = [json.loads(line) for line in out.getvalue().splitlines()]
+            progress = [m["params"] for m in messages if m.get("method") == "notifications/progress"]
+            self.assertEqual(messages[-1]["id"], 5)
+            result = json.loads(messages[-1]["result"]["content"][0]["text"])
+            self.assertTrue(result["total_is_exact"])
+            if not expected:
+                self.assertEqual(progress, [])
+                continue
+            self.assertGreater(len(progress), 2)
+            self.assertEqual({p["progressToken"] for p in progress}, {"tok-1"})
+            self.assertEqual({p["total"] for p in progress}, {result["candidate_classes"]})
+            done = [p["progress"] for p in progress]
+            self.assertEqual(done, sorted(set(done)))
+
+    def test_a_line_that_is_not_json_is_answered_and_the_server_goes_on(self):
+        server = self.server()
+        answers = self.serve(server, b"{not json\n" + self.line({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        self.assertEqual(answers[0]["error"]["code"], -32700)
+        self.assertIsNone(answers[0]["id"])
+        self.assertEqual(answers[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+    def test_messages_arrive_whole_however_they_are_cut(self):
+        from droidasc.mcp_server import _Inbox
+
+        ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        data = self.frame(ping) + self.line(ping) + self.frame(ping).replace(b"\r\n", b"\n") + self.frame(ping)
+        for size in (1, 7, len(data)):
+            read_end, write_end = os.pipe()
+            with os.fdopen(read_end, "rb", buffering=0) as stream:
+                inbox, got = _Inbox(stream), []
+                for start in range(0, len(data), size):
+                    os.write(write_end, data[start : start + size])
+                    inbox.poll()
+                    got += inbox.waiting
+                    del inbox.waiting[:]
+                os.close(write_end)
+                self.assertIsNone(inbox.next())
+            self.assertEqual(got, [(ping, True), (ping, False), (ping, True), (ping, True)], size)
+
+
 if __name__ == "__main__":
     unittest.main()

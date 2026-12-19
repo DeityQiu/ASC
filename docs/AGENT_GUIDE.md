@@ -41,6 +41,33 @@ droidasc mcp app.apk --mapping mapping.txt --project app.apk.asc.json
 | `rename_symbol` | Persist a class/field/method rename (`target` + `new_name`) or dynamically import a ProGuard/R8 `mapping.txt` (`import_mapping="/path/to/mapping.txt"`) into `<apk>.asc.json` while keeping `class_id`/`method_id` pinned to raw DEX names |
 | `set_comment` | Persist a `//` analysis note (`target` + `text`) on a class/field/method in `<apk>.asc.json` across sessions and `droidasc export` |
 
+### Cancelling, Progress, and How Long a Call Can Take
+
+The server is one process with **one thread**: it reads a request, runs it, writes the answer, then reads the next. A request sent while another runs waits for it; nothing runs concurrently, and a quick `find_xrefs` sent behind a slow call is answered only after that call. (Tool calls are not moved to a worker thread: the decompiler keeps per-run state in module globals, and its process pools may only `fork` from a single-threaded process.)
+
+What a client can do about a slow call:
+
+- **`notifications/cancelled`** with `params.requestId`. A request that has **not started** (it is waiting behind another) is dropped. A running **`search_source(scope="code")`** stops at the next class it would decompile (typically within 0.1 s; a single very large class can take a few seconds) and keeps what it has scanned, so the same search called again goes on from there. As the protocol asks, a cancelled request gets **no response**. Every other tool runs to completion once started (see the table: they are bounded), and so do the first ~2 s of a code search on a very large APK (reading the DEX indexes). A cancellation for a request that is finished or unknown is ignored.
+- **`notifications/progress`**: send `_meta.progressToken` with a `tools/call` of `search_source(scope="code")` and the server reports `progress` (classes scanned) of `total` (classes to scan) about once a second.
+- **`max_seconds`** on `search_source` (default 15) bounds a code search without cancelling; the answer then carries a `resume_token`.
+- On **Windows** the server cannot look at its input while a tool runs: a cancellation is read after the running call has answered (it still drops requests that have not started).
+
+Longest observed time per tool, on a 28,523-class APK (MT Manager 2.26.4, 18 DEX files) with an empty cache and `--threads 2`; later calls on the same class or method are served from the session and disk caches in milliseconds:
+
+| Tool | Slowest call measured | Time | What bounds it |
+|---|---|---|---|
+| `get_apk_summary`, `get_manifest`, `get_package_tree`, `list_classes`, `list_fields`, `get_dalvik_bytecode` | any | ≤ 0.15 s | DEX/manifest tables only |
+| `get_resources` | 0-hit `name` (searches for near names) | 0.1 s | resource table size |
+| `find_xrefs` | `method` by regex over all DEX files | 0.9 s | DEX size; 0.2–0.3 s for a plain name |
+| `find_xrefs` + `include_source_lines` | 50 rows | 1.4 s | decompiles the classes of the page (`limit`) |
+| `search_source` `scope=class\|method\|field` | `method`, 3-letter pattern | 0.9 s | DEX tables only |
+| `list_methods` | largest class (84 methods, 58,619 code units), first call | 6.5 s | decompiles the class for line ranges; 0.1 s afterwards |
+| Class source (`get_class_source`) | same class, first call | 3–7 s | size of the one class |
+| Method source (`get_method_source`) | 19,994-code-unit `<clinit>` | 1.2 s | size of the enclosing class |
+| Either source tool + `verify_compile=true` | 57,789-code-unit class | 21–24 s | the 16 gates over the class, cached on disk afterwards |
+| `search_source` `scope=code` | pattern the prefilter cannot narrow | `max_seconds` (15) + the class in progress (≈ 1 s, a few s at worst) | `max_seconds`; cancellable |
+| `rename_symbol`, `set_comment` | any | ≤ 0.01 s | they drop the source caches: the next source call on a class decompiles it again |
+
 ### One-Shot `--json` CLI Commands
 
 Every query and annotation subcommand supports `--json` for deterministic machine parsing:
