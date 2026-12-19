@@ -797,8 +797,13 @@ class McpAndJsonTests(unittest.TestCase):
         nhit = nx["results"][0]
         self.assertEqual(nhit["method_id"], "Lp3c/a;->check_sig(Ljava/lang/String;[B)Z")
         self.assertEqual(nhit["jni_short_symbol"], "Java_p3c_a_check_1sig")
+        # one native method of that name: the short symbol is the exported one,
+        # the long form is a `verbose` detail
+        self.assertEqual(set(nhit), {"dex_entry", "method_id", "access", "jni_short_symbol"})
+        nhit_v = srv.dispatch_tool("find_xrefs", {"find_type": "native", "verbose": True})["results"][0]
+        self.assertEqual(nhit_v["owner"], nhit["method_id"])
         self.assertEqual(
-            nhit["jni_long_symbol"],
+            nhit_v["jni_long_symbol"],
             "Java_p3c_a_check_1sig__Ljava_lang_String_2_3B",
         )
 
@@ -1069,9 +1074,9 @@ class McpAndJsonTests(unittest.TestCase):
                     self.assertEqual(info["fidelity"], "degraded")
                     self.assertNotEqual(info["fidelity"], "verified_synthetic")
                     self.assertTrue(info["has_unstructured_locks"])
-                    small = ms._compact_confidence(info, include_positive=True)
+                    small = ms._compact_confidence(info, include_fidelity=True)
                     self.assertTrue(small["has_unstructured_locks"])
-                    self.assertNotIn("fidelity", small)
+                    self.assertEqual(small["fidelity"], "degraded")
 
         for snippet in (
             'return "// monitor-exit(v0)";',
@@ -1085,13 +1090,13 @@ class McpAndJsonTests(unittest.TestCase):
                 self.assertEqual(info["fidelity"], "verified")
         synthetic = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}")
         self.assertEqual(synthetic["fidelity"], "synthetic")
-        self.assertNotIn("fidelity", ms._compact_confidence(synthetic, include_positive=True))
+        self.assertEqual(ms._compact_confidence(synthetic, include_fidelity=True)["fidelity"], "synthetic")
 
         # Synthetic constructs that pass javac + all 16 gates are distinguished as `verified_synthetic`;
         # unverified, unavailable-gate, or failing/shifted synthetic outputs are never promoted.
         syn_ver = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}", clean)
         self.assertEqual(syn_ver["fidelity"], "verified_synthetic")
-        compact_sv = ms._compact_confidence(syn_ver, include_positive=True)
+        compact_sv = ms._compact_confidence(syn_ver, include_fidelity=True)
         self.assertEqual(compact_sv.get("fidelity"), "verified_synthetic")
         self.assertTrue(compact_sv.get("has_asc_synthetic"))
 
@@ -1108,7 +1113,7 @@ class McpAndJsonTests(unittest.TestCase):
         ):
             syn_bad = ms._confidence_of("// ASC: generated local\nsynchronized (x) {}", bad_res)
             self.assertEqual(syn_bad["fidelity"], "degraded", bad_res)
-            self.assertNotIn("fidelity", ms._compact_confidence(syn_bad, include_positive=True))
+            self.assertEqual(ms._compact_confidence(syn_bad, include_fidelity=True)["fidelity"], "degraded")
         failed = ms._confidence_of("// ASC: decompile failed\n// monitor-exit(v0)")
         self.assertEqual(failed["fidelity"], "failed")
 
@@ -1133,9 +1138,9 @@ class McpAndJsonTests(unittest.TestCase):
             self.assertEqual(info["fidelity"], "degraded")
             self.assertNotIn(info["fidelity"], ("verified", "verified_synthetic"))
             self.assertTrue(info["has_native_constructor"])
-            compact = ms._compact_confidence(info, include_positive=True)
+            compact = ms._compact_confidence(info, include_fidelity=True)
             self.assertTrue(compact["has_native_constructor"])
-            self.assertNotIn("fidelity", compact)
+            self.assertEqual(compact["fidelity"], "degraded")
 
         # String literal or non-marker text must not trigger has_native_constructor.
         lit_info = ms._confidence_of('String s = "// ASC: DEX ACC_NATIVE constructor";', clean)
@@ -1373,7 +1378,7 @@ class McpAndJsonTests(unittest.TestCase):
                 "monitor_breakdown": {"structured_shift": 0, "degraded_presence": 1},
             },
         )
-        compact_deg = ms._compact_confidence(conf_deg, include_positive=True)
+        compact_deg = ms._compact_confidence(conf_deg, include_fidelity=True)
         self.assertEqual(
             compact_deg.get("monitor_breakdown"),
             {"structured_shift": 0, "degraded_presence": 1},

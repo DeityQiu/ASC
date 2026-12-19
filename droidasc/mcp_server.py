@@ -285,13 +285,14 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
 def _compact_confidence(
     conf: dict,
     include_markers: bool = True,
-    include_positive: bool = False,
+    include_fidelity: bool = False,
 ) -> dict:
-    """Strip default/unremarkable fields from `conf`, emitting tiered `fidelity` ('verified', 'verified_synthetic', or 'clean_unverified') if `include_positive`."""
+    """Strip default/unremarkable fields from `conf`. With `include_fidelity`
+    the result always starts with `fidelity`, one of the six tiers: a missing
+    key would not say whether the source is unverified, degraded or synthetic."""
     out = {}
-    fid = _compute_fidelity(conf)
-    if include_positive and fid in ("verified", "verified_synthetic", "clean_unverified"):
-        out["fidelity"] = fid
+    if include_fidelity:
+        out["fidelity"] = conf.get("fidelity") or _compute_fidelity(conf)
     if not conf.get("decompiled_cleanly", True):
         out["decompiled_cleanly"] = False
     has_specific = False
@@ -317,8 +318,11 @@ def _compact_confidence(
         out["has_gate_shifts"] = conf["has_gate_shifts"]
     if conf.get("gate_unavailable_reason"):
         out["gate_unavailable_reason"] = conf["gate_unavailable_reason"]
-    if conf.get("gate_shifts"):
-        out["gate_shifts"] = conf["gate_shifts"]
+    # only the gates that found something: a gate at 0 says what
+    # `gate_status`/`has_gate_shifts` already say (`verbose` lists all of them)
+    shifted = {gate: n for gate, n in (conf.get("gate_shifts") or {}).items() if n}
+    if shifted:
+        out["gate_shifts"] = shifted
     if conf.get("monitor_breakdown") and any(conf["monitor_breakdown"].values()):
         out["monitor_breakdown"] = conf["monitor_breakdown"]
     if "gate_compared_methods" in conf:
@@ -1098,6 +1102,10 @@ def _selector_matches_method(selector_clean: str, d_name: str, j_name: str, d_de
     return False
 
 
+class AmbiguousClassName(ValueError):
+    """A short class name that several classes of the APK have."""
+
+
 class AgentSession:
     """Warm in-memory APK/DEX analysis session backing both `droidasc mcp` and CLI `--json`."""
 
@@ -1133,6 +1141,14 @@ class AgentSession:
         self._search_cache = OrderedDict()
         self._dex_catalog = None
         self._dex_buf_cache = OrderedDict()
+        self._short_names = None
+        self._short_name_hits = {}
+        self._code_index = None
+
+    # Set by the server: called as checkpoint(done, total) where a long
+    # tool can be stopped with nothing left half-done. It raises
+    # RequestCancelled if the client has cancelled the request.
+    checkpoint = None
 
     def _names_spec(self):
         if self.mapping_path or os.path.exists(self.project_file):
@@ -1151,6 +1167,8 @@ class AgentSession:
     def invalidate_cache(self):
         self._class_cache.clear()
         self._search_cache.clear()
+        self._short_names = None
+        self._short_name_hits.clear()
         self._reload_names()
 
     def _ensure_classes(self) -> list:
@@ -1187,8 +1205,82 @@ class AgentSession:
                     desc = cand
                     break
         if hit is None:
-            raise ValueError(f"Class {desc} not found in APK.")
+            found = self._classes_by_short_name(class_name)
+            if len(found) == 1:
+                desc = found[0]
+                hit = self.apk_handler.get_class_dex(desc)
+                if hit is not None:
+                    self._short_name_hits[class_name.strip()] = desc
+            elif found:
+                raise AmbiguousClassName(
+                    f"Class name '{class_name.strip()}' is ambiguous: {len(found)} classes match. "
+                    f"Candidates: {found[:5]}. Pass one of these class ids."
+                )
+        if hit is None:
+            near = self._closest_class_ids(class_name)
+            hint = f" Closest candidates: {near}." if near else ""
+            raise ValueError(f"Class {desc} not found in APK.{hint}")
         return desc, hit[0], hit[1]
+
+    def _short_name_index(self) -> dict:
+        """`$`-suffixes of the last path segment of every class id (and of its
+        renamed alias) -> class ids: `Inner`, `Outer$Inner` for `La/Outer$Inner;`."""
+        if self._short_names is None:
+            index = {}
+            for desc in self._ensure_classes():
+                shown = [desc]
+                alias = self.names.cls(desc) if self.names else None
+                if alias and alias != desc:
+                    shown.append(alias)
+                for text in shown:
+                    parts = text[1:-1].rsplit("/", 1)[-1].split("$")
+                    for start in range(len(parts)):
+                        key = "$".join(parts[start:])
+                        if key and not key.isdigit():
+                            index.setdefault(key, []).append((text, desc))
+            self._short_names = index
+        return self._short_names
+
+    def _classes_by_short_name(self, class_name: str) -> list:
+        """Class ids `class_name` names without (all of) its package:
+        `HeadersReader`, `http1.HeadersReader`, `Outer.Inner`, `Outer$Inner`."""
+        body = _format_class_descriptor(class_name)[1:-1]
+        if not body or body.startswith("["):
+            return []
+        segments = body.split("/")
+        index = self._short_name_index()
+        found = {}
+        # the last k segments may be nesting written with dots (`Outer.Inner`)
+        for nested in range(1, len(segments) + 1):
+            tail = "$".join(segments[-nested:])
+            lead = "/".join(segments[:-nested])
+            wanted = (lead + "/" if lead else "") + tail
+            for shown, desc in index.get(tail, ()):
+                inner = shown[1:-1]
+                if inner == wanted or inner.endswith(("/" + wanted, "$" + wanted)):
+                    found.setdefault(desc, None)
+        return sorted(found, key=lambda d: (d.count("$"), len(d), d))
+
+    def _closest_class_ids(self, class_name: str, max_items: int = 5) -> list:
+        wanted = _format_class_descriptor(class_name)[1:-1].replace("$", "/").rsplit("/", 1)[-1]
+        index = self._short_name_index()
+        keys = difflib.get_close_matches(wanted, list(index), n=max_items, cutoff=0.6)
+        if len(keys) < max_items:
+            low = wanted.lower()
+            keys += [k for k in index if k not in keys and low == k.lower()]
+        out = []
+        for key in keys:
+            for _shown, desc in index[key]:
+                if desc not in out:
+                    out.append(desc)
+        return out[:max_items]
+
+    def short_name_resolution(self, class_name) -> str:
+        """The class id `class_name` was resolved to by its short name in this
+        session, None if it was (or would have been) taken as written."""
+        if not isinstance(class_name, str):
+            return None
+        return self._short_name_hits.get(class_name.strip())
 
     def get_apk_summary(self) -> dict:
         t0 = time.perf_counter()
@@ -2142,10 +2234,8 @@ class AgentSession:
         comp_conf = (
             conf
             if verbose
-            else _compact_confidence(conf, include_markers=True, include_positive=True)
+            else _compact_confidence(conf, include_markers=True, include_fidelity=True)
         )
-        if not verbose and conf.get("fidelity") == "verified":
-            comp_conf = {"fidelity": "verified", **{k: v for k, v in comp_conf.items() if k != "fidelity"}}
         res = {
             "class_id": info["class_id"],
             "dex_entry": info["dex_name"],
@@ -2243,10 +2333,8 @@ class AgentSession:
             comp_m_conf = (
                 m_conf
                 if verbose
-                else _compact_confidence(m_conf, include_markers=True, include_positive=True)
+                else _compact_confidence(m_conf, include_markers=True, include_fidelity=True)
             )
-            if not verbose and m_conf.get("fidelity") == "verified":
-                comp_m_conf = {"fidelity": "verified", **{k: v for k, v in comp_m_conf.items() if k != "fidelity"}}
 
             raw_src = m["source"]
             m_lines = raw_src.splitlines()
@@ -2391,7 +2479,11 @@ class AgentSession:
         limit: int = 50,
         include_source_lines: bool = False,
         verbose: bool = False,
+        compact: bool = False,
     ) -> dict:
+        """compact (what the MCP tool asks for unless `verbose`): one row per
+        referring owner with a `count` instead of one per occurrence, and a
+        `matched` / `dex_entry` every row shares given once, beside `results`."""
         from droidasc.cli import _build_member_find, _format_class_name
 
         t0 = time.perf_counter()
@@ -2422,6 +2514,7 @@ class AgentSession:
                 limit=limit,
                 include_source_lines=include_source_lines,
                 t0=t0,
+                compact=compact and not verbose,
             )
         if find_type == "resource":
             return self._find_resource_xrefs(
@@ -2492,8 +2585,39 @@ class AgentSession:
                             continue
                     raw_hits.append(parsed)
 
+        shared = {}
+        if (
+            compact
+            and not verbose
+            and not include_source_lines
+            and find_type not in ("extends", "impl")
+        ):
+            # one row per owner: where in the owner each occurrence is only
+            # matters with source lines, which keep a row per occurrence
+            counted = "occurrence" in raw_hits[0] if raw_hits else False
+            by_owner = OrderedDict()
+            for hit in raw_hits:
+                key = (hit["dex_entry"], hit["owner"], hit["matched"])
+                row = by_owner.get(key)
+                if row is None:
+                    row = by_owner[key] = {
+                        "dex_entry": hit["dex_entry"], "owner": hit["owner"], "matched": hit["matched"],
+                    }
+                    if counted:
+                        row["count"] = 0
+                if counted:
+                    row["count"] += 1
+            raw_hits = list(by_owner.values())
+            for key in ("dex_entry", "matched"):
+                values = {hit[key] for hit in raw_hits}
+                if len(values) == 1 and len(raw_hits) > 1:
+                    shared[key] = values.pop()
+
         total = len(raw_hits)
-        page = [dict(it) for it in raw_hits[offset : offset + limit]]
+        page = [
+            {k: v for k, v in it.items() if k not in shared}
+            for it in raw_hits[offset : offset + limit]
+        ]
         if include_source_lines and find_type not in ("extends", "impl"):
             for item in page:
                 self._attach_source_location(item, find_type)
@@ -2509,12 +2633,63 @@ class AgentSession:
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
+            **shared,
             "results": page,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
         if next_off < total:
             res["next_offset"] = next_off
+        if total == 0 and find_type in ("method", "field") and class_name and not fuzzy_class and not regex:
+            res.update(
+                self._xref_target_status(find_type, class_name, value, exact, expected_desc)
+            )
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return res
+
+    def _xref_target_status(
+        self, find_type: str, class_name: str, name: str, exact: bool, expected_desc: str
+    ) -> dict:
+        """Why a member query has no hits: `target_found` says whether any
+        DEX defines or refers to the member at all; when none does, the
+        closest member ids of the class follow."""
+        from droidasc.asc_client import xref_extras
+
+        desc = _format_class_descriptor(class_name)
+        try:
+            desc = self._locate_class_dex(class_name)[0]
+        except ValueError:
+            pass
+        members = OrderedDict()
+        for _dex_name, dex_buf in self._iter_all_logical_dex():
+            for item in xref_extras.class_member_ids(dex_buf, desc, find_type):
+                members.setdefault(item, None)
+        sep = "" if find_type == "method" else ":"
+        name = (name or "").strip()
+
+        def hit(m_name, m_desc):
+            if name and (m_name != name if exact else name not in m_name):
+                return False
+            return not expected_desc or m_desc == expected_desc
+
+        if any(hit(*item) for item in members):
+            return {"target_found": True}
+        out = {"target_found": False}
+        if not members:
+            out["hint"] = (
+                f"No DEX defines or refers to any {find_type} of {desc}; "
+                "check the class with list_classes(query=...)."
+            )
+            return out
+        selector = name + (sep + expected_desc if expected_desc else "")
+        near = _suggest_methods(
+            selector, [(f"{desc}->{n}{sep}{d}", n, None, d, True) for n, d in members]
+        )
+        out["candidates"] = near
+        out["hint"] = (
+            f"{desc} has no {find_type} '{selector}' (neither defined nor referenced); "
+            "`candidates` are its closest member ids."
+        )
+        return out
 
     def _iter_findrefs_mode(self, find_type: str, query: dict, regex: bool, aggregate: bool):
         if aggregate:
@@ -2709,7 +2884,13 @@ class AgentSession:
         limit: int,
         include_source_lines: bool,
         t0: float,
+        compact: bool = False,
     ) -> dict:
+        """compact: `method_id`, `access` and `jni_short_symbol` per method;
+        `class_id`, `owner` and `matched` only repeat parts of `method_id`.
+        `jni_long_symbol` stays where the short one is not enough: a class
+        with two native methods of one name exports the long form (JNI
+        spec, "Resolving Native Method Names")."""
         from droidasc.asc_client import xref_extras
 
         v_str = value
@@ -2741,6 +2922,8 @@ class AgentSession:
 
         total = len(raw_hits)
         page = [dict(it) for it in raw_hits[offset : offset + limit]]
+        overloaded = Counter((it["class_id"], it["matched"]) for it in raw_hits)
+        shared = {}
         if include_source_lines:
             for item in page:
                 try:
@@ -2753,6 +2936,16 @@ class AgentSession:
                         if 1 <= m["start_line"] <= len(info["lines"]):
                             item["line_text"] = info["lines"][m["start_line"] - 1].strip()
                         break
+        if compact:
+            for item in page:
+                if overloaded[(item["class_id"], item["matched"])] < 2:
+                    del item["jni_long_symbol"]
+                for key in ("class_id", "owner", "matched"):
+                    del item[key]
+            if len(page) > 1 and len({item["dex_entry"] for item in raw_hits}) == 1:
+                shared["dex_entry"] = page[0]["dex_entry"]
+                for item in page:
+                    del item["dex_entry"]
 
         next_off = offset + len(page)
         res = {
@@ -2761,6 +2954,7 @@ class AgentSession:
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
+            **shared,
             "results": page,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
@@ -3045,12 +3239,7 @@ class AgentSession:
                 if found is None:
                     matched.append({"id": f"0x{num:08x}", "found": False})
                 else:
-                    desc_line = resources.describe(table, num, *found)
-                    val = (
-                        desc_line.split("\t", 2)[2]
-                        if desc_line.count("\t") >= 2
-                        else None
-                    )
+                    val = resources.simple_value(table, num, found[0])
                     matched.append(
                         {
                             "id": f"0x{num:08x}",
@@ -3067,10 +3256,7 @@ class AgentSession:
                     continue
                 if wanted is not None and wanted not in rname.lower():
                     continue
-                desc_line = resources.describe(table, num, kind, rname)
-                val = (
-                    desc_line.split("\t", 2)[2] if desc_line.count("\t") >= 2 else None
-                )
+                val = resources.simple_value(table, num, kind)
                 matched.append(
                     {
                         "id": f"0x{num:08x}",
@@ -3084,15 +3270,45 @@ class AgentSession:
         total = len(matched)
         page = matched[offset : offset + limit]
         next_off = offset + len(page)
-        return {
+        out = {
             "total": total,
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
             "next_offset": next_off if next_off < total else None,
             "resources": page,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if total == 0 and not ids and name:
+            near = self._closest_resource_names(table, name, res_type)
+            if near:
+                out["candidates"] = near
+        out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return out
+
+    @staticmethod
+    def _closest_resource_names(table, name: str, res_type: str = None, max_items: int = 5) -> list:
+        """Up to `max_items` `type/name` entries closest to a name nothing
+        matched: of the asked type or holding the name first, then the rest."""
+        wanted = name.lower()
+        words = [w for w in re.split(r"[^a-z0-9]+", wanted) if len(w) >= 3]
+        scored = []
+        for _num, kind, rname in table.entries():
+            low = rname.lower()
+            score = difflib.SequenceMatcher(None, wanted, low).ratio()
+            if words:
+                score += 0.5 * sum(1 for w in words if w in low) / len(words)
+            if score < 0.5:
+                continue
+            other = 0 if (not res_type or kind == res_type or wanted in low) else 1
+            scored.append((other, -score, kind, rname))
+        out = []
+        for _other, _score, kind, rname in sorted(scored):
+            entry = f"{kind}/{rname}"
+            if entry not in out:
+                out.append(entry)
+                if len(out) == max_items:
+                    break
+        return out
 
     def _canonicalize_parsed_target(self, known, parsed: tuple) -> tuple:
         kind = parsed[0]
@@ -3242,6 +3458,95 @@ class AgentSession:
             self._dex_buf_cache.popitem(last=False)
         return chosen
 
+    def _code_search_index(self):
+        """What every class names in its DEX (code_prefilter.Index), read
+        once per session: about a second for 28,000 classes."""
+        if self._code_index is None:
+            from dadguard.decompiler.writer import string as written
+            from droidasc.asc_client import code_prefilter
+            from droidasc.asc_core.utils.tinydex import DEX
+
+            index = code_prefilter.Index()
+            for dex_name, dex_buf in self._iter_all_logical_dex():
+                dex = DEX.parse(memoryview(dex_buf), dex_name)
+                try:
+                    strings = [str(dex.strings[i]) for i in range(dex.header.strings[1])]
+                finally:
+                    dex.close()
+                index.add_dex(dex_buf, strings, written)
+            self._code_index = index
+        return self._code_index
+
+    def _other_names_text(self) -> str:
+        """Lower-case text of every name a source can show that no DEX has:
+        resource names (`/* R.string.app_name */`), and the renames and
+        comments of the mapping and the project file."""
+        from droidasc.asc_client import code_prefilter, resources
+
+        words = set()
+        table = resources.load(self.apk_path) if zipfile.is_zipfile(self.apk_path) else None
+        if table is not None:
+            for _number, kind, name in table.entries():
+                words.update(code_prefilter.pieces(kind))
+                words.update(code_prefilter.pieces(name))
+        if self.names:
+            words.update(
+                code_prefilter.pieces(json.dumps(self.names.to_json(), ensure_ascii=False))
+            )
+        return "\n".join(sorted(words))
+
+    def _scans_in_parallel(self, classes: int, prefix) -> bool:
+        """Whether a code search of every class goes to the worker
+        processes of export.grep."""
+        return not prefix and self.threads > 1 and 64 < classes <= 10000
+
+    def _prefilter_code_search(self, pattern: str, regex: bool, flags: int, candidates: list):
+        """(the candidates whose source can hold a match, the pieces of the
+        pattern that said so) or (candidates, why not): see code_prefilter."""
+        from droidasc.asc_client import code_prefilter, platform_api
+
+        if regex:
+            literals = code_prefilter.required_literals(pattern, flags)
+            if not literals:
+                return candidates, "off: the regex has no literal text every match must contain"
+        else:
+            literals = [pattern]
+        try:
+            index = self._code_search_index()
+            if flags & re.IGNORECASE and index.folds_oddly():
+                return candidates, "off: ignore_case, and the app has letters with more than one lower case"
+            found, used, direct = index.candidates(
+                literals, platform_api.get(), self._other_names_text()
+            )
+        except Exception as exc:
+            return candidates, f"off: {type(exc).__name__}: {exc}"
+        if found is None:
+            why = sorted(set(used.values())) or ["no run of 3+ letters or digits"]
+            return candidates, (
+                "off: the pattern has no part only a DEX reference can produce (" + ", ".join(why) + ")"
+            )
+        # a class is written inside the class that holds it: keep what
+        # holds a candidate, as far up as the search goes
+        where = {c[3]: c for c in candidates}
+        keep, likely = set(), set()
+        # (the classes that name the text themselves first, then those
+        # that only use one of them: a match is found sooner, the set of
+        # matches is the same)
+        for numbers, group in ((direct, likely), (found, keep)):
+            for number in sorted(numbers):
+                desc = index.classes[number]
+                while desc in where and desc not in group:
+                    group.add(desc)
+                    entry, l_idx = where[desc][0], where[desc][1]
+                    try:
+                        desc = self.asc_handler.member_owner(self._load_dex_bytes(entry, l_idx), desc)
+                    except Exception:
+                        return candidates, "off: the class that holds a candidate could not be told"
+        keep |= likely
+        ordered = [c for c in candidates if c[3] in likely]
+        ordered += [c for c in candidates if c[3] in keep and c[3] not in likely]
+        return ordered, used
+
     def search_source(
         self,
         pattern: str,
@@ -3255,7 +3560,21 @@ class AgentSession:
         limit: int = 50,
         max_seconds: float = None,
         verbose: bool = False,
+        resume_token: str = None,
+        cursor: bool = False,
+        prefilter: bool = True,
     ) -> dict:
+        """prefilter=False: decompile every class in scope, as before
+        code_prefilter (what tests/compare_code_prefilter.py compares with).
+
+        scope="code" keeps two positions apart. `offset` pages through
+        the matches a scan has found. How far the scan has come is the
+        server's to remember: a scan that stopped early (limit or time)
+        hands out a `resume_token`, and the same search called again with
+        it goes on from there and returns the matches that follow the ones
+        already returned. cursor: answer with `resume_token` (what the MCP
+        tool does); without it an unfinished scan gives `next_offset`, for
+        a caller that starts over each time (`droidasc grep --json`)."""
         t0 = time.perf_counter()
         norm_prefix = None
         if prefix:
@@ -3407,8 +3726,25 @@ class AgentSession:
             bool(ignore_case),
             ctx,
             bool(names_only),
+            bool(prefilter),
         )
         state = self._search_cache.get(cache_key)
+        search_id = hashlib.sha1(repr(cache_key).encode("utf-8")).hexdigest()[:8]
+        if resume_token:
+            # "<search id>-<matches already returned>"
+            token_id, _, returned = str(resume_token).rpartition("-")
+            if token_id != search_id or not returned.isdigit():
+                raise ValueError(
+                    "resume_token is not of this search: pass it with the same pattern, "
+                    "prefix, regex, ignore_case, context and names_only as the call that returned it."
+                )
+            if state is None:
+                raise ValueError(
+                    "resume_token has expired (the server keeps the last 32 searches of a "
+                    "session, and none across a restart or a rename): start the search again without it."
+                )
+            offset = int(returned)
+            need = offset + limit
         was_cached_hit = False
         if state is not None:
             self._search_cache.move_to_end(cache_key)
@@ -3428,13 +3764,37 @@ class AgentSession:
                     ):
                         continue
                     candidates.append((entry, l_idx, dname, cdesc))
+            # (cand_set stays all of them: a member class is left to the
+            # class that holds it wherever that one is searched)
+            cand_set = {c[3] for c in candidates}
+            in_scope = len(candidates)
+            if prefilter:
+                kept, prefilter = self._prefilter_code_search(pattern, regex, flags, candidates)
+                if (
+                    not isinstance(prefilter, str)
+                    and self._scans_in_parallel(len(candidates), norm_prefix)
+                    and len(kept) * 3 * self.threads > 4 * len(candidates)
+                ):
+                    # the classes left are decompiled one after another,
+                    # all of them by the worker processes at once (about
+                    # 0.85 of a class per thread: Clash, 4 threads)
+                    prefilter = (
+                        f"off: {len(kept)} of {len(candidates)} classes can match; "
+                        f"scanning all of them on {self.threads} threads is faster"
+                    )
+                else:
+                    candidates = kept
+            else:
+                prefilter = "off: not asked for"
             state = {
                 "candidates": candidates,
-                "cand_set": {c[3] for c in candidates},
+                "cand_set": cand_set,
                 "next_idx": 0,
                 "matches": [],
                 "errors": [],
                 "exhausted": len(candidates) == 0,
+                "prefilter": prefilter,
+                "in_scope": in_scope,
             }
             self._search_cache[cache_key] = state
             while len(self._search_cache) > 32:
@@ -3446,13 +3806,13 @@ class AgentSession:
         if (
             not state["exhausted"]
             and state["next_idx"] == 0
-            and not norm_prefix
-            and self.threads > 1
-            and 64 < len(cands) <= 10000
+            and self._scans_in_parallel(len(cands), norm_prefix)
+            # (the workers of export.grep decompile every class of the APK)
+            and isinstance(state["prefilter"], str)
         ):
             from droidasc.asc_client import export
 
-            for cls_desc, lines in export.grep(
+            found = export.grep(
                 self.apk_path,
                 pattern,
                 regex=regex,
@@ -3462,7 +3822,17 @@ class AgentSession:
                 context=ctx,
                 names=self._names_spec(),
                 limit=need,
-            ):
+            )
+            for cls_desc, lines in found:
+                if self.checkpoint is not None:
+                    try:
+                        self.checkpoint(len(state["matches"]), None)
+                    except BaseException:
+                        # the workers hand back classes in no order: there
+                        # is no place to go on from, the search starts over
+                        self._search_cache.pop(cache_key, None)
+                        found.close()
+                        raise
                 if cls_desc is None:
                     for failed_cls, err_msg in lines:
                         state["errors"].append({"class_id": failed_cls, "error": err_msg})
@@ -3493,6 +3863,10 @@ class AgentSession:
             if idx >= len(cands):
                 state["exhausted"] = True
                 break
+            if self.checkpoint is not None:
+                # (between two classes: what is found so far stays with
+                # the search, which a later call can go on with)
+                self.checkpoint(idx, len(cands))
             entry, l_idx, _dname, cdesc = cands[idx]
             state["next_idx"] = idx + 1
 
@@ -3562,6 +3936,8 @@ class AgentSession:
             "total_is_exact": state["exhausted"],
             "scanned_classes": state["next_idx"],
             "candidate_classes": len(cands),
+            "classes_in_scope": state["in_scope"],
+            "prefilter": state["prefilter"],
             "stopped_early": not state["exhausted"],
             "cached": was_cached_hit,
             "offset": offset,
@@ -3572,7 +3948,15 @@ class AgentSession:
         }
         if stop_reason:
             out["stop_reason"] = stop_reason
-        if has_more:
+        if cursor:
+            # one way on, never two: the token while the scan is unfinished
+            # (it also pages through matches found beyond this page), the
+            # offset once all matches are known
+            if not state["exhausted"]:
+                out["resume_token"] = f"{search_id}-{next_off}"
+            elif has_more:
+                out["next_offset"] = next_off
+        elif has_more:
             out["next_offset"] = next_off
         if state["errors"]:
             out["errors"] = state["errors"][:20]
@@ -3582,12 +3966,12 @@ class AgentSession:
 MCP_TOOLS = [
     {
         "name": "get_apk_summary",
-        "description": "Call first. Package, SDKs, main_activity, exported_components, permissions, dex_count, total_classes, native_libraries.",
+        "description": "Call first: package, SDKs, main_activity, exported components, permissions, class count, native_libraries.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "get_package_tree",
-        "description": "Rank packages by class count (`prefix`='com.a'). Returns `packages` [{package, class_count, is_likely_library?}].",
+        "description": "Packages by class count (`prefix`='com.a'): [{package, class_count, is_likely_library?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3599,7 +3983,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_classes",
-        "description": "List DEX class IDs ('Lcom/a/B;'). Filter by `prefix`/`query` (+`regex`). Returns `classes` (+`renamed`; `verbose` adds java_name).",
+        "description": "DEX class IDs ('Lcom/a/B;') by `prefix`/`query` (+`regex`): `classes` (+`renamed`; `verbose`: java_name).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3614,7 +3998,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_methods",
-        "description": "List methods of `class_name` grouped by `class_id` (outer then inner/lambda): `'m(desc)ret Lstart-end [flags]'` (native/abstract/bridges).",
+        "description": "Methods of `class_name` by `class_id` (outer, inner/lambda): 'm(desc)ret Lstart-end [flags]'. Any `class_name`: ID, dotted or unique short name (`resolved_class_id`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3629,7 +4013,7 @@ MCP_TOOLS = [
     },
     {
         "name": "list_fields",
-        "description": "List DEX fields of `class_name`: [{field_id ('Lcls;->f:Type'), access?, java_name?, initial_value?}].",
+        "description": "DEX fields of `class_name`: [{field_id ('Lcls;->f:Type'), access?, java_name?, initial_value?}].",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3641,7 +4025,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_method_source",
-        "description": f"Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity`: `'verified'`|`'verified_synthetic'` (`verify_compile`/cached 16 gates: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof) or `'clean_unverified'`.",
+        "description": f"Method Java (`target` or `class_name`+`method`). Outlines >120L (`match`/`start_line`..`end_line`/`full=true`). `fidelity` (always set): `verified`|`verified_synthetic` (`verify_compile`/cached 16 gates: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof)|`clean_unverified`|`synthetic`|`degraded`|`failed`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3662,7 +4046,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_class_source",
-        "description": f"Class Java by `max_bytes` (24000B default) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`'verified'`: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof).",
+        "description": f"Class Java by `max_bytes` (default 24000) or `start_line`+`max_lines`. `verify_compile` runs javac+16 gates (`verified`: ~{_MUT_NE_PCT_1DP} 1-pt mut detect, not proof).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3679,7 +4063,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_dalvik_bytecode",
-        "description": "Paginated Dalvik (`offset`/`limit`, default 200) + DEX patch offsets (`code_item_offset`, `insns_offset`) & `tries` (`include_hex` adds hex).",
+        "description": "Dalvik by `offset`/`limit` (200) + patch offsets (`code_item_offset`, `insns_offset`), `tries`; `include_hex`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3694,7 +4078,7 @@ MCP_TOOLS = [
     },
     {
         "name": "find_xrefs",
-        "description": "FAST DEX/XML xrefs (<200ms); prefer over `search_source`! `find_type`: `method`|`field`|`string`|`type`|`extends`|`impl`|`resource`|`native`. Target in `value`; `include_source_lines` adds line+snippet.",
+        "description": "FAST DEX/XML xrefs (<200ms). Target in `value`. Rows: owner+`count`; `include_source_lines` (line+snippet) or `verbose`: one per use. 0 hits: see `target_found`. `native`: JNI symbols.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3717,7 +4101,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_manifest",
-        "description": "Decode AndroidManifest.xml: `component_type`+`only_exported` for components, or omit for raw `xml` (`max_lines`).",
+        "description": "AndroidManifest.xml: `component_type`+`only_exported` lists components, else raw `xml` (`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3729,7 +4113,7 @@ MCP_TOOLS = [
     },
     {
         "name": "get_resources",
-        "description": "Query resources.arsc (`ids`, `res_type`/`name`), `list_files=true` (res/, assets/), or decode XML/text at `file_path` (`start_line`/`max_lines`).",
+        "description": "resources.arsc by `ids` or `res_type`/`name`; `list_files` (res/, assets/); `file_path`: XML/text (`start_line`/`max_lines`).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3747,7 +4131,7 @@ MCP_TOOLS = [
     },
     {
         "name": "rename_symbol",
-        "description": "Persist rename (`target` + `new_name`, empty resets) or import ProGuard/R8 `import_mapping` path into `<apk>.asc.json`. DEX IDs stay immutable.",
+        "description": "Persist rename (`target`+`new_name`, empty resets) or `import_mapping` (ProGuard/R8 path) in `<apk>.asc.json`; DEX IDs never change.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3759,7 +4143,7 @@ MCP_TOOLS = [
     },
     {
         "name": "set_comment",
-        "description": "Save `//` note on `target` ('Lcom/a/B;'/'Lcls;->f:T'/'Lcls;->m(a)r') in `<apk>.asc.json` across sessions & `export` (empty deletes).",
+        "description": "Save `//` note on `target` (class/field/method ID) in `<apk>.asc.json`, kept across sessions and `export` (empty deletes).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3771,7 +4155,7 @@ MCP_TOOLS = [
     },
     {
         "name": "search_source",
-        "description": "PREFER `find_xrefs`! `pattern` search: `scope='class'|'method'|'field'` (fast DEX names) or `'code'` (Java grep; set `prefix` on big APKs).",
+        "description": "PREFER `find_xrefs`! `pattern` by `scope`: class/method/field (DEX names, fast) or code (Java grep). A code scan stopped early returns `resume_token`: pass it back for the next matches; `offset` pages a finished scan.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3785,6 +4169,7 @@ MCP_TOOLS = [
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer"},
                 "max_seconds": {"type": "number"},
+                "resume_token": {"type": "string"},
             },
             "required": ["pattern"],
         },
@@ -3797,14 +4182,206 @@ _MCP_ALLOWED_ARGS = {
 }
 
 
+_SERVER_VERSION = None
+
+
+def _package_version(root: Path) -> str:
+    """The version of the code that is running: a source checkout says it in
+    pyproject.toml (an older install of the package may be around as well),
+    an installed package in its metadata."""
+    try:
+        found = re.search(
+            r'(?m)^version\s*=\s*"([^"]+)"', (root / "pyproject.toml").read_text(encoding="utf-8")
+        )
+        if found:
+            return found.group(1)
+    except OSError:
+        pass
+    try:
+        from importlib import metadata
+
+        return metadata.version("droidasc")
+    except Exception:
+        return "0+unknown"
+
+
+def server_version() -> str:
+    """`<package version>+g<git short hash>[.dirty]` for a git checkout, the
+    package version alone otherwise: what `serverInfo.version` reports, so a
+    remote deployment can be checked against the commit it should run."""
+    global _SERVER_VERSION
+    if _SERVER_VERSION is None:
+        root = Path(__file__).resolve().parent.parent
+        version = _package_version(root)
+        if (root / ".git").exists():
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(root), *args],
+                    capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL,
+                )
+            try:
+                head = git("rev-parse", "--short", "HEAD")
+                if head.returncode == 0 and head.stdout.strip():
+                    version += "+g" + head.stdout.strip()
+                    dirty = git("status", "--porcelain", "--untracked-files=no")
+                    if dirty.returncode == 0 and dirty.stdout.strip():
+                        version += ".dirty"
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _SERVER_VERSION = version
+    return _SERVER_VERSION
+
+
+class RequestCancelled(BaseException):
+    """The client took back the request being run (`notifications/cancelled`).
+    Not an Exception: the `except Exception` of a tool must not turn it
+    into the result of the tool."""
+
+
+def _request_key(request_id):
+    # (1 and "1" are two ids, 1 and 1.0 one)
+    return (isinstance(request_id, str), request_id)
+
+
+class _Inbox:
+    """The messages of the client, one JSON object a line or behind
+    `Content-Length` headers. `next` waits for one; `poll` takes in what has
+    arrived without waiting, where the stream is a pipe or a socket of a
+    POSIX system (elsewhere it does nothing, and a cancellation is seen
+    when the request it is for has been answered)."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.waiting = []      # (message or text of the error, framed)
+        self._buffer = b""
+        self._missing = 0      # bytes of a body still to come
+        self._ended = False
+        self._fd = None
+        if os.name != "nt":
+            try:
+                self._fd = stream.fileno()
+            except (AttributeError, OSError, ValueError):
+                self._fd = None
+
+    def _parse(self):
+        while True:
+            buffer = self._buffer.lstrip(b"\r\n")
+            self._buffer = buffer
+            self._missing = 0
+            if not buffer:
+                return
+            if buffer[:15].lower() == b"content-length:":
+                end, skip = buffer.find(b"\r\n\r\n"), 4
+                other = buffer.find(b"\n\n")
+                if other >= 0 and (end < 0 or other < end):
+                    end, skip = other, 2
+                if end < 0:
+                    if self._ended:
+                        self._buffer = b""
+                    return
+                try:
+                    length = int(buffer[15 : buffer.index(b"\n")].strip())
+                except ValueError:
+                    self._buffer = buffer[end + skip :]
+                    self.waiting.append(("Content-Length is not a number", True))
+                    continue
+                body = buffer[end + skip : end + skip + length]
+                if len(body) < length and not self._ended:
+                    self._missing = length - len(body)
+                    return
+                self._buffer = buffer[end + skip + length :]
+                framed = True
+            else:
+                end = buffer.find(b"\n")
+                if end < 0:
+                    if not self._ended:
+                        return
+                    end = len(buffer)
+                body = buffer[:end].strip()
+                self._buffer = buffer[end + 1 :]
+                framed = False
+            if not body:
+                continue
+            try:
+                self.waiting.append((json.loads(body.decode("utf-8")), framed))
+            except ValueError as exc:
+                self.waiting.append((f"Parse error: {exc}", framed))
+
+    def _read(self):
+        """Wait for some bytes; False at the end of the stream."""
+        if self._fd is not None:
+            data = os.read(self._fd, 1 << 16)
+        elif self._missing:
+            data = self.stream.read(self._missing)
+        else:
+            data = self.stream.readline()
+        if not data:
+            self._ended = True
+        self._buffer += data
+        self._parse()
+        return bool(data)
+
+    def next(self):
+        """The next message, or None when the client has gone."""
+        while not self.waiting:
+            if self._ended or not self._read():
+                break
+        return self.waiting.pop(0) if self.waiting else None
+
+    def poll(self):
+        if self._fd is None or self._ended:
+            return
+        import select
+
+        try:
+            while select.select([self._fd], [], [], 0)[0]:
+                if not self._read():
+                    break
+        except (OSError, ValueError):
+            # (a file, or a descriptor select cannot watch: do without)
+            self._fd = None
+
+
 class StdioMcpServer:
     """JSON-RPC 2.0 MCP server supporting both newline-delimited and Content-Length stdio framing."""
 
     def __init__(self, session: AgentSession):
         self.session = session
+        self._inbox = None
+        self._out = None
+        self._running = None  # (id, framed, progress token) of the request being run
+        self._last_poll = self._last_progress = 0.0
 
     def dispatch_tool(self, name: str, arguments: dict) -> dict:
-        args = arguments or {}
+        args = dict(arguments or {})
+        written = args.get("class_name")
+        if not written and isinstance(args.get("target"), str) and "->" in args["target"]:
+            written = args["target"].split("->", 1)[0]
+        if (
+            name == "find_xrefs"
+            and written
+            and not args.get("fuzzy_class")
+            and not args.get("regex")
+        ):
+            # a member query matches raw DEX names: give it the class id a
+            # short name stands for (a platform class stays as written)
+            try:
+                args["class_name"] = self.session._locate_class_dex(written)[0]
+            except AmbiguousClassName:
+                raise
+            except ValueError:
+                pass
+        payload = self._dispatch(name, args)
+        resolved = self.session.short_name_resolution(written)
+        if (
+            resolved
+            and name not in ("rename_symbol", "set_comment")
+            and isinstance(payload, dict)
+        ):
+            payload = {"resolved_class_id": resolved, **payload}
+        return payload
+
+    def _dispatch(self, name: str, args: dict) -> dict:
         allowed = _MCP_ALLOWED_ARGS.get(name)
         if allowed is not None:
             unknown = set(args.keys()) - allowed
@@ -3889,6 +4466,7 @@ class StdioMcpServer:
                 limit=args.get("limit", 50),
                 include_source_lines=args.get("include_source_lines", False),
                 verbose=args.get("verbose", False),
+                compact=True,
             )
         if name == "get_manifest":
             return self.session.get_manifest(
@@ -3929,6 +4507,8 @@ class StdioMcpServer:
                 limit=args.get("limit", 50),
                 max_seconds=args.get("max_seconds", 15.0),
                 verbose=args.get("verbose", False),
+                resume_token=args.get("resume_token"),
+                cursor=True,
             )
         raise KeyError(f"Unknown tool: {name}")
 
@@ -3953,7 +4533,7 @@ class StdioMcpServer:
                     },
                     "serverInfo": {
                         "name": "droidasc-mcp",
-                        "version": "1.0.0",
+                        "version": server_version(),
                     },
                 },
             }
@@ -4039,43 +4619,113 @@ class StdioMcpServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def serve_stdio(self, instream=None, outstream=None):
-        inp = instream or sys.stdin.buffer
-        out = outstream or sys.stdout.buffer
-        while True:
-            first = inp.readline()
-            if not first:
-                break
-            stripped = first.strip()
-            if not stripped:
-                continue
-            if stripped.lower().startswith(b"content-length:"):
-                length = int(stripped.split(b":", 1)[1].strip())
-                while True:
-                    hdr = inp.readline()
-                    if not hdr or hdr in (b"\r\n", b"\n"):
-                        break
-                body = inp.read(length)
-                if not body:
-                    break
-                msg = json.loads(body.decode("utf-8"))
-                resp = self.handle_message(msg)
-                if resp is not None:
-                    encoded = json.dumps(
-                        resp, ensure_ascii=False, separators=(",", ":")
-                    ).encode("utf-8")
-                    out.write(
-                        f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
-                        + encoded
-                    )
-                    out.flush()
+    # --- the conversation ---------------------------------------------------
+    #
+    # One thread reads, runs and answers: a tool call is not put on a
+    # worker thread (the decompiler keeps state in its modules, and the
+    # process pools of asc_client/apk/worker.py fork only from a process
+    # with one thread). What a long call can do is look at what the client
+    # has sent meanwhile, at the points where it can stop cleanly: see
+    # `_checkpoint`, and "Cancelling and waiting" in docs/AGENT_GUIDE.md.
+
+    def _write(self, message: dict, framed: bool):
+        encoded = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if framed:
+            encoded = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded
+        else:
+            encoded += b"\n"
+        self._out.write(encoded)
+        self._out.flush()
+
+    def _take_cancellations(self) -> bool:
+        """Act on the `notifications/cancelled` that have arrived: a request
+        still waiting is dropped unanswered; True if the one being run is
+        among them."""
+        inbox = self._inbox
+        inbox.poll()
+        current = self._running[0] if self._running else None
+        cancelled, waiting = set(), []
+        for item in inbox.waiting:
+            message = item[0]
+            if (
+                isinstance(message, dict)
+                and message.get("method") == "notifications/cancelled"
+                and "id" not in message
+            ):
+                cancelled.add(_request_key((message.get("params") or {}).get("requestId")))
             else:
-                msg = json.loads(stripped.decode("utf-8"))
-                resp = self.handle_message(msg)
-                if resp is not None:
-                    encoded = (
-                        json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
-                        + "\n"
-                    ).encode("utf-8")
-                    out.write(encoded)
-                    out.flush()
+                waiting.append(item)
+        if cancelled:
+            inbox.waiting.clear()
+            inbox.waiting.extend(
+                item for item in waiting
+                if not (
+                    isinstance(item[0], dict)
+                    and "method" in item[0]
+                    and item[0].get("id") is not None
+                    and _request_key(item[0]["id"]) in cancelled
+                )
+            )
+        return current is not None and _request_key(current) in cancelled
+
+    def _checkpoint(self, done=None, total=None):
+        """Called by a long tool where it can stop: raises RequestCancelled
+        if the client has cancelled the request, and tells it how far the
+        work is if it asked (`_meta.progressToken`)."""
+        if self._running is None:
+            return
+        now = time.monotonic()
+        if now - self._last_poll < 0.05:
+            return
+        self._last_poll = now
+        if self._take_cancellations():
+            raise RequestCancelled(self._running[0])
+        token = self._running[2]
+        if token is not None and total and now - self._last_progress >= 1.0:
+            self._last_progress = now
+            self._write(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": token, "progress": done or 0, "total": total},
+                },
+                self._running[1],
+            )
+
+    def serve_stdio(self, instream=None, outstream=None):
+        self._inbox = inbox = _Inbox(instream or sys.stdin.buffer)
+        self._out = outstream or sys.stdout.buffer
+        self.session.checkpoint = self._checkpoint
+        try:
+            while True:
+                item = inbox.next()
+                if item is None:
+                    break
+                message, framed = item
+                if not isinstance(message, dict):
+                    # (not JSON, or not an object: there is no id to answer to)
+                    self._write(
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(message)}},
+                        framed,
+                    )
+                    continue
+                params = message.get("params")
+                meta = params.get("_meta") if isinstance(params, dict) else None
+                token = meta.get("progressToken") if isinstance(meta, dict) else None
+                self._last_poll = self._last_progress = 0.0
+                if message.get("id") is not None and "method" in message:
+                    self._running = (message["id"], framed, token)
+                try:
+                    # (cancelled while it waited behind another request?)
+                    self._checkpoint()
+                    response = self.handle_message(message)
+                except RequestCancelled:
+                    # the protocol asks for no response to a cancelled request
+                    response = None
+                finally:
+                    self._running = None
+                if response is not None:
+                    self._write(response, framed)
+        finally:
+            self.session.checkpoint = None
+            self._inbox = None

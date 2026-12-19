@@ -405,10 +405,15 @@ def read_apk_entry_or_none(apk_path, name):
         return None
 
 
+def simple_value(table, number, kind):
+    """The value a listing shows for one entry, None if it has none."""
+    # (an id is only a number, an attr a declaration: no value to show)
+    return None if kind in ("id", "attr") else table.value(number)
+
+
 def describe(table, number, kind, name):
     """One line of a listing: `0x7f100036 string/app_name = My App`."""
-    # (an id is only a number, an attr a declaration: no value to show)
-    value = None if kind in ("id", "attr") else table.value(number)
+    value = simple_value(table, number, kind)
     text = "0x%08x %s/%s" % (number, kind, name)
     if value is not None:
         text += " = " + value.replace("\\", "\\\\").replace("\n", "\\n")
