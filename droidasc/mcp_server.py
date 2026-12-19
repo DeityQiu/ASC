@@ -3478,9 +3478,10 @@ class AgentSession:
         return self._code_index
 
     def _other_names_text(self) -> str:
-        """Lower-case text of every name a source can show that no DEX has:
-        resource names (`/* R.string.app_name */`), and the renames and
-        comments of the mapping and the project file."""
+        """(the lower-case words, the text of the renames and comments) of
+        every name a source can show that no DEX has: resource names
+        (`/* R.string.app_name */`), and the renames and comments of the
+        mapping and the project file."""
         from droidasc.asc_client import code_prefilter, resources
 
         words = set()
@@ -3489,11 +3490,11 @@ class AgentSession:
             for _number, kind, name in table.entries():
                 words.update(code_prefilter.pieces(kind))
                 words.update(code_prefilter.pieces(name))
+        text = ""
         if self.names:
-            words.update(
-                code_prefilter.pieces(json.dumps(self.names.to_json(), ensure_ascii=False))
-            )
-        return "\n".join(sorted(words))
+            text = json.dumps(self.names.to_json(), ensure_ascii=False).lower()
+            words.update(code_prefilter.pieces(text))
+        return "\n".join(sorted(words)), text
 
     def _scans_in_parallel(self, classes: int, prefix) -> bool:
         """Whether a code search of every class goes to the worker
@@ -3516,7 +3517,7 @@ class AgentSession:
             if flags & re.IGNORECASE and index.folds_oddly():
                 return candidates, "off: ignore_case, and the app has letters with more than one lower case"
             found, used, direct = index.candidates(
-                literals, platform_api.get(), self._other_names_text()
+                literals, platform_api.get(), *self._other_names_text()
             )
         except Exception as exc:
             return candidates, f"off: {type(exc).__name__}: {exc}"

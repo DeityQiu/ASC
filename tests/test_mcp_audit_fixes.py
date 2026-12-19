@@ -703,40 +703,44 @@ class CodePrefilterTests(AuditFixTestCase):
         self.assertLess(tally["decompiled"], tally["in_scope"])
 
     def test_every_word_of_every_source_is_accounted_for(self):
-        """Stronger than a sample of patterns: each run of letters and digits
-        of each decompiled class is either one the prefilter gives up on, or
-        one for which that class is a candidate."""
-        from droidasc.asc_client import code_prefilter, platform_api
-
+        """Stronger than a sample of patterns: see compare_code_prefilter.unaccounted."""
         session = self.server().session
         sources, _ = self.compare.decompile_all(session)
-        index = session._code_search_index()
-        self.assertEqual(index.unread, set())
-        extra = session._other_names_text()
-        holders = {}
-        for cdesc, text in sources.items():
-            for piece in set(code_prefilter.pieces(text)):
-                holders.setdefault(piece, set()).add(cdesc)
-        cand_set = set(sources)
-        where = {c: (e, l) for e, l, _d, classes in session._ensure_dex_catalog() for c in classes}
-        answered, lost = 0, {}
-        for piece, classes in holders.items():
-            found, _named = index.candidates_of_piece(piece, platform_api.get(), extra)
-            if found is None:
-                continue
-            answered += 1
-            tops = set()
-            for number in found:
-                desc = index.classes[number]
-                while desc is not None and desc not in tops:
-                    tops.add(desc)
-                    if desc in cand_set:
-                        break
-                    desc = session.asc_handler.member_owner(session._load_dex_bytes(*where[desc]), desc)
-            if classes - tops:
-                lost[piece] = sorted(classes - tops)[:3]
+        self.assertEqual(session._code_search_index().unread, set())
+        runs, pairs, lost = self.compare.unaccounted(session, sources)
         self.assertEqual(lost, {})
-        self.assertGreater(answered, 100)
+        self.assertGreater(runs, 100)
+
+    def test_words_joined_by_a_hyphen_or_a_slash_are_looked_up_in_the_dex(self):
+        """`Content-Length`: `content` and `length` are both words the
+        decompiler has, but it writes neither `-` nor `/` between two words
+        of its own, except in the literals that have them (`invoke-super`)."""
+        from droidasc.asc_client import code_prefilter, platform_api
+
+        self.assertIn("content", code_prefilter.decompiler_vocabulary().split("\n"))
+        self.assertIn("length", code_prefilter.decompiler_vocabulary().split("\n"))
+        self.assertIn("invoke-super", code_prefilter.decompiler_text())
+        self.assertNotIn("content-length", code_prefilter.decompiler_text())
+        index = self.server().session._code_search_index()
+        platform = platform_api.get()
+        for literal, used in (
+            ("Content-Length", ["content-length"]),
+            ("return x", None),                  # (a space: `return this`)
+            ("invoke-super", None),              # (a literal of the decompiler)
+            ("content.length", None),            # (`.` is Java's)
+            ("Content-Length: 0", ["content-length"]),
+            ("charset=utf-8", None),             # (`utf-8` is a literal of the decompiler)
+            ("q=0.8, max-age=0", ["max-age"]),   # (whatever each of the two is alone)
+        ):
+            found, said, _direct = index.candidates([literal], platform)
+            if used is None:
+                self.assertIsNone(found, literal)
+            else:
+                self.assertEqual(said, used)
+                self.assertEqual(found, set())   # (no string of the corpus has the two together)
+        # a comment or a rename of the project may have the pair as it is
+        found, _said, _direct = index.candidates(["Content-Length"], platform, "", "// sends content-length")
+        self.assertIsNone(found)
 
     def test_the_result_says_whether_and_by_what_it_was_prefiltered(self):
         server = self.server()
