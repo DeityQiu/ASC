@@ -386,5 +386,34 @@ class ServerVersionTests(AuditFixTestCase):
             self.assertRegex(ms.server_version(), r"^\d+(\.\w+)+$")
 
 
+class ResourceNameCandidateTests(AuditFixTestCase):
+    """B10: a resource name nothing matches left the agent guessing."""
+
+    def test_no_hit_lists_the_closest_names(self):
+        server = self.server()
+        got, is_error = self.call(server, "get_resources", {"name": "application_name"})
+        self.assertFalse(is_error, got)
+        self.assertEqual(got["total"], 0)
+        self.assertEqual(got["candidates"][0], "string/app_name")
+        self.assertLessEqual(len(got["candidates"]), 5)
+        typo, _ = self.call(server, "get_resources", {"res_type": "string", "name": "greetings"})
+        self.assertEqual(typo["candidates"][0], "string/greeting")
+        # the name exists, under another type than the one asked for
+        other, _ = self.call(server, "get_resources", {"res_type": "string", "name": "toolbar"})
+        self.assertEqual(other["total"], 0)
+        self.assertEqual(other["candidates"][0], "id/toolbar")
+
+    def test_hits_and_hopeless_names_get_no_candidates(self):
+        server = self.server()
+        hit, _ = self.call(server, "get_resources", {"name": "app_name"})
+        self.assertEqual(hit["total"], 1)
+        self.assertNotIn("candidates", hit)
+        nothing, _ = self.call(server, "get_resources", {"name": "zzzzqqqqxxxx"})
+        self.assertEqual(nothing["total"], 0)
+        self.assertNotIn("candidates", nothing)
+        by_id, _ = self.call(server, "get_resources", {"ids": ["0x7f990000"]})
+        self.assertNotIn("candidates", by_id)
+
+
 if __name__ == "__main__":
     unittest.main()

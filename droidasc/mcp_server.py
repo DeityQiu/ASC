@@ -3205,15 +3205,45 @@ class AgentSession:
         total = len(matched)
         page = matched[offset : offset + limit]
         next_off = offset + len(page)
-        return {
+        out = {
             "total": total,
             "offset": offset,
             "limit": limit,
             "has_more": next_off < total,
             "next_offset": next_off if next_off < total else None,
             "resources": page,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if total == 0 and not ids and name:
+            near = self._closest_resource_names(table, name, res_type)
+            if near:
+                out["candidates"] = near
+        out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return out
+
+    @staticmethod
+    def _closest_resource_names(table, name: str, res_type: str = None, max_items: int = 5) -> list:
+        """Up to `max_items` `type/name` entries closest to a name nothing
+        matched: of the asked type or holding the name first, then the rest."""
+        wanted = name.lower()
+        words = [w for w in re.split(r"[^a-z0-9]+", wanted) if len(w) >= 3]
+        scored = []
+        for _num, kind, rname in table.entries():
+            low = rname.lower()
+            score = difflib.SequenceMatcher(None, wanted, low).ratio()
+            if words:
+                score += 0.5 * sum(1 for w in words if w in low) / len(words)
+            if score < 0.5:
+                continue
+            other = 0 if (not res_type or kind == res_type or wanted in low) else 1
+            scored.append((other, -score, kind, rname))
+        out = []
+        for _other, _score, kind, rname in sorted(scored):
+            entry = f"{kind}/{rname}"
+            if entry not in out:
+                out.append(entry)
+                if len(out) == max_items:
+                    break
+        return out
 
     def _canonicalize_parsed_target(self, known, parsed: tuple) -> tuple:
         kind = parsed[0]
