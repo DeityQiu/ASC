@@ -6223,7 +6223,11 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                 close_p = ams.find(')', m_pos)
                 if eff_cls_tvs and close_p >= 0:
                     p_part = ams[m_pos + 1 : close_p]
-                    if any(f'T{tv};' in p_part for tv in eff_cls_tvs):
+                    r_part = ams[close_p + 1 :].split('^', 1)[0]
+                    if any(
+                        (f'T{tv};' in p_part) or (r_part.lstrip('[') == f'T{tv};')
+                        for tv in eff_cls_tvs
+                    ):
                         tvar_params.add((am.name, ard))
         res = _anc_sig_cache[anc_desc] = (param_gen, frozenset(tvar_params))
         return res
@@ -6372,6 +6376,8 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
         mapped_cls_sig = None
         cls_tvars = set()
         cls_bounds = {}
+        raw_drop_method_pks = set()
+        clear_bridge_keys = set()
         if raw_cls_sig:
             tp_txt, gen_sups, c_bnds = sig_mod.parse_class_signature_checked(
                 raw_cls_sig, declared=declared_supers
@@ -6381,24 +6387,47 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                 if mapped_cls_sig is not None:
                     cls_bounds = {k: v for k, v in c_bnds.items() if k in cls_tvars}
                     if not (cdef_flags & 0x0200):
-                        # If a concrete/abstract class declares a non-abstract instance method
-                        # WITHOUT `@Signature` that implements an ancestor's class-tvar-parameterized
-                        # method (e.g. R8-stripped `0Wez.B21(ViewModel)` vs `0WwK<VM>.B21(VM)`),
-                        # drop `<...>` on that supertype entry so subclasses compile cleanly.
-                        erased_own = set()
+                        # If a concrete/abstract class declares a lone R8-merged ACC_BRIDGE
+                        # (no non-bridge sibling with the same name & parameter types) WITHOUT
+                        # `@Signature` that implements an ancestor's class-tvar method
+                        # (e.g. R8-merged `UIAssem.getReceiverForHostVM() -> _069O` vs
+                        # `_0M4o<RECEIVER>.getReceiverForHostVM() -> RECEIVER`), drop `<...>`
+                        # on that supertype entry (and `<...>` on concrete overrides of its
+                        # methods per JLS §4.8) so subclasses compile cleanly.
+                        nonbridge_sigs = set()
                         for om in cdef.methods:
-                            if (om.access_flags & 0x044A) or om.name in ('<init>', '<clinit>'):
+                            if (om.access_flags & 0x004A) or om.name in ('<init>', '<clinit>'):
                                 continue
                             oproto = dex.get_prototype(om.proto_idx)
                             op_s = ''.join(p.descriptor for p in oproto.parameters_type)
+                            nonbridge_sigs.add((om.name, op_s))
+                        erased_own = set()
+                        for om in cdef.methods:
+                            if (
+                                not (om.access_flags & 0x0040)
+                                or (om.access_flags & 0x040A)
+                                or om.name in ('<init>', '<clinit>')
+                            ):
+                                continue
+                            oproto = dex.get_prototype(om.proto_idx)
+                            op_s = ''.join(p.descriptor for p in oproto.parameters_type)
+                            if (om.name, op_s) in nonbridge_sigs:
+                                continue
                             or_s = dex.get_type(oproto.return_type_idx).descriptor
                             ord_s = f'({op_s}){or_s}'
                             if (om.name, ord_s) not in raw_method_sigs:
                                 erased_own.add((om.name, ord_s))
                         if erased_own:
                             drop_bins = set()
-                            for sd, s_txt in zip(declared_supers, gen_sups):
+                            drop_descs = set()
+                            # Only strip superinterfaces (never the superclass `sup_desc`,
+                            # whose type arguments are required for subclass assignability
+                            # such as `Class<? extends ActionBarCell<T>>` and inherited overrides).
+                            for sd in itf_descs_raw:
+                                s_txt = gen_sups.get(sd) or ''
                                 if '<' not in s_txt or not sd or sd == 'Ljava/lang/Object;':
+                                    continue
+                                if s_txt.endswith('<Object>'):
                                     continue
                                 seen_s = set()
                                 q_s = [sd]
@@ -6409,14 +6438,30 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                                         continue
                                     seen_s.add(anc_s)
                                     _, tvar_ms = _anc_method_sig_info(anc_s)
-                                    if tvar_ms and (erased_own & tvar_ms):
+                                    matched_ms = (erased_own & tvar_ms) if tvar_ms else None
+                                    if matched_ms:
                                         hit = True
+                                        clear_bridge_keys.update(matched_ms)
                                         break
                                     q_s.extend(supers_of.get(anc_s) or ())
                                 if hit:
                                     drop_bins.add(map_desc(sd)[1:-1])
+                                    drop_descs.add(sd)
                             if drop_bins:
                                 mapped_cls_sig = _strip_super_type_args(mapped_cls_sig, drop_bins)
+                                # JLS §4.8: stripping `<...>` on a supertype makes all methods
+                                # inherited through it raw (non-generic), so concrete generic
+                                # method overrides on this class must also drop `<...>` Signature.
+                                seen_dd = set()
+                                q_dd = list(drop_descs)
+                                while q_dd and len(seen_dd) < 64:
+                                    anc_d = q_dd.pop(0)
+                                    if not anc_d or anc_d == 'Ljava/lang/Object;' or anc_d in seen_dd:
+                                        continue
+                                    seen_dd.add(anc_d)
+                                    pmap_d, _ = _anc_method_sig_info(anc_d)
+                                    raw_drop_method_pks.update(pmap_d.keys())
+                                    q_dd.extend(supers_of.get(anc_d) or ())
 
         f_bytes = []
         seen_fields = set()
@@ -6485,6 +6530,11 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                     mflags &= ~0x0080
             if is_dup_bridge:
                 mflags |= 0x1040
+            elif (mflags & 0x0040) and (orig_name or mname, mdesc_raw) in clear_bridge_keys:
+                # Lone R8-merged ACC_BRIDGE implementing a superinterface whose `<...>`
+                # was dropped above: clearing ACC_BRIDGE lets javac see it as concrete
+                # without disturbing lone bridges that override a generic superclass method.
+                mflags &= ~0x0040
             if mname == '<init>':
                 mflags &= ~(0x0400 | 0x0010 | 0x0008 | 0x0100 | 0x0020)
             elif is_itf and not (mflags & 0x0008):
@@ -6513,8 +6563,12 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                                 mapped_msig.startswith('<')
                                 and not (mflags & 0x000A)
                                 and mname != '<init>'
-                                and _anc_has_nongeneric_override(
-                                    desc, orig_name or mname, mdesc_raw.split(')', 1)[0] + ')'
+                                and (
+                                    (orig_name or mname, mdesc_raw.split(')', 1)[0] + ')')
+                                    in raw_drop_method_pks
+                                    or _anc_has_nongeneric_override(
+                                        desc, orig_name or mname, mdesc_raw.split(')', 1)[0] + ')'
+                                    )
                                 )
                             ):
                                 mapped_msig = None

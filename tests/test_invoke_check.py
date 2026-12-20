@@ -4813,6 +4813,164 @@ class Child implements Contract {
             )
             self.assertEqual(rc.returncode, 0, rc.stderr)
 
+    def test_build_stubs_lone_bridge_interface_reconciliation(self):
+        """build_stubs must reconcile an R8-merged lone ACC_BRIDGE method implementing a
+        parameterized superinterface's class-tvar method (e.g. UIAssem.getReceiverForHostVM):
+        1) strip `<...>` from the superinterface in the class Signature,
+        2) clear ACC_BRIDGE on that matched lone bridge method,
+        3) drop `<...>` method Signature on concrete generic overrides of that interface's
+           methods (JLS §4.8),
+        4) NEVER strip `<...>` from the superclass or clear lone bridges overriding a
+           generic superclass method (preserving `Class<? extends BaseCell<Item>>` and
+           PowerCell-style subclasses)."""
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        import zipfile
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, build_stubs
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+
+        def delete_nonbridge_keep_bridge(cls_bytes: bytes, target_mname: str) -> bytes:
+            mv = memoryview(cls_bytes)
+            pos = 8
+            cp_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            utf8s = {}
+            idx = 1
+            while idx < cp_cnt:
+                tag = mv[pos]
+                pos += 1
+                if tag == 1:
+                    ln = struct.unpack_from('>H', mv, pos)[0]
+                    pos += 2
+                    utf8s[idx] = bytes(mv[pos : pos + ln]).decode('utf-8', 'replace')
+                    pos += ln
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    idx += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag == 15:
+                    pos += 3
+                else:
+                    raise ValueError(f'unexpected cp tag {tag}')
+                idx += 1
+            pos += 6
+            itf_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2 + 2 * itf_cnt
+            fld_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            for _ in range(fld_cnt):
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    al = struct.unpack_from('>I', mv, pos + 2)[0]
+                    pos += 6 + al
+            out = bytearray(cls_bytes[:pos])
+            m_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            kept_methods = []
+            for _ in range(m_cnt):
+                m_start = pos
+                mflags, name_idx, _ = struct.unpack_from('>HHH', mv, pos)
+                mname = utf8s.get(name_idx, '')
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    al = struct.unpack_from('>I', mv, pos + 2)[0]
+                    pos += 6 + al
+                if mname == target_mname and not (mflags & 0x0040):
+                    continue
+                kept_methods.append(bytes(mv[m_start:pos]))
+            out.extend(struct.pack('>H', len(kept_methods)))
+            for m in kept_methods:
+                out.extend(m)
+            out.extend(mv[pos:])
+            return bytes(out)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s_in, c_in, d_in, s_use, c_use = (
+                root / 's_in' / 'p', root / 'c_in', root / 'd_in', root / 's_use' / 'p', root / 'c_use'
+            )
+            for p in (s_in, c_in, d_in, s_use, c_use):
+                p.mkdir(parents=True)
+            (s_in / 'Defs.java').write_text(
+                'package p;\n'
+                'public class Defs {\n'
+                '    public interface Marker {}\n'
+                '    public interface State {}\n'
+                '    public interface Host<R extends Marker> {\n'
+                '        R getReceiver();\n'
+                '        <S extends State> String subscribe(S s, R r);\n'
+                '    }\n'
+                '    public static abstract class UIBase implements Host<UIBase>, Marker {\n'
+                '        @Override public UIBase getReceiver() { return this; }\n'
+                '        @Override public <S extends State> String subscribe(S s, UIBase r) { return ""; }\n'
+                '    }\n'
+                '    public static abstract class BaseCell<T extends Marker> {\n'
+                '        public void bind(T item) {}\n'
+                '    }\n'
+                '    public static final class SubItem implements Marker {}\n'
+                '    public static class SubCell extends BaseCell<SubItem> {\n'
+                '        @Override public void bind(SubItem item) {}\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(['javac', '--release', '17', '-d', str(c_in), str(s_in / 'Defs.java')], check=True)
+            # Simulate R8 merging the covariant/specialized method into the bridge and deleting the non-bridge:
+            for cname, mname in (('Defs$UIBase.class', 'getReceiver'), ('Defs$SubCell.class', 'bind')):
+                p_cls = c_in / 'p' / cname
+                p_cls.write_bytes(delete_nonbridge_keep_bridge(p_cls.read_bytes(), mname))
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(d_in)]
+                + [str(p) for p in sorted((c_in / 'p').glob('*.class'))],
+                check=True,
+            )
+            stub_jar = root / 'stubs.jar'
+            model = _load_dex_model(str(d_in / 'classes.dex'), 'classes.dex')
+            try:
+                build_stubs(model, stub_jar)
+            finally:
+                _reset_util_hooks()
+
+            with zipfile.ZipFile(stub_jar) as zf:
+                uibase_cls = zf.read('p/Defs$UIBase.class')
+                subcell_cls = zf.read('p/Defs$SubCell.class')
+            # UIBase stripped `<LUIBase;>` from superinterface Host, cleared ACC_BRIDGE on getReceiver,
+            # while SubCell preserved `<Lp/Defs$SubItem;>` on superclass BaseCell and ACC_BRIDGE on bind.
+            self.assertIn(b'Lp/Defs$Host;', uibase_cls)
+            self.assertNotIn(b'Lp/Defs$Host<Lp/Defs$UIBase;>;', uibase_cls)
+            self.assertEqual(parse_class_file(uibase_cls)['methods'][('getReceiver', '()Lp/Defs$Marker;')][0], 0x0001)
+            self.assertIn(b'Lp/Defs$BaseCell<Lp/Defs$SubItem;>;', subcell_cls)
+            self.assertEqual(parse_class_file(subcell_cls)['methods'][('bind', '(Lp/Defs$Marker;)V')][0], 0x0041)
+
+            (s_use / 'Use.java').write_text(
+                'package p;\n'
+                'public final class Use extends Defs.UIBase {\n'
+                '    public Class<? extends Defs.BaseCell<Defs.SubItem>> cellClass() {\n'
+                '        return Defs.SubCell.class;\n'
+                '    }\n'
+                '    public static final class LeafCell extends Defs.SubCell {}\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '-J-Duser.language=en', '-cp', str(stub_jar), '-d', str(c_use), str(s_use / 'Use.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+
     def test_singleton_enum_r8_specialized_init_equiv_and_counterexamples(self):
         """R8-specialized single-constant enum `<init>()V` passing exact sole constant name & ordinal 0
         to `Enum.<init>(String, int)` is proven equivalent to javac's `super($enum$name, $enum$ordinal)`,
