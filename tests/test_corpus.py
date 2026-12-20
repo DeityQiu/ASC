@@ -20921,6 +20921,98 @@ class CheckLocks {
             self.assertNotIn('pkg/Fn2', [l for l in demo_blk.splitlines() if 'checkcast' in l], demo_blk)
             self.assertEqual(demo_blk.count('checkcast'), 1, demo_blk)  # Box.get() -> String only
 
+    def test_subtype_raw_upcast_for_bounded_method_tvar_conflict(self):
+        """Zero-cost raw upcast when a concrete subtype's inherited type argument provably
+        violates a method type parameter's upper bound (e.g. Kotlin ClassReference
+        implementing KClass<Object> passed to `<T extends ViewModel> f(KClass<T>)`),
+        and NO cast when the inherited type argument satisfies the bound."""
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_in, cls_in, dex_d = root / 'src_in' / 'pkg', root / 'cls_in', root / 'dex'
+            for p in (src_in, cls_in, dex_d):
+                p.mkdir(parents=True)
+            (src_in / 'KCls.java').write_text(
+                'package pkg;\npublic interface KCls<T> { Object tag(); }\n', encoding='utf-8'
+            )
+            (src_in / 'ObjRef.java').write_text(
+                'package pkg;\npublic final class ObjRef implements KCls<Object> {\n'
+                '    public Object tag() { return "obj"; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'IntRef.java').write_text(
+                'package pkg;\npublic final class IntRef implements KCls<Integer> {\n'
+                '    public Object tag() { return "int"; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'Api.java').write_text(
+                'package pkg;\n'
+                'public final class Api {\n'
+                '    public static <T extends Number> String bind(KCls<T> k) { return String.valueOf(k.tag()); }\n'
+                '    public static <T extends Number> String bindWild(KCls<? extends T> k) { return String.valueOf(k.tag()); }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static String run() {\n'
+                '        ObjRef o = new ObjRef();\n'
+                '        IntRef i = new IntRef();\n'
+                '        return bind((KCls) o) + "|" + bindWild((KCls) o) + "|" + bind(i) + "|" + bindWild(i);\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            names = ('KCls', 'ObjRef', 'IntRef', 'Api')
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in)]
+                + [str(src_in / f'{n}.java') for n in names],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(cls_in / 'pkg' / f'{n}.class') for n in names],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            re_src, re_cls = root / 're_src' / 'pkg', root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            srcs = {}
+            for n in names:
+                srcs[n] = h.getclass(dex, f'Lpkg/{n};')
+                (re_src / f'{n}.java').write_text(srcs[n], encoding='utf-8')
+            api_src = srcs['Api']
+            # ObjRef (KCls<Object>) violates `T extends Number` -> must upcast to raw `KCls`:
+            self.assertIn('bind(((KCls)', api_src, api_src)
+            self.assertIn('bindWild(((KCls)', api_src, api_src)
+            # IntRef (KCls<Integer>) satisfies `T extends Number` -> must NOT cast:
+            self.assertEqual(api_src.count('((KCls)'), 2, api_src)
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\npublic class Driver {\n'
+                '    public static void main(String[] args) { System.out.println(Api.run()); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{n}.java') for n in names + ('Driver',)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{api_src}')
+            run_rc = subprocess.run(['java', '-cp', str(re_cls), 'pkg.Driver'], check=True, capture_output=True, text=True)
+            self.assertEqual(run_rc.stdout.strip(), 'obj|obj|int|int')
+            jp = subprocess.run(['javap', '-c', str(re_cls / 'pkg' / 'Api.class')], check=True, capture_output=True, text=True).stdout
+            run_blk = jp.split('public static java.lang.String run();', 1)[1]
+            self.assertNotIn('checkcast', run_blk, run_blk)
+
     def test_cross_dex_inner_class_includes_outer_fields_for_member_disambiguation(self):
         """DEX 1 referencing only Outer$b (never Outer directly) must still see
         Outer's declared fields in DEX 2 so member_name agrees with DEX 2 and stubs."""

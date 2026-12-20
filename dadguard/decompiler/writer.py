@@ -534,11 +534,23 @@ class Writer:
         return False
 
     @classmethod
-    def _type_arg_compatible(cls, inh: str, tgt: str, known, allow_tvar_conflict: bool = False) -> bool:
+    def _type_arg_compatible(
+        cls, inh: str, tgt: str, known, allow_tvar_conflict: bool = False, tvar_bounds=None
+    ) -> bool:
         """Conservative check: True if inherited type argument `inh` is assignable to
         target type argument `tgt` in Java (so no raw upcast is needed)."""
         if inh == tgt or tgt == '*':
             return True
+        if tvar_bounds and not inh.startswith(('+', '-', '*')):
+            tv_name = None
+            if tgt.startswith('T') and tgt.endswith(';') and ';' not in tgt[:-1]:
+                tv_name = tgt[1:-1]
+            elif tgt.startswith('+T') and tgt.endswith(';') and ';' not in tgt[:-1]:
+                tv_name = tgt[2:-1]
+            if tv_name and tv_name in tvar_bounds:
+                inh_e = cls._erased_ref(inh)
+                if inh_e and any(known.is_a(inh_e, fb) is False for fb in tvar_bounds[tv_name]):
+                    return False
         if not allow_tvar_conflict and cls._sig_has_tvar(tgt):
             return True
         if tgt.startswith('+'):
@@ -563,7 +575,9 @@ class Writer:
             return False
         return False
 
-    def _subtype_raw_upcast(self, expr, target_desc, target_raw_sig, allow_tvar_conflict: bool = False):
+    def _subtype_raw_upcast(
+        self, expr, target_desc, target_raw_sig, allow_tvar_conflict: bool = False, tvar_bounds=None
+    ):
         """Return erased raw Java type ONLY when `expr` has a concrete non-generic subtype
         `arg_t != target_desc` (`known.is_a(arg_t, target_desc) is True`) whose inherited
         parameterization of `target_desc` provably conflicts with `target_raw_sig` (e.g.
@@ -618,7 +632,11 @@ class Writer:
                     return get_type(target_desc)
                 for inh_a, tgt_a in zip(inh_args, tgt_args):
                     if not self._type_arg_compatible(
-                        inh_a, tgt_a, known, allow_tvar_conflict=allow_tvar_conflict
+                        inh_a,
+                        tgt_a,
+                        known,
+                        allow_tvar_conflict=allow_tvar_conflict,
+                        tvar_bounds=tvar_bounds,
                     ):
                         return get_type(target_desc)
                 return None
@@ -755,10 +773,15 @@ class Writer:
                         elif at.startswith('L'):
                             if widened.get(mv, False) is not None:
                                 widened.setdefault(mv, set()).add(at)
-            if not widened:
+            m_bounds = {}
+            for tv, bnds in (parse_formal_bounds(raw_msig[: end_tp + 1]) or ()):
+                nontriv = tuple(fb for fb in bnds if fb and fb != 'Ljava/lang/Object;')
+                if nontriv:
+                    m_bounds[tv] = nontriv
+            if not widened and not m_bounds:
                 return None
-            return call_params, raw_ps, widened
-        return call_params, raw_ps, None
+            return call_params, raw_ps, widened, m_bounds
+        return call_params, raw_ps, None, None
 
     def _can_zero_cost_cast_to_tvar(self, expr, tvar) -> bool:
         if not tvar or expr is None or isinstance(expr, Constant):
@@ -2161,9 +2184,10 @@ class Writer:
                 p_desc_i = invoke_raw[0][idx_a]
                 p_rsig_i = invoke_raw[1][idx_a]
                 widened_tv = invoke_raw[2]
-                if widened_tv is not None:
+                m_bounds_tv = invoke_raw[3]
+                if widened_tv is not None or m_bounds_tv:
                     rc = None
-                    if p_rsig_i:
+                    if p_rsig_i and widened_tv:
                         for mv, sib_types in widened_tv.items():
                             if f'T{mv};' not in p_rsig_i:
                                 continue
@@ -2180,6 +2204,14 @@ class Writer:
                                         rc = cand
                             if rc is not None:
                                 break
+                    if rc is None and p_rsig_i and m_bounds_tv:
+                        rc = self._subtype_raw_upcast(
+                            arg,
+                            p_desc_i,
+                            p_rsig_i,
+                            allow_tvar_conflict=False,
+                            tvar_bounds=m_bounds_tv,
+                        )
                 else:
                     rc = self._wildcard_param_raw_cast(arg, p_desc_i, p_rsig_i)
                     if rc is None:
