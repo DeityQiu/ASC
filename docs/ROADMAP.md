@@ -18,7 +18,7 @@
 ## 当前复测结果（纯单提交 `5908b73` 全 14 应用复测 + 4 应用双路径可信度实测）
 
 > **口径与达标状态披露（2026-12-21 统一）**：
-> 1. 主指标为**“零错且生成顶层类”**（`compiled_top / top_files`），仅通过 `FLOW` 未生成 `.class` 的路径单列为“仅过FLOW未生成类”。
+> 1. 主指标为**“对依赖桩零错且生成顶层类”**（`compiled_top / top_files`，即在抽样 DEX 上配合 `build_stubs` 生成的依赖桩编译），仅通过 `FLOW` 未生成 `.class` 的路径单列为“仅过FLOW未生成类”。关于依赖桩与 ASC 真实导出源码的一致性（`52ff569` / `2967fe2` / `25de132` 逐类头表对账与 60 文件去桩联编核验），见下文 1.2 节。
 > 2. **纯单提交全量复测**：本轮 14 应用全部在 `bst` 上于**同一提交 `5908b73`**（JDK 26 编译 + Java 21 跑全 16 道门禁，每 APK 独立 `MemoryMax=8G` 子进程隔离）独立重新反编译与重编译完成（**0 个复用历史产物**）。
 > 3. **目标全面达标**：
 >    - **14 应用总编译率 ≥ 97%**：实测 **`188,346/194,085（97.04%）`**（较 `8ee038c` 的 `95.93%` 提升 **`+2,162` 文件 / `+1.11%`**，较 Stage 4 的 `96.83%` 再增 **`+422` 文件 / `+0.21%`**，语义错误由 `35,820` 降至 **`15,943`（-55.5%）**）——**达标**。
@@ -26,7 +26,8 @@
 > 4. **全量门禁告警核验（`0` 真实缺陷）**：
 >    - **Stage 1 基线（`de1cc7e` 643 条）**：100% 分类清零（`629` 表示差异 / `9` 真实缺陷全部修复 / `5` 已知语言限制 / `0` 未定；[stage1-292-individual.tsv](measurements/stage1-292-individual.tsv)，`verify_stage1_292.py` 实测 **`292/292, mismatches=0`**）。
 >    - **Stage 4 增量（`4b17bcc` 536 条 → `424fd76` 438 条）**：新增 116 条全量入库并机械核验（[stage4-536-added-individual.tsv](measurements/stage4-536-added-individual.tsv)，`116/116, mismatches=0`），`424fd76` 单常量 `enum <init>` 精确规则消除 98 条 R8 内联枚举告警（4,822 固定变异基线 `4,333/4,721` 逐 mutant `0/0/0` 回退），剩余 `438` 条（`433` 等价未加规则 / `5` 语言限制 / `0` 真实缺陷）。
->    - **单提交 `5908b73`（`1,030,605` 比对方法，`+6,900` 新比对方法）**：`overload = 0`，总告警 **`512`**（较 Stage 4 `536` 净降 `-24`；较 `424fd76` `438` 新增 `+74` 条，**其中旧编译类新增 `0` 条**，`74/74` 全部来自本轮新编译通过的 `+422` 文件 / `+6,900` 新比对方法，逐项核查全部为已证明等价表示差异：`21` 条返回类型孪生别名字符串差异 `getState` vs `getState_2` / `getVideoUri` vs `getVideoUri_2` / `getContentUri` vs `getContentUri_2` / `m` vs `m_6`、`43` 条 DEX/JVM 谓词完全相同的 `polarity`、`4` 条等价分支/三元 `polarity`、`3` 条布尔取反 `xor-int 1` vs `ifne`、`3` 条 `loop_index_seed_shift`，**`0` 真实缺陷**）。
+>    - **单提交 `5908b73`（`1,030,605` 比对方法，`+6,900` 新比对方法）**：`overload = 0`，总告警 **`512`**（较 Stage 4 `536` 净降 `-24`；较 `424fd76` `438` 新增 `+74` 条，**旧编译类新增 `0` 条**，`74/74` 全部来自本轮新编译通过的 `+422` 文件 / `+6,900` 新比对方法，逐项核查全部为等价表示差异，**`0` 真实缺陷**）。
+>    - **后续精确门禁规则 `7882a55`（未抽样 DEX 返回类型孪生名解析）**：在 `expr_check.py` 中对未抽样 DEX 的非枚举类同步通过 `active.siblings` + `enums.instance_twin_name` 解析返回类型孪生别名（含单测正反例与 4,822 固定变异基线实测 `raw=4,380/4,822`、`non_equiv=4,333/4,721`、`reg=0 / gain=0 / gate_diff=0`）。在 `5908b73` 同一批 `.class` 上定向复跑 3 个受影响应用：`tiktok 44.3` `58 → 24`（`-34`：`return -1, try -3, polarity -30`）、`rednote` `91 → 65`（`-26`：`try -5, polarity -21`）、`BNApp64` `93 → 88`（`-5`：`return -2, polarity -3`），三应用合计净消 **`-65` 条**（总告警由 `512` 降至 **`447`**；其余 11 应用本次未重跑 `expr_check`）。
 
 ### 1. 纯单提交 `5908b73` 全 14 应用复测汇总与全表（0 复用历史基线）
 
@@ -65,6 +66,18 @@
   1. **`2967fe2`（Stub 未抽样 DEX 孪生方法解析，`tiktok 44.3` 独立回收 `+110` 文件，`0/19,254` 清洁回归）**：`build_stubs` 对未抽样非枚举 DEX 类仅按需懒建轻量头表 `Constructions(dex, None)`（挂接 `handler.siblings`），精确还原 `AssemViewModel.getState_2()` / `AssemListViewModel.getState_3()` 等返回类型孪生别名，且不引入 `FindRefManager` 开销（`stubs.jar` 构建耗时 `153.4s` vs 基线 `152.9s`）。
   2. **`25de132`（Stub 孤立 R8 桥接超接口协调 + JLS §4.8 泛型覆写擦除，`tiktok 44.3` 累计回收 `+182` 文件，`0/19,254` 清洁回归）**：修复 `build_stubs` 字典迭代死代码（`zip(declared_supers, gen_sups)` → `gen_sups.get(sd)`），针对 R8 将协变覆写并入孤立 `ACC_BRIDGE` 的超接口实现（如 `UIAssem.getReceiverForHostVM()`），仅对超接口（绝不对父类，避免 `ActionBarCell` / `PowerCell` 回归）剥离 `<...>`、清除对应孤立桥接的 `ACC_BRIDGE`，并按 JLS §4.8 对覆写该超接口泛型方法的具象实现同步省略 `<...>` 方法签名，同时解锁 102 个 `UIAssem` 子类的次级 `_0Lek.LJIIJ` 错误。
   3. **`5908b73`（`writer.py` 有界泛型方法实参零成本原始上转，`tiktok 44.3` 再回收 `+156` 文件，累计 `+339` → `96.50%`）**：在 `_expected_invoke_param_raw_sigs` / `_type_arg_compatible` 中校验方法类型参数上界（如 Kotlin `ClassReference` 实现 `KClass<Object>` 传入 `<T extends AssemViewModel<?>> LJIIJ(LifecycleOwner, KClass<T>)`），仅当实参继承的类型实参**可证违背**方法类型参数上界时发射零 `checkcast` 原始上转；4 常驻应用（`34,599` 文件）清洁文件新增强转 **`0 / 0 / 0 / 0`**，`tests/compare_code_prefilter.py ~/Downloads/Clash.apk` 全通过（`11,644` 词 / `292` 词对 `0 lost`，`333` 检索模式 `0 diff`）。
+
+#### 1.2 Stub 声明真实性对账（`52ff569` / `2967fe2` / `25de132`）、60 文件去桩联编与 `tiktok 44.3` 残余失败拆解
+
+为证明 `97.04%` 并非“放松依赖桩换取的虚假绿灯”，在 `bst` 上针对 `tiktok 44.3`（`5908b73`）完成三项直接对账：
+1. **Stub 与 ASC 真实导出 `.java` 编译产物逐方法对账**：
+   - **`52ff569`（全部 7 个命中类）**：`5/7` 直接编译通过（另 2 个死在无关抽象覆写），`5` 类 / `63` 方法逐项比对 **`0` 差异**（`cls_sig_diff=0, miss_in_exp=0, flag_diff=0, msig_diff=0, excs_diff=0`）。
+   - **`2967fe2`（全部 76 个孪生改名类）**：`70` 直编 + `5` 隔离编译通过（`1` 个因缺 `package qlb` 失败），`70` 类 / `1,979` 方法对账中贡献 `+110` 文件的核心类 `AssemViewModel.getState_2()` 与 `AssemListViewModel.getState_3()` 两侧签名与访问标志 **100% 一致**；仅 `2` 个隐藏 Android 平台类型重载（`RenderNodeV21Impl`/`RenderNodeV23Impl.beginRecording_2`）因可见性差异未出现在导出侧。
+   - **`25de132`（`UIAssem` 等 21 个特殊类 + 5,205 个批量类中随机抽样 60 类）**：特殊组 `17` 类 / `585` 方法 `msig_diff=0`，其中核心类 `UIAssem` 的真实导出源码即声明为 `public abstract class UIAssem extends _0MW2 implements _0M4o, _0M51, _069O, _0M6f, _069o, _0L2F`（原始超接口，与桩语义等价）且 `getReceiverForHostVM()` 两侧均为 `flags=0x1`。**如实披露一处非目标范围差异**：5,205 个批量类中随机抽样 60 类（`59` 类 / `233` 方法 `miss_in_exp=0, msig_diff=0`）里，约 3/10 属于 `final` Kotlin `SuspendLambda`（如 `X/_09bv`, `X/_0Fio`, `X/_0D1D`），桩侧因桥接 `invoke(Object, Object)` 与具象 `invoke` 参数不同而剥去了 `Function2<...>`，而导出 `.java` 保留了 `Function2<...>`；该类 `final` lambda 无子类、不影响任何编译率指标。
+2. **60 文件去桩同批联编（`UIAssem` / `AssemViewModel` 链路实测）**：导出 `UIAssem`、`UISlotAssem`、`UIContentAssem`、`AssemViewModel`、`AssemSingleListViewModel`、`AssemListViewModel`、相关 `X.*` 基类/接口及 `20` 个新过编 `UIAssem` 子类 + `20` 个新过编 `AssemViewModel`/`AssemListViewModel` 调用方共 **60 份真实导出 `.java`**，从 `stubs.jar` 中**彻底删除这 60 个类及其全部 `$` 内部类**后一起交由 JDK 26 `javac` 联编：**`58/60` 文件 0 错误**（含 `UIAssem`、`UISlotAssem`、`UIContentAssem`、`AssemListViewModel`、全部 `20/20` `UIAssem` 子类及 `20/20` VM 调用方），全批 **`0` 条声明/签名/覆写/孪生名错误**；仅 `2/60` 文件各有 1 条无关方法体错误（`AssemViewModel.java:433` `execute` 泛型推断、`AssemSingleListViewModel.java:299` `ArrayList -> CAP#1`）。
+3. **`tiktok 44.3` 残余 `710` 个失败文件根因拆解（`5908b73`）**：
+   - **理论天花板排除项（`409` 文件 → 工程天花板 `19,894/20,303 = 97.99%`）**：`407` 个 Wire `Message<M,B>` R8 无参 `<init>()` + `2` 个缺失外部包 `com.ss.android.ugc.aweme.dsp.*`。
+   - **剩余可修项（`299` 报错文件 + `2` 缺失顶层类 `RepostNormalCell`/`RepostReplyCell` = `301` 文件）**：`Class<T> -> Class<Object>` 不变性冲突 `94`、无无参构造的 Wire F-bound 边界 `54`、`Object -> 具体类型` `20`、其他 `incompatible types` `17`、缺抽象覆写 `B21` `13` / `LIZ` `11` / `setRequestInfo` `8` / `Cq1` `5` / 其他 `6`、泛型推断 `10`、`abstract method LIZ(...) cannot be accessed directly` `10`、其他 `method cannot be applied` `6`、`_0wGS -> _0T3I<? extends ...>` `6`、`name clash` `4`、`cannot find symbol` `4`、枚举构造 `public` `3`、非 Wire 构造参数不匹配 `3`、其余 `1–2` 例长尾约 `25` + `2` 缺失顶层类。
 
 ### 2. 四应用严苛方法级可信度双路径实测对照（纯单提交 `5908b73`）
 
@@ -134,7 +147,8 @@
 已知局限：
 1. **残余编译失败边界（14 应用 `97.04%`，全员 ≥ `95.59%`）**：剩余 `2.96%`（`5,739` 个未生成类文件）主要受缺失外部包、R8 合成无参构造器绕过父类有参构造（如 `tiktok 44.3` 410 个 Wire `Message<M, B>` 子类受 Java 显式 `super(...)` 语法约束，不可凭空伪造构造语义）及少量 Kotlin 深层泛型/协程边界制约。
 2. **已知语言限制告警**：`app-release`（2 条）与 `tiktok 44.3`（3 条）共 5 条非结构化 DEX 监视器无法在 Java 源码中表达为词法 `synchronized` 块，已按规则降级输出 `// monitor-enter` 注释并标记 `fidelity="degraded"`。
-3. **新编译类暴露的表示差异告警**：Stage 4 新增 116 条（其中 98 条单常量 `enum <init>` 已由 `424fd76` 消除，全部 116 条入库 [stage4-536-added-individual.tsv](measurements/stage4-536-added-individual.tsv) 机械核验 `116/116, mismatches=0`），第三轮 `5908b73` 新增 `+422` 零错文件 / `+6,900` 比对方法再暴露 `74` 条表示差异（旧类 `0` 条，含 `21` 条孪生别名比对、`47` 条等价 `polarity`、`3` 条布尔取反 `I_XOR`、`3` 条 `loop_index_seed_shift`），全集 `512` 条告警中 **`0` 条真实缺陷**。
+3. **新编译类暴露的表示差异告警**：Stage 4 新增 116 条（其中 98 条单常量 `enum <init>` 已由 `424fd76` 消除，全部 116 条入库 [stage4-536-added-individual.tsv](measurements/stage4-536-added-individual.tsv) 机械核验 `116/116, mismatches=0`），第三轮 `5908b73` 新增 `+422` 零错文件 / `+6,900` 比对方法再暴露 `74` 条表示差异（旧类 `0` 条），随后 `7882a55` 的未抽样 DEX 孪生名精确规则（4,822 固定变异 `0/0/0` 回退）在 `tiktok 44.3` / `rednote` / `BNApp64` 三应用消除 `-65` 条（总告警 `512 → 447`），全集 **`0` 条真实缺陷**。
+4. **测试宿主环境加固（`960928b`）**：修复了慢速/高负载宿主上 `ParallelScanTests.test_it_reports_progress_and_can_be_cancelled` 固定 `2.5s` 窗口偶发只收到 1 条进度通知的问题，以及 Linux `systemd` `.scope` 环境下 `SupervisorTests` 直接启动 `_inside` 继承测试进程自身 `.scope` 导致 `kill_others()` 误杀测试进程或对 root `sshd` 报 `PermissionError` 的问题（改为复用与生产 `cmd_serve` 一致的独立瞬态 `systemd-run --user --scope`）。
 
 > 注：下文保留早期 `8ee038c` 与 `c84e783` / `c62d350` 演进阶段对照记录，便于追溯各类修复与门禁增量的历史归因。
 
