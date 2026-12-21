@@ -72,7 +72,11 @@ class AscHandler:
     def _warning_header(warnings : list) -> str:
         # Problems found while rebuilding the class (e.g. an undecodable
         # opcode) mean the source below may be wrong; say so at the top.
-        return "".join(f"// ASC: warning: {warning}\n" for warning in warnings)
+        # (what could not be read from the DEX comes with a marker of its own)
+        return "".join(
+            f"{warning}\n" if warning.startswith("// ASC: ") else f"// ASC: warning: {warning}\n"
+            for warning in warnings
+        )
 
     # the sorted class names of the DEX looked at last: finding the member
     # classes of one class after another must not list the DEX each time

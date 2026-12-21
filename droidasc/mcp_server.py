@@ -133,7 +133,17 @@ def _format_class_descriptor(name: str) -> str:
     return "L" + name.replace(".", "/") + ";"
 
 
+# What the top of a class says of parts of the DEX that could not be read
+# (droidasc/asc_core/core/dex/dex_manager.py writes them). Unreadable debug
+# info costs the names of locals and the line numbers, nothing of the code, so
+# it is listed in `asc_markers` and changes no tier. Anything else that could
+# not be read is something the source lacks.
+_DEBUG_INFO_MARKER = "// ASC: debug info unreadable:"
+_DEX_DATA_MARKER = "// ASC: DEX data unreadable:"
+_METHOD_BODY_MARKER = "// ASC: method body unreadable:"
+
 _SPECIFIC_SYNTHETIC_FLAGS = (
+    "has_unreadable_dex_data",
     "is_missing_abstract_stub",
     "is_state_machine",
     "is_partial_state_machine",
@@ -186,6 +196,9 @@ def _compute_fidelity(conf: dict) -> str:
     # cleanly and gate checks skip the native/no-code method.
     if conf.get("has_unstructured_locks") or conf.get("has_native_constructor"):
         return "degraded"
+    # Part of the class could not be read from the DEX and is not in the source.
+    if conf.get("has_unreadable_dex_data"):
+        return "degraded"
     if conf.get("compile_status") in ("compile_error", "syntax_error") or conf.get("has_gate_shifts"):
         return "degraded"
     is_verified = (
@@ -197,7 +210,7 @@ def _compute_fidelity(conf: dict) -> str:
         conf.get("omitted_in_source")
         or conf.get("has_asc_synthetic")
         or any(conf.get(f) for f in _SPECIFIC_SYNTHETIC_FLAGS)
-        or conf.get("asc_markers")
+        or any(not m.startswith(_DEBUG_INFO_MARKER) for m in conf.get("asc_markers") or ())
     ):
         return "verified_synthetic" if is_verified else "synthetic"
     return "verified" if is_verified else "clean_unverified"
@@ -228,8 +241,11 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
     has_pre_super_statements = (
         "// ASC: bytecode runs statement(s) before " in text
     )
+    has_unreadable_dex_data = any(
+        m.startswith((_DEX_DATA_MARKER, _METHOD_BODY_MARKER)) for m in markers
+    )
     has_asc_synthetic = bool(
-        markers
+        any(not m.startswith(_DEBUG_INFO_MARKER) for m in markers)
         or has_unstructured_locks
         or has_native_constructor
         or "asc_rethrow(" in text
@@ -246,6 +262,7 @@ def _confidence_of(text: str, compile_info: dict = None) -> dict:
     conf = {
         "fidelity": "clean_unverified",
         "decompiled_cleanly": decompiled_cleanly,
+        "has_unreadable_dex_data": has_unreadable_dex_data,
         "is_missing_abstract_stub": is_missing_abstract_stub,
         "has_asc_synthetic": has_asc_synthetic,
         "is_state_machine": is_state_machine,
@@ -1064,6 +1081,7 @@ def _extract_tree_methods_and_refs(tree, header: str, top_class_desc: str):
             }
         )
 
+    _apply_unreadable_method_markers(header, methods)
     return {
         "class_id": top_class_desc,
         "source": full_source,
@@ -1074,6 +1092,35 @@ def _extract_tree_methods_and_refs(tree, header: str, top_class_desc: str):
         "references": refs,
         "confidence": _confidence_of(full_source),
     }
+
+
+def _apply_unreadable_method_markers(header: str, methods: list) -> None:
+    """The lines at the top of a class that say a method lost its body or
+    its try blocks name the method; its own text does not say it. Its
+    confidence has to: a method without its body is `failed`, one without
+    its try blocks is `degraded`."""
+    if _METHOD_BODY_MARKER not in header and _DEX_DATA_MARKER not in header:
+        return
+    by_id = {}
+    for m in methods:
+        by_id.setdefault(m["method_id"], m)
+    for line in header.splitlines():
+        for marker in (_METHOD_BODY_MARKER, _DEX_DATA_MARKER):
+            if not line.startswith(marker + " "):
+                continue
+            rest = line[len(marker) + 1 :]
+            close = rest.find(")")
+            end = rest.find(": ", close) if close >= 0 and "->" in rest[:close] else -1
+            m = by_id.get(rest[:end]) if end >= 0 else None
+            if m is None:
+                continue
+            conf = m["confidence"]
+            conf["asc_markers"] = list(dict.fromkeys(conf["asc_markers"] + [line]))
+            conf["has_asc_synthetic"] = True
+            conf["has_unreadable_dex_data"] = True
+            if marker == _METHOD_BODY_MARKER:
+                conf["decompiled_cleanly"] = False
+            conf["fidelity"] = _compute_fidelity(conf)
 
 
 def _parse_method_target(target: str):
@@ -1609,6 +1656,7 @@ class AgentSession:
                         "has_overbroad_try": "overbroad_try",
                         "has_unstructured_locks": "unstructured_locks",
                         "has_native_constructor": "native_ctor",
+                        "has_unreadable_dex_data": "unreadable_dex_data",
                         "has_asc_synthetic": "asc_synthetic",
                     }
                     c_comp = _compact_confidence(m["confidence"], include_markers=False)
@@ -1663,13 +1711,25 @@ class AgentSession:
         ah_mod._lazy_import()
         from dadguard.core.dex import DEX as DadDex
 
-        rebuilt_bytes = ah_mod._DexManager(memoryview(dex_buf), debug=False).extract_and_rebuild(desc)
+        manager = ah_mod._DexManager(memoryview(dex_buf), debug=False)
+        rebuilt_bytes = manager.extract_and_rebuild(desc)
         if not rebuilt_bytes:
             raise ValueError(f"Class {desc} could not be parsed from {dex_name}.")
         classes = DadDex(bytes(rebuilt_bytes)).get_classes()
         if not classes:
             raise ValueError(f"Class {desc} definition missing in rebuilt DEX.")
+        # what of the class could not be read from the DEX, for the callers
+        # that list its fields or its bytecode to pass on
+        self._last_class_def_warnings = [
+            w if w.startswith("// ASC: ") else f"// ASC: warning: {w}" for w in manager.warnings
+        ]
         return desc, dex_name, classes[0]
+
+    def _with_class_def_warnings(self, result: dict) -> dict:
+        warnings = self.__dict__.get("_last_class_def_warnings")
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     def list_fields(self, class_name: str, verbose: bool = False) -> dict:
         from dadguard.decompiler import decompile as dec_cls, util
@@ -1714,13 +1774,13 @@ class AgentSession:
                 if init_val is not None:
                     ent["initial_value"] = init_val
                 items.append(ent)
-        return {
+        return self._with_class_def_warnings({
             "class_id": desc,
             "dex_entry": dex_name,
             "field_count": len(items),
             "fields": items,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        })
 
     def get_dalvik_bytecode(
         self,
@@ -1747,6 +1807,7 @@ class AgentSession:
             )
 
         desc, dex_name, cdef = self._parse_single_class_def(cls_in)
+        class_def_warnings = self.__dict__.get("_last_class_def_warnings")
         _, _, orig_dex_buf = self._locate_class_dex(desc)
         orig_locs = xref_extras.locate_original_dex_methods(orig_dex_buf, desc)
         orig_mv = memoryview(orig_dex_buf)
@@ -1868,13 +1929,16 @@ class AgentSession:
                 f"Method '{selector}' not found in {desc}.{hint} "
                 f"Use list_methods(class_name='{desc}') to list all methods."
             )
-        return {
+        result = {
             "class_id": desc,
             "dex_entry": dex_name,
             "method_count": len(out_methods),
             "methods": out_methods,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        if class_def_warnings:
+            result["warnings"] = class_def_warnings
+        return result
 
     def _apk_verify_digest(self) -> str:
         cached = self.__dict__.get("_cached_apk_verify_digest")
