@@ -5061,6 +5061,96 @@ class Child implements Contract {
         )
         self.assertTrue(neg_rename, 'Renamed Java enum constant must still alert')
 
+    def test_bool01_prov_exemption_restricted_to_boolean_slots(self):
+        """Gate 10 0/1 boolean-materialization provenance exemption must apply only to
+        boolean (`Z`) parameter slots, never letting a `{NULL_ZERO, CONST}` int argument
+        silently match an unrelated `PARAM`."""
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
+        from test_corpus import _build_custom_dex
+
+        sink_z = (b'Lp/SlotProbe;', b'sinkZ', b'V', (b'Z',))
+        sink_i = (b'Lp/SlotProbe;', b'sinkI', b'V', (b'I',))
+
+        # DEX: if (p0 == 0) v0 = 0 else v0 = 1; sinkZ(v0);
+        def fn_bool_slot(c):
+            m = c['m'][sink_z]
+            # regs=2, ins=1 (v1=p0)
+            return (
+                b'\x38\x01\x04\x00'  # u=0..1: if-eqz v1 -> u=4
+                + b'\x12\x10'        # u=2: const/4 v0, 1
+                + b'\x28\x02'        # u=3: goto u=5
+                + b'\x12\x00'        # u=4: const/4 v0, 0
+                + struct.pack('<BBHH', 0x71, 0x10, m, 0)  # u=5..7: invoke-static {v0} sinkZ
+                + b'\x0e\x00'        # u=8: return-void
+            )
+
+        # DEX: if (p0 == 0) v0 = 0 else v0 = 5; sinkI(v0);
+        def fn_int_slot(c):
+            m = c['m'][sink_i]
+            # regs=2, ins=1 (v1=p0)
+            return (
+                b'\x38\x01\x04\x00'  # u=0..1: if-eqz v1 -> u=4
+                + b'\x12\x50'        # u=2: const/4 v0, 5
+                + b'\x28\x02'        # u=3: goto u=5
+                + b'\x12\x00'        # u=4: const/4 v0, 0
+                + struct.pack('<BBHH', 0x71, 0x10, m, 0)  # u=5..7: invoke-static {v0} sinkI
+                + b'\x0e\x00'        # u=8: return-void
+            )
+
+        dex_bytes = _build_custom_dex([{
+            'desc': b'Lp/SlotProbe;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'sinkZ', b'V', (b'Z',), 0x0009, (1, 1, 0, lambda _: b'\x0e\x00')),
+                (b'sinkI', b'V', (b'I',), 0x0009, (1, 1, 0, lambda _: b'\x0e\x00')),
+                (b'passZ', b'V', (b'Z',), 0x0009, (2, 1, 1, fn_bool_slot)),
+                (b'passI', b'V', (b'I',), 0x0009, (2, 1, 1, fn_int_slot)),
+            ],
+        }])
+
+        def run_java(java_src: str):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                dex_p = root / 'classes.dex'
+                dex_p.write_bytes(dex_bytes)
+                src_p = root / 'p' / 'SlotProbe.java'
+                src_p.parent.mkdir(parents=True)
+                src_p.write_text(java_src, encoding='utf-8')
+                out_dir = root / 'out'
+                out_dir.mkdir()
+                subprocess.run(['javac', '-d', str(out_dir), str(src_p)], check=True, capture_output=True)
+                model = _load_dex_model(str(dex_p), 'classes.dex')
+                try:
+                    return compare_invokes(model, out_dir)['provenance_shifts']
+                finally:
+                    _reset_util_hooks()
+
+        # Positive: Z slot accepts direct boolean param matching 0/1 diamond, and I slot matches {0, 5}
+        ok = run_java(
+            'package p;\n'
+            'public class SlotProbe {\n'
+            '    public static void sinkZ(boolean b) {}\n'
+            '    public static void sinkI(int x) {}\n'
+            '    public static void passZ(boolean flag) { sinkZ(flag); }\n'
+            '    public static void passI(int x) { int k = (x != 0) ? 5 : 0; sinkI(k); }\n'
+            '}\n'
+        )
+        self.assertEqual(ok, [], ok)
+
+        # Counterexample: I slot replaces `{0, 5}` constant with `PARAM(0)` -> MUST alert!
+        bad = run_java(
+            'package p;\n'
+            'public class SlotProbe {\n'
+            '    public static void sinkZ(boolean b) {}\n'
+            '    public static void sinkI(int x) {}\n'
+            '    public static void passZ(boolean flag) { sinkZ(flag); }\n'
+            '    public static void passI(int x) { sinkI(x); }\n'
+            '}\n'
+        )
+        self.assertEqual({s[1] for s in bad}, {'passI'}, bad)
+
 
 if __name__ == '__main__':
     unittest.main()

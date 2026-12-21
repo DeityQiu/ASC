@@ -9291,7 +9291,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                     def _slot_prov_shift(slot_lbl: str, is_ref_slot: bool, p_d: str, pd_set, pc_set):
                         if not pd_set or not pc_set:
                             return None
-                        if not is_ref_slot and (
+                        if p_d == 'Z' and (
                             (
                                 pc_set == {'NULL_ZERO', 'CONST'}
                                 and any(
@@ -9309,7 +9309,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                                 )
                             )
                         ):
-                            # Symmetric 0/1 boolean materialization diamond vs direct boolean provenance.
+                            # Symmetric 0/1 boolean materialization diamond vs direct boolean provenance
+                            # (only valid for boolean `Z` slots, not arbitrary `int`/`long` constants).
                             return None
                         ed = _expand_prov(pd_set, is_ref_slot, p_d, 'dex')
                         ec = _expand_prov(pc_set, is_ref_slot, p_d, 'javac')
