@@ -575,6 +575,94 @@ class Writer:
             return False
         return False
 
+    _PRIMITIVE_BOX_DESCS = {
+        'Z': 'Ljava/lang/Boolean;',
+        'B': 'Ljava/lang/Byte;',
+        'S': 'Ljava/lang/Short;',
+        'C': 'Ljava/lang/Character;',
+        'I': 'Ljava/lang/Integer;',
+        'J': 'Ljava/lang/Long;',
+        'F': 'Ljava/lang/Float;',
+        'D': 'Ljava/lang/Double;',
+        'V': 'Ljava/lang/Void;',
+    }
+
+    def _class_literal_raw_upcast(
+        self, expr, target_desc, target_raw_sig, allow_tvar_conflict: bool = False, tvar_bounds=None
+    ):
+        """Return raw `Class` ONLY when a `T.class` literal (`Constant` of type
+        `Ljava/lang/Class;`, Java compile-time type `Class<T>`) is provably
+        incompatible with an invariant/bounded target `Class<...>` signature
+        (e.g., `Foo.class` flowing to R8/Kotlin `Class<Object>`). Casting
+        `Class<T>` to raw `Class` is a zero-cost upcast (zero JVM `checkcast`)."""
+        if (
+            target_desc != 'Ljava/lang/Class;'
+            or not target_raw_sig
+            or not target_raw_sig.startswith('Ljava/lang/Class<')
+            or target_raw_sig == 'Ljava/lang/Class<*>;'
+            or not isinstance(expr, Constant)
+            or expr.get_type() != 'Ljava/lang/Class;'
+        ):
+            return None
+        tgt_args, _ = self._extract_type_args(target_raw_sig, len('Ljava/lang/Class'))
+        if len(tgt_args) != 1:
+            return None
+        tgt_a = tgt_args[0]
+        if tgt_a == '*':
+            return None
+        cls_desc = getattr(expr, 'clsdesc', None)
+        if not cls_desc:
+            return None
+        # `AscClass.of(...)` returns `Class<?>`, which only matches `Class<?>` or `Class<? extends Object>`.
+        own_cls = getattr(self.method, 'cls_name', None)
+        own_shown = util.shown_descriptor(own_cls) if own_cls else ''
+        if (
+            '/' in own_shown
+            and not util.is_relocated_unnamed(cls_desc)
+            and util.unnamed_forname(cls_desc) is not None
+        ):
+            if tgt_a == '+Ljava/lang/Object;':
+                return None
+            if not allow_tvar_conflict and self._sig_has_tvar(tgt_a):
+                return None
+            return get_type(target_desc)
+        lit_t = self._PRIMITIVE_BOX_DESCS.get(cls_desc, cls_desc)
+        tgt_norm = tgt_a.replace('.', '$') if '<' not in tgt_a else tgt_a
+        if lit_t == tgt_norm:
+            return None
+        known = util.constructions
+        if self._sig_has_tvar(tgt_a):
+            if tvar_bounds and known is not None:
+                tv_name = None
+                if tgt_a.startswith('T') and tgt_a.endswith(';') and ';' not in tgt_a[:-1]:
+                    tv_name = tgt_a[1:-1]
+                elif tgt_a.startswith('+T') and tgt_a.endswith(';') and ';' not in tgt_a[:-1]:
+                    tv_name = tgt_a[2:-1]
+                if tv_name and tv_name in tvar_bounds:
+                    if any(known.is_a(lit_t, fb) is False for fb in tvar_bounds[tv_name]):
+                        return get_type(target_desc)
+            if allow_tvar_conflict:
+                return get_type(target_desc)
+            return None
+        if tgt_a.startswith('+'):
+            upper = tgt_norm[1:]
+            if upper == 'Ljava/lang/Object;' or lit_t == upper:
+                return None
+            up_e = self._erased_ref(upper)
+            if known is not None and up_e and known.is_a(lit_t, up_e) is False:
+                return get_type(target_desc)
+            return None
+        if tgt_a.startswith('-'):
+            lower = tgt_norm[1:]
+            if lit_t == 'Ljava/lang/Object;' or lit_t == lower:
+                return None
+            lo_e = self._erased_ref(lower)
+            if known is not None and lo_e and known.is_a(lo_e, lit_t) is False:
+                return get_type(target_desc)
+            return None
+        # Exact invariant concrete type argument `Class<B>` with `lit_t != B` (JLS 4.10.2).
+        return get_type(target_desc)
+
     def _subtype_raw_upcast(
         self, expr, target_desc, target_raw_sig, allow_tvar_conflict: bool = False, tvar_bounds=None
     ):
@@ -585,6 +673,15 @@ class Writer:
         or `y.a__` implementing `f<Concrete>` assigned to `f<T>`). Never casts raw generic
         subtypes or raw supertypes (which Java already accepts via unchecked conversion).
         Always an upcast -> emits zero JVM `checkcast`."""
+        cls_rc = self._class_literal_raw_upcast(
+            expr,
+            target_desc,
+            target_raw_sig,
+            allow_tvar_conflict=allow_tvar_conflict,
+            tvar_bounds=tvar_bounds,
+        )
+        if cls_rc is not None:
+            return cls_rc
         if (
             not target_raw_sig
             or '<' not in target_raw_sig
@@ -723,7 +820,13 @@ class Writer:
             and a.get_type() != p
             for a, p in zip(args, call_params)
         )
-        if not has_wild_param and not has_subtype_ref:
+        has_class_lit = any(
+            p == 'Ljava/lang/Class;'
+            and isinstance(a, Constant)
+            and a.get_type() == 'Ljava/lang/Class;'
+            for a, p in zip(args, call_params)
+        )
+        if not has_wild_param and not has_subtype_ref and not has_class_lit:
             return None
         callee_owner = 'L%s;' % invokeInstr.triple[0]
         key = (name, call_params, call_ret)
@@ -747,7 +850,7 @@ class Writer:
         mtvars = ()
         sig_body = raw_msig
         if raw_msig.startswith('<'):
-            if not has_subtype_ref:
+            if not has_subtype_ref and not has_class_lit:
                 return None
             mtvars, end_tp = self._method_sig_type_params(raw_msig)
             if not mtvars or end_tp < 0:
@@ -779,6 +882,8 @@ class Writer:
                 if nontriv:
                     m_bounds[tv] = nontriv
             if not widened and not m_bounds:
+                if has_class_lit:
+                    return call_params, raw_ps, None, None
                 return None
             return call_params, raw_ps, widened, m_bounds
         return call_params, raw_ps, None, None
@@ -2206,6 +2311,14 @@ class Writer:
                                 break
                     if rc is None and p_rsig_i and m_bounds_tv:
                         rc = self._subtype_raw_upcast(
+                            arg,
+                            p_desc_i,
+                            p_rsig_i,
+                            allow_tvar_conflict=False,
+                            tvar_bounds=m_bounds_tv,
+                        )
+                    if rc is None and p_rsig_i:
+                        rc = self._class_literal_raw_upcast(
                             arg,
                             p_desc_i,
                             p_rsig_i,

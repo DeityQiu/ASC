@@ -21013,6 +21013,101 @@ class CheckLocks {
             run_blk = jp.split('public static java.lang.String run();', 1)[1]
             self.assertNotIn('checkcast', run_blk, run_blk)
 
+    def test_class_literal_raw_upcast_for_invariant_class_targets(self):
+        """Zero-cost raw `Class` upcast when a `T.class` literal (Java type `Class<T>`)
+        flows to an invariant `Class<Object>` (or incompatible `Class<B>`) constructor/method
+        parameter or return type, with ZERO casts for compatible targets (`Class<?>`,
+        `Class<T>`, `Class<? extends U>`, `Class<? super L>`) and ZERO JVM `checkcast`."""
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_in, cls_in, dex_d = root / 'src_in' / 'pkg', root / 'cls_in', root / 'dex'
+            for p in (src_in, cls_in, dex_d):
+                p.mkdir(parents=True)
+            (src_in / 'Holder.java').write_text(
+                'package pkg;\n'
+                'public final class Holder {\n'
+                '    public final Class<Object> cls;\n'
+                '    public Holder(Class<Object> c, String k) { this.cls = c; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'Api.java').write_text(
+                'package pkg;\n'
+                'public final class Api {\n'
+                '    public static String bind(Class<Object> scope, Class<? extends Number> num) {\n'
+                '        return scope.getSimpleName() + ":" + num.getSimpleName();\n'
+                '    }\n'
+                '    public static String acceptWild(Class<?> w, Class<String> exact, Class<Object> obj, Class<? super Integer> sup) {\n'
+                '        return w.getSimpleName() + ":" + exact.getSimpleName() + ":" + obj.getSimpleName() + ":" + sup.getSimpleName();\n'
+                '    }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static Class<Object> retScope() {\n'
+                '        return (Class) String.class;\n'
+                '    }\n'
+                '    @SuppressWarnings({"unchecked", "rawtypes"})\n'
+                '    public static String run() {\n'
+                '        Holder h = new Holder((Class) String.class, "k");\n'
+                '        String a = bind((Class) String.class, Integer.class);\n'
+                '        String b = acceptWild(String.class, String.class, Object.class, Number.class);\n'
+                '        return h.cls.getSimpleName() + "|" + a + "|" + b + "|" + retScope().getSimpleName();\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            names = ('Holder', 'Api')
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in)]
+                + [str(src_in / f'{n}.java') for n in names],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + [str(cls_in / 'pkg' / f'{n}.class') for n in names],
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            re_src, re_cls = root / 're_src' / 'pkg', root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            srcs = {}
+            for n in names:
+                srcs[n] = h.getclass(dex, f'Lpkg/{n};')
+                (re_src / f'{n}.java').write_text(srcs[n], encoding='utf-8')
+            api_src = srcs['Api']
+            # Exactly 3 sites need `((Class) String.class)`: Holder ctor, bind param 0, retScope return.
+            self.assertEqual(api_src.count('((Class) String.class)'), 3, api_src)
+            # Clean compatible sites must receive ZERO casts:
+            self.assertNotIn('((Class) Integer.class)', api_src, api_src)
+            self.assertNotIn('((Class) Object.class)', api_src, api_src)
+            self.assertNotIn('((Class) Number.class)', api_src, api_src)
+            self.assertIn('acceptWild(String.class, String.class, Object.class, Number.class)', api_src, api_src)
+            (re_src / 'Driver.java').write_text(
+                'package pkg;\npublic class Driver {\n'
+                '    public static void main(String[] args) { System.out.println(Api.run()); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{n}.java') for n in names + ('Driver',)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{api_src}')
+            run_rc = subprocess.run(['java', '-cp', str(re_cls), 'pkg.Driver'], check=True, capture_output=True, text=True)
+            self.assertEqual(run_rc.stdout.strip(), 'String|String:Integer|String:String:Object:Number|String')
+            jp = subprocess.run(['javap', '-c', str(re_cls / 'pkg' / 'Api.class')], check=True, capture_output=True, text=True).stdout
+            self.assertNotIn('checkcast', jp, jp)
+
     def test_cross_dex_inner_class_includes_outer_fields_for_member_disambiguation(self):
         """DEX 1 referencing only Outer$b (never Outer directly) must still see
         Outer's declared fields in DEX 2 so member_name agrees with DEX 2 and stubs."""
