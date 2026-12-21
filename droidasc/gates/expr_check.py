@@ -5302,7 +5302,10 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                     continue
 
                 stats['compared_methods'] += 1
-                has_dispatch = dm_scan['has_switch_loop'] or cm_scan['has_switch_loop']
+                # Only treat a switch-loop as synthesized state-machine dispatch
+                # when JVM introduces one that DEX did not already have; natural
+                # `while { switch }` loops present on both sides stay checked.
+                has_dispatch = cm_scan['has_switch_loop'] and not dm_scan['has_switch_loop']
 
                 # Parameter provenance remapping for rebuilt enum constructors
                 dm_pr = dex.get_prototype(dm.proto_idx)

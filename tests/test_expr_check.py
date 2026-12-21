@@ -7381,6 +7381,145 @@ class ExprProbe {
             # Counterexample: Plain.getState_2 is NOT a return-type twin of Plain.getState -> MUST alert!
             self.assertIn('badPlain', ret_m, res['return_shifts'])
 
+    def test_natural_switch_loop_checked_by_arith_and_return_while_synth_dispatch_skipped(self):
+        """A natural `while { switch }` loop present in BOTH DEX and JVM is NOT a
+        synthesized state-machine dispatch loop, so Gates 11-16 (arith/return) stay active
+        on it: matching code passes cleanly while mutated arith/return alerts. A JVM-only
+        synthesized switch-loop (DEX had no switch-loop) still treats has_dispatch=True."""
+        # Natural switch-loop in DEX (regs=4, ins=3 -> v1=p0(acc), v2=p1(n), v3=p2(step); v0=acc):
+        # u=0:      move v0, v1               (1)
+        # u=1..2:   if-lez v2, +13 (-> u=14)  (2)
+        # u=3..5:   packed-switch v2, +13 (-> u=16) (3)
+        # u=6..7:   sub-int v0, v0, v3        (2)
+        # u=8:      goto +3 (-> u=11)         (1)
+        # u=9..10:  add-int v0, v0, v3        (2)  [case 1 target: 3 + 6 = 9]
+        # u=11..12: add-int/lit8 v2, v2, -1   (2)
+        # u=13:     goto -12 (-> u=1)         (1)
+        # u=14:     return v0                 (1)
+        # u=15:     nop                       (1)
+        # u=16..:   packed-switch payload: ident=0x0100, size=1, first_key=1, target=+6 (3+6=9)
+        def fn_nat_sw(_c):
+            return (
+                b'\x01\x10'                           # u=0
+                + b'\x3b\x02\x0d\x00'                 # u=1..2: if-lez v2 -> u=14
+                + struct.pack('<BBi', 0x2b, 2, 13)    # u=3..5: packed-switch v2 -> u=16
+                + b'\x91\x00\x00\x03'                 # u=6..7: sub-int v0, v0, v3
+                + b'\x28\x03'                         # u=8: goto u=11
+                + b'\x90\x00\x00\x03'                 # u=9..10: add-int v0, v0, v3
+                + b'\xd8\x02\x02\xff'                 # u=11..12: add-int/lit8 v2, v2, -1
+                + b'\x28\xf4'                         # u=13: goto u=1 (1 - 13 = -12 = 0xf4)
+                + b'\x0f\x00'                         # u=14: return v0
+                + b'\x00\x00'                         # u=15: nop (4-byte align for payload)
+                + struct.pack('<HHii', 0x0100, 1, 1, 6)  # u=16..21: payload
+            )
+
+        # Straight-line DEX method (no switch-loop) to verify JVM-only synth dispatch stays skipped:
+        def fn_straight_sub(_c):
+            # regs=3, ins=2 -> v1=p0, v2=p1; return p0 - p1
+            return b'\x91\x00\x01\x02\x0f\x00'
+
+        dex_bytes = _build_custom_dex([{
+            'desc': b'Lp/ExprProbe;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'loopArith', b'I', (b'I', b'I', b'I'), 0x0009, (4, 3, 0, fn_nat_sw)),
+                (b'loopRet', b'I', (b'I', b'I', b'I'), 0x0009, (4, 3, 0, fn_nat_sw)),
+                (b'synthDisp', b'I', (b'I', b'I'), 0x0009, (3, 2, 0, fn_straight_sub)),
+            ],
+        }])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dp = root / 'nat_sw.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                root / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int loopArith(int acc, int n, int step) {\n'
+                    '        while (n > 0) {\n'
+                    '            switch (n) {\n'
+                    '                case 1: acc = acc + step; break;\n'
+                    '                default: acc = acc - step; break;\n'
+                    '            }\n'
+                    '            n = n - 1;\n'
+                    '        }\n'
+                    '        return acc;\n'
+                    '    }\n'
+                    '    public static int loopRet(int acc, int n, int step) {\n'
+                    '        while (n > 0) {\n'
+                    '            switch (n) {\n'
+                    '                case 1: acc = acc + step; break;\n'
+                    '                default: acc = acc - step; break;\n'
+                    '            }\n'
+                    '            n = n - 1;\n'
+                    '        }\n'
+                    '        return acc;\n'
+                    '    }\n'
+                    '    public static int synthDisp(int x, int y) {\n'
+                    '        int st = 0;\n'
+                    '        for (;;) switch (st) {\n'
+                    '            case 0: st = 1; break;\n'
+                    '            default: return x - y;\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model_ok = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model_ok, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['arith_shifts'], [], ok_res['arith_shifts'])
+            self.assertEqual(ok_res['return_shifts'], [], ok_res['return_shifts'])
+
+            bad_cls = _compile_java(
+                root / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static int loopArith(int acc, int n, int step) {\n'
+                    '        while (n > 0) {\n'
+                    '            switch (n) {\n'
+                    '                case 1: acc = acc * step; break;\n'  # + mutated to *
+                    '                default: acc = acc - step; break;\n'
+                    '            }\n'
+                    '            n = n - 1;\n'
+                    '        }\n'
+                    '        return acc;\n'
+                    '    }\n'
+                    '    public static int loopRet(int acc, int n, int step) {\n'
+                    '        while (n > 0) {\n'
+                    '            switch (n) {\n'
+                    '                case 1: acc = acc + step; break;\n'
+                    '                default: acc = acc - step; break;\n'
+                    '            }\n'
+                    '            n = n - 1;\n'
+                    '        }\n'
+                    '        return step;\n'  # return acc mutated to return step
+                    '    }\n'
+                    '    public static int synthDisp(int x, int y) {\n'
+                    '        int st = 0;\n'
+                    '        for (;;) switch (st) {\n'
+                    '            case 0: st = 1; break;\n'
+                    '            default: return x - y;\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model_bad = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model_bad, bad_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertIn('loopArith', {m for _, m, _, _ in bad_res['arith_shifts']}, bad_res['arith_shifts'])
+            self.assertIn('loopRet', {m for _, m, _, _ in bad_res['return_shifts']}, bad_res['return_shifts'])
+            self.assertNotIn('synthDisp', {m for _, m, _, _ in bad_res['arith_shifts']})
+            self.assertNotIn('synthDisp', {m for _, m, _, _ in bad_res['return_shifts']})
+
 
 if __name__ == '__main__':
     unittest.main()
