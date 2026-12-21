@@ -139,6 +139,9 @@ def required_literals(pattern: str, flags: int = 0):
     return found
 
 
+from droidasc.asc_core.utils.tinydex import code_item_problem
+
+
 class _Refs:
     """What one class names: string ids, with the ids of its types, methods
     and fields still to be turned into the strings they are made of."""
@@ -195,8 +198,15 @@ class DexScan:
         self.fields = list(_ID.iter_unpack(buf[field_off : field_off + 8 * field_count]))
         self.methods = list(_ID.iter_unpack(buf[method_off : method_off + 8 * method_count]))
         self.call_sites, self.handles = [], []
+        from droidasc.asc_core.utils.dex_parser import DexLimits
+
+        self._limits = DexLimits(
+            len(buf), self.string_count, type_count, proto_count, field_count, method_count
+        )
         map_off = _U32(buf, 0x34)[0]
-        if map_off:
+        # (a map_off that points outside the file is a DEX without a map: a
+        # class that names a call site is then one that cannot be read)
+        if map_off and map_off + 4 <= len(buf) and map_off + 4 + 12 * _U32(buf, map_off)[0] <= len(buf):
             for index in range(_U32(buf, map_off)[0]):
                 kind, _, size, offset = _MAP_ITEM(buf, map_off + 4 + 12 * index)
                 if kind == 0x0007:
@@ -294,9 +304,30 @@ class DexScan:
         refs.fields |= found.fields
         refs.protos |= found.protos
 
-    def _debug_info(self, pos, refs):
+    def _debug_info(self, pos, refs, registers, size):
+        """What the debug_info_item at pos names. One that the decompiler
+        gives up (dex_parser.read_debug_info: the method is then written
+        without it) names nothing; whether it does is asked there, so that
+        the two never differ."""
+        strings, types = set(), set()
+        try:
+            self._debug_info_names(pos, strings, types)
+        except IndexError:
+            from droidasc.asc_core.utils.dex_parser import DexItemError, read_debug_info
+
+            try:
+                _, strings, types = read_debug_info(self.buf, pos, self._limits, registers, size)
+            except DexItemError:
+                return
+        limits = self._limits
+        if (strings and max(strings) >= limits.strings) or (types and max(types) >= limits.types):
+            # (a string or type the DEX does not have: given up there too)
+            return
+        refs.strings.update(strings)
+        refs.types.update(types)
+
+    def _debug_info_names(self, pos, strings, types):
         buf = self.buf
-        strings, types = refs.strings, refs.types
         _, pos = _uleb(buf, pos)
         count, pos = _uleb(buf, pos)
         for _ in range(count):
@@ -333,7 +364,7 @@ class DexScan:
 
     def _code(self, offset, refs):
         buf = self.buf
-        _, _, _, tries, debug_off, size = _CODE(buf, offset)
+        registers, _, _, tries, debug_off, size = _CODE(buf, offset)
         start = offset + 16
         insns = array('H', buf[start : start + 2 * size])
         kinds, lengths = _KINDS, _lengths()
@@ -395,8 +426,10 @@ class DexScan:
                     _, pos = _uleb(buf, pos)
                 if handlers <= 0:
                     _, pos = _uleb(buf, pos)
-        if debug_off:
-            self._debug_info(debug_off, refs)
+        # (a debug_info_off outside the file is no debug info, as in
+        # dex_parser.read_debug_info)
+        if debug_off and debug_off < len(buf):
+            self._debug_info(debug_off, refs, registers, size)
 
     def _class_data(self, pos, refs):
         buf = self.buf
@@ -419,7 +452,9 @@ class DexScan:
                 refs.methods.add(index)
                 _, pos = _uleb(buf, pos)
                 code, pos = _uleb(buf, pos)
-                if code:
+                # (a method whose code is not in the file is written without
+                # a body: tinydex.code_item_problem)
+                if code and not code_item_problem(buf, code):
                     self._code(code, refs)
 
     # --- a class ---------------------------------------------------------

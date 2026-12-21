@@ -78,6 +78,8 @@ def parse_encoded_value(data, pos, hlw_strs, hlw_types, hlw_fields, hlw_methods,
         # Primitive types (BYTE, SHORT, CHAR, INT, LONG, FLOAT, DOUBLE)
         size = value_arg + 1
         val = data[pos : pos + size]
+        if len(val) != size:
+            raise IndexError('encoded_value runs past the end of the data')
         pos += size
         return pos - start, (value_type, val)
 
@@ -222,7 +224,9 @@ def rebuild_annotation_item(item, im):
     out.extend(rebuild_encoded_annotation(item['annotation'], im))
     return out
 
-def parse_debug_info(data, pos, hlw_strs, hlw_types):
+def parse_debug_info(data, pos, hlw_strs, hlw_types, max_ops=None):
+    # max_ops: None if the item is known to be one. Otherwise how many
+    # opcodes to read before giving up and returning None.
     start = pos
     line_start, c = read_uleb128_fast(data, pos)
     pos += c
@@ -286,7 +290,9 @@ def parse_debug_info(data, pos, hlw_strs, hlw_types):
             opcodes.append((opcode, name_idx))
         else: # 0x07, 0x08, and >= 0x0a
             opcodes.append((opcode,))
-            
+        if max_ops is not None and len(opcodes) > max_ops:
+            return None
+
     return {
         'line_start': line_start,
         'parameter_names': parameter_names,
@@ -327,3 +333,123 @@ def rebuild_debug_info(info, im):
             out.extend(write_uleb128(im.str_restruct_idx.get(im.origin_strings[op[1]-1], 0) + 1 if op[1] != 0 else 0))
             
     return out
+
+
+# --- reading parts of a DEX that may be damaged -------------------------------
+#
+# A DEX dumped from the memory of a packed app often carries offsets that point
+# outside the file, or at bytes that are not what the offset says. The readers
+# below read one item, check everything it refers to and either return it whole
+# or raise DexItemError with what is wrong. Nothing of an item that is given up
+# reaches the caller: the index sets of the caller are only added to once the
+# item has passed, so a half-read item cannot name a string that is not there.
+
+class DexItemError(ValueError):
+    """One item of the DEX cannot be read; the message says what is wrong."""
+
+
+class _InOrder(dict):
+    """A set that keeps the order things were added in. What an item names
+    is handed to the caller in that order, so the caller's sets come out as
+    if the item had been read straight into them: the order of the tables of
+    the rebuilt DEX follows from it."""
+
+    __slots__ = ()
+
+    def add(self, key):
+        self[key] = None
+
+
+class DexLimits:
+    """How large the tables of a DEX are: what an index may be."""
+
+    __slots__ = ('size', 'strings', 'types', 'protos', 'fields', 'methods')
+
+    def __init__(self, size, strings, types, protos, fields, methods):
+        self.size = size
+        self.strings = strings
+        self.types = types
+        self.protos = protos
+        self.fields = fields
+        self.methods = methods
+
+    @classmethod
+    def of(cls, dex):
+        header = dex.header
+        return cls(len(dex.buf), header.strings[1], header.types[1],
+                   header.prototypes[1], header.fields[1], header.methods[1])
+
+
+def check_offset(limits, off, what):
+    if off >= limits.size:
+        raise DexItemError('%s 0x%x is outside the file (0x%x bytes)' % (what, off, limits.size))
+
+
+def _check_indexes(indexes, count, what):
+    for index in indexes:
+        if index >= count:
+            raise DexItemError('%s index %d is outside the table (%d entries)' % (what, index, count))
+
+
+# (no debug_info_item is this long for a method of a given size; one that is,
+# is not a debug_info_item but whatever the offset happens to point at)
+def _debug_ops_limit(insns_size):
+    return 4096 + 256 * insns_size
+
+
+def read_debug_info(data, off, limits, registers_size, insns_size):
+    """(debug info, string indexes, type indexes) of the debug_info_item at
+    off. Raises DexItemError if it is not one: an offset outside the file, an
+    item that runs past the end of the file, an index of a string or type the
+    DEX does not have, a register the method does not have."""
+    check_offset(limits, off, 'debug_info_off')
+    strs, types = _InOrder(), _InOrder()
+    try:
+        info = parse_debug_info(data, off, strs, types, _debug_ops_limit(insns_size))
+    except IndexError:
+        raise DexItemError('debug_info_item at 0x%x runs past the end of the file' % off) from None
+    if info is None:
+        raise DexItemError('debug_info_item at 0x%x does not end' % off)
+    if len(info['parameter_names']) > 0xffff:
+        raise DexItemError('debug_info_item at 0x%x names %d parameters' % (off, len(info['parameter_names'])))
+    _check_indexes(strs, limits.strings, 'debug_info_item at 0x%x: string' % off)
+    _check_indexes(types, limits.types, 'debug_info_item at 0x%x: type' % off)
+    for op in info['opcodes']:
+        if 0x03 <= op[0] <= 0x06 and op[1] >= registers_size:
+            raise DexItemError(
+                'debug_info_item at 0x%x: register v%d of %d' % (off, op[1], registers_size))
+    return info, strs, types
+
+
+def _read_values(read, data, off, limits, what):
+    strs, types, fields, methods, protos, handles = (_InOrder() for _ in range(6))
+    try:
+        value = read(data, off, strs, types, fields, methods, protos, handles)
+    except IndexError:
+        raise DexItemError('%s at 0x%x runs past the end of the file' % (what, off)) from None
+    except RecursionError:
+        raise DexItemError('%s at 0x%x is nested too deeply' % (what, off)) from None
+    _check_indexes(strs, limits.strings, '%s at 0x%x: string' % (what, off))
+    _check_indexes(types, limits.types, '%s at 0x%x: type' % (what, off))
+    _check_indexes(fields, limits.fields, '%s at 0x%x: field' % (what, off))
+    _check_indexes(methods, limits.methods, '%s at 0x%x: method' % (what, off))
+    _check_indexes(protos, limits.protos, '%s at 0x%x: proto' % (what, off))
+    return value, (strs, types, fields, methods, protos, handles)
+
+
+def read_encoded_array(data, off, limits, what='encoded_array_item'):
+    """(elements, (strings, types, fields, methods, protos, method handles))
+    of the encoded_array_item at off, or DexItemError."""
+    check_offset(limits, off, what)
+    return _read_values(parse_encoded_array, data, off, limits, what)
+
+
+def read_annotation_item(data, off, limits):
+    """(annotation item, (strings, types, fields, methods, protos, method
+    handles)) of the annotation_item at off, or DexItemError."""
+    check_offset(limits, off, 'annotation_item')
+
+    def read(data, off, strs, types, fields, methods, protos, handles):
+        return parse_annotation_item(data, off, strs, types, fields, methods)
+
+    return _read_values(read, data, off, limits, 'annotation_item')

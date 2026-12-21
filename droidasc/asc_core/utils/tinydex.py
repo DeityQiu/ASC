@@ -218,6 +218,9 @@ class DexMethod:
         self.class_idx, self.proto_idx, self.name_idx = _STRUCT_HHI.unpack_from(dex.buf, offset)
         self._bytecode = None
         self._code_off = 0
+        # why the code of the method cannot be read, if it cannot: the
+        # method then counts as one without code (_code_off is 0)
+        self.code_problem = None
         self.access_flags = 0
         self.is_direct = False
         self.is_virtual = False
@@ -262,6 +265,22 @@ class DexMethod:
         self._bytecode = list(insns_bytes)
         return self._bytecode
 
+def code_item_problem(buf, off):
+    """What is wrong with the code_item at off, None if it can be read: its
+    header and its instructions have to lie inside the file."""
+    size = len(buf)
+    if off + 16 > size:
+        return 'code_off 0x%x is outside the file (0x%x bytes)' % (off, size)
+    insns_size = _STRUCT_I.unpack_from(buf, off + 12)[0]
+    if off + 16 + insns_size * 2 > size:
+        return 'the %d code units of the code_item at 0x%x run past the end of the file' % (insns_size, off)
+    return None
+
+
+class _BadMember(ValueError):
+    pass
+
+
 class DexClass:
     def __init__(self, dex, class_idx, class_def_off, class_index):
         self.dex = dex
@@ -274,6 +293,9 @@ class DexClass:
         self._methods = []
         self._fields = []
         self._parsed = False
+        # what of the class_data_item could not be read, if anything: the
+        # members listed before that point are kept, the rest are lost
+        self.class_data_problem = None
 
     @property
     def fullname(self):
@@ -290,58 +312,77 @@ class DexClass:
             return
             
         data = self.dex.buf
-        pos = self.class_data_off
+        if self.class_data_off >= len(data):
+            self.class_data_problem = 'class_data_off 0x%x is outside the file (0x%x bytes)' % (
+                self.class_data_off, len(data))
+            return
+        try:
+            self._read_class_data(data, self.class_data_off)
+        except IndexError:
+            # (what was read before the end of the file is kept)
+            self.class_data_problem = 'class_data_item at 0x%x runs past the end of the file' % self.class_data_off
+        except _BadMember as bad:
+            self.class_data_problem = 'class_data_item at 0x%x: %s' % (self.class_data_off, bad)
+
+    def _same_class(self, type_idx):
+        # (a DEX may have two type ids of one descriptor: the DEX that is
+        # rebuilt for one class does)
+        try:
+            return self.dex.get_type(type_idx).descriptor == self.fullname
+        except (IndexError, ValueError, struct.error):
+            return False
+
+    def _read_class_data(self, data, pos):
+        dex = self.dex
+        own = self.class_idx
+        field_count = dex.header.fields[1]
+        method_count = dex.header.methods[1]
+        size = len(data)
         static_fields_size, c = read_uleb128_fast(data, pos); pos += c
         instance_fields_size, c = read_uleb128_fast(data, pos); pos += c
         direct_methods_size, c = read_uleb128_fast(data, pos); pos += c
         virtual_methods_size, c = read_uleb128_fast(data, pos); pos += c
         
-        field_idx = 0
-        for _ in range(static_fields_size):
-            field_idx_diff, c = read_uleb128_fast(data, pos); pos += c
-            field_idx += field_idx_diff
-            access_flags, c = read_uleb128_fast(data, pos); pos += c
-            f = self.dex.get_field(field_idx)
-            f.access_flags = access_flags
-            f.is_static = True
-            self._fields.append(f)
-            
-        field_idx = 0
-        for _ in range(instance_fields_size):
-            field_idx_diff, c = read_uleb128_fast(data, pos); pos += c
-            field_idx += field_idx_diff
-            access_flags, c = read_uleb128_fast(data, pos); pos += c
-            f = self.dex.get_field(field_idx)
-            f.access_flags = access_flags
-            f.is_static = False
-            self._fields.append(f)
-            
-        method_idx = 0
-        for _ in range(direct_methods_size):
-            method_idx_diff, c = read_uleb128_fast(data, pos); pos += c
-            method_idx += method_idx_diff
-            access_flags, c = read_uleb128_fast(data, pos); pos += c
-            code_off, c = read_uleb128_fast(data, pos); pos += c
-            
-            m = self.dex.get_method(method_idx)
-            m._code_off = code_off
-            m.access_flags = access_flags
-            m.is_direct = True
-            self._methods.append(m)
-            
-        method_idx = 0
-        for _ in range(virtual_methods_size):
-            method_idx_diff, c = read_uleb128_fast(data, pos); pos += c
-            method_idx += method_idx_diff
-            access_flags, c = read_uleb128_fast(data, pos); pos += c
-            code_off, c = read_uleb128_fast(data, pos); pos += c
-            
-            m = self.dex.get_method(method_idx)
-            m._code_off = code_off
-            m.access_flags = access_flags
-            m.is_direct = False
-            m.is_virtual = True
-            self._methods.append(m)
+        for is_static, count in ((True, static_fields_size), (False, instance_fields_size)):
+            field_idx = 0
+            for _ in range(count):
+                field_idx_diff, c = read_uleb128_fast(data, pos); pos += c
+                field_idx += field_idx_diff
+                access_flags, c = read_uleb128_fast(data, pos); pos += c
+                if field_idx >= field_count:
+                    raise _BadMember('field index %d is outside the table (%d entries)' % (field_idx, field_count))
+                f = dex.get_field(field_idx)
+                if f.class_idx != own and not self._same_class(f.class_idx):
+                    raise _BadMember('field %d belongs to another class' % field_idx)
+                f.access_flags = access_flags
+                f.is_static = is_static
+                self._fields.append(f)
+
+        for is_direct, count in ((True, direct_methods_size), (False, virtual_methods_size)):
+            method_idx = 0
+            for _ in range(count):
+                method_idx_diff, c = read_uleb128_fast(data, pos); pos += c
+                method_idx += method_idx_diff
+                access_flags, c = read_uleb128_fast(data, pos); pos += c
+                code_off, c = read_uleb128_fast(data, pos); pos += c
+                if method_idx >= method_count:
+                    raise _BadMember('method index %d is outside the table (%d entries)' % (method_idx, method_count))
+                m = dex.get_method(method_idx)
+                if m.class_idx != own and not self._same_class(m.class_idx):
+                    raise _BadMember('method %d belongs to another class' % method_idx)
+                m.code_problem = None
+                if code_off and (code_off + 16 > size or code_item_problem(data, code_off)):
+                    # a method whose code is not in the file is a method
+                    # without code to everything that reads it
+                    m.code_problem = code_item_problem(data, code_off)
+                    m._bytecode = None
+                    code_off = 0
+                m._code_off = code_off
+                m.access_flags = access_flags
+                m.is_direct = is_direct
+                if not is_direct:
+                    m.is_virtual = True
+                self._methods.append(m)
 
     @property
     def methods(self):

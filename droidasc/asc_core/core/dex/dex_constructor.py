@@ -5,8 +5,10 @@ import array
 import struct
 
 from ...utils.leb128 import read_uleb128_fast, read_sleb128
-from ...utils.leb128 import read_uleb128_len
-from ...utils.dex_parser import parse_encoded_array, parse_debug_info, parse_annotation_item
+from ...utils.dex_parser import (
+    DexItemError, DexLimits,
+    read_annotation_item, read_debug_info, read_encoded_array,
+)
 from ...utils.tinydex import DEX
 
 _STRUCT_I = struct.Struct('<I')
@@ -23,6 +25,14 @@ class DexHollower:
             t_start = time.perf_counter()
         self.dex = dex
         self._raw_cache = dex_buffer
+        self.limits = DexLimits.of(dex)
+        # What of the class could not be read and was left out, for the
+        # caller to say so: [(kind, method_idx or None, reason), ...]. kind is
+        # 'debug' (names of locals and line numbers: the code is the same
+        # without them), 'code' (the body of a method), 'tries' (the try
+        # blocks of a method) or 'data' (something else the source would
+        # have shown: annotations, initial values, interfaces, members).
+        self.dropped = []
         self.clz = dex.get_class(clz_str)
         if self.debug: t_get_class = time.perf_counter()
         self.clz_idx = self.clz.index
@@ -68,6 +78,10 @@ class DexHollower:
         self.clz_def_offset = self.dex.header.classes[0] + self.clz_idx * 0x20
         self.clz_raw_byte = bytes(self._raw_cache[self.clz_def_offset :
                 self.clz_def_offset + 0x20]) # class_def_item size == 0x20
+        if len(self.clz_raw_byte) != 0x20:
+            # the one thing a class cannot do without
+            raise DexItemError('class_def_item of %s at 0x%x is outside the file (0x%x bytes)' % (
+                clz_str, self.clz_def_offset, self.limits.size))
         
         if self.debug:
             t_end = time.perf_counter()
@@ -79,13 +93,24 @@ class DexHollower:
     def _hollow_interface_bytes(self, ifs_off):
         if ifs_off == 0:
             return 0
-        # ifs size
-        ifs_size = _STRUCT_I.unpack_from(self._raw_cache, ifs_off)[0] # int.from_bytes(self._raw_cache[ifs_off : ifs_off + 4], 'little')
+        try:
+            if ifs_off + 4 > self.limits.size:
+                raise DexItemError('interfaces_off 0x%x is outside the file (0x%x bytes)' % (ifs_off, self.limits.size))
+            # ifs size
+            ifs_size = _STRUCT_I.unpack_from(self._raw_cache, ifs_off)[0] # int.from_bytes(self._raw_cache[ifs_off : ifs_off + 4], 'little')
+            if ifs_off + 4 + ifs_size * 2 > self.limits.size:
+                raise DexItemError('the %d interfaces of the type_list at 0x%x run past the end of the file' % (ifs_size, ifs_off))
+            ifs_bytes = self._raw_cache[ifs_off + 4 : ifs_off + 4 + ifs_size * 2]
+            arr = array.array('H')
+            arr.frombytes(ifs_bytes)
+            for type_idx in arr:
+                if type_idx >= self.limits.types:
+                    raise DexItemError('type_list at 0x%x: type index %d is outside the table (%d entries)' % (
+                        ifs_off, type_idx, self.limits.types))
+        except DexItemError as error:
+            self.dropped.append(('data', None, 'the interfaces of the class are left out: %s' % error))
+            return 0
         self.ifs_list_hlw_types.append(ifs_size)
-        
-        ifs_bytes = self._raw_cache[ifs_off + 4 : ifs_off + 4 + ifs_size * 2]
-        arr = array.array('H')
-        arr.frombytes(ifs_bytes)
         self.ifs_list_hlw_types.extend(arr)
         return ifs_size
 
@@ -93,34 +118,21 @@ class DexHollower:
     def _hollow_class_data_item_bytes(self, off : int):
         if off == 0: return 0
         data = self._raw_cache
-        p = off
-        
-        # Header
-        s_f_cnt, c = read_uleb128_fast(data, p); p += c
-        i_f_cnt, c = read_uleb128_fast(data, p); p += c
-        d_m_cnt, c = read_uleb128_fast(data, p); p += c
-        v_m_cnt, c = read_uleb128_fast(data, p); p += c
-
-        # Skip Fields
-        for _ in range(s_f_cnt + i_f_cnt):
-            p += read_uleb128_len(data, p)
-            p += read_uleb128_len(data, p)
-
-        # Direct methods, then virtual methods; method_idx_diff restarts per list
-        for count in (d_m_cnt, v_m_cnt):
-            last_idx = 0
-            for _ in range(count):
-                diff, c = read_uleb128_fast(data, p)
-                last_idx += diff
-                p += c
-                p += read_uleb128_len(data, p) # skip acc
-
-                # code_off
-                val, c = read_uleb128_fast(data, p)
-                p += c
-
-                if val > 0:
-                    self._hollow_code_item(data, val, last_idx)
+        # The class has read its class_data_item already (tinydex), and has
+        # checked it: direct methods, then virtual methods, in the order of
+        # the item. A method whose code_item is not in the file has no
+        # code_offset there and is skipped here like one without code.
+        methods = self.clz.methods
+        if self.clz.class_data_problem:
+            self.dropped.append(('data', None,
+                'the members of the class after the first %d field(s) and %d method(s) are left out: %s' % (
+                    len(self.clz.fields), len(methods), self.clz.class_data_problem)))
+        for method in methods:
+            if method.code_problem:
+                self.dropped.append(('code', method.index, method.code_problem))
+            val = method.code_offset
+            if val > 0:
+                self._hollow_code_item(data, val, method.index)
         # self.clz_data_item_bytes = data[off : p]
 
     def _hollow_code_item(self, data, code_off : int, method_idx : int):
@@ -130,6 +142,11 @@ class DexHollower:
         # https://source.android.com/docs/core/runtime/dex-format?hl=zh-cn#type-id-item
         aligned_val = (code_off + 3) & ~3
         code_item_head = data[aligned_val : aligned_val + 16]
+        if len(code_item_head) != 16:
+            # (only an unaligned code_off in the last bytes of the file)
+            self.dropped.append(('code', method_idx, 'code_off 0x%x is outside the file (0x%x bytes)' % (
+                code_off, len(data))))
+            return
         # 20260827 bugfix for misuse of 2 bytes unpacker, debug_info_off should be 4 bytes..
         debug_val = _STRUCT_I.unpack_from(code_item_head, 8)[0]
         tries_size = _STRUCT_H.unpack_from(code_item_head, 6)[0]
@@ -142,8 +159,28 @@ class DexHollower:
             insns_end = aligned_val + 16 + insns_size * 2
             try_off = (insns_end + 3) & ~3 # 4 bytes aligned
             try_off_end = try_off + tries_size * 8
-            try_item_bytes = data[try_off : try_off_end]
-            encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end)
+            try:
+                if try_off_end > len(data):
+                    raise DexItemError('the %d try_item(s) at 0x%x run past the end of the file' % (tries_size, try_off))
+                try_item_bytes = data[try_off : try_off_end]
+                try:
+                    encoded_catch_handler_list = self._hollow_encoded_catch_handler_list(data, try_off_end)
+                except IndexError:
+                    raise DexItemError('encoded_catch_handler_list at 0x%x runs past the end of the file' % try_off_end) from None
+                for handler in encoded_catch_handler_list[1:]:
+                    for pos in range(2, 2 + 2 * abs(handler[1]), 2):
+                        if handler[pos] >= self.limits.types:
+                            raise DexItemError('encoded_catch_handler_list at 0x%x: type index %d is outside the table (%d entries)' % (
+                                try_off_end, handler[pos], self.limits.types))
+            except DexItemError as error:
+                # The method keeps its instructions and loses its try blocks:
+                # code that is only reached by a throw is then code nothing
+                # reaches.
+                self.dropped.append(('tries', method_idx, str(error)))
+                code_item_head = bytes(code_item_head[:6]) + b'\0\0' + bytes(code_item_head[8:])
+                tries_size = 0
+                try_item_bytes = None
+                encoded_catch_handler_list = None
         self.code_item_hlws[method_idx] = (code_item_head, try_item_bytes, tries_size)
         self.code_item_metadata_hlws[method_idx] = (debug_val, encoded_catch_handler_list)
 
@@ -175,75 +212,109 @@ class DexHollower:
             encoded_catch_handler_list.append(encoded_catch_handler)
         return encoded_catch_handler_list
 
-    def _hollow_annotation_set_item(self, off : int):
-        if off == 0 or off in self.annotation_sets:
+    def _add_refs(self, refs):
+        # the indexes an item names, once the item is known to be readable
+        strs, types, fields, methods, protos, _handles = refs
+        self.hlw_strs.update(strs)
+        self.hlw_types.update(types)
+        self.hlw_fields.update(fields)
+        self.hlw_methods.update(methods)
+        self.hlw_protos.update(protos)
+
+    def _u32_list(self, off : int, what : str):
+        # the uint entries of a `uint size; uint list[size]` item
+        data = self._raw_cache
+        if off + 4 > self.limits.size:
+            raise DexItemError('%s 0x%x is outside the file (0x%x bytes)' % (what, off, self.limits.size))
+        size = _STRUCT_I.unpack_from(data, off)[0]
+        if off + 4 + size * 4 > self.limits.size:
+            raise DexItemError('the %d entries of the %s at 0x%x run past the end of the file' % (size, what, off))
+        return struct.unpack_from('<%dI' % size, data, off + 4)
+
+    def _hollow_annotation_set_item(self, off : int, of : str):
+        """Reads the annotation_set_item at off. One that cannot be read is
+        left out whole (the builder writes offset 0 for a set it does not
+        know); an annotation of it that cannot be read is left out of it."""
+        if off == 0 or off in self.annotation_sets or off in self._bad_annotation_offs:
             return
         data = self._raw_cache
-        size = _STRUCT_I.unpack_from(data, off)[0]
+        try:
+            entries = self._u32_list(off, 'annotation_set_item')
+        except DexItemError as error:
+            self._bad_annotation_offs.add(off)
+            self.dropped.append(('data', None, 'the annotations of %s are left out: %s' % (of, error)))
+            return
         items = []
-        p = off + 4
-        for _ in range(size):
-            annotation_off = _STRUCT_I.unpack_from(data, p)[0]
-            p += 4
-            items.append(annotation_off)
+        for annotation_off in entries:
             if annotation_off != 0 and annotation_off not in self.annotation_items:
-                self.annotation_items[annotation_off] = parse_annotation_item(
-                    data,
-                    annotation_off,
-                    self.hlw_strs,
-                    self.hlw_types,
-                    self.hlw_fields,
-                    self.hlw_methods,
-                )
+                if annotation_off in self._bad_annotation_offs:
+                    continue
+                try:
+                    item, refs = read_annotation_item(data, annotation_off, self.limits)
+                except DexItemError as error:
+                    self._bad_annotation_offs.add(annotation_off)
+                    self.dropped.append(('data', None, 'an annotation of %s is left out: %s' % (of, error)))
+                    continue
+                self._add_refs(refs)
+                self.annotation_items[annotation_off] = item
+            items.append(annotation_off)
         self.annotation_sets[off] = {
             'items': items,
         }
 
-    def _hollow_annotation_set_ref_list(self, off : int):
-        if off == 0 or off in self.annotation_set_refs:
+    def _hollow_annotation_set_ref_list(self, off : int, of : str):
+        if off == 0 or off in self.annotation_set_refs or off in self._bad_annotation_offs:
             return
-        data = self._raw_cache
-        size = _STRUCT_I.unpack_from(data, off)[0]
-        refs = []
-        p = off + 4
-        for _ in range(size):
-            set_off = _STRUCT_I.unpack_from(data, p)[0]
-            p += 4
-            refs.append(set_off)
-            self._hollow_annotation_set_item(set_off)
+        try:
+            refs = list(self._u32_list(off, 'annotation_set_ref_list'))
+        except DexItemError as error:
+            self._bad_annotation_offs.add(off)
+            self.dropped.append(('data', None, 'the annotations of %s are left out: %s' % (of, error)))
+            return
+        for set_off in refs:
+            self._hollow_annotation_set_item(set_off, of)
         self.annotation_set_refs[off] = refs
 
     def _hollow_annotation_directory_item(self, off : int):
         if off == 0:
             return
         data = self._raw_cache
-        class_annotations_off, fields_size, methods_size, parameters_size = struct.unpack_from('<4I', data, off)
-        self._hollow_annotation_set_item(class_annotations_off)
+        self._bad_annotation_offs = set()
+        try:
+            if off + 16 > self.limits.size:
+                raise DexItemError('annotations_off 0x%x is outside the file (0x%x bytes)' % (off, self.limits.size))
+            class_annotations_off, fields_size, methods_size, parameters_size = struct.unpack_from('<4I', data, off)
+            if off + 16 + 8 * (fields_size + methods_size + parameters_size) > self.limits.size:
+                raise DexItemError('the %d entries of the annotations_directory_item at 0x%x run past the end of the file' % (
+                    fields_size + methods_size + parameters_size, off))
+            entries = struct.unpack_from('<%dI' % (2 * (fields_size + methods_size + parameters_size)), data, off + 16)
+            field_annotations = list(zip(entries[0 : 2 * fields_size : 2], entries[1 : 2 * fields_size : 2]))
+            entries = entries[2 * fields_size:]
+            method_annotations = list(zip(entries[0 : 2 * methods_size : 2], entries[1 : 2 * methods_size : 2]))
+            entries = entries[2 * methods_size:]
+            parameter_annotations = list(zip(entries[0::2], entries[1::2]))
+            for field_idx, _ in field_annotations:
+                if field_idx >= self.limits.fields:
+                    raise DexItemError('annotations_directory_item at 0x%x: field index %d is outside the table (%d entries)' % (
+                        off, field_idx, self.limits.fields))
+            for method_idx, _ in method_annotations + parameter_annotations:
+                if method_idx >= self.limits.methods:
+                    raise DexItemError('annotations_directory_item at 0x%x: method index %d is outside the table (%d entries)' % (
+                        off, method_idx, self.limits.methods))
+        except DexItemError as error:
+            self.dropped.append(('data', None, 'the annotations of the class and of its members are left out: %s' % error))
+            return
 
-        p = off + 16
-        field_annotations = []
-        for _ in range(fields_size):
-            field_idx, annotations_off = struct.unpack_from('<2I', data, p)
-            p += 8
-            field_annotations.append((field_idx, annotations_off))
+        self._hollow_annotation_set_item(class_annotations_off, 'the class')
+        for field_idx, annotations_off in field_annotations:
             self.hlw_fields.add(field_idx)
-            self._hollow_annotation_set_item(annotations_off)
-
-        method_annotations = []
-        for _ in range(methods_size):
-            method_idx, annotations_off = struct.unpack_from('<2I', data, p)
-            p += 8
-            method_annotations.append((method_idx, annotations_off))
+            self._hollow_annotation_set_item(annotations_off, 'field %s' % self._field_name(field_idx))
+        for method_idx, annotations_off in method_annotations:
             self.hlw_methods.add(method_idx)
-            self._hollow_annotation_set_item(annotations_off)
-
-        parameter_annotations = []
-        for _ in range(parameters_size):
-            method_idx, annotations_off = struct.unpack_from('<2I', data, p)
-            p += 8
-            parameter_annotations.append((method_idx, annotations_off))
+            self._hollow_annotation_set_item(annotations_off, 'method %s' % self._method_name(method_idx))
+        for method_idx, annotations_off in parameter_annotations:
             self.hlw_methods.add(method_idx)
-            self._hollow_annotation_set_ref_list(annotations_off)
+            self._hollow_annotation_set_ref_list(annotations_off, 'the parameters of method %s' % self._method_name(method_idx))
 
         self.annotation_directory = {
             'class_annotations_off': class_annotations_off,
@@ -252,6 +323,18 @@ class DexHollower:
             'parameter_annotations': parameter_annotations,
         }
 
+    def _field_name(self, field_idx : int):
+        try:
+            return self.dex.fields[field_idx].name
+        except Exception:
+            return '#%d' % field_idx
+
+    def _method_name(self, method_idx : int):
+        try:
+            return self.dex.methods[method_idx].name
+        except Exception:
+            return '#%d' % method_idx
+
     def _find_map_section(self, section_type : int):
         # call_site_ids and method_handles have no header fields; the map list
         # is the only place that records them. Returns (offset, size).
@@ -259,7 +342,11 @@ class DexHollower:
         map_off = self.dex.header.mapoff
         if map_off == 0:
             return 0, 0
+        if map_off + 4 > self.limits.size:
+            raise DexItemError('map_off 0x%x is outside the file (0x%x bytes)' % (map_off, self.limits.size))
         count = _STRUCT_I.unpack_from(data, map_off)[0]
+        if map_off + 4 + 12 * count > self.limits.size:
+            raise DexItemError('the %d entries of the map_list at 0x%x run past the end of the file' % (count, map_off))
         p = map_off + 4
         for _ in range(count):
             item_type, _unused, size, offset = struct.unpack_from('<HHII', data, p)
@@ -281,8 +368,21 @@ class DexHollower:
         if not callsite_map and not handle_map:
             return
         data = self._raw_cache
-        call_site_ids_off, call_site_ids_size = self._find_map_section(0x0007)
-        handles_off, handles_size = self._find_map_section(0x0008)
+        try:
+            call_site_ids_off, call_site_ids_size = self._find_map_section(0x0007)
+            handles_off, handles_size = self._find_map_section(0x0008)
+            if call_site_ids_off + 4 * call_site_ids_size > self.limits.size:
+                raise DexItemError('the %d call_site_id_item(s) at 0x%x run past the end of the file' % (
+                    call_site_ids_size, call_site_ids_off))
+            if handles_off + 8 * handles_size > self.limits.size:
+                raise DexItemError('the %d method_handle_item(s) at 0x%x run past the end of the file' % (
+                    handles_size, handles_off))
+        except DexItemError as error:
+            # (as for a DEX without these sections: the call sites the code
+            # names are written without their bootstrap arguments)
+            self.dropped.append(('data', None,
+                'the call sites and method handles the code uses (invoke-custom, lambdas) are left out: %s' % error))
+            call_site_ids_off = call_site_ids_size = handles_off = handles_size = 0
 
         handle_order = [handle_map[i] for i in range(len(handle_map))]
         self.method_handle_idx = {origin: new for new, origin in enumerate(handle_order)}
@@ -293,11 +393,13 @@ class DexHollower:
             elements = []
             if origin_idx < call_site_ids_size:
                 call_site_off = _STRUCT_I.unpack_from(data, call_site_ids_off + origin_idx * 4)[0]
-                elements = parse_encoded_array(
-                    data, call_site_off,
-                    self.hlw_strs, self.hlw_types, self.hlw_fields, self.hlw_methods,
-                    self.hlw_protos, nested_handles,
-                )
+                try:
+                    elements, refs = read_encoded_array(data, call_site_off, self.limits, 'call_site_item')
+                    self._add_refs(refs)
+                    nested_handles.update(refs[5])
+                except DexItemError as error:
+                    self.dropped.append(('data', None, 'call site %d is left without its bootstrap arguments: %s' % (origin_idx, error)))
+                    elements = []
             self.call_sites.append(elements)
 
         for origin in sorted(nested_handles):
@@ -310,6 +412,11 @@ class DexHollower:
                 self.method_handles.append((0, 0xffff))
                 continue
             handle_type, _u1, target, _u2 = struct.unpack_from('<HHHH', data, handles_off + origin * 8)
+            if target >= (self.limits.fields if handle_type <= 0x03 else self.limits.methods):
+                self.dropped.append(('data', None, 'method handle %d is left out: its %s index %d is outside the table' % (
+                    origin, 'field' if handle_type <= 0x03 else 'method', target)))
+                self.method_handles.append((0, 0xffff))
+                continue
             # 0x00-0x03 are field accessors, 0x04-0x08 are method invokers
             if handle_type <= 0x03:
                 self.hlw_fields.add(target)
@@ -355,14 +462,34 @@ class DexHollower:
             # AOSP framework.jar android.content.Context trigged it, and lead to a very serviously bug!! 20260912
             # this bug caused all field assignments to be misaligned!
             # this PR try to fix it https://github.com/MG1937/ASC/pull/8/changes/462b0c3377e33f82e8284315a2bcc35e78c42084
-            self.static_values_elements = parse_encoded_array(self._raw_cache, static_values_off, self.hlw_strs, self.hlw_types, self.hlw_fields, self.hlw_methods)
+            try:
+                self.static_values_elements, refs = read_encoded_array(
+                    self._raw_cache, static_values_off, self.limits, 'static_values_off')
+                self._add_refs(refs)
+            except DexItemError as error:
+                self.static_values_elements = None
+                self.dropped.append(('data', None,
+                    'the initial values of the static fields are left out (the fields show no initializer): %s' % error))
         if self.debug: t_static = time.perf_counter()
             
         # === DEBUG_INFO ===
         for method_idx in self.code_item_hlws:
             debug_info_off = self.code_item_metadata_hlws[method_idx][0]
             if debug_info_off != 0:
-                self.debug_info_items[method_idx] = parse_debug_info(self._raw_cache, debug_info_off, self.hlw_strs, self.hlw_types)
+                head = self.code_item_hlws[method_idx][0]
+                try:
+                    info, strs, types = read_debug_info(
+                        self._raw_cache, debug_info_off, self.limits,
+                        _STRUCT_H.unpack_from(head, 0)[0], _STRUCT_I.unpack_from(head, 12)[0])
+                except DexItemError as error:
+                    # A method whose debug_info_item cannot be read is a
+                    # method without one: the builder writes debug_info_off 0
+                    # for a method that has no entry here.
+                    self.dropped.append(('debug', method_idx, str(error)))
+                    continue
+                self.hlw_strs.update(strs)
+                self.hlw_types.update(types)
+                self.debug_info_items[method_idx] = info
         if self.debug:
             t_debug = time.perf_counter()
             print(f"[DexHollower Profiler]")
