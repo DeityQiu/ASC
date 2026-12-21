@@ -81,8 +81,47 @@
 3. **`tiktok 44.3` 残余 `565` 个失败文件根因拆解（`46ba419`，较 `5908b73` `710` 再降 `-145`）**：
    - **理论天花板排除项（`409` 文件 → 工程天花板 `19,894/20,303 = 97.99%`）**：`407` 个 Wire `Message<M,B>` R8 无参 `<init>()` + `2` 个缺失外部包 `com.ss.android.ugc.aweme.dsp.*`。
    - **语言限制（保持描述符前提下，`34` 文件，不并入天花板排除项）**：R8 桥接内联（`_0Wez.B21` `13`、`_0jHD/_0jHF.LIZ` `11`、`CommonPanelConfiguration.Cq1` `5`、`_0k6x`/`LiteModeInitTask.LJIIJJI` `2`、`_0kFr`/`_0kFs.E5` `2`、`_0jcl.handle` `1`）。安全合成前置条件（首条语句即执行目标 `checkcast` 且之前无可观察副作用）核查统计：直接抽样类 `10/16（62.5%）` 满足、`6/16（37.5%）` 不满足；计入未抽样父类 `_0Wez.B21`（13）与 `CommonPanelConfiguration.Cq1`（5）后合计 `28/34（82.4%）` 满足、`6/34` 不满足。
-   - **未抽样 DEX 桩与导出差异（`8` 文件）**：`BottomSpaceModule` 等 `setRequestInfo(_0xPk)` 缺失覆写；核实 ASC 真实导出 `BaseComponentData.java:129` 已发射原始 `public void setRequestInfo(_0xPk p1)`（与 `_0KNh.java:13` 一致），系未抽样 `classes20.dex` 的 `stubs.jar` 保留了 `Signature: (LX/_0xPk<*>;)V`（未镜像 `_reconcile_method_generic`）。
+   - **未抽样 DEX 桩与导出差异（`8` 文件）**：`BottomSpaceModule` 等 `setRequestInfo(_0xPk)` 缺失覆写；核实 ASC 真实导出 `BaseComponentData.java:129` 已发射原始 `public void setRequestInfo(_0xPk p1)`（与 `_0KNh.java:13` 一致），系未抽样 `classes20.dex` 的 `stubs.jar` 保留了 `Signature: (LX/_0xPk<*>;)V`（未镜像 `_reconcile_method_generic`）。（已在 `dd7d9a7` 修复，见下文 1.3 节。）
    - **其余可修项（约 `112` 报错 + `2` 缺失顶层类 `RepostNormalCell`/`RepostReplyCell` = `114` 文件）**：`Object -> 具体类型` `20`、其他 `incompatible types` `17`、泛型推断 `10`、`abstract method LIZ(...) cannot be accessed directly` `10`、`_0wGS -> _0T3I<? extends ...>` `6`、`method cannot be applied` `6`、`name clash` `4`、`cannot find symbol` `4`、Kotlin `emit`/`invoke` `5`、枚举构造 `public` `3`、非 Wire 构造 `3`、长尾约 `24` + `2` 缺失顶层类。
+
+#### 1.3 门禁漏检补盲（`179a72c` → `a0397f8`）、Stub 泛型参数擦除（`dd7d9a7`）、`reqable` 209 文件拆解与桥接内联 TODO
+
+在纯单提交 `46ba419` 基线（`188,586/194,085 = 97.17%`，`447` 告警，`4,822` 固定变异基线 `4,333/4,721 = 91.78%`，`388` 条漏检非等价变异）基础上，按优先级逐因单提交推进四项工作：
+
+1. **Priority 1：388 条漏检非等价变异全量归因 + 4 项单因门禁补盲（累计 `+62` 非等价变异、`reg = 0`，`91.78% → 93.09%`）**
+   - **全量 388 条漏检三桶归因（`mutation_kind × miss_reason`）**：
+     - **`COVERED_PERMITTED`（覆盖了但规则放过）：`208` 条（`53.6%`）**
+     - **`NOT_COVERED`（门禁未覆盖该构造）：`101` 条（`26.0%`）**
+     - **`NOT_COMPARED`（方法未进入比对）：`79` 条（`20.4%`）**
+   - **Top 3 根因**：
+     1. 调用实参与返回值 provenance 集合交集/盲目布尔豁免（`replace_call_arg 71` + `replace_return_val 37` = **`108` 条**，`COVERED_PERMITTED`）；
+     2. 分支极性对称 `(PASS, PASS)` / 纯局部循环臂放过（`cond_negate 26` + `cmp_eq 22` + `cmp_bound 11` = **`59` 条**，`COVERED_PERMITTED`）；
+     3. 未跟踪局部赋值与副作用顺序（`38` + `11` 字段/调用顺序 = **`49` 条**，`NOT_COVERED`），紧随其后为 `has_dispatch` 误跳过 DEX/JVM 均含天然 `while { switch }` 循环的方法（**`35` 条**，`NOT_COMPARED`）。
+   - **4 项单因修复提交（均附正反单测、4,822 变异逐提交实测 `reg=0`、14 应用增量告警逐条人工核验）**：
+     1. **`179a72c`（自然 DEX+JVM `while { switch }` 循环保留 Gates 11–16）**：将 `has_dispatch` 收紧为 `cm_scan['has_switch_loop'] and not dm_scan['has_switch_loop']`。4,822 变异 **`+42` 非等价、`reg = 0`**（`4,333 → 4,375/4,721 = 92.67%`；Postern `+9`、Clash `+4`、KernelSU `+0`、MT2_subset `+29`；算子：`arith_bit_op 26`、`replace_return_val 8`、`delete_assign 3`、`swap_operands 2`、`cmp_eq 1`、`cmp_bound 1`、`cond_negate 1`）。14 应用 `expr_check` 增量（基于 `stage8_46ba419` 产物）：**`+11 / -0`**（11/14 应用 `+0/-0`；`app-release +3` `polarity`、`tiktok-30-9-4 +2` `polarity`、`MT2.26.4 +1` `arith` / `+1` `array` / `+4` `polarity`），**`11/11` 逐条核验为等价表示差异（`0` 真实缺陷）**：7 处 `while { switch(String) }` 两段 `CALL_RET(equals/1)` 差异、2 处 `MT2 l/_ۢ֫ܳ._ܿ` Dalvik 寄存器复用、2 处 `MT2` 含原生 switch-loop 的状态机方法（`l/_۟۟᩻._ܿ`、`l/_᩹ᩳۨ._ۢ`）。
+     2. **`b4a60cf`（Gate 10 布尔 `0/1` provenance 豁免收紧至 `Z` 槽位）**：将 `_slot_prov_shift` 中 `not is_ref_slot` 收紧为 `p_d == 'Z'`。4,822 变异 **`+8` 非等价 `replace_call_arg`、`reg = 0`**（`4,375 → 4,383/4,721 = 92.84%`；Postern `+2`、MT2_subset `+6`）。14 应用 `invoke_check` 增量：**`+13 / -0`**（8/14 应用 `+0/-0`；`meituan +1`、`MT2 +5`、`rednote +4`、`tiktok-44-3-1 +1`、`musically_44.4.3 +1`、`weixin +1`，全为 `provenance`），**`13/13` 逐条核验为等价表示差异（`0` 真实缺陷）**：12 处 `{0, 1}` 布尔菱形物化传入 `int`/`byte` 槽位、1 处状态机 `put` 二分图交叉匹配（`tiktok-44-3-1 X/_0kHK.LJIL`）。
+     3. **`b15650d`（Gate 13 导出 DEX `bool_ret_cond_prov` 替代盲目 `Z` 返回跳过）**：由 `dex_bool_ret_lit_of_blk` + `d_bool_arm_conds` 导出 DEX 侧 `bool_ret_cond_prov`（与 JVM 侧镜像），移除盲目 `cm_ret == 'Z'` `{'NULL_ZERO', 'CONST'}` 跳过，新增 `_is_int01_to_z_ret`。4,822 变异 **`+6` 非等价 `replace_return_val`、`reg = 0`**（`4,383 → 4,389/4,721 = 92.97%`；Clash `+2`、KernelSU `+2`、MT2_subset `+2`）。14 应用 `expr_check` 较 `179a72c` 增量：**`+0 / -0`（全部 14 应用零新增告警）**。
+     4. **`a0397f8`（provenance 保留非 `$` 的 `ACC_SYNTHETIC` 实例字段名）**：将 `if rfl & 0x1000: return k` 收紧为 `if (rfl & 0x1000) and (k == 'SFIELD' or '$' in fn or '$' in shown_fn): return k`，使 Kotlin/R8 捕获的 lambda/协程实例字段（`o_`, `p_`, `j_`, `k_` 等）保留独立身份，同时继续折叠枚举 `$VALUES`（`SFIELD`）与 `this$0`/`val$`。4,822 变异 **`+6` 非等价、`reg = 0`**（`4,389 → 4,395/4,721 = 93.09%`；KernelSU `+5` `replace_call_arg`、MT2_subset `+1` `swap_side_effects`）。14 应用 `invoke+expr` 较 `b15650d` 增量：**`+0 / -0` 净新增告警方法（全部 14 应用零新增）**。
+   - **Priority 1 累计**：4,822 固定变异非等价检出率由 `4,333/4,721（91.78%）` 提升至 **`4,395/4,721（93.09%，+62，reg = 0，漏检下降 -16.0%：388 → 326）`**；14 应用总告警由 `447` 增至 **`471`（`+24`，`24/24` 逐条核验等价，`0` 真实缺陷）**。（注：对外随包发布的 `mutation_baseline_summary.json` 保持 `91.78%` 锁定基线口径不变。）
+
+2. **Priority 2：`build_stubs` 镜像 `_reconcile_method_generic` 修复 `setRequestInfo` 桩签名不一致（`dd7d9a7`）**
+   - **修复内容**：在 `droidasc/gates/invoke_check.py` 中扩展 `_anc_method_sig_info` 返回 `raw_nosig`（记录祖先类声明的非私有、非桥接、无 DEX `@Signature` 实例方法），新增 `_anc_has_nosig_override`；在 `build_stubs`（`add_method`）中对非 `<T>` 但带参数化形参、且覆写无 `@Signature` 非桥接祖先的方法擦除形参类型（同时保留泛型返回类型，仅当擦除后与 `mdesc` 完全一致时省略 `Signature` 属性），与 `decompile._reconcile_method_generic` 严格镜像。
+   - **100% 穷举（非抽样）14 应用 Stub-vs-Export 逐方法一致性审计**：遍历全 14 应用全部受影响的 **`427` 个桩类 / `486` 个方法**（`luckin 0`、`Postern 0`、`Clash 1/1`、`KernelSU 0`、`reqable 0`、`app-release 7/8`、`tiktok-30-9-4 72/85`、`MT2.26.4 0`、`BNApp64 13/13`、`meituan 10/13`、`rednote 14/15`、`tiktok-44-3-1 135/149`、`musically_44.4.3 135/149`、`weixin 40/53`），逐一对照 ASC 真实导出源码（抽样 DEX）或 `DvClass._reconcile_method_generic`（未抽样 DEX）：**`486 / 486 = 100.00% PARITY_OK（0 不一致）`**。
+   - **14 应用 JDK 26 精确编译增量（基于 `stage8_46ba419` 源码树与 classpath）**：
+     - **`newly_passing = +27`**（`27/27` 均成功生成顶层 `.class`）：`tiktok-44-3-1` **`+9`**（全部 8 个 `setRequestInfo` 子类 + `VideoViewerCell.java`，`19,738 → 19,747/20,303 = 97.26%`）、`com.zhiliaoapp.musically_44.4.3` **`+18`**（`X/_0lwc`、`X/_0lwd` + 16 个 POI/Slash `BaseComponentData` 子类，`20,055 → 20,073/20,751 = 96.73%`），其余 12 应用 `+0`；14 应用合计由 `188,586` 升至 **`188,613/194,085（97.18%）`**。
+     - **`newly_failing = 0`**：全部 9 个含变更桩类的应用中，引用变更桩类的 **`77,678 / 77,678`** 个原清洁通过文件在 JDK 26 下复编 **`0` 回归**（另 5 个应用变更桩类数为 0），`err_pool` 复编同样 **`0` 回归**。
+     - 完整端到端 14 应用重反编译+全量门禁复跑（`dd7d9a7` 整库重跑）：**未测**（本轮仅基于 `stage8_46ba419` 源码树做精确 JDK 26 增量复编与 100% 桩一致性审计）。
+
+3. **Priority 3：`reqable` 95.59%（`209` 个失败文件）只读根因拆解（本轮不修）**
+   - 总计 `209` 文件 = `206` 报错文件（`err_lines_by_file`）+ `3` 仅过 FLOW 未生成顶层类（`com/revenuecat/purchases/Purchases.class`、`k/d1_.class`、`q4/i_.class`）。
+   - **非反编译器 / 外部缺失包 / 平台影子桩 / 语言限制（约 `62` 文件）**：
+     - 缺失可选/仅编译期外部包（`58` 文件）：`com.google.errorprone.annotations` `18`、`com.google.auto.value` `17`、`androidx.window.extensions.embedding` `4`、`androidx.window.extensions.layout` `3`、`com.google.android.apps.common.proguard` `3`、`androidx.window.sidecar` `2`、`lombok` `2`、`org.conscrypt` `2`、`org.apache.commons.lang3` / `coil` / `coil.request` / `org.bouncycastle.jsse.provider` / `org.openjsse.net.ssl` / `org.bouncycastle.jsse` / `org.codehaus.mojo.animal_sniffer` 各 `1`。
+     - R8 API-level `android/*` 平台影子桩（`4` 文件）：`android/graphics/ColorSpace.java`（亦为唯一 1 处 JLS `classes cannot directly extend java.lang.Enum` 语言限制）、`android/graphics/ImageDecoder.java`、`android/view/ViewStructure.java`、`android/view/WindowInsetsAnimation.java`。
+   - **反编译器潜在可修项（约 `140` 报错文件 + `6` `NO_ERR_ON_RECHECK` + `3` `only_flow_missing_top` 级联批依赖）**：
+     - `incompatible_types` `56`（含 `-> CAP#` `12`、`Object -> T` `1`、`Class<T>` 不变性/泛型推断等 `43`）、非影子 `cannot_find_symbol` `28`（共 `30`）、非影子 `missing_abstract_override` `15`（共 `16`）、`ctor_cannot_apply` `13` + `no_suitable_constructor` `1`、`method_cannot_apply` `6`、`override_clash` `5`、`name_clash` `5`、`inherited_different_args` `4`、`tvar_bound` `3`、`never_thrown_catch` `1`、`unreachable_stmt` `1`。
+
+4. **Priority 4（TODO / 延期）：R8 桥接内联安全合成**
+   - `TODO`：对 R8 桥接内联导致的抽象覆写失败（`tiktok 44.3` 共 `34` 文件，其中 `28/34 = 82.4%` 满足“方法首条指令即为目标 `checkcast` 且之前无可观察副作用”的安全合成前置条件），记录为后续可选工作，本轮暂不实施。
 
 ### 2. 四应用严苛方法级可信度双路径实测对照（纯单提交 `5908b73`）
 
