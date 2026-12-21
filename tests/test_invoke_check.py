@@ -5151,6 +5151,85 @@ class Child implements Contract {
         )
         self.assertEqual({s[1] for s in bad}, {'passI'}, bad)
 
+    def test_non_dollar_synthetic_fields_preserve_distinct_provenance(self):
+        """R8/Kotlin captured lambda fields carry ACC_SYNTHETIC (0x1000) with ordinary
+        non-`$` names (`a`, `b`); Gate 10 must keep their distinct `(decl, name)`
+        provenance instead of collapsing them to bare `'IFIELD'`, while still collapsing
+        javac-generated `$`-named synthetic fields like `this$0`."""
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
+        from test_corpus import _build_custom_dex
+
+        sink = (b'Lp/SynProbe;', b'sink', b'V', (b'Ljava/lang/String;',))
+
+        # DEX: sink(this.a); where both `a` and `b` are ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC (0x1011)
+        def fn_run(c):
+            f_a = c['f'][(b'Lp/SynProbe;', b'a', b'Ljava/lang/String;')]
+            m_s = c['m'][sink]
+            # regs=2, ins=1 (v1=this): iget-object v0, v1, f_a; invoke-static {v0} sink; return-void
+            return (
+                struct.pack('<BBH', 0x54, 0x10, f_a)
+                + struct.pack('<BBHH', 0x71, 0x10, m_s, 0)
+                + b'\x0e\x00'
+            )
+
+        dex_bytes = _build_custom_dex([{
+            'desc': b'Lp/SynProbe;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+            'ifields': [
+                (b'a', b'Ljava/lang/String;', 0x1011),
+                (b'b', b'Ljava/lang/String;', 0x1011),
+            ],
+            'directs': [
+                (b'sink', b'V', (b'Ljava/lang/String;',), 0x0009, (1, 1, 0, lambda _: b'\x0e\x00')),
+            ],
+            'virtuals': [
+                (b'run', b'V', (), 0x0001, (2, 1, 1, fn_run)),
+            ],
+        }])
+
+        def run_java(java_src: str):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                dex_p = root / 'classes.dex'
+                dex_p.write_bytes(dex_bytes)
+                src_p = root / 'p' / 'SynProbe.java'
+                src_p.parent.mkdir(parents=True)
+                src_p.write_text(java_src, encoding='utf-8')
+                out_dir = root / 'out'
+                out_dir.mkdir()
+                subprocess.run(['javac', '-d', str(out_dir), str(src_p)], check=True, capture_output=True)
+                model = _load_dex_model(str(dex_p), 'classes.dex')
+                try:
+                    return compare_invokes(model, out_dir)['provenance_shifts']
+                finally:
+                    _reset_util_hooks()
+
+        ok = run_java(
+            'package p;\n'
+            'public class SynProbe {\n'
+            '    public final String a;\n'
+            '    public final String b;\n'
+            '    public SynProbe(String a, String b) { this.a = a; this.b = b; }\n'
+            '    public static void sink(String s) {}\n'
+            '    public void run() { sink(this.a); }\n'
+            '}\n'
+        )
+        self.assertEqual(ok, [], ok)
+
+        bad = run_java(
+            'package p;\n'
+            'public class SynProbe {\n'
+            '    public final String a;\n'
+            '    public final String b;\n'
+            '    public SynProbe(String a, String b) { this.a = a; this.b = b; }\n'
+            '    public static void sink(String s) {}\n'
+            '    public void run() { sink(this.b); }\n'
+            '}\n'
+        )
+        self.assertEqual({s[1] for s in bad}, {'run'}, bad)
+
 
 if __name__ == '__main__':
     unittest.main()

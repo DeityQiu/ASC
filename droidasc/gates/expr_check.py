@@ -5382,7 +5382,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                             ):
                                 return k
                             decl_d, shown_fn, rfl = resolve_field(fo, fn, fd, False)
-                        if rfl & 0x1000:
+                        if (rfl & 0x1000) and (k == 'SFIELD' or '$' in fn or '$' in shown_fn):
                             return k
                         return (k, decl_d, shown_fn)
                     if k == 'CALL_RET' and len(a) == 6:
