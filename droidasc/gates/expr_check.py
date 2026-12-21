@@ -5009,7 +5009,12 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                 (mn == 'values' and md == '()[' + td) or
                 (mn == 'valueOf' and md == '(Ljava/lang/String;)' + td)
             )
-            if enum_lookup and t_cons is None:
+            if t_cons is None and prev_c is not None:
+                # In a sampled APK the defining entry can be inactive (`t_cons is None`),
+                # but the caller's active `prev_c` carries `app` siblings for cross-DEX
+                # `outline(td)` / `_twins_of(td)` / `instance_twin_name(td, ...)` resolution,
+                # aligning return-type twin names (e.g. `getState` -> `getState_2`) with
+                # what the decompiler and stubs emit.
                 t_cons = prev_c
             swapped = t_cons is not prev_c
             if swapped:
@@ -5031,7 +5036,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                         # so repeated results still have distinct ordinals.
                         enum_aliases.add(key)
                 else:
-                    ans_m = in_tw.get((mn, md)) or enums.inherited_instance_twin_name(td, mn, md) or sh
+                    ans_m = in_tw.get((mn, md)) or enums.instance_twin_name(td, mn, md) or sh
             finally:
                 if swapped:
                     enums_tables_by_cons[id(t_cons)] = dict(enums._tables)

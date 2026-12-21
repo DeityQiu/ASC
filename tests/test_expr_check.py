@@ -7269,6 +7269,118 @@ class ExprProbe {
                 r_exp['arith_shifts'],
             )
 
+    def test_unsampled_dex_non_enum_return_type_twin_alias_and_counterexample(self):
+        """Calling a return-type twin in an inactive/unsampled DEX (including an
+        inherited ACC_FINAL twin like AssemViewModel.getState() -> getState_2())
+        resolves to its exact renamed twin in expr_check (0 try/return/polarity shifts),
+        whereas calling a distinct non-twin `getState_2()` on a plain class MUST still alert."""
+        import zipfile
+        from droidasc.gates.invoke_check import build_stubs
+        from test_corpus import _build_custom_dex
+
+        ret_null = (1, 1, 0, lambda _: b'\x12\x00\x11\x00')
+        # classes2.dex (unsampled): BaseVM (has return-type twin getState -> getState_2), SubVM, Plain
+        dex2_bytes = _build_custom_dex([
+            {'desc': b'Lp/StateA;', 'access': 0x601, 'super': b'Ljava/lang/Object;'},
+            {'desc': b'Lp/StateB;', 'access': 0x601, 'super': b'Ljava/lang/Object;'},
+            {
+                'desc': b'Lp/IHost;', 'access': 0x601, 'super': b'Ljava/lang/Object;',
+                'virtuals': [(b'getState', b'Lp/StateB;', (), 0x401, None)],
+            },
+            {
+                'desc': b'Lp/BaseVM;', 'access': 0x401, 'super': b'Ljava/lang/Object;',
+                'interfaces': [b'Lp/IHost;'],
+                'virtuals': [
+                    (b'getState', b'Lp/StateA;', (), 0x0011, ret_null),
+                    (b'getState', b'Lp/StateB;', (), 0x1041, ret_null),
+                ],
+            },
+            {'desc': b'Lp/SubVM;', 'access': 0x0001, 'super': b'Lp/BaseVM;'},
+            {
+                'desc': b'Lp/Plain;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                'virtuals': [
+                    (b'getState', b'Lp/StateA;', (), 0x0001, ret_null),
+                    (b'getState_2', b'Lp/StateA;', (), 0x0001, ret_null),
+                ],
+            },
+        ])
+
+        def call_sub_ret(c):
+            m = c['m'][(b'Lp/SubVM;', b'getState', b'Lp/StateA;', ())]
+            # regs=2, ins=1 -> v1=p0(SubVM)
+            return struct.pack('<BBHH', 0x6E, 0x10, m, 1) + b'\x0c\x00\x11\x00'
+
+        def call_sub_branch(c):
+            m = c['m'][(b'Lp/SubVM;', b'getState', b'Lp/StateA;', ())]
+            # if (p0.getState() == null) return 1; else return 2;
+            return (
+                struct.pack('<BBHH', 0x6E, 0x10, m, 1)
+                + b'\x0c\x00'
+                + b'\x39\x00\x04\x00'  # if-nez v0 -> +4 (u=8)
+                + b'\x12\x10\x0f\x00'  # const/4 v0, 1; return v0
+                + b'\x12\x20\x0f\x00'  # const/4 v0, 2; return v0
+            )
+
+        def call_plain_ret(c):
+            m = c['m'][(b'Lp/Plain;', b'getState', b'Lp/StateA;', ())]
+            return struct.pack('<BBHH', 0x6E, 0x10, m, 1) + b'\x0c\x00\x11\x00'
+
+        dex1_bytes = _build_custom_dex(
+            [{
+                'desc': b'Lp/Caller;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                'directs': [
+                    (b'okRet', b'Lp/StateA;', (b'Lp/SubVM;',), 0x0009, (2, 1, 1, call_sub_ret)),
+                    (b'okBranch', b'I', (b'Lp/SubVM;',), 0x0009, (2, 1, 1, call_sub_branch)),
+                    (b'badPlain', b'Lp/StateA;', (b'Lp/Plain;',), 0x0009, (2, 1, 1, call_plain_ret)),
+                ],
+            }],
+            extra_methods=[
+                (b'Lp/SubVM;', b'getState', b'Lp/StateA;', ()),
+                (b'Lp/Plain;', b'getState', b'Lp/StateA;', ()),
+            ],
+        )
+
+        caller_java = (
+            'package p;\n'
+            'public class Caller {\n'
+            '    public static StateA okRet(SubVM vm) { return vm.getState_2(); }\n'
+            '    public static int okBranch(SubVM vm) { return vm.getState_2() == null ? 1 : 2; }\n'
+            '    public static StateA badPlain(Plain pl) { return pl.getState_2(); }\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            apk = work / 'app.apk'
+            with zipfile.ZipFile(apk, 'w') as zf:
+                zf.writestr('classes.dex', dex1_bytes)
+                zf.writestr('classes2.dex', dex2_bytes)
+            model = _load_dex_model(str(apk), 'all', active_entries={'classes.dex'})
+            stubs_jar = work / 'stubs.jar'
+            try:
+                build_stubs(model, stubs_jar)
+            finally:
+                _reset_util_hooks()
+            src_dir = work / 'src' / 'p'
+            cls_dir = work / 'cls'
+            src_dir.mkdir(parents=True)
+            cls_dir.mkdir()
+            (src_dir / 'Caller.java').write_text(caller_java, encoding='utf-8')
+            subprocess.run(
+                ['javac', '-cp', str(stubs_jar), '-d', str(cls_dir), str(src_dir / 'Caller.java')],
+                check=True, capture_output=True, text=True,
+            )
+            model2 = _load_dex_model(str(apk), 'all', active_entries={'classes.dex'})
+            try:
+                res = compare_expr_and_scopes(model2, cls_dir)
+            finally:
+                _reset_util_hooks()
+            ret_m = {m for _, m, _, _ in res['return_shifts']}
+            pol_m = {m for _, m, _, _ in res['polarity_shifts']}
+            self.assertNotIn('okRet', ret_m, res['return_shifts'])
+            self.assertNotIn('okBranch', pol_m, res['polarity_shifts'])
+            # Counterexample: Plain.getState_2 is NOT a return-type twin of Plain.getState -> MUST alert!
+            self.assertIn('badPlain', ret_m, res['return_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()
