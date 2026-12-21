@@ -7520,6 +7520,79 @@ class ExprProbe {
             self.assertNotIn('synthDisp', {m for _, m, _, _ in bad_res['arith_shifts']})
             self.assertNotIn('synthDisp', {m for _, m, _, _ in bad_res['return_shifts']})
 
+    def test_bool01_return_provenance_requires_matching_condition_source(self):
+        """Gate 13 must accept 0/1 boolean materialization diamonds in either direction
+        only when the direct boolean return provenance matches a branch condition on the
+        0/1 side; replacing a boolean return with an unrelated parameter or collapsing
+        `{true, false}` to a single constant MUST alert."""
+        # fn_diamond_p0: if (p0 == 0) return 0 else return 1  (regs=2, ins=2: v0=p0, v1=p1)
+        def fn_diamond_p0(_c):
+            return (
+                b'\x38\x00\x04\x00'  # u=0..1: if-eqz v0(p0) -> u=4
+                + b'\x12\x10'        # u=2: const/4 v0, 1
+                + b'\x0f\x00'        # u=3: return v0
+                + b'\x12\x00'        # u=4: const/4 v0, 0
+                + b'\x0f\x00'        # u=5: return v0
+            )
+
+        # fn_direct_p0: return p0 (regs=2, ins=2: v0=p0, v1=p1)
+        def fn_direct_p0(_c):
+            return b'\x0f\x00'
+
+        dex_bytes = _build_custom_dex([{
+            'desc': b'Lp/ExprProbe;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'diaToDirect', b'Z', (b'Z', b'Z'), 0x0009, (2, 2, 0, fn_diamond_p0)),
+                (b'directToDia', b'Z', (b'Z', b'Z'), 0x0009, (2, 2, 0, fn_direct_p0)),
+                (b'wrongParam', b'Z', (b'Z', b'Z'), 0x0009, (2, 2, 0, fn_diamond_p0)),
+                (b'collapsedTrue', b'Z', (b'Z', b'Z'), 0x0009, (2, 2, 0, fn_diamond_p0)),
+            ],
+        }])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dp = root / 'bool_ret.dex'
+            dp.write_bytes(dex_bytes)
+
+            ok_cls = _compile_java(
+                root / 'ok',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean diaToDirect(boolean a, boolean b) { return a; }\n'
+                    '    public static boolean directToDia(boolean a, boolean b) { return a ? true : false; }\n'
+                    '    public static boolean wrongParam(boolean a, boolean b) { return a ? true : false; }\n'
+                    '    public static boolean collapsedTrue(boolean a, boolean b) { return a ? true : false; }\n'
+                    '}\n'
+                ),
+            )
+            model_ok = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                ok_res = compare_expr_and_scopes(model_ok, ok_cls)
+            finally:
+                _reset_util_hooks()
+            self.assertEqual(ok_res['return_shifts'], [], ok_res['return_shifts'])
+
+            bad_cls = _compile_java(
+                root / 'bad',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static boolean diaToDirect(boolean a, boolean b) { return a; }\n'
+                    '    public static boolean directToDia(boolean a, boolean b) { return a ? true : false; }\n'
+                    '    public static boolean wrongParam(boolean a, boolean b) { return b; }\n'
+                    '    public static boolean collapsedTrue(boolean a, boolean b) { if (a) return true; return true; }\n'
+                    '}\n'
+                ),
+            )
+            model_bad = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                bad_res = compare_expr_and_scopes(model_bad, bad_cls)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in bad_res['return_shifts']}
+            self.assertEqual(flagged, {'wrongParam', 'collapsedTrue'}, bad_res['return_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -4737,6 +4737,21 @@ def scan_dex_method_expr_and_scopes(
         'blk_ret_var': {},
         'edge_ret_var': {},
         'norm_succs': {bi_s: tuple(sorted(ss)) for bi_s, ss in d_norm_succs.items()},
+        'bool_ret_cond_prov': (
+            _widen_prov_set(
+                frozenset().union(
+                    *(
+                        d_cond_prov_of_blk.get(cb, frozenset())
+                        for bi_r in dex_bool_ret_lit_of_blk
+                        for _, _, reg_r in d_bool_sole_succ.get(bi_r, ())
+                        for cb in d_bool_arm_conds.get((bi_r, reg_r), ())
+                    )
+                )
+                - _CONST_ONLY_PROV
+            )
+            if len(set(dex_bool_ret_lit_of_blk.values())) == 2
+            else frozenset()
+        ),
         'pure_bool_expr_cond_bis': d_pure_bool_expr_cond_bis,
         'exc_handler_bis': frozenset(
             hb_e for _, _, hps_e in tries_list for _, ha_e in hps_e if (hb_e := find_block(ha_e)) is not None
@@ -5468,12 +5483,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                                 return_shifts.append(
                                     (bin_name, cmname, cmdesc, ('collapsed_return_to_null', _fmt_prov(d_runion), _fmt_prov(c_runion)))
                                 )
-                            elif not (
-                                not is_ref_ret
-                                and cm_ret == 'Z'
-                                and (c_runion <= _CONST_ONLY_PROV or d_runion <= _CONST_ONLY_PROV)
-                                and (c_runion == _CONST_ONLY_PROV or d_runion == _CONST_ONLY_PROV)
-                            ):
+                            else:
                                 c_bool_ret_cp = (
                                     norm_prov_set(eff_c.get('bool_ret_cond_prov'), True)
                                     if cm_ret in ('Z', 'I', 'B', 'S', 'C', 'J')
@@ -5498,6 +5508,11 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                                     if cm_ret == 'Z' and _CONST_ONLY_PROV <= c_runion
                                     else ()
                                 )
+                                d_bool_ret_cp = (
+                                    norm_prov_set(dm_scan.get('bool_ret_cond_prov'), False)
+                                    if cm_ret == 'Z' and _CONST_ONLY_PROV <= d_runion
+                                    else None
+                                )
 
                                 def _is_z_to_int01_ret(dp_s, cp_s) -> bool:
                                     if not (bool(cp_s) and cp_s <= _CONST_ONLY_PROV):
@@ -5520,13 +5535,28 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                                         return True
                                     return False
 
+                                def _is_int01_to_z_ret(dp_s, cp_s) -> bool:
+                                    if not (
+                                        cm_ret == 'Z'
+                                        and bool(dp_s)
+                                        and dp_s <= _CONST_ONLY_PROV
+                                        and _CONST_ONLY_PROV <= d_runion
+                                    ):
+                                        return False
+                                    if not (bool(cp_s) and not (cp_s <= _CONST_ONLY_PROV)):
+                                        return False
+                                    return bool(
+                                        d_bool_ret_cp
+                                        and prov_compatible(d_bool_ret_cp, cp_s, is_ref=False, slot_desc='Z')
+                                    )
+
                                 def _ret_fwd_ok(dp_s, cp_s) -> bool:
-                                    if _is_z_to_int01_ret(dp_s, cp_s):
+                                    if _is_z_to_int01_ret(dp_s, cp_s) or _is_int01_to_z_ret(dp_s, cp_s):
                                         return True
                                     return prov_compatible(dp_s, cp_s, is_ref=is_ref_ret, slot_desc=cm_ret)
 
                                 def _ret_rev_ok(dp_s, cp_s) -> bool:
-                                    if _is_z_to_int01_ret(dp_s, cp_s):
+                                    if _is_z_to_int01_ret(dp_s, cp_s) or _is_int01_to_z_ret(dp_s, cp_s):
                                         return True
                                     if (
                                         'CONST_PHI' in dp_s
