@@ -1531,6 +1531,52 @@ class DvClass:
             if has_generic_super and self.class_signature
             else {}
         )
+        def arg_drops_parameterized_bound(arg_desc, bound_desc):
+            """True when concrete type argument `arg_desc` will itself drop the
+            parameterization of `bound_desc` in step 3 due to a lone erased
+            ACC_BRIDGE method clashing with a generic method on `bound_desc`
+            (e.g. R8-mangled Wire `Builder` whose `build(): M` was renamed and
+            only bridge `build(): Message` remains), violating JLS 4.5 bounds."""
+            if not arg_desc or arg_desc == self.thisclass or not hasattr(known, '_declared_instance_methods'):
+                return False
+            decl_arg = known._declared_instance_methods(arg_desc)
+            if not decl_arg:
+                return False
+            nonbridge_na = {
+                (mn, len(mp))
+                for mn, mp, _, is_br in decl_arg
+                if not is_br
+            }
+            arg_sig = known.apk_signatures(arg_desc)
+            arg_msigs = arg_sig[1] if arg_sig else {}
+            lone_bridges = [
+                (mn, mp, mr)
+                for mn, mp, mr, is_br in decl_arg
+                if is_br
+                and (mn, len(mp)) not in nonbridge_na
+                and (mn, mp, mr) not in arg_msigs
+            ]
+            if not lone_bridges:
+                return False
+            # Walk bound_desc and its supertypes to see if any declares one of those
+            # lone-bridge methods as generic (exact match with step 3 below).
+            seen_b = set()
+            todo_b = [bound_desc]
+            while todo_b and len(seen_b) < 32:
+                cur_b = todo_b.pop()
+                if not cur_b or cur_b == 'Ljava/lang/Object;' or cur_b in seen_b:
+                    continue
+                seen_b.add(cur_b)
+                b_sig = known.apk_signatures(cur_b)
+                b_decl = known._declared_instance_methods(cur_b) or ()
+                if b_sig and b_sig[1]:
+                    b_nonbr = {(mn, mp, mr) for mn, mp, mr, is_br in b_decl if not is_br}
+                    for lb in lone_bridges:
+                        if lb in b_nonbr and lb in b_sig[1]:
+                            return True
+                todo_b.extend(known.above(cur_b) or ())
+            return False
+
         for sup_desc in list(generic_supers):
             if '<' not in generic_supers[sup_desc]:
                 continue
@@ -1538,6 +1584,7 @@ class DvClass:
             if not apk_sig or not apk_sig[0]:
                 continue
             sup_formals = parse_formal_bounds(apk_sig[0])
+            sup_param_bounds = parse_formal_bounds(apk_sig[0], only_parameterized=True)
             targs = super_targs.get(sup_desc)
             if sup_formals is None or targs is None:
                 continue
@@ -1545,13 +1592,19 @@ class DvClass:
                 del generic_supers[sup_desc]
                 continue
             bad_bound = False
-            for (arg_kind, arg_info), (_, f_bounds) in zip(targs, sup_formals):
+            for idx_f, ((arg_kind, arg_info), (_, f_bounds)) in enumerate(zip(targs, sup_formals)):
                 if not f_bounds:
                     continue
                 if arg_kind == 'concrete':
                     dims, base = arg_info
                     arg_desc = ('[' * dims + base) if base else None
                     if arg_desc and any(known.is_a(arg_desc, fb) is False for fb in f_bounds):
+                        bad_bound = True
+                        break
+                    pf_bounds = sup_param_bounds[idx_f][1] if (sup_param_bounds and idx_f < len(sup_param_bounds)) else ()
+                    if arg_desc and dims == 0 and pf_bounds and any(
+                        arg_drops_parameterized_bound(arg_desc, pfb) for pfb in pf_bounds
+                    ):
                         bad_bound = True
                         break
                 elif arg_kind == 'tvar':

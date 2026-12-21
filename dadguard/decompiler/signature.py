@@ -350,9 +350,11 @@ def parse_class_signature(text):
     return _parse(text, production)
 
 
-def parse_formal_bounds(text):
+def parse_formal_bounds(text, only_parameterized=False):
     """For a ``ClassSignature``, return ``[(tv_name, (bound_class_desc, ...)), ...]``
-    of its formal type parameters (excluding ``Ljava/lang/Object;``), or ``None``."""
+    of its formal type parameters (excluding ``Ljava/lang/Object;``), or ``None``.
+    When ``only_parameterized`` is True, keep only bounds that carry generic type
+    arguments (e.g. ``B:Lcom/squareup/wire/Message$Builder<TM;TB;>;``)."""
     if not text:
         return []
     if not text.startswith('<'):
@@ -391,6 +393,8 @@ def parse_formal_bounds(text):
         for name, b_infos in raw_defs:
             descs = []
             for bt, (dims, base) in b_infos:
+                if only_parameterized and '<' not in bt:
+                    continue
                 if dims == 0 and base is None:
                     ref_tv = bt.rstrip('[]')
                     dims, base = first_map.get(ref_tv, (0, None))

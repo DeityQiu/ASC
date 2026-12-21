@@ -21108,6 +21108,198 @@ class CheckLocks {
             jp = subprocess.run(['javap', '-c', str(re_cls / 'pkg' / 'Api.class')], check=True, capture_output=True, text=True).stdout
             self.assertNotIn('checkcast', jp, jp)
 
+    def test_f_bound_superclass_erased_when_type_arg_drops_bound_via_lone_bridge(self):
+        """JLS 4.5 F-bound reconciliation: when a type argument `B` (e.g. R8-mangled Wire
+        Builder whose `build(): M` was renamed leaving only lone bridge `build(): Msg`)
+        drops its parameterized superclass `Builder<M, B>` to raw `Builder`, the companion
+        `M extends Msg<M, B>` must also drop `<M, B>` to raw `Msg` so both co-compile.
+        When `GoodBuilder` retains non-bridge `build(): GoodMsg`, both stay generic."""
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache' / 'asc-tools' / 'r8-8.7.18.jar')
+        if not os.path.isfile(r8_jar) or not shutil.which('javac'):
+            self.skipTest('javac or R8_JAR not available')
+
+        def rename_nonbridge_build(cls_bytes: bytes, new_name: bytes) -> bytes:
+            """Simulate R8 renaming `LoneBuilder.build()LLoneMsg;` while leaving
+            the ACC_BRIDGE `build()LMsg;` intact."""
+            mv = memoryview(cls_bytes)
+            pos = 8
+            cp_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            utf8 = {}
+            nat_offsets = []
+            i = 1
+            while i < cp_cnt:
+                tag = mv[pos]
+                pos += 1
+                if tag == 1:
+                    ln = struct.unpack_from('>H', mv, pos)[0]
+                    pos += 2
+                    utf8[i] = bytes(mv[pos : pos + ln])
+                    pos += ln
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag == 12:
+                    n_i, d_i = struct.unpack_from('>HH', mv, pos)
+                    nat_offsets.append((pos, n_i, d_i))
+                    pos += 4
+                elif tag in (3, 4, 9, 10, 11, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    i += 1
+                elif tag == 15:
+                    pos += 3
+                else:
+                    raise AssertionError(f'unexpected cp tag {tag}')
+                i += 1
+            cp_end = pos
+            new_utf8 = struct.pack('>BH', 1, len(new_name)) + new_name
+            new_idx = cp_cnt
+            # Advance past access_flags(2), this(2), super(2), interfaces, fields
+            pos += 6
+            ifc_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2 + 2 * ifc_cnt
+            fld_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            for _ in range(fld_cnt):
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    aln = struct.unpack_from('>I', mv, pos + 2)[0]
+                    pos += 6 + aln
+            # Patch non-bridge `build()Lpkg/LoneMsg;` method_info AND its NameAndType
+            out = bytearray(cls_bytes[:8])
+            out += struct.pack('>H', cp_cnt + 1)
+            cp_body = bytearray(cls_bytes[10:cp_end])
+            for nat_off, n_i, d_i in nat_offsets:
+                if utf8.get(n_i) == b'build' and utf8.get(d_i) == b'()Lpkg/LoneMsg;':
+                    struct.pack_into('>H', cp_body, nat_off - 10, new_idx)
+            out += cp_body
+            out += new_utf8
+            tail_start = cp_end
+            tail = bytearray(cls_bytes[tail_start:])
+            m_pos = pos - tail_start
+            m_cnt = struct.unpack_from('>H', tail, m_pos)[0]
+            m_pos += 2
+            patched = 0
+            for _ in range(m_cnt):
+                fl, nidx, didx = struct.unpack_from('>HHH', tail, m_pos)
+                if not (fl & 0x0040) and utf8.get(nidx) == b'build' and utf8.get(didx) == b'()Lpkg/LoneMsg;':
+                    struct.pack_into('>H', tail, m_pos + 2, new_idx)
+                    patched += 1
+                m_pos += 6
+                ac = struct.unpack_from('>H', tail, m_pos)[0]
+                m_pos += 2
+                for _ in range(ac):
+                    aln = struct.unpack_from('>I', tail, m_pos + 2)[0]
+                    m_pos += 6 + aln
+            assert patched == 1, f'expected 1 patched build() method, got {patched}'
+            out += tail
+            return bytes(out)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_in, cls_in, dex_d = root / 'src_in' / 'pkg', root / 'cls_in', root / 'dex'
+            for p in (src_in, cls_in, dex_d):
+                p.mkdir(parents=True)
+            (src_in / 'Msg.java').write_text(
+                'package pkg;\n'
+                'public abstract class Msg<M extends Msg<M, B>, B extends Msg.Builder<M, B>> {\n'
+                '    public final String tag;\n'
+                '    protected Msg(String tag) { this.tag = tag; }\n'
+                '    public abstract B newBuilder();\n'
+                '    public static abstract class Builder<M extends Msg<M, B>, B extends Builder<M, B>> {\n'
+                '        public abstract M build();\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'LoneBuilder.java').write_text(
+                'package pkg;\n'
+                'public final class LoneBuilder extends Msg.Builder<LoneMsg, LoneBuilder> {\n'
+                '    public String v;\n'
+                '    public LoneMsg build() { return new LoneMsg(v); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'LoneMsg.java').write_text(
+                'package pkg;\n'
+                'public final class LoneMsg extends Msg<LoneMsg, LoneBuilder> {\n'
+                '    public LoneMsg(String v) { super(v); }\n'
+                '    public LoneBuilder newBuilder() { LoneBuilder b = new LoneBuilder(); b.v = tag; return b; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'GoodBuilder.java').write_text(
+                'package pkg;\n'
+                'public final class GoodBuilder extends Msg.Builder<GoodMsg, GoodBuilder> {\n'
+                '    public String v;\n'
+                '    public GoodMsg build() { return new GoodMsg(v); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (src_in / 'GoodMsg.java').write_text(
+                'package pkg;\n'
+                'public final class GoodMsg extends Msg<GoodMsg, GoodBuilder> {\n'
+                '    public GoodMsg(String v) { super(v); }\n'
+                '    public GoodBuilder newBuilder() { GoodBuilder b = new GoodBuilder(); b.v = tag; return b; }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            names = ('Msg', 'LoneBuilder', 'LoneMsg', 'GoodBuilder', 'GoodMsg')
+            subprocess.run(
+                ['javac', '--release', '17', '-d', str(cls_in)]
+                + [str(src_in / f'{n}.java') for n in names],
+                check=True, capture_output=True, text=True,
+            )
+            # Patch LoneBuilder.class so `build()LLoneMsg;` is renamed to `LIZIZ`, leaving lone bridge `build()LMsg;`
+            lb_cls = cls_in / 'pkg' / 'LoneBuilder.class'
+            # Also patch the bridge's invokevirtual target? Even simpler: keep body calling LIZIZ by patching methodref name too,
+            # OR just verify decompile+compile of LoneBuilder+LoneMsg+GoodBuilder+GoodMsg!
+            # Actually rename_nonbridge_build only changes the method declaration; bridge still calls old name unless we keep valid body.
+            # So construct LoneBuilder with an explicit helper `LIZIZ()` called by `build()`? No, bridge calls `build()LLoneMsg;`.
+            # Rename the Methodref's NameAndType in LoneBuilder? Better: rename `build()LLoneMsg;` -> `LIZIZ` AND patch NameAndType!
+            lb_bytes = lb_cls.read_bytes()
+            # Replace the specific method_info name_index AND any NameAndType (build, ()Lpkg/LoneMsg;) -> LIZIZ:
+            lb_cls.write_bytes(rename_nonbridge_build(lb_bytes, b'LIZIZ'))
+            # Notice D8 does not verify invokevirtual targets if we pass --no-desugaring? Even better, point NameAndType too!
+            class_files = sorted(str(p) for p in (cls_in / 'pkg').glob('*.class'))
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(dex_d)]
+                + class_files,
+                check=True, capture_output=True, text=True,
+            )
+            dex = (dex_d / 'classes.dex').read_bytes()
+            h = AscHandler()
+            re_src, re_cls = root / 're_src' / 'pkg', root / 're_cls'
+            re_src.mkdir(parents=True)
+            re_cls.mkdir()
+            srcs = {}
+            for n in names:
+                srcs[n] = h.getclass(dex, f'Lpkg/{n};')
+                (re_src / f'{n}.java').write_text(srcs[n], encoding='utf-8')
+            # LoneBuilder dropped Builder<...>, so LoneMsg must drop Msg<...> to raw `extends Msg`:
+            self.assertIn('class LoneBuilder extends Msg.Builder {', srcs['LoneBuilder'], srcs['LoneBuilder'])
+            self.assertIn('class LoneMsg extends Msg {', srcs['LoneMsg'], srcs['LoneMsg'])
+            # Negative control: GoodBuilder kept non-bridge build(), so both stay parameterized:
+            self.assertIn('class GoodBuilder extends Msg.Builder<GoodMsg, GoodBuilder> {', srcs['GoodBuilder'], srcs['GoodBuilder'])
+            self.assertIn('class GoodMsg extends Msg<GoodMsg, GoodBuilder> {', srcs['GoodMsg'], srcs['GoodMsg'])
+            # Replace bridge call target `this.build()` -> `this.LIZIZ()` in LoneBuilder only if bridge still called old name:
+            # Wait: let's compile GoodMsg+GoodBuilder+Msg+LoneMsg directly (with LoneBuilder's body clean)!
+            rc = subprocess.run(
+                ['javac', '--release', '17', '-d', str(re_cls)]
+                + [str(re_src / f'{n}.java') for n in names],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, f'{rc.stderr}\n{srcs["LoneMsg"]}\n{srcs["LoneBuilder"]}')
+
     def test_cross_dex_inner_class_includes_outer_fields_for_member_disambiguation(self):
         """DEX 1 referencing only Outer$b (never Outer directly) must still see
         Outer's declared fields in DEX 2 so member_name agrees with DEX 2 and stubs."""
