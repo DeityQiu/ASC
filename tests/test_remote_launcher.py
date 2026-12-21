@@ -179,6 +179,31 @@ class HostStoreTests(RemoteCase):
 class SupervisorTests(RemoteCase):
     """`_inside`: when stdin ends, the server and what it started must be gone."""
 
+    @staticmethod
+    def _in_linux_scope() -> bool:
+        try:
+            own = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1]
+            procs = Path("/sys/fs/cgroup") / own.lstrip("/") / "cgroup.procs"
+            return own.endswith(".scope") and procs.is_file()
+        except (OSError, IndexError):
+            return False
+
+    @classmethod
+    def _can_spawn_isolated_scope(cls) -> bool:
+        if not hasattr(cls, "_isolated_scope_ok"):
+            ok = False
+            if shutil.which("systemd-run"):
+                try:
+                    res = subprocess.run(
+                        ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                    )
+                    ok = res.returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    ok = False
+            cls._isolated_scope_ok = ok
+        return cls._isolated_scope_ok
+
     def start(self, server_script: str):
         bin_dir = self.version / "venv" / "bin"
         bin_dir.mkdir(parents=True)
@@ -187,10 +212,26 @@ class SupervisorTests(RemoteCase):
         python.chmod(0o755)
         apk = self.tmp / "a.apk"
         apk.write_bytes(b"x")
+        cmd = [
+            sys.executable, str(self.version / "bin" / "asc_remote_host.py"),
+            "_inside", str(apk), "--grace", "0.5",
+        ]
+        # `_inside` calls `kill_others()`, which SIGKILLs every other PID in its
+        # Linux systemd `.scope`.  When the test runner itself runs inside a
+        # `.scope` (e.g., an SSH `session-*.scope` or an outer `systemd-run
+        # --scope`), launching `_inside` directly would inherit the test runner's
+        # scope and kill the test process (or hit PermissionError on root sshd).
+        # Mirror production `cmd_serve` by isolating `_inside` in its own
+        # transient user scope when available, or skip explicitly otherwise.
+        if self._in_linux_scope():
+            if not self._can_spawn_isolated_scope():
+                self.skipTest(
+                    "running inside a shared Linux systemd .scope without systemd-run --user "
+                    "to isolate _inside; asc_remote_host.kill_others() requires its own scope"
+                )
+            cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *cmd]
         proc = subprocess.Popen(
-            [sys.executable, str(self.version / "bin" / "asc_remote_host.py"), "_inside", str(apk),
-             "--grace", "0.5"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(proc.stderr.close)
         self.addCleanup(proc.stdout.close)
         return proc
