@@ -5230,6 +5230,214 @@ class Child implements Contract {
         )
         self.assertEqual({s[1] for s in bad}, {'run'}, bad)
 
+    def test_build_stubs_erases_parameterized_params_overriding_nosig_ancestor(self):
+        """build_stubs must mirror decompile._reconcile_method_generic for non-`<T>`
+        methods with parameterized parameters:
+        1) Positive: when an APK ancestor interface declares `setRequestInfo(Box)` without
+           `@Signature`, a stub class implementing `setRequestInfo(Box<?>)` erases its
+           parameter signature to raw `setRequestInfo(Box)` so subclasses overriding raw
+           `setRequestInfo(Box)` compile cleanly (no JLS §8.4.8.1 name clash), while
+           preserving a generic return type if present.
+        2) Counterexample: when the ancestor interface retains `@Signature` on
+           `keepGeneric(Box<?>)`, the stub class MUST keep `keepGeneric(Box<?>)`."""
+        import os
+        import shutil
+        import struct
+        import subprocess
+        import tempfile
+        import zipfile
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, build_stubs
+
+        r8_jar = os.environ.get('R8_JAR') or str(Path.home() / '.cache/asc-tools/r8-8.7.18.jar')
+        if not (shutil.which('javac') and shutil.which('java') and Path(r8_jar).is_file()):
+            self.skipTest('javac/java/R8_JAR required')
+
+        def strip_method_sig(cls_bytes: bytes, target_mname: str) -> bytes:
+            mv = memoryview(cls_bytes)
+            pos = 8
+            cp_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            utf8s = {}
+            idx = 1
+            while idx < cp_cnt:
+                tag = mv[pos]
+                pos += 1
+                if tag == 1:
+                    ln = struct.unpack_from('>H', mv, pos)[0]
+                    pos += 2
+                    utf8s[idx] = bytes(mv[pos : pos + ln]).decode('utf-8', 'replace')
+                    pos += ln
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    idx += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag == 15:
+                    pos += 3
+                else:
+                    raise ValueError(f'unexpected cp tag {tag}')
+                idx += 1
+            pos += 6
+            itf_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2 + 2 * itf_cnt
+            fld_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            for _ in range(fld_cnt):
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    al = struct.unpack_from('>I', mv, pos + 2)[0]
+                    pos += 6 + al
+            out = bytearray(cls_bytes[:pos])
+            m_cnt = struct.unpack_from('>H', mv, pos)[0]
+            out.extend(mv[pos : pos + 2])
+            pos += 2
+            for _ in range(m_cnt):
+                m_hdr = bytes(mv[pos : pos + 6])
+                _, name_idx, _ = struct.unpack('>HHH', m_hdr)
+                mname = utf8s.get(name_idx, '')
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                kept = []
+                for _ in range(ac):
+                    an_idx, al = struct.unpack_from('>HI', mv, pos)
+                    a_raw = bytes(mv[pos : pos + 6 + al])
+                    pos += 6 + al
+                    if mname == target_mname and utf8s.get(an_idx) == 'Signature':
+                        continue
+                    kept.append(a_raw)
+                out.extend(m_hdr)
+                out.extend(struct.pack('>H', len(kept)))
+                for a in kept:
+                    out.extend(a)
+            out.extend(mv[pos:])
+            return bytes(out)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            s_in, c_in, d_in, s_use, c_use = (
+                root / 's_in' / 'p', root / 'c_in', root / 'd_in', root / 's_use' / 'p', root / 'c_use'
+            )
+            for p in (s_in, c_in, d_in, s_use, c_use):
+                p.mkdir(parents=True)
+            (s_in / 'ReqDefs.java').write_text(
+                'package p;\n'
+                'import java.util.List;\n'
+                'public class ReqDefs {\n'
+                '    public static class Box<T> {}\n'
+                '    public interface Iface {\n'
+                '        void setRequestInfo(Box<?> b);\n'
+                '        List<String> transform(Box<?> b);\n'
+                '        void keepGeneric(Box<?> b);\n'
+                '    }\n'
+                '    public static class Base implements Iface {\n'
+                '        @Override public void setRequestInfo(Box<?> b) {}\n'
+                '        @Override public List<String> transform(Box<?> b) { return null; }\n'
+                '        @Override public void keepGeneric(Box<?> b) {}\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(['javac', '--release', '17', '-d', str(c_in), str(s_in / 'ReqDefs.java')], check=True)
+            # Simulate R8 stripping @Signature from Iface.setRequestInfo and Iface.transform
+            # while keeping @Signature on Iface.keepGeneric.
+            itf_cls = c_in / 'p' / 'ReqDefs$Iface.class'
+            raw_itf = strip_method_sig(itf_cls.read_bytes(), 'setRequestInfo')
+            raw_itf = strip_method_sig(raw_itf, 'transform')
+            itf_cls.write_bytes(raw_itf)
+            subprocess.run(
+                ['java', '-cp', r8_jar, 'com.android.tools.r8.D8', '--min-api', '26', '--output', str(d_in)]
+                + [str(p) for p in sorted((c_in / 'p').glob('*.class'))],
+                check=True,
+            )
+            stub_jar = root / 'stubs.jar'
+            model = _load_dex_model(str(d_in / 'classes.dex'), 'classes.dex')
+            try:
+                build_stubs(model, stub_jar)
+            finally:
+                _reset_util_hooks()
+
+            # Check emitted stub signatures on ReqDefs$Base:
+            # - setRequestInfo: erased completely (no Signature attr)
+            # - transform: param erased to raw Box, generic return List<String> preserved!
+            # - keepGeneric: parameterized param Box<?> preserved!
+            with zipfile.ZipFile(stub_jar) as zf:
+                base_bytes = zf.read('p/ReqDefs$Base.class')
+            mv = memoryview(base_bytes)
+            pos = 8
+            cp_cnt = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            utf8s = {}
+            idx = 1
+            while idx < cp_cnt:
+                tag = mv[pos]
+                pos += 1
+                if tag == 1:
+                    ln = struct.unpack_from('>H', mv, pos)[0]
+                    pos += 2
+                    utf8s[idx] = bytes(mv[pos : pos + ln]).decode('utf-8', 'replace')
+                    pos += ln
+                elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+                    pos += 4
+                elif tag in (5, 6):
+                    pos += 8
+                    idx += 1
+                elif tag in (7, 8, 16, 19, 20):
+                    pos += 2
+                elif tag == 15:
+                    pos += 3
+                idx += 1
+            pos += 6
+            pos += 2 + 2 * struct.unpack_from('>H', mv, pos)[0]
+            fc = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            for _ in range(fc):
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                for _ in range(ac):
+                    pos += 6 + struct.unpack_from('>I', mv, pos + 2)[0]
+            mc = struct.unpack_from('>H', mv, pos)[0]
+            pos += 2
+            sigs = {}
+            for _ in range(mc):
+                _, ni, _ = struct.unpack_from('>HHH', mv, pos)
+                mn = utf8s[ni]
+                pos += 6
+                ac = struct.unpack_from('>H', mv, pos)[0]
+                pos += 2
+                msig = None
+                for _ in range(ac):
+                    ani, al = struct.unpack_from('>HI', mv, pos)
+                    if utf8s.get(ani) == 'Signature':
+                        msig = utf8s[struct.unpack_from('>H', mv, pos + 6)[0]]
+                    pos += 6 + al
+                sigs[mn] = msig
+            self.assertIsNone(sigs['setRequestInfo'], sigs)
+            self.assertEqual(sigs['transform'], '(Lp/ReqDefs$Box;)Ljava/util/List<Ljava/lang/String;>;', sigs)
+            self.assertEqual(sigs['keepGeneric'], '(Lp/ReqDefs$Box<*>;)V', sigs)
+
+            # Compile a subclass overriding raw `setRequestInfo(Box)` and `transform(Box)` + generic `keepGeneric(Box<?>)`
+            (s_use / 'Sub.java').write_text(
+                'package p;\n'
+                'import java.util.List;\n'
+                'public class Sub extends ReqDefs.Base {\n'
+                '    @Override public void setRequestInfo(ReqDefs.Box b) {}\n'
+                '    @Override public List<String> transform(ReqDefs.Box b) { return null; }\n'
+                '    @Override public void keepGeneric(ReqDefs.Box<?> b) {}\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            rc = subprocess.run(
+                ['javac', '-J-Duser.language=en', '-cp', str(stub_jar), '-d', str(c_use), str(s_use / 'Sub.java')],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

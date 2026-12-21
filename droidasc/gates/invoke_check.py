@@ -6184,18 +6184,21 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
     _anc_sig_cache = {}
 
     def _anc_method_sig_info(anc_desc: str):
-        """Lazily return `(param_generic_map, cls_tvar_param_methods)` for `anc_desc`:
+        """Lazily return `(param_generic_map, cls_tvar_param_methods, raw_nosig_pks)` for `anc_desc`:
         - `param_generic_map[(mname, '(params)')]`: False if any non-private instance method
           with `(mname, params)` lacks `<...>` method type params, else True.
         - `cls_tvar_param_methods`: set of `(mname, raw_desc)` declared non-private instance
           methods on `anc_desc` whose DEX `@Signature` parameter list mentions a class type
-          variable `T...;`."""
+          variable `T...;`.
+        - `raw_nosig_pks`: set of `(mname, '(params)')` declared non-private non-bridge
+          instance methods on `anc_desc` that have no DEX `@Signature` (mirroring
+          `decompile._reconcile_method_generic`)."""
         res = _anc_sig_cache.get(anc_desc)
         if res is not None:
             return res
         rec = cls_records.get(anc_desc)
         if rec is None:
-            res = _anc_sig_cache[anc_desc] = ({}, frozenset())
+            res = _anc_sig_cache[anc_desc] = ({}, frozenset(), frozenset())
             return res
         adex, _, acdef, _ = rec
         acsig, _, amsigs = _dex_class_signatures(adex, acdef)
@@ -6205,6 +6208,7 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             anc_cls_tvs = set(anc_cls_tvs)
         param_gen = {}
         tvar_params = set()
+        raw_nosig = set()
         for am in acdef.methods:
             if (am.access_flags & 0x000A) or am.name in ('<init>', '<clinit>'):
                 continue
@@ -6217,6 +6221,8 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             pk = (am.name, f'({ap_str})')
             if pk not in param_gen or not is_gen:
                 param_gen[pk] = is_gen
+            if not (am.access_flags & 0x0040) and not ams:
+                raw_nosig.add(pk)
             if ams and anc_cls_tvs:
                 m_tvs, m_pos = sig_mod._prescan_formal_type_params(ams, 0)
                 eff_cls_tvs = anc_cls_tvs - set(m_tvs)
@@ -6229,7 +6235,7 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                         for tv in eff_cls_tvs
                     ):
                         tvar_params.add((am.name, ard))
-        res = _anc_sig_cache[anc_desc] = (param_gen, frozenset(tvar_params))
+        res = _anc_sig_cache[anc_desc] = (param_gen, frozenset(tvar_params), frozenset(raw_nosig))
         return res
 
     def _anc_has_nongeneric_override(start_desc: str, mname: str, params_prefix: str) -> bool:
@@ -6240,8 +6246,22 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
             if not anc or anc == 'Ljava/lang/Object;' or anc in seen:
                 continue
             seen.add(anc)
-            pmap, _ = _anc_method_sig_info(anc)
+            pmap, _, _ = _anc_method_sig_info(anc)
             if pmap.get((mname, params_prefix)) is False:
+                return True
+            todo.extend(supers_of.get(anc) or ())
+        return False
+
+    def _anc_has_nosig_override(start_desc: str, mname: str, params_prefix: str) -> bool:
+        seen = {start_desc}
+        todo = list(supers_of.get(start_desc) or ())
+        while todo and len(seen) < 128:
+            anc = todo.pop(0)
+            if not anc or anc == 'Ljava/lang/Object;' or anc in seen:
+                continue
+            seen.add(anc)
+            _, _, rnosig = _anc_method_sig_info(anc)
+            if (mname, params_prefix) in rnosig:
                 return True
             todo.extend(supers_of.get(anc) or ())
         return False
@@ -6437,7 +6457,7 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                                     if not anc_s or anc_s == 'Ljava/lang/Object;' or anc_s in seen_s:
                                         continue
                                     seen_s.add(anc_s)
-                                    _, tvar_ms = _anc_method_sig_info(anc_s)
+                                    _, tvar_ms, _ = _anc_method_sig_info(anc_s)
                                     matched_ms = (erased_own & tvar_ms) if tvar_ms else None
                                     if matched_ms:
                                         hit = True
@@ -6459,7 +6479,7 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                                     if not anc_d or anc_d == 'Ljava/lang/Object;' or anc_d in seen_dd:
                                         continue
                                     seen_dd.add(anc_d)
-                                    pmap_d, _ = _anc_method_sig_info(anc_d)
+                                    pmap_d, _, _ = _anc_method_sig_info(anc_d)
                                     raw_drop_method_pks.update(pmap_d.keys())
                                     q_dd.extend(supers_of.get(anc_d) or ())
 
@@ -6558,20 +6578,29 @@ def build_stubs(model: dict, stubs_dir: Path, only_descs: set = None):
                     if dex_ps_split is not None and len(parsed_msig[1]) == len(dex_ps_split[0]):
                         inh_tv = set() if (mflags & 0x0008) else cls_tvars
                         mapped_msig, _ = _map_jvms_signature(raw_msig, 'method', bin_name_of, inh_tv)
-                        if mapped_msig is not None:
-                            if (
-                                mapped_msig.startswith('<')
-                                and not (mflags & 0x000A)
-                                and mname != '<init>'
-                                and (
-                                    (orig_name or mname, mdesc_raw.split(')', 1)[0] + ')')
-                                    in raw_drop_method_pks
-                                    or _anc_has_nongeneric_override(
-                                        desc, orig_name or mname, mdesc_raw.split(')', 1)[0] + ')'
-                                    )
-                                )
-                            ):
-                                mapped_msig = None
+                        if mapped_msig is not None and not (mflags & 0x000A) and mname != '<init>':
+                            pk_raw = (orig_name or mname, mdesc_raw.split(')', 1)[0] + ')')
+                            if mapped_msig.startswith('<'):
+                                if pk_raw in raw_drop_method_pks or _anc_has_nongeneric_override(
+                                    desc, pk_raw[0], pk_raw[1]
+                                ):
+                                    mapped_msig = None
+                            else:
+                                # Mirror decompile._reconcile_method_generic (JLS §8.4.8.1 / §4.8):
+                                # erase parameterized parameter types when overriding a non-bridge
+                                # APK ancestor method whose DEX `@Signature` was stripped,
+                                # preserving any generic return type.
+                                open_p = mapped_msig.find('(')
+                                close_p = mapped_msig.find(')', open_p) if open_p >= 0 else -1
+                                erased_params = mdesc.split(')', 1)[0] + ')'
+                                if (
+                                    open_p == 0
+                                    and close_p >= 0
+                                    and mapped_msig[: close_p + 1] != erased_params
+                                    and _anc_has_nosig_override(desc, pk_raw[0], pk_raw[1])
+                                ):
+                                    reconciled_msig = erased_params + mapped_msig[close_p + 1 :]
+                                    mapped_msig = None if reconciled_msig == mdesc else reconciled_msig
                         if mapped_msig is not None:
                             m_attrs.append(
                                 struct.pack('>HIH', cp.utf8('Signature'), 2, cp.utf8(mapped_msig))
