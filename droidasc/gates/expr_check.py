@@ -5427,7 +5427,7 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                 def norm_prov_set(pset, is_cls_side: bool):
                     if not pset:
                         return pset
-                    return frozenset(_norm_prov_atom(a, is_cls_side) for a in pset if a != '_ONE')
+                    return frozenset(_norm_prov_atom(a, is_cls_side) for a in pset if a not in ('_ONE', '_BIT01', '_BOOL_MAT'))
 
                 def prov_compatible(pd_set, pc_set, is_ref: bool = False, slot_desc: str = '') -> bool:
                     if not pd_set or not pc_set:

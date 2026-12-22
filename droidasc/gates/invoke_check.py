@@ -1456,7 +1456,7 @@ def _prov_head(pset, *, keep_compare=True) -> tuple:
     has_cex = 'CONST_EXPR' in pset
     out = set()
     for a in pset:
-        if a in ('CONST_PHI', 'CONST_EXPR', '_ONE'):
+        if a in ('CONST_PHI', 'CONST_EXPR', '_ONE', '_BIT01', '_BOOL_MAT'):
             continue
         if isinstance(a, tuple) and a:
             k = a[0]
@@ -1542,7 +1542,7 @@ def _is_cexpr_prov(pset) -> bool:
         return False
     for a in pset:
         c = _atom_cat(a)
-        if c not in ('CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR', '_ONE'):
+        if c not in ('CONST', 'NULL_ZERO', 'SFIELD', 'IFIELD', 'CONST_EXPR', '_ONE', '_BIT01'):
             return False
     return True
 
@@ -1722,12 +1722,28 @@ def _atoms_match_norm(ad, ac, is_inner_ctor: bool = False, has_sb: bool = False)
     return False
 
 
+_BIT_CONST_ATOMS = frozenset({'NULL_ZERO', 'CONST', '_ONE', '_BIT01'})
+_PROV_CONST_ONLY_RAW = frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR', '_ONE', '_BIT01', '_BOOL_MAT'})
+
+
 def _prov_join(a, b):
     if a is None or b is None:
         return None
     if a == b:
         return a
-    return _widen_prov_set((a | b) - {'_ONE'})
+    a_has_non1 = 'CONST' in a and '_ONE' not in a and '_BIT01' not in a
+    b_has_non1 = 'CONST' in b and '_ONE' not in b and '_BIT01' not in b
+    u = (a | b) - {'_ONE', '_BIT01'}
+    if (
+        a <= _BIT_CONST_ATOMS
+        and b <= _BIT_CONST_ATOMS
+        and not a_has_non1
+        and not b_has_non1
+        and 'NULL_ZERO' in u
+        and 'CONST' in u
+    ):
+        return frozenset({'NULL_ZERO', 'CONST', '_BIT01'})
+    return _widen_prov_set(u)
 
 
 def _prov_union(items):
@@ -1977,8 +1993,8 @@ def _compute_jvm_call_provenance(
             elif op == 0x01 or op in (0x03, 0x0B):
                 if op == 0x03 and idx_in_b == 0 and bi in bool_arm_conds:
                     u_cp = frozenset().union(*(cond_prov_of_blk.get(cb, frozenset()) for cb in bool_arm_conds[bi]))
-                    non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    stk.append(_widen_prov_set(frozenset(non_lit or u_cp or {'NULL_ZERO'})))
+                    non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST', '_ONE', '_BIT01', '_BOOL_MAT'})
+                    stk.append(_widen_prov_set(frozenset(non_lit or u_cp or {'NULL_ZERO'}) | {'_BOOL_MAT'}))
                 else:
                     if op == 0x03:
                         zero_slots.add(len(stk))
@@ -1989,8 +2005,8 @@ def _compute_jvm_call_provenance(
             elif op in (0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0C, 0x0D):
                 if op == 0x04 and idx_in_b == 0 and bi in bool_arm_conds:
                     u_cp = frozenset().union(*(cond_prov_of_blk.get(cb, frozenset()) for cb in bool_arm_conds[bi]))
-                    non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST'})
-                    stk.append(_widen_prov_set(frozenset(non_lit or u_cp or {'CONST'})))
+                    non_lit = u_cp - frozenset({'NULL_ZERO', 'CONST', '_ONE', '_BIT01', '_BOOL_MAT'})
+                    stk.append(_widen_prov_set(frozenset(non_lit or u_cp or {'CONST'}) | {'_BOOL_MAT'}))
                 elif op == 0x04:
                     stk.append(frozenset({'CONST', '_ONE'}))
                 else:
@@ -2007,11 +2023,13 @@ def _compute_jvm_call_provenance(
             elif op == 0x12:
                 ci = cp[code_bytes[pc + 1]]
                 is_z = bool(ci and ci[0] in (3, 4) and len(ci) > 1 and ci[1])
-                stk.append(frozenset({'NULL_ZERO' if is_z else 'CONST'}))
+                is_1 = bool(ci and ci[0] == 3 and len(ci) > 2 and ci[2] == 1)
+                stk.append(frozenset({'CONST', '_ONE'}) if is_1 else frozenset({'NULL_ZERO' if is_z else 'CONST'}))
             elif op == 0x13:
                 ci = cp[struct.unpack_from('>H', code_bytes, pc + 1)[0]]
                 is_z = bool(ci and ci[0] in (3, 4) and len(ci) > 1 and ci[1])
-                stk.append(frozenset({'NULL_ZERO' if is_z else 'CONST'}))
+                is_1 = bool(ci and ci[0] == 3 and len(ci) > 2 and ci[2] == 1)
+                stk.append(frozenset({'CONST', '_ONE'}) if is_1 else frozenset({'NULL_ZERO' if is_z else 'CONST'}))
             elif op == 0x14:
                 ci = cp[struct.unpack_from('>H', code_bytes, pc + 1)[0]]
                 is_z = bool(ci and ci[0] in (5, 6) and len(ci) > 1 and ci[1])
@@ -2111,7 +2129,7 @@ def _compute_jvm_call_provenance(
                     if ci_i and ci_i[0] == 3 and len(ci_i) > 2 and isinstance(ci_i[2], int):
                         r_neg1 = r_neg1 or (ci_i[2] == -1)
                         r_neg = r_neg or (ci_i[2] < 0)
-                _c_only_j = frozenset({'CONST', 'NULL_ZERO', '_ONE'})
+                _c_only_j = _PROV_CONST_ONLY_RAW
                 if right_zero and l_p:
                     stk.append(l_p)
                 elif left_zero and r_p:
@@ -2315,8 +2333,8 @@ def _compute_jvm_call_provenance(
                         elif arg_ps and arg_ps[0]:
                             # Box.valueOf(prim) always returns a non-null boxed reference;
                             # primitive 0/false ('NULL_ZERO') becomes a boxed constant ('CONST').
-                            a0 = arg_ps[0]
-                            rp = frozenset((a0 - {'NULL_ZERO'}) or {'CONST'})
+                            a0 = arg_ps[0] - {'NULL_ZERO', '_ONE', '_BIT01', '_BOOL_MAT'}
+                            rp = frozenset(a0 or {'CONST'})
                         else:
                             rp = frozenset({'CALL_RET'})
                     elif (c_own, c_nm, desc) == (
@@ -2376,7 +2394,12 @@ def _compute_jvm_call_provenance(
                 if falls and npc < n:
                     merge_into(find_block(npc), cur_loc, out_stk, cur_ords)
 
-    return tuple(call_sites_at_pc[pc] for pc in sorted(call_sites_at_pc))
+    out_sites = [call_sites_at_pc[pc] for pc in sorted(call_sites_at_pc)]
+    if cond_prov_of_blk:
+        all_cp = frozenset().union(*cond_prov_of_blk.values())
+        if all_cp:
+            out_sites.append(('cond_provs', all_cp))
+    return tuple(out_sites)
 
 
 def _anonymous_callbacks(model, compiled, anonymous):
@@ -3444,9 +3467,9 @@ def scan_dex_method_provenance(
             elif idx_in_b == 0 and bi in d_bool_arm_conds:
                 value, _, a = d_bool_sole_succ[bi]
                 sources = frozenset().union(*(d_cond_prov_of_blk.get(cb, ()) for cb in d_bool_arm_conds[bi]))
-                non_lit = sources - {'NULL_ZERO', 'CONST'}
+                non_lit = sources - {'NULL_ZERO', 'CONST', '_ONE', '_BIT01', '_BOOL_MAT'}
                 fallback = {'NULL_ZERO' if value == 0 else 'CONST'}
-                cur_regs[a] = _widen_prov_set(frozenset(non_lit or sources or fallback))
+                cur_regs[a] = _widen_prov_set(frozenset(non_lit or sources or fallback) | {'_BOOL_MAT'})
                 _clear_flags(a)
             elif op in (0x01, 0x04, 0x07):
                 a = buf[ipos + 1] & 0xF
@@ -3496,12 +3519,20 @@ def scan_dex_method_provenance(
                 a = buf[ipos + 1] & 0xF
                 lit = (buf[ipos + 1] >> 4) & 0xF
                 s_lit = _b(buf, ipos + 1)[0] >> 4
-                cur_regs[a] = frozenset({'NULL_ZERO' if lit == 0 else 'CONST'})
+                cur_regs[a] = (
+                    frozenset({'CONST', '_ONE'})
+                    if s_lit == 1
+                    else frozenset({'NULL_ZERO' if lit == 0 else 'CONST'})
+                )
                 _set_int_flags(a, s_lit)
             elif op in (0x13, 0x15):
                 a = buf[ipos + 1]
                 v = _h(buf, ipos + 2)[0]
-                cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                cur_regs[a] = (
+                    frozenset({'CONST', '_ONE'})
+                    if (op == 0x13 and v == 1)
+                    else frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                )
                 if op == 0x13:
                     _set_int_flags(a, v)
                 else:
@@ -3509,7 +3540,11 @@ def scan_dex_method_provenance(
             elif op == 0x14:
                 a = buf[ipos + 1]
                 v = _i(buf, ipos + 2)[0]
-                cur_regs[a] = frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                cur_regs[a] = (
+                    frozenset({'CONST', '_ONE'})
+                    if v == 1
+                    else frozenset({'NULL_ZERO' if v == 0 else 'CONST'})
+                )
                 _set_int_flags(a, v)
             elif 0x16 <= op <= 0x25 or 0x44 <= op <= 0x66:
                 if op in (0x16, 0x19):
@@ -3647,8 +3682,8 @@ def scan_dex_method_provenance(
                     if ikind != 'static':
                         last_res = recv_p
                     elif arg_ps and arg_ps[0]:
-                        a0 = arg_ps[0]
-                        last_res = frozenset((a0 - {'NULL_ZERO'}) or {'CONST'})
+                        a0 = arg_ps[0] - {'NULL_ZERO', '_ONE', '_BIT01', '_BOOL_MAT'}
+                        last_res = frozenset(a0 or {'CONST'})
                     else:
                         last_res = frozenset({'CALL_RET'})
                 elif (owner_int, dm_c.name, call_desc) == (
@@ -3716,9 +3751,9 @@ def scan_dex_method_provenance(
                     p = cur_regs[a]
                 elif op == 0xB0 and _zero_operand(a) and cur_regs.get(b):
                     p = cur_regs[b]
-                elif op == 0xB7 and b in cur_ones and cur_regs.get(a) and not (cur_regs.get(a) <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                elif op == 0xB7 and b in cur_ones and cur_regs.get(a) and not (cur_regs.get(a) <= _PROV_CONST_ONLY_RAW):
                     p = cur_regs.get(a)
-                elif op == 0xB7 and a in cur_ones and cur_regs.get(b) and not (cur_regs.get(b) <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                elif op == 0xB7 and a in cur_ones and cur_regs.get(b) and not (cur_regs.get(b) <= _PROV_CONST_ONLY_RAW):
                     p = cur_regs.get(b)
                 else:
                     pa, pb = cur_regs.get(a), cur_regs.get(b)
@@ -3752,7 +3787,7 @@ def scan_dex_method_provenance(
                     pb = cur_regs.get(buf[ipos + 2])
                     lit_b = _b(buf, ipos + 3)[0]
                     op_nm_l8 = _PROV_DEX_LIT8[op]
-                    if op == 0xDF and lit_b == 1 and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                    if op == 0xDF and lit_b == 1 and pb and not (pb <= _PROV_CONST_ONLY_RAW):
                         p = pb
                     elif op == 0xD8 and lit_b == 0 and pb:
                         p = pb
@@ -3783,9 +3818,9 @@ def scan_dex_method_provenance(
                             p = pb
                         elif op == 0x90 and _zero_operand(rb_i) and pc_r:
                             p = pc_r
-                        elif op == 0x97 and rc_i in cur_ones and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                        elif op == 0x97 and rc_i in cur_ones and pb and not (pb <= _PROV_CONST_ONLY_RAW):
                             p = pb
-                        elif op == 0x97 and rb_i in cur_ones and pc_r and not (pc_r <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                        elif op == 0x97 and rb_i in cur_ones and pc_r and not (pc_r <= _PROV_CONST_ONLY_RAW):
                             p = pc_r
                         else:
                             ca_3r = _make_computed_atom(
@@ -3810,7 +3845,7 @@ def scan_dex_method_provenance(
                 pb = cur_regs.get((buf[ipos + 1] >> 4) & 0xF)
                 lit_h = _h(buf, ipos + 2)[0]
                 op_nm_l16 = _PROV_DEX_LIT16[op]
-                if op == 0xD7 and lit_h == 1 and pb and not (pb <= frozenset({'CONST', 'NULL_ZERO', 'CONST_EXPR'})):
+                if op == 0xD7 and lit_h == 1 and pb and not (pb <= _PROV_CONST_ONLY_RAW):
                     cur_regs[dst_a] = pb
                 elif op == 0xD0 and lit_h == 0 and pb:
                     cur_regs[dst_a] = pb
@@ -3840,7 +3875,12 @@ def scan_dex_method_provenance(
                     merge_into(fb_j, cur_regs, last_res, cur_ords)
                     _merge_const_flags(fb_j, cur_ones, cur_neg1, cur_negs)
 
-    return tuple(call_sites_at_u[u] for u in sorted(call_sites_at_u))
+    out_sites = [call_sites_at_u[u] for u in sorted(call_sites_at_u)]
+    if d_cond_prov_of_blk:
+        all_dcp = frozenset().union(*d_cond_prov_of_blk.values())
+        if all_dcp:
+            out_sites.append(('cond_provs', all_dcp))
+    return tuple(out_sites)
 
 
 _INLINE_MARKER = 'kotlin/jvm/internal/InlineMarker'
@@ -9170,10 +9210,17 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                             return ('COMPUTED', opn_c, nh1, nh2)
                         return a
 
+                    _PROV_META_TAGS = frozenset({'_ONE', '_BIT01', '_BOOL_MAT'})
+
                     def _norm_prov_set(pset, is_cls_side: bool):
                         if pset is None:
                             return None
-                        return frozenset(_norm_prov_atom(a, is_cls_side) for a in pset if a != '_ONE')
+                        return frozenset(_norm_prov_atom(a, is_cls_side) for a in pset if a not in _PROV_META_TAGS)
+
+                    def _prov_bit_flags(pset):
+                        if not pset:
+                            return (False, False)
+                        return ('_BIT01' in pset, '_BOOL_MAT' in pset)
 
                     def ordered_inputs(blocks, sites, is_class):
                         """Align proven inputs with the raw call sequence before
@@ -9229,7 +9276,11 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
 
                     d_p_by_sig = collections.defaultdict(list)
                     d_ifield_by_sig = collections.defaultdict(list)
+                    d_all_cond_provs = frozenset()
                     for item in d_prov_raw:
+                        if item[0] == 'cond_provs':
+                            d_all_cond_provs = _norm_prov_set(item[1], False) or frozenset()
+                            continue
                         if item[0] == 'ifield':
                             _, fk_p, fo_i, fn_p, fd_p, fr_p = item
                             if _is_inlined_dex_anon_cls(
@@ -9254,12 +9305,21 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                             rp, aps = item[5], item[6]
                         if nev is not None and nev[0] == 'call':
                             d_p_by_sig[_sig(nev)].append(
-                                (nev, _norm_prov_set(rp, False), tuple(_norm_prov_set(x, False) for x in aps))
+                                (
+                                    nev,
+                                    _norm_prov_set(rp, False),
+                                    tuple(_norm_prov_set(x, False) for x in aps),
+                                    tuple(_prov_bit_flags(x) for x in aps),
+                                )
                             )
 
                     c_p_by_sig = collections.defaultdict(list)
                     c_ifield_by_sig = collections.defaultdict(list)
+                    c_all_cond_provs = frozenset()
                     for item in c_prov_raw:
+                        if item[0] == 'cond_provs':
+                            c_all_cond_provs = _norm_prov_set(item[1], True) or frozenset()
+                            continue
                         if item[0] == 'ifield':
                             _, fk_p, co_p, fn_p, fd_p, fr_p = item
                             uo_p = unmap_bin(co_p)
@@ -9276,7 +9336,14 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                             nev = _norm_c_ev(item[:5])
                             rp, aps = item[5], item[6]
                         if nev is not None and nev[0] == 'call':
-                            c_p_by_sig[_sig(nev)].append((nev, _norm_prov_set(rp, True), tuple(_norm_prov_set(x, True) for x in aps)))
+                            c_p_by_sig[_sig(nev)].append(
+                                (
+                                    nev,
+                                    _norm_prov_set(rp, True),
+                                    tuple(_norm_prov_set(x, True) for x in aps),
+                                    tuple(_prov_bit_flags(x) for x in aps),
+                                )
+                            )
 
                     def _expand_prov(pset, is_ref_slot: bool, p_d: str, side: str):
                         e = set(pset)
@@ -9317,7 +9384,7 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                     def _fmt_prov(pset):
                         return sorted(_fmt_prov_atom(a) for a in pset)
 
-                    def _slot_prov_shift(slot_lbl: str, is_ref_slot: bool, p_d: str, pd_set, pc_set):
+                    def _slot_prov_shift(slot_lbl: str, is_ref_slot: bool, p_d: str, pd_set, pc_set, d_bf=(False, False), c_bf=(False, False)):
                         if not pd_set or not pc_set:
                             return None
                         if p_d == 'Z' and (
@@ -9340,6 +9407,29 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                         ):
                             # Symmetric 0/1 boolean materialization diamond vs direct boolean provenance
                             # (only valid for boolean `Z` slots, not arbitrary `int`/`long` constants).
+                            return None
+                        # Exact {0, 1} boolean-diamond materialization into int/byte/short/char slots:
+                        # require strictly `{0, 1}` literals (`_BIT01`, no non-1 `CONST`) on one side,
+                        # a `bool_arm_conds`-derived boolean materialization (`_BOOL_MAT`) on the other,
+                        # AND condition-provenance overlap with an actual branch condition on the `{0,1}` side.
+                        d_is_bit01, d_is_bmat = d_bf
+                        c_is_bit01, c_is_bmat = c_bf
+                        if p_d in ('I', 'B', 'S', 'C') and (
+                            (
+                                c_is_bit01
+                                and pc_set == {'NULL_ZERO', 'CONST'}
+                                and d_is_bmat
+                                and bool(c_all_cond_provs)
+                                and any(_atoms_match_norm(ad, ac, is_inner_ctor=False, has_sb=False) for ad in pd_set for ac in c_all_cond_provs)
+                            )
+                            or (
+                                d_is_bit01
+                                and pd_set == {'NULL_ZERO', 'CONST'}
+                                and c_is_bmat
+                                and bool(d_all_cond_provs)
+                                and any(_atoms_match_norm(ad, ac, is_inner_ctor=False, has_sb=False) for ad in d_all_cond_provs for ac in pc_set)
+                            )
+                        ):
                             return None
                         ed = _expand_prov(pd_set, is_ref_slot, p_d, 'dex')
                         ec = _expand_prov(pc_set, is_ref_slot, p_d, 'javac')
@@ -9419,8 +9509,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                                     singleton_enum_super_ok = True
 
                     def _call_site_shift(d_site, c_site):
-                        de_s, d_rp_s, d_aps_s = d_site
-                        ce_s, c_rp_s, c_aps_s = c_site
+                        de_s, d_rp_s, d_aps_s, d_bfs_s = d_site
+                        ce_s, c_rp_s, c_aps_s, c_bfs_s = c_site
                         if not _ev_match(de_s, ce_s):
                             return ('ev_mismatch',)
                         cp_ds, _ = split_params(de_s[5])
@@ -9448,6 +9538,8 @@ def compare_invokes(model: dict, out_dir: Path, classpath: str = None, only_meth
                                 ap_d_s,
                                 d_aps_s[aj_s],
                                 c_aps_s[aj_s],
+                                d_bfs_s[aj_s],
+                                c_bfs_s[aj_s],
                             )
                             if a_sh is not None:
                                 return a_sh

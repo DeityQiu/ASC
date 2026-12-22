@@ -5438,6 +5438,133 @@ class Child implements Contract {
             )
             self.assertEqual(rc.returncode, 0, rc.stderr)
 
+    def test_gate10_bit01_boolean_diamond_into_int_byte_slots_and_counterexamples(self):
+        """Gate 10 accepts `{0, 1}` boolean-diamond materialization into `I`/`B`/`S`/`C`
+        call slots ONLY when one side is strictly `{0, 1}` (`_BIT01`), the other side is a
+        `bool_arm_conds` materialization (`_BOOL_MAT`), AND the condition provenance matches
+        a branch condition on the `{0, 1}` side. Non-1 constants (`{0, 2}`), direct `int`
+        parameters (not `_BOOL_MAT`), wrong-condition diamonds, and collapsed constants MUST alert."""
+        import struct
+        import subprocess
+        import tempfile
+        from droidasc.gates.invoke_check import _load_dex_model, _reset_util_hooks, compare_invokes
+        from tests.test_corpus import _build_custom_dex
+
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        # DEX `{0, 1}` into `sinkByte(B)` where DEX has an extra `int-to-byte` in the arm so
+        # d_bool_arm_conds doesn't trigger (stays strictly `_BIT01`), while JVM's `p0 ? (byte)1 : 0`
+        # triggers `bool_arm_conds` (`_BOOL_MAT` + `PARAM#0`).
+        def _make_dex_bit_diamond(val_hi: int):
+            def fn(c):
+                m_sink = c['m'][(b'Lp/BitProbe;', b'sinkByte', b'V', (b'B',))]
+                # regs=3, ins=2 -> v1=p0(Z), v2=p1(I), v0=tmp
+                # 0000: if-eqz v1(p0) -> +4 (0004)
+                # 0002: const/4 v0, val_hi
+                # 0003: int-to-byte v0, v0  (prevents d_bool_arm_conds -> stays {0, val_hi})
+                # 0004: goto +2 (0006)
+                # 0005: const/4 v0, 0
+                # 0006: invoke-static sinkByte(v0)
+                # 0009: return-void
+                return (
+                    b'\x38\x01\x05\x00'                                  # 0000: if-eqz v1 -> 0005
+                    + bytes([0x12, (val_hi << 4) | 0])                   # 0002: const/4 v0, val_hi
+                    + b'\x8d\x00'                                        # 0003: int-to-byte v0, v0
+                    + b'\x28\x02'                                        # 0004: goto 0006
+                    + b'\x12\x00'                                        # 0005: const/4 v0, 0
+                    + struct.pack('<BBHH', 0x71, 0x10, m_sink, 0)        # 0006: invoke-static sinkByte(v0)
+                    + b'\x0e\x00'                                        # 0009: return-void
+                )
+            return fn
+
+        # DEX `d_bool_arm_conds` (`_BOOL_MAT` + `PARAM#0`) into `sinkInt(I)` while JVM builds
+        # `{0, 1}` via hoisted `int one = 1; int v = p0 ? one : 0;` (so JVM is `_BIT01`!).
+        def fn_dex_bool_mat(c):
+            m_sink = c['m'][(b'Lp/BitProbe;', b'sinkInt', b'V', (b'I',))]
+            # regs=3, ins=2 -> v1=p0(Z), v2=p1(I), v0=tmp
+            # 0000: if-eqz v1 -> +3 (0003)
+            # 0002: const/4 v0, 1
+            # 0003: goto +2 (0005)
+            # 0004: const/4 v0, 0
+            # 0005: invoke-static sinkInt(v0)
+            # 0008: return-void
+            return (
+                b'\x38\x01\x04\x00'                                      # 0000: if-eqz v1 -> 0004
+                + b'\x12\x10'                                            # 0002: const/4 v0, 1
+                + b'\x28\x02'                                            # 0003: goto 0005
+                + b'\x12\x00'                                            # 0004: const/4 v0, 0
+                + struct.pack('<BBHH', 0x71, 0x10, m_sink, 0)            # 0005: invoke-static sinkInt(v0)
+                + b'\x0e\x00'                                            # 0008: return-void
+            )
+
+        dex_bytes = _build_custom_dex([{
+            'desc': b'Lp/BitProbe;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+            'directs': [
+                (b'sinkByte', b'V', (b'B',), 0x0009, (1, 1, 0, fn_nop)),
+                (b'sinkInt', b'V', (b'I',), 0x0009, (1, 1, 0, fn_nop)),
+                (b'okDex01ToJvmMat', b'V', (b'Z', b'I'), 0x0009, (3, 2, 1, _make_dex_bit_diamond(1))),
+                (b'okDexMatToJvm01', b'V', (b'Z', b'I'), 0x0009, (3, 2, 1, fn_dex_bool_mat)),
+                (b'badNonOneConst', b'V', (b'Z', b'I'), 0x0009, (3, 2, 1, _make_dex_bit_diamond(2))),
+                (b'badDirectIntParam', b'V', (b'Z', b'I'), 0x0009, (3, 2, 1, _make_dex_bit_diamond(1))),
+                (b'badWrongCond', b'V', (b'Z', b'I'), 0x0009, (3, 2, 1, _make_dex_bit_diamond(1))),
+                (b'badCollapsedZero', b'V', (b'Z', b'I'), 0x0009, (3, 2, 1, fn_dex_bool_mat)),
+            ],
+        }])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dp = root / 'bit01.dex'
+            dp.write_bytes(dex_bytes)
+            src_dir = root / 'src' / 'p'
+            cls_dir = root / 'cls'
+            src_dir.mkdir(parents=True)
+            cls_dir.mkdir(parents=True)
+            (src_dir / 'BitProbe.java').write_text(
+                'package p;\n'
+                'public class BitProbe {\n'
+                '    public static void sinkByte(byte b) {}\n'
+                '    public static void sinkInt(int x) {}\n'
+                '    public static void okDex01ToJvmMat(boolean p0, int p1) {\n'
+                '        byte v = p0 ? (byte) 1 : (byte) 0;\n'
+                '        sinkByte(v);\n'
+                '    }\n'
+                '    public static void okDexMatToJvm01(boolean p0, int p1) {\n'
+                '        int one = 1;\n'
+                '        int v = p0 ? one : 0;\n'
+                '        sinkInt(v);\n'
+                '    }\n'
+                '    public static void badNonOneConst(boolean p0, int p1) {\n'
+                '        byte v = p0 ? (byte) 1 : (byte) 0;\n'
+                '        sinkByte(v);\n'
+                '    }\n'
+                '    public static void badDirectIntParam(boolean p0, int p1) {\n'
+                '        sinkByte((byte) p1);\n'
+                '    }\n'
+                '    public static void badWrongCond(boolean p0, int p1) {\n'
+                '        byte v = (p1 != 0) ? (byte) 1 : (byte) 0;\n'
+                '        sinkByte(v);\n'
+                '    }\n'
+                '    public static void badCollapsedZero(boolean p0, int p1) {\n'
+                '        if (p0) { sinkInt(0); } else { sinkInt(0); }\n'
+                '    }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            subprocess.run(['javac', '-d', str(cls_dir), str(src_dir / 'BitProbe.java')], check=True)
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                res = compare_invokes(model, cls_dir)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _, _ in res['provenance_shifts']}
+            self.assertNotIn('okDex01ToJvmMat', flagged, res['provenance_shifts'])
+            self.assertNotIn('okDexMatToJvm01', flagged, res['provenance_shifts'])
+            self.assertIn('badNonOneConst', flagged, res['provenance_shifts'])
+            self.assertIn('badDirectIntParam', flagged, res['provenance_shifts'])
+            self.assertIn('badWrongCond', flagged, res['provenance_shifts'])
+            self.assertIn('badCollapsedZero', flagged, res['provenance_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()
