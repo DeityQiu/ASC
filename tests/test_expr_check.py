@@ -7593,6 +7593,145 @@ class ExprProbe {
             flagged = {m for _, m, _, _ in bad_res['return_shifts']}
             self.assertEqual(flagged, {'wrongParam', 'collapsedTrue'}, bad_res['return_shifts'])
 
+    def test_gate16_string_switch_inside_loop_allows_false_pass_and_catches_flipped_equals(self):
+        """In a `while { switch(String) }` loop, DEX 1-stage `equals == 0` falls through to
+        the loop header (`PASS`) while `equals != 0` invokes the case body. Gate 16 must
+        accept `PASS` on `outs_d[0]` (`equals == 0`) while still rejecting flipped
+        `if (!s.equals(...))` (`PASS` on `outs_d[1]`) and mismatched case targets."""
+        def fn_nop(_c):
+            return b'\x0e\x00'
+
+        def _make_loop_sw(flip_alpha=False, wrong_body=False):
+            def fn(c):
+                m_hc = c['m'][(b'Ljava/lang/String;', b'hashCode', b'I', ())]
+                m_eq = c['m'][(b'Ljava/lang/String;', b'equals', b'Z', (b'Ljava/lang/Object;',))]
+                m_a = c['m'][(b'Lp/ExprProbe;', b'onOther' if wrong_body else b'onAlpha', b'V', ())]
+                m_b = c['m'][(b'Lp/ExprProbe;', b'onBeta', b'V', ())]
+                s_a = c['s'][b'alpha']
+                s_b = c['s'][b'beta']
+                # Real D8/R8 1-stage `for { switch (arr[i]) }` with sparse-switch on hashCode()
+                # so both DEX and JVM have `has_switch_loop=True` and Gate 16 stays active.
+                # 0000: const/4 v2, 0
+                # 0001: array-length v0, v3
+                # 0002: if-ge v2, v0 -> 0028 (+0x26)
+                # 0004: aget-object v1, v3, v2
+                # 0006: invoke-virtual v1.hashCode()
+                # 0009: move-result v0
+                # 000a: sparse-switch v0, +0x1f (0029)
+                # 000d: goto 0025 (+0x18: inc)
+                # 000e: const-string v0, "alpha"
+                # 0010: invoke-virtual v1.equals(v0)
+                # 0013: move-result v0
+                # 0014: if-eqz/if-nez v0 -> 0025 (+0x11: inc -> PASS!)
+                # 0016: invoke-static onAlpha/onOther()
+                # 0019: goto 0025 (+0x0c: inc)
+                # 001a: const-string v0, "beta"
+                # 001c: invoke-virtual v1.equals(v0)
+                # 001f: move-result v0
+                # 0020: if-eqz v0 -> 0025 (+0x05: inc -> PASS!)
+                # 0022: invoke-static onBeta()
+                # 0025: add-int/lit8 v2, v2, 1
+                # 0027: goto 0001 (-0x26)
+                # 0028: return-void
+                # 0029: nop (padding for 4-byte aligned payload at 002a)
+                # 002a: sparse-switch-payload (size=2, keys=[3020272("beta"), 92909918("alpha")], targets=[0x10(001a), 0x04(000e)])
+                br_op = 0x39 if flip_alpha else 0x38
+                return (
+                    b'\x12\x02'                                         # 0000: const/4 v2, 0
+                    + b'\x21\x30'                                       # 0001: array-length v0, v3
+                    + struct.pack('<BBh', 0x35, 0x02, 0x26)             # 0002: if-ge v2, v0 -> 0028
+                    + struct.pack('<BBBB', 0x46, 0x01, 0x03, 0x02)      # 0004: aget-object v1, v3, v2
+                    + struct.pack('<BBHH', 0x6E, 0x10, m_hc, 1)         # 0006: invoke-virtual v1.hashCode()
+                    + b'\x0a\x00'                                       # 0009: move-result v0
+                    + struct.pack('<BBi', 0x2C, 0x00, 0x20)             # 000a: sparse-switch v0 -> 002a (+0x20)
+                    + struct.pack('<Bb', 0x28, 0x18)                    # 000d: goto 0025 (+0x18)
+                    + struct.pack('<BBH', 0x1A, 0x00, s_a)              # 000e: const-string v0, "alpha"
+                    + struct.pack('<BBHH', 0x6E, 0x20, m_eq, 0x0001)    # 0010: invoke-virtual v1.equals(v0)
+                    + b'\x0a\x00'                                       # 0013: move-result v0
+                    + struct.pack('<BBh', br_op, 0x00, 0x11)            # 0014: if-eqz/if-nez v0 -> 0025
+                    + struct.pack('<BBHH', 0x71, 0x00, m_a, 0)          # 0016: invoke-static onAlpha/onOther()
+                    + struct.pack('<Bb', 0x28, 0x0C)                    # 0019: goto 0025 (+0x0c)
+                    + struct.pack('<BBH', 0x1A, 0x00, s_b)              # 001a: const-string v0, "beta"
+                    + struct.pack('<BBHH', 0x6E, 0x20, m_eq, 0x0001)    # 001c: invoke-virtual v1.equals(v0)
+                    + b'\x0a\x00'                                       # 001f: move-result v0
+                    + struct.pack('<BBh', 0x38, 0x00, 0x05)             # 0020: if-eqz v0 -> 0025
+                    + struct.pack('<BBHH', 0x71, 0x00, m_b, 0)          # 0022: invoke-static onBeta()
+                    + struct.pack('<BBBB', 0xD8, 0x02, 0x02, 0x01)      # 0025: add-int/lit8 v2, v2, 1
+                    + struct.pack('<Bb', 0x28, -0x26)                   # 0027: goto 0001
+                    + b'\x0e\x00'                                       # 0028: return-void
+                    + b'\x00\x00'                                       # 0029: nop (4-byte align)
+                    + struct.pack('<HHiiii', 0x0200, 2, 3020272, 92909918, 0x10, 0x04)  # 002a: sparse-switch payload
+                )
+            return fn
+
+        dex_bytes = _build_custom_dex(
+            [{
+                'desc': b'Lp/ExprProbe;', 'access': 0x0001, 'super': b'Ljava/lang/Object;',
+                'directs': [
+                    (b'onAlpha', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                    (b'onBeta', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                    (b'onOther', b'V', (), 0x0009, (1, 0, 0, fn_nop)),
+                    (b'okLoop', b'V', (b'[Ljava/lang/String;',), 0x0009, (4, 1, 2, _make_loop_sw(False, False))),
+                    (b'flipLoop', b'V', (b'[Ljava/lang/String;',), 0x0009, (4, 1, 2, _make_loop_sw(True, False))),
+                    (b'wrongBodyLoop', b'V', (b'[Ljava/lang/String;',), 0x0009, (4, 1, 2, _make_loop_sw(False, True))),
+                ],
+                'extra_strings': [b'alpha', b'beta'],
+            }],
+            extra_methods=[
+                (b'Ljava/lang/String;', b'hashCode', b'I', ()),
+                (b'Ljava/lang/String;', b'equals', b'Z', (b'Ljava/lang/Object;',)),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dp = root / 'str_sw_loop.dex'
+            dp.write_bytes(dex_bytes)
+            cls_dir = _compile_java(
+                root / 'cls',
+                (
+                    'package p;\n'
+                    'public class ExprProbe {\n'
+                    '    public static void onAlpha() {}\n'
+                    '    public static void onBeta() {}\n'
+                    '    public static void onOther() {}\n'
+                    '    public static void okLoop(String[] arr) {\n'
+                    '        for (int i = 0; i < arr.length; i++) {\n'
+                    '            switch (arr[i]) {\n'
+                    '                case "alpha": onAlpha(); break;\n'
+                    '                case "beta": onBeta(); break;\n'
+                    '            }\n'
+                    '        }\n'
+                    '    }\n'
+                    '    public static void flipLoop(String[] arr) {\n'
+                    '        for (int i = 0; i < arr.length; i++) {\n'
+                    '            switch (arr[i]) {\n'
+                    '                case "alpha": onAlpha(); break;\n'
+                    '                case "beta": onBeta(); break;\n'
+                    '            }\n'
+                    '        }\n'
+                    '    }\n'
+                    '    public static void wrongBodyLoop(String[] arr) {\n'
+                    '        for (int i = 0; i < arr.length; i++) {\n'
+                    '            switch (arr[i]) {\n'
+                    '                case "alpha": onAlpha(); break;\n'
+                    '                case "beta": onBeta(); break;\n'
+                    '            }\n'
+                    '        }\n'
+                    '    }\n'
+                    '}\n'
+                ),
+            )
+            model = _load_dex_model(str(dp), 'classes.dex')
+            try:
+                res = compare_expr_and_scopes(model, cls_dir)
+            finally:
+                _reset_util_hooks()
+            flagged = {m for _, m, _, _ in res['polarity_shifts']}
+            self.assertNotIn('okLoop', flagged, res['polarity_shifts'])
+            self.assertIn('flipLoop', flagged, res['polarity_shifts'])
+            self.assertIn('wrongBodyLoop', flagged, res['polarity_shifts'])
+
 
 if __name__ == '__main__':
     unittest.main()

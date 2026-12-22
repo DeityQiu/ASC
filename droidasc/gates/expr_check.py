@@ -7005,8 +7005,20 @@ def compare_expr_and_scopes(model: dict, out_dir: Path, classpath: str = None, o
                                     _str_eq_ev = ('EV', ('call', False, False, 'equals', 1))
                                     _sw_disp_allowed = frozenset({('PASS',), _str_eq_ev})
                                     if outs_c[0] <= _sw_disp_allowed and outs_c[1] <= _sw_disp_allowed:
-                                        sw_sup = (eouts_c[0] | eouts_c[1]) | frozenset({_str_eq_ev})
-                                        if _outs_sub_dc(outs_d[0], sw_sup) and _outs_sub_dc(outs_d[1], sw_sup):
+                                        sw_true_sup = eouts_c[0] | eouts_c[1]
+                                        sw_false_sup = sw_true_sup | frozenset({('PASS',), _str_eq_ev})
+                                        if _outs_sub_dc(outs_d[0], sw_false_sup) and (
+                                            (
+                                                not (outs_d[1] == frozenset({('PASS',)}) and outs_d[0] != frozenset({('PASS',)}))
+                                                and _outs_sub_dc(outs_d[1], sw_true_sup)
+                                            )
+                                            or (
+                                                outs_d[1] == frozenset({('PASS',)})
+                                                and _outs_sub_dc(eouts_d[1], sw_true_sup)
+                                                and _outs_sub_dc(outs_d[0], sw_true_sup)
+                                                and _outs_sub_cd(sw_true_sup, outs_d[0] | eouts_d[1])
+                                            )
+                                        ):
                                             return True
                                 return _pair_outs_compat(outs_d, outs_c, eouts_d, eouts_c)
                             _, pk_d, fam_d, lp_d, rp_d, ref_d, outs_d, _, eouts_d, zpair_d = bd
